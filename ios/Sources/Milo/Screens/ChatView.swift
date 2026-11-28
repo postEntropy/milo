@@ -853,7 +853,8 @@ struct ChatView: View {
                     // the disappearing welcome for 380ms and snapping up at the end.
                     ZStack(alignment: .topLeading) {
                         if model.messages.isEmpty {
-                            let welcomeHeight = max(0, boxHeight - MiloTheme.Space.four - MiloTheme.Space.three - 1)
+                            let liveHeight = boxHeight > 0 ? boxHeight : book.viewportHeight
+                            let welcomeHeight = max(0, liveHeight - MiloTheme.Space.four - MiloTheme.Space.three - 1)
                             WelcomeView(
                                 claimed: held == true,
                                 keyboardUp: composing,
@@ -865,7 +866,11 @@ struct ChatView: View {
                                 alignment: .center
                             )
                             .animation(reduceMotion ? nil : .spring(duration: 0.35, bounce: 0.14), value: composing)
-                            .transition(.opacity)
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .opacity.combined(with: .scale(scale: 0.97, anchor: .center)).combined(with: .offset(y: 10))
+                            )
                             .id(Self.threadTop)
                         }
                         LazyVStack(alignment: .leading, spacing: MiloTheme.Space.three) {
@@ -1265,6 +1270,7 @@ struct ChatView: View {
                             } label: {
                                 topGlyph("square.and.pencil")
                                     .frame(width: 46, height: 46)
+                                    .contentShape(Rectangle())
                             }
                             .accessibilityLabel("New session")
 
@@ -1282,11 +1288,13 @@ struct ChatView: View {
                             } label: {
                                 topGlyph("ellipsis")
                                     .frame(width: 46, height: 46)
+                                    .contentShape(Rectangle())
                             }
                             .accessibilityLabel("Session actions")
                         }
                         .foregroundStyle(MiloTheme.foreground)
                         .buttonStyle(PressableStyle())
+                        .contentShape(Capsule())
                         .glassEffect(.regular.interactive(), in: Capsule())
                     }
 
