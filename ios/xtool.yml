@@ -7,3 +7,6 @@ resources:
   - Resources/Assets.car
   - Resources/AppIcon60x60@2x.png
   - Resources/AppIcon76x76@2x~ipad.png
+extensions:
+  - product: MiloShare
+    infoPath: ShareExtension-Info.plist

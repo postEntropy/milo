@@ -10,6 +10,7 @@ import SwiftUI
 struct ModelPickerSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.sizeCategory) private var sizeCategory
     @State private var provider = ""
     @State private var query = ""
 
@@ -71,12 +72,12 @@ struct ModelPickerSheet: View {
                                     // from the one shortening every surface shares.
                                     Text(entry.title)
                                         .foregroundStyle(MiloTheme.foreground)
-                                        .lineLimit(1)
+                                        .lineLimit(sizeCategory.isAccessibilityCategory ? 3 : 1)
                                     if let note = entry.note {
                                         Text(note)
                                             .font(MiloTheme.Text.meta)
                                             .foregroundStyle(MiloTheme.muted)
-                                            .lineLimit(1)
+                                            .lineLimit(sizeCategory.isAccessibilityCategory ? 3 : 1)
                                     }
                                 }
                                 Spacer(minLength: MiloTheme.Space.two)

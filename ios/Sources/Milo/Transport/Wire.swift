@@ -43,14 +43,18 @@ struct MessageMentionRef: Equatable, Sendable {
 
 enum ClientFrame {
     enum Intent: String { case steer, queue }
-    enum Control: String { case stop, allow, always, deny; case retryCommandCode = "retry-command-code" }
+    enum Control: String {
+        case stop, allow, always, deny
+        case retryCommandCode = "retry-command-code"
+        case setCommandCodeModel = "set-command-code-model"
+    }
 
     case hello(chatId: String)
     /// The files the message carries: the daemon's names for bytes this app has already
     /// posted to `/upload`, which is how a file reaches a turn — the bytes never ride the
     /// socket. Empty for every message with nothing attached.
     case send(text: String, intent: Intent? = nil, target: SendTarget? = nil, uploadIds: [String] = [], mentions: [MessageMentionRef] = [])
-    case control(Control, id: String? = nil, confirmed: Bool? = nil)
+    case control(Control, id: String? = nil, confirmed: Bool? = nil, model: String? = nil)
     /// Turn the session's planning mode on or off. The state belongs to the session, so
     /// the daemon answers with a `plan` frame that every screen watching it sees.
     case setPlan(Bool)
@@ -94,10 +98,11 @@ enum ClientFrame {
             if !uploadIds.isEmpty { frame["uploadIds"] = uploadIds }
             if !mentions.isEmpty { frame["mentions"] = mentions.map(\.json) }
             return frame
-        case .control(let action, let id, let confirmed):
+        case .control(let action, let id, let confirmed, let model):
             var frame: [String: Any] = ["type": "control", "action": action.rawValue]
             if let id { frame["id"] = id }
             if let confirmed { frame["confirmed"] = confirmed }
+            if let model { frame["model"] = model }
             return frame
         case .setPlan(let on):
             return ["type": "control", "action": "plan", "plan": on]
@@ -603,6 +608,7 @@ enum ServerFrame: Decodable {
     case sessionFolder(Project?)
     case routinesChanged
     case crewChanged
+    case delegatedWorkChanged
     /// A session's turn began or ended somewhere in the install: re-read the list that
     /// shows it running.
     case sessionsChanged
@@ -684,6 +690,7 @@ enum ServerFrame: Decodable {
             self = .sessionFolder(try container.decodeIfPresent(Project.self, forKey: .project))
         case "routines-changed": self = .routinesChanged
         case "crew-changed": self = .crewChanged
+        case "delegated-work-changed": self = .delegatedWorkChanged
         case "sessions-changed": self = .sessionsChanged
         case "work-changed": self = .workChanged
         // Absent and null are the same thing here: nothing is open, which is the panel

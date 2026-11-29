@@ -321,24 +321,61 @@ private struct AttachmentSheet: View {
 
     private var groupedCard: some View {
         VStack(spacing: 0) {
-            Button {
-                onAsk(.file)
-            } label: {
-                HStack(spacing: MiloTheme.Space.four) {
-                    Image(systemName: "doc.badge.arrow.up")
-                        .font(.system(size: 20, weight: .regular))
-                        .foregroundStyle(MiloTheme.foreground2)
-                        .frame(width: Self.rowIconWidth, alignment: .center)
-                    Text("Add files")
-                        .font(MiloTheme.Text.body)
-                        .foregroundStyle(MiloTheme.foreground)
-                    Spacer(minLength: MiloTheme.Space.two)
-                }
-                .padding(.horizontal, MiloTheme.Space.four)
-                .frame(minHeight: 56)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PressableStyle())
+                    Button {
+                        onAsk(.file)
+                    } label: {
+                        HStack(spacing: MiloTheme.Space.four) {
+                            Image(systemName: "doc.badge.arrow.up")
+                                .font(.system(size: 20, weight: .regular))
+                                .foregroundStyle(MiloTheme.foreground2)
+                                .frame(width: Self.rowIconWidth, alignment: .center)
+                            Text("Add files")
+                                .font(MiloTheme.Text.body)
+                                .foregroundStyle(MiloTheme.foreground)
+                            Spacer(minLength: MiloTheme.Space.two)
+                        }
+                        .padding(.horizontal, MiloTheme.Space.four)
+                        .frame(minHeight: 56)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressableStyle())
+
+                    if ClipboardAttachmentReader.hasAttachableContent {
+                        Rectangle()
+                            .fill(MiloTheme.borderSoft)
+                            .frame(height: 1)
+                            .padding(.leading, MiloTheme.Space.four + Self.rowIconWidth + MiloTheme.Space.four)
+                            .padding(.trailing, MiloTheme.Space.four)
+
+                        Button {
+                            Task { @MainActor in
+                                let result = await ClipboardAttachmentReader.read()
+                                for item in result.drafts {
+                                    drafts.append(item)
+                                }
+                                if let problem = result.problems.first {
+                                    onProblem(problem)
+                                } else {
+                                    onClose()
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: MiloTheme.Space.four) {
+                                Image(systemName: "doc.on.clipboard")
+                                    .font(.system(size: 20, weight: .regular))
+                                    .foregroundStyle(MiloTheme.foreground2)
+                                    .frame(width: Self.rowIconWidth, alignment: .center)
+                                Text("Paste from clipboard")
+                                    .font(MiloTheme.Text.body)
+                                    .foregroundStyle(MiloTheme.foreground)
+                                Spacer(minLength: MiloTheme.Space.two)
+                            }
+                            .padding(.horizontal, MiloTheme.Space.four)
+                            .frame(minHeight: 56)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressableStyle())
+                    }
 
             if hasModelRow {
                 Rectangle()

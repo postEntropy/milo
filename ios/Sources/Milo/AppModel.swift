@@ -205,8 +205,48 @@ final class AppModel {
     private(set) var modelName = ""
     private(set) var providerId = ""
     private(set) var sessionId = ""
+    struct SharedPayload: Equatable {
+        let id = UUID()
+        let text: String
+        let attachments: [AttachmentDraft]
+    }
+    private(set) var pendingShare: SharedPayload?
+
+    func consumePendingShare() -> SharedPayload? {
+        defer { pendingShare = nil }
+        return pendingShare
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "milo", url.host?.lowercased() == "share" else { return }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let query = components?.queryItems ?? []
+        let text = query.first(where: { $0.name == "text" })?.value ?? ""
+        let hasPasteboard = query.first(where: { $0.name == "pasteboard" })?.value == "1"
+
+        var attachments: [AttachmentDraft] = []
+        if hasPasteboard {
+            for item in UIPasteboard.general.items {
+                let nameData = item["dev.milo.attachment.name"] as? Data
+                let mimeData = item["dev.milo.attachment.mime"] as? Data
+                let name = nameData.flatMap { String(data: $0, encoding: .utf8) } ?? "shared-item"
+                let mime = mimeData.flatMap { String(data: $0, encoding: .utf8) } ?? "application/octet-stream"
+                if let data = (item["public.png"] as? Data) ?? (item["public.data"] as? Data),
+                   data.count <= AttachmentDraft.maxBytes {
+                    attachments.append(AttachmentDraft(name: name, mimeType: mime, data: data))
+                }
+            }
+            UIPasteboard.general.items = []
+        }
+
+        guard !text.isEmpty || !attachments.isEmpty else { return }
+        pendingShare = SharedPayload(text: text, attachments: attachments)
+    }
+
     private(set) var sessionBot: BotAuthor?
     private(set) var crewBots: [BotAuthor] = []
+    private(set) var crewTick = 0
+    private(set) var commandCodeModels: [CommandCodeModel] = []
     private var turnSawBotStart = false
     private(set) var sessionBackend: SessionBackendView?
     private(set) var sessionBackends: [SessionBackendChoice] = [SessionBackendChoice(id: "milo", available: true, reason: nil)]
@@ -1883,6 +1923,25 @@ final class AppModel {
         client.send(.control(.retryCommandCode, id: pending.id, confirmed: true))
     }
 
+    func loadCommandCodeModels() async {
+        guard let account else { return }
+        do {
+            commandCodeModels = try await MiloApi.commandCodeModels(account)
+        } catch {
+            // Leave existing list intact; non-fatal if Command Code CLI is unavailable.
+        }
+    }
+
+    func setCommandCodeModel(_ modelId: String) {
+        let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, sessionBackend?.kind == "command-code" else { return }
+        guard !busy else {
+            note = Note("Wait for the current turn to finish before changing its model.")
+            return
+        }
+        client.send(.control(.setCommandCodeModel, model: trimmed))
+    }
+
     /**
      Opens a work session in a project: `newSession`'s move, with the folder the session
      works in. The daemon binds this conversation to that project, so the chat that comes
@@ -3158,10 +3217,14 @@ final class AppModel {
             // what it left rather than from the frame, which carries nothing.
             Task { await refreshRoutines() }
         case .crewChanged:
+            crewTick += 1
             Task {
                 await refreshCrewBots()
                 await refreshSessions()
             }
+        case .delegatedWorkChanged:
+            crewTick += 1
+            Task { await refreshCrewBots() }
         case .sessionsChanged:
             // A session started, stopped, or changed folder anywhere in the install:
             // refresh both recent folders and sessions, and notify open folder inspectors.

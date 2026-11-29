@@ -1,4 +1,6 @@
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 /// A file the person picked and the daemon has not been given yet: the bytes are held here
 /// until they are posted, which is what lets the message draw the picture before the upload
@@ -20,6 +22,105 @@ struct AttachmentDraft: Identifiable, Hashable {
     /// says the reason where the file was chosen, instead of leaving a large POST to fail
     /// afterwards with nothing on screen to explain it.
     static let maxBytes = 50 * 1024 * 1024
+}
+
+/// Reads images and files from `UIPasteboard.general` into `AttachmentDraft` items.
+@MainActor
+enum ClipboardAttachmentReader {
+    private static let attachableTypes: [UTType] = [.image, .fileURL, .pdf, .audio]
+
+    /// True when the clipboard holds an image or file that can be attached without
+    /// triggering a paste-permission prompt just to check.
+    static var hasAttachableContent: Bool {
+        let pb = UIPasteboard.general
+        if pb.hasImages { return true }
+        return pb.itemProviders.contains { provider in
+            provider.registeredTypeIdentifiers.contains { id in
+                guard let type = UTType(id) else { return false }
+                return attachableTypes.contains { type.conforms(to: $0) }
+            }
+        }
+    }
+
+    static func read() async -> (drafts: [AttachmentDraft], problems: [String]) {
+        let pb = UIPasteboard.general
+        var drafts: [AttachmentDraft] = []
+        var problems: [String] = []
+
+        let providers = pb.itemProviders
+        for (index, provider) in providers.enumerated() {
+            if let imageTypeId = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true }),
+               let type = UTType(imageTypeId) {
+                let data = await loadData(provider: provider, typeIdentifier: imageTypeId)
+                if let data, !data.isEmpty {
+                    let ext = type.preferredFilenameExtension ?? "png"
+                    let name = (provider.suggestedName ?? "pasted-image-\(index + 1)") + ".\(ext)"
+                    let mime = type.preferredMIMEType ?? "image/png"
+                    appendChecked(AttachmentDraft(name: name, mimeType: mime, data: data), to: &drafts, problems: &problems)
+                    continue
+                }
+            }
+
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                if let url = await loadFileURL(provider: provider), url.isFileURL {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url), !data.isEmpty {
+                        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+                        appendChecked(AttachmentDraft(name: url.lastPathComponent, mimeType: mime, data: data), to: &drafts, problems: &problems)
+                        continue
+                    }
+                }
+            }
+
+            if let fileTypeId = provider.registeredTypeIdentifiers.first(where: { id in
+                guard let type = UTType(id) else { return false }
+                return type.conforms(to: .pdf) || type.conforms(to: .audio)
+            }), let type = UTType(fileTypeId) {
+                if let data = await loadData(provider: provider, typeIdentifier: fileTypeId), !data.isEmpty {
+                    let ext = type.preferredFilenameExtension.map { ".\($0)" } ?? ""
+                    let name = provider.suggestedName ?? "pasted-file-\(index + 1)\(ext)"
+                    let mime = type.preferredMIMEType ?? "application/octet-stream"
+                    appendChecked(AttachmentDraft(name: name, mimeType: mime, data: data), to: &drafts, problems: &problems)
+                }
+            }
+        }
+
+        if drafts.isEmpty, let images = pb.images, !images.isEmpty {
+            for (index, image) in images.enumerated() {
+                guard let data = image.pngData() ?? image.jpegData(compressionQuality: 0.9) else { continue }
+                let mime = image.pngData() != nil ? "image/png" : "image/jpeg"
+                let ext = mime == "image/png" ? "png" : "jpg"
+                appendChecked(AttachmentDraft(name: "pasted-image-\(index + 1).\(ext)", mimeType: mime, data: data), to: &drafts, problems: &problems)
+            }
+        }
+
+        return (drafts, problems)
+    }
+
+    private static func appendChecked(_ draft: AttachmentDraft, to drafts: inout [AttachmentDraft], problems: inout [String]) {
+        guard draft.size <= AttachmentDraft.maxBytes else {
+            problems.append("\(draft.name) is larger than 50 MB.")
+            return
+        }
+        drafts.append(draft)
+    }
+
+    private static func loadData(provider: NSItemProvider, typeIdentifier: String) async -> Data? {
+        await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
+                continuation.resume(returning: data)
+            }
+        }
+    }
+
+    private static func loadFileURL(provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) { item, _ in
+                continuation.resume(returning: item as? URL)
+            }
+        }
+    }
 }
 
 /// The files picked and not yet sent, above the field: a thumbnail with its remove button for
@@ -58,9 +159,10 @@ struct DraftStrip: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 22, height: 22)
                         .background(.black.opacity(0.6), in: Circle())
                         .padding(MiloTheme.Space.one)
+                        .frame(width: 44, height: 44, alignment: .topTrailing)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PressableStyle())

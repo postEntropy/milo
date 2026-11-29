@@ -86,7 +86,7 @@ struct Composer: View {
     @Binding var drafts: [AttachmentDraft]
     /// The turn an edit forks at, when the draft is an edit rather than a new message.
     @Binding var editing: Int?
-    @FocusState.Binding var focused: Bool
+    @Binding var focused: Bool
     /// The panel this composer's controls raise, held by the screen: the panel is drawn over
     /// the composer — above the layer that dismisses it — rather than inside it.
     @Binding var menu: ComposerMenu?
@@ -237,12 +237,16 @@ struct Composer: View {
     /// The field itself, the same one in either arrangement: the two composers are one
     /// composer placed two ways, so what is typed is typed in one field.
     private var field: some View {
-        TextField(prompt, text: $draft, axis: .vertical)
-            .lineLimit(1...8)
-            .focused($focused)
-            .font(.body)
-            .foregroundStyle(MiloTheme.foreground)
-            .padding(.vertical, MiloTheme.Space.two + 2)
+        PasteableComposerField(
+            prompt: prompt,
+            text: $draft,
+            focused: $focused,
+            onPasteAttachments: { picked, problems in
+                if !picked.isEmpty { drafts.append(contentsOf: picked) }
+                if let first = problems.first { model.showNote(first) }
+            }
+        )
+        .padding(.vertical, MiloTheme.Space.two + 2)
     }
 
     /// What `/` offers for what is typed: the names beginning with it, until a space says
@@ -804,5 +808,156 @@ struct PermissionBar: View {
     private func remaining(at now: Date) -> String {
         let left = max(0, Int((pending.expiresAt / 1000 - now.timeIntervalSince1970).rounded(.up)))
         return String(format: "%d:%02d", left / 60, left % 60)
+    }
+}
+
+/// Auto-sizing `UITextView` wrapper that supports pasting images and files from the
+/// clipboard alongside ordinary text input.
+private struct PasteableComposerField: UIViewRepresentable {
+    let prompt: String
+    @Binding var text: String
+    @Binding var focused: Bool
+    let onPasteAttachments: ([AttachmentDraft], [String]) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> PasteableTextView {
+        let view = PasteableTextView()
+        view.delegate = context.coordinator
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.font = UIFont.preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textColor = UIColor(MiloTheme.foreground)
+        view.tintColor = UIColor(MiloTheme.accent)
+        view.isScrollEnabled = false
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        view.placeholderText = prompt
+        view.onPaste = {
+            Task { @MainActor in
+                let result = await ClipboardAttachmentReader.read()
+                onPasteAttachments(result.drafts, result.problems)
+            }
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: PasteableTextView, context: Context) {
+        context.coordinator.parent = self
+        if uiView.text != text {
+            uiView.text = text
+        }
+        uiView.placeholderText = prompt
+        uiView.updatePlaceholderVisibility()
+
+        if focused, !uiView.isFirstResponder {
+            DispatchQueue.main.async {
+                if self.focused, !uiView.isFirstResponder {
+                    uiView.becomeFirstResponder()
+                }
+            }
+        } else if !focused, uiView.isFirstResponder {
+            DispatchQueue.main.async {
+                if !self.focused, uiView.isFirstResponder {
+                    uiView.resignFirstResponder()
+                }
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PasteableTextView, context: Context) -> CGSize? {
+        let width = proposal.width ?? uiView.bounds.width
+        guard width > 0 else { return nil }
+        let lineHeight = (uiView.font ?? UIFont.preferredFont(forTextStyle: .body)).lineHeight
+        let maxHeight = ceil(lineHeight * 8)
+        let fitting = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        let clampedHeight = max(ceil(lineHeight), min(ceil(fitting.height), maxHeight))
+        uiView.isScrollEnabled = fitting.height > maxHeight + 1
+        return CGSize(width: width, height: clampedHeight)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: PasteableComposerField
+
+        init(_ parent: PasteableComposerField) {
+            self.parent = parent
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            parent.text = textView.text
+            if let pasteable = textView as? PasteableTextView {
+                pasteable.updatePlaceholderVisibility()
+            }
+            textView.invalidateIntrinsicContentSize()
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            if !parent.focused {
+                parent.focused = true
+            }
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            if parent.focused {
+                parent.focused = false
+            }
+        }
+    }
+}
+
+private final class PasteableTextView: UITextView {
+    var onPaste: (() -> Void)?
+    private let placeholderLabel = UILabel()
+
+    var placeholderText: String = "" {
+        didSet {
+            placeholderLabel.text = placeholderText
+        }
+    }
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        placeholderLabel.font = UIFont.preferredFont(forTextStyle: .body)
+        placeholderLabel.adjustsFontForContentSizeCategory = true
+        placeholderLabel.textColor = UIColor(MiloTheme.muted)
+        placeholderLabel.numberOfLines = 1
+        placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(placeholderLabel)
+        NSLayoutConstraint.activate([
+            placeholderLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
+            placeholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            placeholderLabel.topAnchor.constraint(equalTo: topAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updatePlaceholderVisibility() {
+        placeholderLabel.isHidden = !(text?.isEmpty ?? true)
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(UIResponderStandardEditActions.paste(_:)) {
+            if ClipboardAttachmentReader.hasAttachableContent || UIPasteboard.general.hasStrings {
+                return true
+            }
+        }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        if ClipboardAttachmentReader.hasAttachableContent {
+            onPaste?()
+            return
+        }
+        super.paste(sender)
     }
 }

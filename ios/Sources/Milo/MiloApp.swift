@@ -44,6 +44,9 @@ struct MiloApp: App {
                 .environment(model)
                 .tint(MiloTheme.accent)
                 .preferredColorScheme(colorScheme)
+                .onOpenURL { url in
+                    model.handleIncomingURL(url)
+                }
         }
     }
 }

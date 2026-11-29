@@ -534,6 +534,9 @@ struct CrewView: View {
         .onChange(of: model.onlineEpoch) { _, _ in
             Task { await refresh() }
         }
+        .onChange(of: model.crewTick) { _, _ in
+            Task { await refresh() }
+        }
         .alert("Rename bot", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $renameDraft)
             Button("Save") {

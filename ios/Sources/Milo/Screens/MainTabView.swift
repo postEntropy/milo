@@ -75,8 +75,12 @@ struct MainTabView: View {
         .onChange(of: model.pendingRoutine) { _, _ in
             routePendingRoutine()
         }
+        .onChange(of: model.pendingShare) { _, share in
+            if share != nil { selectedTab = .chat }
+        }
         .onAppear {
             routePendingRoutine()
+            if model.pendingShare != nil { selectedTab = .chat }
         }
     }
 

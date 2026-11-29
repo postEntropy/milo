@@ -302,6 +302,10 @@ enum MiloApi {
         try await call("models", ["provider": provider], account: account, as: [ModelInfo].self)
     }
 
+    static func commandCodeModels(_ account: Account) async throws -> [CommandCodeModel] {
+        try await call("command-code-models", account: account, as: [CommandCodeModel].self)
+    }
+
     static func crew(_ account: Account) async throws -> [BotAuthor] {
         try await call("crew", account: account, as: [BotAuthor].self)
     }
@@ -1292,6 +1296,11 @@ struct SessionPendingTurn: Decodable, Hashable {
     let id: String
     let input: String
     let baseMessageCount: Int
+}
+
+struct CommandCodeModel: Decodable, Identifiable, Hashable {
+    let id: String
+    let description: String
 }
 
 struct SessionBackendView: Decodable, Hashable {

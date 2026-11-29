@@ -52,5 +52,16 @@
 	     can be added with a single tap. -->
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Milo shows your recent photos so you can attach them to a Session.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.milo.app</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>milo</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

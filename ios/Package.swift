@@ -17,6 +17,10 @@ let package = Package(
             name: "Milo",
             targets: ["Milo"]
         ),
+        .library(
+            name: "MiloShare",
+            targets: ["MiloShare"]
+        ),
     ],
     dependencies: [
         // The connection layer, in its own package so it can be run under
@@ -40,6 +44,13 @@ let package = Package(
             // The provider marks are monochrome PNGs drawn from the CC0 Simple
             // Icons set; SwiftPM carries them in the module's own bundle.
             resources: [.process("Resources")]
+        ),
+        .target(
+            name: "MiloShare",
+            path: "Sources/MiloShare",
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-ObjC"]),
+            ]
         ),
     ]
 )

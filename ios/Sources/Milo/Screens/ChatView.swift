@@ -198,7 +198,7 @@ struct ChatView: View {
     /// Their frames ride up as a preference so a drag can be told where it began; held in
     /// a plain reference, so a scroll that moves them does not re-render the screen.
     @State private var sideways = SidewaysDrags()
-    @FocusState private var composing: Bool
+    @State private var composing = false
     /// Whether a fresh session is being opened. The words on screen until the daemon answers
     /// are the session being left, so the bar's controls for that session — the new-session
     /// and actions capsule — stand down in the tap's own frame rather than arriving with it
@@ -209,7 +209,7 @@ struct ChatView: View {
     @State private var editOrigin = ""
     @State private var deleting = false
     @State private var deleteSession = ""
-    private enum AccessibleSurface: Hashable { case sessions, panel }
+    private enum AccessibleSurface: Hashable { case sessions, panel, sessionsButton }
     @AccessibilityFocusState private var accessibleSurface: AccessibleSurface?
 
     var body: some View {
@@ -338,11 +338,11 @@ struct ChatView: View {
         }
         .onChange(of: drawer) { _, open in
             guard UIAccessibility.isVoiceOverRunning else { return }
-            accessibleSurface = open ? .sessions : nil
+            accessibleSurface = open ? .sessions : .sessionsButton
         }
         .onChange(of: panelShown) { _, open in
             guard UIAccessibility.isVoiceOverRunning else { return }
-            accessibleSurface = open ? .panel : nil
+            accessibleSurface = open ? .panel : .sessionsButton
         }
         .sessionDelete(deleteSession, isPresented: $deleting)
         .overlay(alignment: .top) { MiloNoteToast(topPadding: topbarHeight + MiloTheme.Space.two) }
@@ -440,7 +440,7 @@ struct ChatView: View {
                 book.touch = nil
                 if held != nil { held = nil }
                 if drag != 0 {
-                    withAnimation(Self.lidMove) { drag = 0 }
+                    withAnimation(reduceMotion ? nil : Self.lidMove) { drag = 0 }
                 }
             }
         }
@@ -501,7 +501,13 @@ struct ChatView: View {
         // The model draws a reply's unread mark from this: the chat counts as being read
         // only while it is the screen in front.
         .onChange(of: threadOnScreen) { _, visible in model.setThreadOnScreen(visible) }
-        .onAppear { model.setThreadOnScreen(threadOnScreen) }
+        .onChange(of: model.pendingShare) { _, share in
+            if share != nil { applyPendingShare() }
+        }
+        .onAppear {
+            model.setThreadOnScreen(threadOnScreen)
+            applyPendingShare()
+        }
         .sessionRename($renaming)
         // Where the files come from: the attachment sheet and the system choosers it opens,
         // shared with a project's own page through `ComposerAttach`.
@@ -650,7 +656,7 @@ struct ChatView: View {
         let live = travel
         let flick = rest + (value.predictedEndTranslation.width - book.dragFrom)
         let half = (live >= 0 ? Self.drawerWidth : panelWidth) / 2
-        withAnimation(Self.lidMove) {
+        withAnimation(reduceMotion ? nil : Self.lidMove) {
             if rest > 0 {
                 if live < half || flick < half {
                     drawer = false
@@ -674,6 +680,19 @@ struct ChatView: View {
         Task { @MainActor in
             drawer = false
         }
+    }
+
+    private func applyPendingShare() {
+        guard let payload = model.consumePendingShare() else { return }
+        if !payload.text.isEmpty {
+            draft = draft.isEmpty ? payload.text : "\(draft)\n\n\(payload.text)"
+        }
+        if !payload.attachments.isEmpty {
+            drafts.append(contentsOf: payload.attachments)
+        }
+        drawer = false
+        model.panelOpen = false
+        composing = true
     }
 
     private func startSessionFromDrawer() {
@@ -1231,6 +1250,7 @@ struct ChatView: View {
                 // same control over its own top, so the way back to the sessions is one
                 // press away on either screen — see `SessionsButton`.
                 SessionsButton(action: openDrawer)
+                    .accessibilityFocused($accessibleSurface, equals: .sessionsButton)
                     // The bar's two ends are what share the room, and they share it equally,
                     // so the name between them lands on the screen's own middle rather than
                     // on the middle of the gap the controls leave — the right end holds two
@@ -1358,7 +1378,7 @@ struct ChatView: View {
             }
         }
         .padding(MiloTheme.Space.four)
-        .frame(width: 300, alignment: .leading)
+        .frame(maxWidth: 340, alignment: .leading)
     }
 
     private func commandCodeFact(_ symbol: String, _ title: String, _ text: String) -> some View {
