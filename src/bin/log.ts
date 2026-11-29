@@ -1,7 +1,7 @@
 import process from 'node:process'
 import { tracesFile } from '../core/config/paths.js'
 import { dayOf } from '../core/history.js'
-import { followTraces, readTraces, traceStatus, trimTraces, type TraceEvent } from '../core/traces.js'
+import { compactTraces, followTraces, readTraces, traceStatus, trimTraces, type TraceEvent } from '../core/traces.js'
 import { errorMessage } from '../util/errors.js'
 import { humanSize, shortenPath } from '../util/format.js'
 import { confirmOnTty } from '../util/terminal.js'
@@ -16,13 +16,15 @@ export interface LogIo {
 const USAGE = [
   'Usage:',
   '  milo log                              what the execution log holds',
-  '  milo log tail [n]                     the last n events (20 by default)',
+  '  milo log tail [n] [--full]            the last n events (20 by default)',
   '  milo log -f [n]                       print new events as they land, then follow',
+  '  milo log compact                      deduplicate repeated payloads into trace-blobs',
   '  milo log trim --older-than <days>     drop events from before that',
   '  milo log trim --before <YYYY-MM-DD>   drop events from before that day',
   '',
   'Options:',
   '  -f, --follow   print new events as they land (Ctrl+C to stop)',
+  '  --full         reconstruct deduplicated blobs when printing tail',
   '  --yes          skip the confirmation',
 ].join('\n')
 
@@ -54,6 +56,8 @@ export async function runLog(argv: string[], io: Partial<LogIo> = {}): Promise<n
         return status(out)
       case 'tail':
         return tail(rest, out, err)
+      case 'compact':
+        return await compact(out)
       case 'trim':
         return await trim(rest, { out, err, confirm })
       case 'help':
@@ -91,7 +95,11 @@ async function follow(backlog: number, out: LogIo['out'], err: LogIo['err']): Pr
 
 function status(out: LogIo['out']): number {
   const report = traceStatus()
-  out(`${report.events} event(s), ${humanSize(report.bytes)}`)
+  const detail =
+    report.blobsBytes && report.jsonlBytes !== undefined
+      ? ` (${humanSize(report.jsonlBytes)} log + ${humanSize(report.blobsBytes)} blobs)`
+      : ''
+  out(`${report.events} event(s), ${humanSize(report.bytes)}${detail}`)
   if (report.oldest && report.newest) out(`${report.oldest} → ${report.newest}`)
   out(shortenPath(report.file, process.env.HOME ?? ''))
   if (report.events === 0) {
@@ -115,18 +123,33 @@ function tally(events: TraceEvent[]): [string, number][] {
 }
 
 function tail(argv: string[], out: LogIo['out'], err: LogIo['err']): number {
-  const count = argv[0] === undefined ? 20 : Number(argv[0])
+  const hydrate = argv.includes('--full')
+  const countArg = argv.find((token) => token !== '--full')
+  const count = countArg === undefined ? 20 : Number(countArg)
   if (!Number.isInteger(count) || count < 0) {
     err('tail needs a non-negative number of events.')
     err(USAGE)
     return 1
   }
-  const events = readTraces({ limit: count })
+  const events = readTraces({ limit: count, hydrate })
   if (events.length === 0) {
     out('Nothing written yet.')
     return 0
   }
   for (const event of events) out(JSON.stringify(event))
+  return 0
+}
+
+async function compact(out: LogIo['out']): Promise<number> {
+  const result = await compactTraces()
+  if (result.events === 0) {
+    out('Nothing written yet.')
+    return 0
+  }
+  out(
+    `Compacted ${result.events} event(s): ${humanSize(result.beforeBytes)} → ${humanSize(result.afterBytes)} (${humanSize(result.jsonlBytes)} log + ${humanSize(result.blobsBytes)} blobs)`,
+  )
+  out(shortenPath(tracesFile(), process.env.HOME ?? ''))
   return 0
 }
 

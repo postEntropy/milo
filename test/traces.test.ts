@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const home = mkdtempSync(path.join(os.tmpdir(), 'milo-traces-'))
 process.env.MILO_HOME = home
 
-const { fileTraces, followTraces, TracedProvider, readTraces, traceStatus, trimTraces } = await import(
+const { compactTraces, fileTraces, followTraces, TracedProvider, readTraces, traceStatus, trimTraces } = await import(
   '../src/core/traces.js'
 )
 const { withTraceContext } = await import('../src/core/trace-context.js')
@@ -15,10 +15,12 @@ const { runLog } = await import('../src/bin/log.js')
 type StreamEvent = import('../src/core/providers/types.js').StreamEvent
 
 const file = path.join(home, 'traces.jsonl')
+const blobsDir = path.join(home, 'trace-blobs')
 const at = (day: string) => `${day}T00:00:00.000Z`
 
 beforeEach(() => {
   rmSync(file, { force: true })
+  rmSync(blobsDir, { recursive: true, force: true })
 })
 
 afterEach(() => {
@@ -251,5 +253,81 @@ describe('the classifier in the log', () => {
     })
     expect(seen[1]).toMatchObject({ cached: true, ms: 0 })
     expect(seen[1]).not.toHaveProperty('turn')
+  })
+})
+
+describe('blob deduplication and compaction', () => {
+  it('deduplicates repeated request payloads and hydrates them back on read', async () => {
+    const bigSystem = 'S'.repeat(600)
+    const bigTools = [{ name: 'bash', description: 'T'.repeat(600) }]
+    const bigMessage = { role: 'user', content: [{ type: 'text', text: 'M'.repeat(600) }] }
+    const bigAttachment = Buffer.from('A'.repeat(1024)).toString('base64')
+    const bigVector = Array.from({ length: 64 }, (_, i) => i * 0.1)
+
+    for (const day of ['2026-01-01', '2026-06-01']) {
+      fileTraces.record({
+        at: at(day),
+        event: 'model.request',
+        ok: true,
+        ms: 10,
+        input: { system: bigSystem, tools: bigTools, messages: [bigMessage] },
+        attachments: [{ path: '/tmp/a.png', data: bigAttachment }],
+      })
+    }
+    fileTraces.record({
+      at: at('2026-06-01'),
+      event: 'embedding.request',
+      ok: true,
+      ms: 5,
+      input: ['hello'],
+      output: [bigVector],
+    })
+
+    // 1 system + 1 tools + 1 message + 1 attachment + 1 embedding = 5 unique blobs
+    expect(readdirSync(blobsDir)).toHaveLength(5)
+
+    const compact = readTraces()
+    expect(compact[0]).not.toHaveProperty('input.system')
+    expect((compact[0]!.input as Record<string, unknown>).systemRef).toMatch(/^[0-9a-f]{64}$/)
+
+    const hydrated = readTraces({ hydrate: true })
+    expect(hydrated[0]!.input).toEqual({ system: bigSystem, tools: bigTools, messages: [bigMessage] })
+    expect(hydrated[0]!.attachments).toEqual([{ path: '/tmp/a.png', data: bigAttachment }])
+    expect(hydrated[2]!.output).toEqual([bigVector])
+
+    // Trimming old events prunes blobs only referenced by dropped events (none here since 2026-06-01 still uses them)
+    expect(trimTraces('2026-03-01')).toBe(1)
+    expect(readdirSync(blobsDir)).toHaveLength(5)
+
+    // Trimming everything removes all blobs
+    expect(trimTraces('2026-07-01')).toBe(2)
+    expect(readdirSync(blobsDir)).toHaveLength(0)
+  })
+
+  it('compacts an existing uncompacted log in place and reports savings', async () => {
+    const bigSystem = 'X'.repeat(2000)
+    const bigAttachment = Buffer.from('Z'.repeat(4000)).toString('base64')
+    const rawLines = ['2026-06-01', '2026-06-02', '2026-06-03'].map((day) =>
+      JSON.stringify({
+        at: at(day),
+        event: 'model.request',
+        ok: true,
+        ms: 12,
+        input: { system: bigSystem, messages: [] },
+        attachments: [{ path: '/tmp/pic.png', data: bigAttachment }],
+      }),
+    )
+    writeFileSync(file, `${rawLines.join('\n')}\n`)
+    const beforeSize = statSync(file).size
+
+    const result = await compactTraces()
+    expect(result.events).toBe(3)
+    expect(result.afterBytes).toBeLessThan(beforeSize)
+
+    const lines: string[] = []
+    const code = await runLog(['log', 'tail', '1', '--full'], { out: (l) => lines.push(l), err: () => {}, confirm: async () => true })
+    expect(code).toBe(0)
+    expect(JSON.parse(lines[0]!).input).toEqual({ system: bigSystem, messages: [] })
+    expect(JSON.parse(lines[0]!).attachments).toEqual([{ path: '/tmp/pic.png', data: bigAttachment }])
   })
 })

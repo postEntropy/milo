@@ -66,7 +66,7 @@ const RESOURCE_FLAGS: Record<string, readonly string[]> = {
   google: ['--access', '--client-id', '--client-secret', '--credentials'],
   history: ['--older-than', '--before', '--yes', '-y'],
   import: ['--dry-run', '--yes', '-y', '--no-backup'],
-  log: ['-f', '--follow', '--older-than', '--before', '--yes', '-y'],
+  log: ['-f', '--follow', '--full', '--older-than', '--before', '--yes', '-y'],
   projects: ['--name', '--icon'],
   routines: ['--every', '--at', '--days', '--day-of-month', '--month', '--gateway', '--to', '--chat', '--limit', '--silent', '--name', '--yes'],
   skills: ['--skill', '-s', '--yes', '-y'],

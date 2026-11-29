@@ -58,6 +58,8 @@ export const historyDir = (): string => path.join(MILO_HOME, 'history')
  * took, with its outcome, inputs and outputs.
  */
 export const tracesFile = (): string => path.join(MILO_HOME, 'traces.jsonl')
+/** Content-addressed gzipped blobs referenced by compact `traces.jsonl` lines. */
+export const traceBlobsDir = (): string => path.join(MILO_HOME, 'trace-blobs')
 /**
  * The embedding engine Milo downloaded for itself, and the models it pulls.
  * Its own copy and its own port, so an Ollama someone already runs is neither

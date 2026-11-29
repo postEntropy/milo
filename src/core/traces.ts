@@ -1,10 +1,12 @@
-import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, createReadStream, createWriteStream, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { createInterface } from 'node:readline'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import { errorMessage } from '../util/errors.js'
 import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, tightenPrivateFile } from '../util/fs.js'
 import { logWarn } from '../util/log.js'
-import { tracesFile } from './config/paths.js'
+import { traceBlobsDir, tracesFile } from './config/paths.js'
 import { sanitizeToolArgsForPersistence } from './computer/sanitize.js'
 import { isComputerToolName } from './computer/tools.js'
 import type { ChatRequest, FinishReason, Provider, StreamEvent } from './providers/types.js'
@@ -45,7 +47,8 @@ export const fileTraces: TraceWriter = {
     try {
       const file = tracesFile()
       mkdirSync(path.dirname(file), { recursive: true, mode: PRIVATE_DIR_MODE })
-      const recorded = typeof entry.id === 'string' ? entry : { ...entry, id: randomUUID() }
+      const withId = typeof entry.id === 'string' ? entry : { ...entry, id: randomUUID() }
+      const recorded = compactTraceEvent(withId, traceBlobsDir())
       appendFileSync(file, `${JSON.stringify(recorded)}\n`, { mode: PRIVATE_FILE_MODE })
       tightenPrivateFile(file)
     } catch (error) {
@@ -246,13 +249,244 @@ function traceAttachments(req: ChatRequest): Array<{ path: string; data?: string
   })
 }
 
+const INLINE_THRESHOLD_BYTES = 256
+const SHA256_RE = /^[0-9a-f]{64}$/
+
+function blobPathFor(sha256: string, blobsDir: string): string {
+  return path.join(blobsDir, `${sha256}.gz`)
+}
+
+/** Store a payload once by SHA-256 (gzipped) and return its digest. */
+function writeTraceBlob(data: string | Buffer, blobsDir: string): string {
+  const raw = typeof data === 'string' ? Buffer.from(data, 'utf8') : data
+  const sha256 = createHash('sha256').update(raw).digest('hex')
+  const target = blobPathFor(sha256, blobsDir)
+  try {
+    statSync(target)
+    return sha256
+  } catch {
+    // Not written yet.
+  }
+  mkdirSync(blobsDir, { recursive: true, mode: PRIVATE_DIR_MODE })
+  try {
+    writeFileSync(target, gzipSync(raw), { flag: 'wx', mode: PRIVATE_FILE_MODE })
+    tightenPrivateFile(target)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error
+  }
+  return sha256
+}
+
+/** Read and gunzip a content-addressed trace blob, or null if missing/corrupt. */
+function readTraceBlob(sha256: string, blobsDir: string): Buffer | null {
+  if (!SHA256_RE.test(sha256)) return null
+  try {
+    return gunzipSync(readFileSync(blobPathFor(sha256, blobsDir)))
+  } catch {
+    return null
+  }
+}
+
+function readTraceJson(sha256: string, blobsDir: string): unknown {
+  const buf = readTraceBlob(sha256, blobsDir)
+  if (!buf) return undefined
+  try {
+    return JSON.parse(buf.toString('utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Deduplicate large repeated payloads (`attachments`, `system`, `tools`,
+ * `messages`, and embedding vectors) into `trace-blobs/` without losing data.
+ */
+export function compactTraceEvent(entry: TraceEvent, blobsDir: string = traceBlobsDir()): TraceEvent {
+  if (entry.event === 'model.request') {
+    const next: TraceEvent = { ...entry }
+    if (Array.isArray(entry.attachments)) {
+      next.attachments = entry.attachments.map((item) => {
+        if (!item || typeof item !== 'object') return item
+        const rec = item as { path?: unknown; data?: unknown; sha256?: unknown }
+        if (typeof rec.data === 'string' && rec.data.length > 0 && typeof rec.sha256 !== 'string') {
+          const raw = Buffer.from(rec.data, 'base64')
+          return { path: rec.path, sha256: writeTraceBlob(raw, blobsDir), bytes: raw.length }
+        }
+        return item
+      })
+    }
+    if (entry.input && typeof entry.input === 'object' && !Array.isArray(entry.input)) {
+      const inp = { ...(entry.input as Record<string, unknown>) }
+      if (typeof inp.system === 'string' && inp.system.length > INLINE_THRESHOLD_BYTES) {
+        inp.systemRef = writeTraceBlob(inp.system, blobsDir)
+        delete inp.system
+      }
+      if (inp.tools !== undefined) {
+        const serialized = JSON.stringify(inp.tools)
+        if (serialized.length > INLINE_THRESHOLD_BYTES) {
+          inp.toolsRef = writeTraceBlob(serialized, blobsDir)
+          delete inp.tools
+        }
+      }
+      if (Array.isArray(inp.messages)) {
+        inp.messages = inp.messages.map((msg) => {
+          if (msg && typeof msg === 'object' && typeof (msg as { ref?: unknown }).ref === 'string' && Object.keys(msg).length === 1) {
+            return msg
+          }
+          const serialized = JSON.stringify(msg)
+          if (serialized.length > INLINE_THRESHOLD_BYTES) {
+            return { ref: writeTraceBlob(serialized, blobsDir) }
+          }
+          return msg
+        })
+      }
+      next.input = inp
+    }
+    return next
+  }
+  if (entry.event === 'embedding.request' && Array.isArray(entry.output)) {
+    const serialized = JSON.stringify(entry.output)
+    if (serialized.length > INLINE_THRESHOLD_BYTES) {
+      const next: TraceEvent = { ...entry }
+      const count = entry.output.length
+      const dimensions = Array.isArray(entry.output[0]) ? entry.output[0].length : 0
+      next.outputRef = writeTraceBlob(serialized, blobsDir)
+      next.outputShape = [count, dimensions]
+      delete next.output
+      return next
+    }
+  }
+  return entry
+}
+
+/** Reconstruct a compacted trace event back to its full inline form. */
+export function hydrateTraceEvent(entry: TraceEvent, blobsDir: string = traceBlobsDir()): TraceEvent {
+  if (entry.event === 'model.request') {
+    const next: TraceEvent = { ...entry }
+    if (Array.isArray(entry.attachments)) {
+      next.attachments = entry.attachments.map((item) => {
+        if (!item || typeof item !== 'object') return item
+        const rec = item as { path?: unknown; sha256?: unknown; data?: unknown }
+        if (typeof rec.sha256 === 'string' && typeof rec.data !== 'string') {
+          const raw = readTraceBlob(rec.sha256, blobsDir)
+          if (raw) return { path: rec.path, data: raw.toString('base64') }
+        }
+        return item
+      })
+    }
+    if (entry.input && typeof entry.input === 'object' && !Array.isArray(entry.input)) {
+      const inp = { ...(entry.input as Record<string, unknown>) }
+      if (typeof inp.systemRef === 'string') {
+        const sys = readTraceBlob(inp.systemRef, blobsDir)
+        if (sys) {
+          inp.system = sys.toString('utf8')
+          delete inp.systemRef
+        }
+      }
+      if (typeof inp.toolsRef === 'string') {
+        const tools = readTraceJson(inp.toolsRef, blobsDir)
+        if (tools !== undefined) {
+          inp.tools = tools
+          delete inp.toolsRef
+        }
+      }
+      if (Array.isArray(inp.messages)) {
+        inp.messages = inp.messages.map((msg) => {
+          if (msg && typeof msg === 'object' && typeof (msg as { ref?: unknown }).ref === 'string' && Object.keys(msg).length === 1) {
+            const resolved = readTraceJson((msg as { ref: string }).ref, blobsDir)
+            if (resolved !== undefined) return resolved
+          }
+          return msg
+        })
+      }
+      next.input = inp
+    }
+    return next
+  }
+  if (entry.event === 'embedding.request' && typeof entry.outputRef === 'string') {
+    const output = readTraceJson(entry.outputRef, blobsDir)
+    if (output !== undefined) {
+      const next: TraceEvent = { ...entry, output }
+      delete next.outputRef
+      delete next.outputShape
+      return next
+    }
+  }
+  return entry
+}
+
+function collectReferencedBlobs(events: TraceEvent[]): Set<string> {
+  const refs = new Set<string>()
+  for (const entry of events) {
+    if (entry.event === 'model.request') {
+      if (Array.isArray(entry.attachments)) {
+        for (const item of entry.attachments) {
+          const sha = (item as { sha256?: unknown } | null)?.sha256
+          if (typeof sha === 'string') refs.add(sha)
+        }
+      }
+      const inp = entry.input as Record<string, unknown> | undefined
+      if (inp && typeof inp === 'object') {
+        if (typeof inp.systemRef === 'string') refs.add(inp.systemRef)
+        if (typeof inp.toolsRef === 'string') refs.add(inp.toolsRef)
+        if (Array.isArray(inp.messages)) {
+          for (const msg of inp.messages) {
+            const ref = (msg as { ref?: unknown } | null)?.ref
+            if (typeof ref === 'string') refs.add(ref)
+          }
+        }
+      }
+    } else if (entry.event === 'embedding.request' && typeof entry.outputRef === 'string') {
+      refs.add(entry.outputRef)
+    }
+  }
+  return refs
+}
+
+function pruneUnreferencedBlobs(kept: TraceEvent[], blobsDir: string): void {
+  let entries: string[]
+  try {
+    entries = readdirSync(blobsDir)
+  } catch {
+    return
+  }
+  const refs = collectReferencedBlobs(kept)
+  for (const name of entries) {
+    if (!name.endsWith('.gz')) continue
+    const sha = name.slice(0, -3)
+    if (!refs.has(sha)) rmSync(path.join(blobsDir, name), { force: true })
+  }
+}
+
+function blobsDirSize(blobsDir: string): number {
+  let entries: string[]
+  try {
+    entries = readdirSync(blobsDir)
+  } catch {
+    return 0
+  }
+  let total = 0
+  for (const name of entries) {
+    try {
+      total += statSync(path.join(blobsDir, name)).size
+    } catch {
+      // Ignore vanishing files.
+    }
+  }
+  return total
+}
+
 export interface TraceStatus {
   /** Where the log lives. */
   file: string
   /** Lines on disk. */
   events: number
-  /** What it costs, the way `du` would read it. */
+  /** What it costs, the way `du` would read it (jsonl + blobs). */
   bytes: number
+  /** Size of `traces.jsonl` alone. */
+  jsonlBytes?: number
+  /** Size of `trace-blobs/` alone. */
+  blobsBytes?: number
   /** The oldest and newest event timestamps, when there are any. */
   oldest?: string
   newest?: string
@@ -262,10 +496,11 @@ export interface TraceStatus {
  * The last `limit` events (all of them when `limit` is absent), oldest first.
  * A line a crash left half-written is skipped rather than failing the read.
  */
-export function readTraces(options: { limit?: number } = {}): TraceEvent[] {
+export function readTraces(options: { limit?: number; hydrate?: boolean } = {}): TraceEvent[] {
   const events = readLines()
   const limit = options.limit ?? events.length
-  return events.slice(Math.max(0, events.length - limit))
+  const sliced = events.slice(Math.max(0, events.length - limit))
+  return options.hydrate ? sliced.map((event) => hydrateTraceEvent(event)) : sliced
 }
 
 /** What the log costs. A readout: Milo never trims it on its own. */
@@ -277,16 +512,19 @@ export function traceStatus(file: string = tracesFile()): TraceStatus {
     return { file, events: 0, bytes: 0 }
   }
   const events = parseLines(raw)
-  let bytes = 0
+  let jsonlBytes = 0
   try {
-    bytes = statSync(file).size
+    jsonlBytes = statSync(file).size
   } catch {
     // A file that vanished mid-count is simply not counted.
   }
+  const blobsBytes = file === tracesFile() ? blobsDirSize(traceBlobsDir()) : 0
   return {
     file,
     events: events.length,
-    bytes,
+    bytes: jsonlBytes + blobsBytes,
+    jsonlBytes,
+    blobsBytes,
     ...(events.length > 0 ? { oldest: events[0]!.at, newest: events[events.length - 1]!.at } : {}),
   }
 }
@@ -304,7 +542,68 @@ export function trimTraces(before: string, file: string = tracesFile()): number 
   const text = kept.map((event) => `${JSON.stringify(event)}\n`).join('')
   writeFileSync(file, text, { mode: PRIVATE_FILE_MODE })
   tightenPrivateFile(file)
+  if (file === tracesFile()) pruneUnreferencedBlobs(kept, traceBlobsDir())
   return removed
+}
+
+export interface CompactTracesResult {
+  events: number
+  beforeBytes: number
+  afterBytes: number
+  jsonlBytes: number
+  blobsBytes: number
+}
+
+/**
+ * Stream-compacts an existing `traces.jsonl` in place, moving repeated payloads
+ * into `trace-blobs/` without exceeding Node's string size limit.
+ */
+export async function compactTraces(
+  file: string = tracesFile(),
+  blobsDir: string = traceBlobsDir(),
+): Promise<CompactTracesResult> {
+  let beforeJsonl = 0
+  try {
+    beforeJsonl = statSync(file).size
+  } catch {
+    return { events: 0, beforeBytes: 0, afterBytes: 0, jsonlBytes: 0, blobsBytes: 0 }
+  }
+  const beforeBytes = beforeJsonl + blobsDirSize(blobsDir)
+  const tmpFile = `${file}.compact.tmp`
+  const writer = createWriteStream(tmpFile, { mode: PRIVATE_FILE_MODE })
+  const rl = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity })
+
+  let events = 0
+  try {
+    for await (const line of rl) {
+      if (line.trim() === '') continue
+      let parsed: TraceEvent
+      try {
+        parsed = JSON.parse(line) as TraceEvent
+      } catch {
+        continue
+      }
+      const compacted = compactTraceEvent(parsed, blobsDir)
+      const out = `${JSON.stringify(compacted)}\n`
+      if (!writer.write(out)) {
+        await new Promise<void>((resolve) => writer.once('drain', resolve))
+      }
+      events += 1
+    }
+    await new Promise<void>((resolve, reject) => {
+      writer.on('error', reject)
+      writer.end(resolve)
+    })
+    renameSync(tmpFile, file)
+    tightenPrivateFile(file)
+  } catch (error) {
+    rmSync(tmpFile, { force: true })
+    throw error
+  }
+
+  const jsonlBytes = statSync(file).size
+  const blobsBytes = blobsDirSize(blobsDir)
+  return { events, beforeBytes, afterBytes: jsonlBytes + blobsBytes, jsonlBytes, blobsBytes }
 }
 
 /** The whole log, oldest first. An empty list when there is no file yet. */
