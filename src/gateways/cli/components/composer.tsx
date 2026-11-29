@@ -4,12 +4,14 @@ import { formatBotAvatarBadge, resolveBotAvatar } from '../../../core/crew.js'
 import type { BotAuthor } from '../../../core/providers/types.js'
 import type { CommandEntry } from '../../command-catalog.js'
 import { isCtrlC, isSteerKey } from '../keys.js'
+import { readClipboard } from '../clipboard.js'
 import { theme, type TuiTheme } from '../theme.js'
 
 export interface ComposerProps {
   value: string
   onChange: (value: string) => void
   onSubmit: (text: string, steer: boolean) => void
+  onNotice?: (message: string) => void
   onRecallHistory?: (dir: -1 | 1) => void
   onScroll?: (delta: number) => void
   onPopupRowsChange?: (rows: number) => void
@@ -365,6 +367,7 @@ export function Composer({
   value,
   onChange,
   onSubmit,
+  onNotice,
   onRecallHistory,
   onScroll,
   onPopupRowsChange,
@@ -390,6 +393,7 @@ export function Composer({
   const [prevExternalValue, setPrevExternalValue] = useState(value)
   const preferredColRef = useRef<number | null>(null)
   const suggestSeqRef = useRef(0)
+  const latestRef = useRef({ value, cursor: 0 })
 
   if (value !== prevExternalValue) {
     setPrevExternalValue(value)
@@ -401,6 +405,7 @@ export function Composer({
   }
 
   const clampedCursor = Math.min(Math.max(0, cursor), value.length)
+  latestRef.current = { value, cursor: clampedCursor }
   // Leave 4 columns for `paddingX={2}`, 2 for `'› '` / `'  '`, and 1 for a trailing cursor block.
   const textWidth = Math.max(1, columns - 7)
   const visualLines = useMemo(() => wrapComposerLines(value, textWidth), [value, textWidth])
@@ -690,6 +695,28 @@ export function Composer({
         const start = lineStartOffset(value, clampedCursor)
         if (start === clampedCursor) return
         applyEdit(value.slice(0, start) + value.slice(clampedCursor), start)
+        return
+      }
+
+      if (key.ctrl && input.toLowerCase() === 'v') {
+        void readClipboard().then((result) => {
+          if (!result.ok) {
+            onNotice?.(result.error)
+            return
+          }
+          const latest = latestRef.current
+          const snippet =
+            result.kind === 'image'
+              ? formatMentionInsertion(result.path)
+              : normalizePastedText(result.text)
+          if (!snippet) return
+          const nextValue = latest.value.slice(0, latest.cursor) + snippet + latest.value.slice(latest.cursor)
+          lastInternalValueRef.current = nextValue
+          preferredColRef.current = null
+          setDismissedKey(null)
+          setCursor(latest.cursor + snippet.length)
+          onChange(nextValue)
+        })
         return
       }
 

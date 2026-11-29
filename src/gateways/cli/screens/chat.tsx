@@ -1683,6 +1683,7 @@ export function ChatScreen({
           onSubmit={(submitted, steer) => {
             void submit(submitted, steer).catch((error) => push({ kind: 'error', text: errorMessage(error) }))
           }}
+          onNotice={(msg) => push({ kind: 'error', text: msg })}
           onRecallHistory={recallHistory}
           onScroll={scrollBy}
           onPopupRowsChange={setPopupRows}
