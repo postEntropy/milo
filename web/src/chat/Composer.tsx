@@ -414,6 +414,40 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     }
   }
 
+  function appendFiles(incoming: File[]): void {
+    if (incoming.length === 0) return
+    setFiles((current) => {
+      const next = [...current]
+      const seen = new Set(current.map((file) => `${file.name}:${file.size}:${file.lastModified}`))
+      for (const file of incoming) {
+        const key = `${file.name}:${file.size}:${file.lastModified}`
+        if (!seen.has(key)) {
+          next.push(file)
+          seen.add(key)
+        }
+      }
+      setBoundedFileDraft(fileDrafts.current, draftKey, next)
+      return next
+    })
+  }
+
+  function paste(event: React.ClipboardEvent<HTMLTextAreaElement>): void {
+    const data = event.clipboardData
+    if (!data) return
+    const pasted: File[] = []
+    for (const item of Array.from(data.items ?? [])) {
+      if (item.kind !== 'file') continue
+      const file = item.getAsFile()
+      if (file) pasted.push(file)
+    }
+    if (pasted.length === 0 && data.files.length > 0) {
+      pasted.push(...Array.from(data.files))
+    }
+    if (pasted.length === 0) return
+    appendFiles(pasted)
+    if (!data.getData('text/plain')) event.preventDefault()
+  }
+
   function choose(name: string): void {
     const next = `/${name} `
     editDraft(next, [])
@@ -622,10 +656,11 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
           onClick={(event) => setCaret(event.currentTarget.selectionStart ?? draft.length)}
           onKeyUp={(event) => setCaret(event.currentTarget.selectionStart ?? draft.length)}
           onKeyDown={key}
+          onPaste={paste}
         />
         <div className="composer-row">
           <div className="composer-lead">
-            <input ref={uploadRef} type="file" accept="image/*,audio/*,application/pdf,text/*,.docx,.xlsx,.pptx" multiple hidden onChange={(event) => { setFiles((current) => { const next = [...current]; const seen = new Set(current.map((file) => `${file.name}:${file.size}:${file.lastModified}`)); for (const file of Array.from(event.target.files ?? [])) { const key = `${file.name}:${file.size}:${file.lastModified}`; if (!seen.has(key)) { next.push(file); seen.add(key) } } setBoundedFileDraft(fileDrafts.current, draftKey, next); return next }); event.target.value = '' }} />
+            <input ref={uploadRef} type="file" accept="image/*,audio/*,application/pdf,text/*,.docx,.xlsx,.pptx" multiple hidden onChange={(event) => { appendFiles(Array.from(event.target.files ?? [])); event.target.value = '' }} />
             <button className="composer-pill attach-button" type="button" title="Attach files" aria-label="Attach files" onClick={() => uploadRef.current?.click()}><Icon name="plus" size={16} /></button>
             {canPlan && <button
               type="button"
