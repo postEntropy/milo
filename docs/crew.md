@@ -7,14 +7,17 @@ returns to the parent. Crew keeps the bot's name, assignments, models and report
 assignments. A bot may use a model on another configured provider; it does not change the
 parent Session's model. A bot cannot delegate again.
 
-The **Crew** page on the web and iPhone shows bots and their assignments. Each bot wears
-a deterministic Dot-style avatar (shape, eyes, accessory and colour palette) that can be
-shuffled or customized on its page. `/crew` lists bots on the terminal and chat gateways;
-`/crew <id>` opens a bot's history, `/crew rename <id> <name>` renames a bot, `/crew avatar
-<id> [shuffle | shape=<shape> eyes=<eyes> accessory=<accessory> palette=<palette>]` updates
-its avatar, `/crew stop <id>` requests a stop, `/crew guide <id> <text>` queues
-guidance for its next step, and `/crew remove <id>` deletes a bot and its history once it
-is no longer running.
+The **Crew** page on the web and iPhone shows active bots and their assignments, plus archived
+one-off task bots. Each bot wears a deterministic Dot-style avatar (shape, eyes, accessory and
+colour palette) that can be shuffled or customized on its page. Bots can also have a `@handle`
+for mentions, standing instructions, and their own direct chat session. `/crew` lists active
+bots on the terminal and chat gateways; `/crew archived` lists archived one-off task bots,
+`/crew <id>` opens a bot's history, `/crew create <name>` creates a bot, `/crew rename <id> <name>`
+renames a bot, `/crew handle <id> <handle>` sets or updates its `@handle`, `/crew instructions <id> <text|none>`
+sets standing instructions, `/crew chat <id>` opens a direct chat with the bot, `/crew avatar <id> [shuffle | shape=<shape> eyes=<eyes> accessory=<accessory> palette=<palette>]`
+updates its avatar, `/crew stop <id>` requests a stop, `/crew guide <id> <text>` queues
+guidance for its next step, `/crew keep <id>` promotes an archived task bot to stay in the active
+Crew list, and `/crew remove <id>` deletes a bot and its history once it is no longer running.
 The history marks guidance as applied, queued, or not applied when a bot finishes before
 it can read it. Stopping one bot does not stop its parent Session. Renaming a bot changes
 its name for every surface and future assignment.
