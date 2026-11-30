@@ -33,8 +33,7 @@ and rebuildable from them.
 The history log holds *what was said*; the **execution log** at `~/.milo/traces.jsonl` holds *what it
 cost* — one append-only JSONL file, a line per event, each with `at`, `event`, `ok` and `ms` plus its own
 numbers. New events include model inputs and outputs, referenced attachment bytes, tool arguments and results, and classifier inputs and answers.
-The log can therefore contain the full contents of Sessions, internal instructions and tool results. It is
-stored locally with owner-only file permissions and is available to authenticated web and iOS clients.
+The log is therefore stored locally with owner-only file permissions, redacts credentials before persistence, deduplicates repeated payloads into content-addressed blobs under `~/.milo/trace-blobs/`, and is available to authenticated web and iOS clients.
 
 Six events, each a closed name:
 
