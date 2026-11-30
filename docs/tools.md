@@ -3,6 +3,8 @@
 | Tool | Read-only | Notes |
 | --- | --- | --- |
 | `read_file` | yes | Line-numbered file contents; a long file comes back in pages. |
+| `read_attachment` | yes | Lists this session's document attachments and reads extracted text in pages. |
+| `view_image` | yes | Inspects a local png or jpeg image with the vision helper. |
 | `list_dir` | yes | One directory, not recursive. |
 | `glob` | yes | Files matching a pattern, most recently modified first. |
 | `grep` | yes | Regex over file contents, returning `path:line: text`. |
@@ -18,6 +20,7 @@
 | `format` | no | Runs the formatter the project already has (Biome, Prettier, Ruff, Cargo or gofmt) over the changed files or one path; `check` writes nothing. |
 | `remember` | — | Saves a durable fact; only touches Milo's own memory, so it never asks. |
 | `memories` | — | The notes Milo keeps, the same store `/memory` shows: list, page, forget. Only Milo's own state; forgetting asks. |
+| `instructions` | no | Lists, adds, or removes standing rules in `~/.milo/AGENTS.md` or the project's `AGENTS.md`; `add` and `remove` ask. |
 | `recall` | yes | Which past session a question is about, and what it was about. Each hit also names, by id, what it is tied to — the routine whose run it was, the project it worked in, the jobs it started — so the context is followed a hop at a time instead of searched again. |
 | `search_history` | yes | Term search over Milo's own past turns, reasoning and tool calls included. |
 | `sessions` | — | Lists the saved sessions or removes one; removal asks and cannot take the session it runs in. |
@@ -41,8 +44,15 @@
 | `browser_snapshot` | yes | The current page again: its elements, its text, or a picture of the viewport for the model. |
 | `browser_screenshot` | no | A picture of the viewport written to a file, for the person. Asks, because it writes. |
 | `browser_act` | no | Click, double-click, type, press, hover, scroll, choose, upload — and the page afterwards. |
+| `computer_list` | yes | Lists open desktop windows and running applications. Only when Computer Use is on. |
+| `computer_open` | no | Binds a desktop window or launches an application for this turn; asks. |
+| `computer_snapshot` | yes | Captures the bound desktop window's accessibility tree or screenshot. |
+| `computer_act` | no | Clicks, types, presses keys, or scrolls inside the bound desktop window; asks. |
+| `providers` | no | Lists, tests, saves, removes, or switches configured LLM providers; `save`, `remove`, and `use` ask. |
+| `settings` | no | Reads or updates `config.yml` sections; `set` asks. |
 | `shell_command` | no | Runs with `/bin/sh`; asks for confirmation first. |
 | `job_status` | yes | A background job's state, exit code and output tail. Only where a job manager exists. |
+| `job_wait` | yes | Waits for a running background job to finish and returns its exit code and output tail. Only where a job manager exists. |
 | `job_kill` | no | Stops a running background job; asks for confirmation. |
 
 Read-only tools never ask, so exploring is free: `glob` and `grep` replace the `ls`, `find` and `rg`
@@ -276,7 +286,8 @@ When given a name, the assignment and report are kept in Crew. The `crew` tool l
 those bots, and a bot can be reused by id with its earlier reports for context. An assignment can
 select a model on another configured provider.
 The subagent does not see the session and cannot ask anything. Its catalog excludes `task`, `crew`,
-`delegated_work`, `sessions` and `todo`, so a delegation is one level deep. `task` never asks on its own, while every
+`delegated_work`, `sessions`, `todo`, `panel`, `job_status`, `job_wait`, `job_kill`, and
+`computer_*`, so a delegation is one level deep. `task` never asks on its own, while every
 write or command the subagent attempts is put to the user the same way the parent's would be; a `deny`
 entry for `task` blocks the delegation outright. Its own reads and searches are not streamed — only the
 report comes back.
