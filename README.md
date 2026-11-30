@@ -31,7 +31,7 @@ of normalized `AgentEvent`s, and the gateway translates input in and events out.
 
 ## Install & run
 
-### VPS / quick install (Linux & macOS)
+### Quick install (Linux & macOS)
 
 Clones Milo from GitHub into `~/.local/share/milo` (or `/opt/milo` when run as root), builds both
 the CLI and Web UI, and installs `milo` and `milo-web` on `PATH`:
