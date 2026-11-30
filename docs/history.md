@@ -53,9 +53,6 @@ Model inputs are the provider-neutral requests passed into Milo's provider inter
 the normalized stream events it returns; they are not a byte-for-byte HTTP capture. Embedding outputs
 are the normalized vectors used by memory. Authentication headers are not part of these records.
 
-Command Code runs in its own process. Milo logs the turn, its input and the native transcript returned
-for it; the process's internal model requests and their usage are not exposed as Milo model requests.
-
 Every model call goes through one seam (`Provider.stream`), so wrapping it once covers the chat turn, a
 delegated subtask and the mechanical calls alike, from one measurement instead of counting the same span
 at each caller. The classifier and embedding engine are clients of their own and are timed where they run.
