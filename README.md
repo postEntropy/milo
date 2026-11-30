@@ -109,6 +109,8 @@ On the first run an onboarding wizard asks for a provider, API key and model, an
 - `~/.milo/history/` — the log: one JSONL per day, plus `turns.db`, its index.
 - `~/.milo/traces.jsonl` — the execution log: one line per model request, classifier, tool and turn,
   with its latency (see [Execution log](docs/history.md#execution-log)).
+- `~/.milo/trace-blobs/` — content-addressed payload blobs referenced by `traces.jsonl` to deduplicate
+  repeated inputs and outputs.
 - `~/.milo/models.json` — the model profiles the context window and capabilities come from, cached for
   a week.
 - `~/.milo/jobs/` — the background jobs' output and state, kept after they end.
@@ -152,9 +154,9 @@ signs in with the same OAuth app and grant the Codex CLI uses, and writes the sa
 first; `--new` starts a fresh one, and `--device` prints a one-time code for a headless machine.
 `/model` then lists the models Codex's own catalog knows, and the provider works on every surface.
 
-`/provider` lists the presets that carry a key or a sign-in and switches the one in use — live, and saved for every
+`/provider` lists the presets and custom providers that carry a key or a sign-in and switches the one in use — live, and saved for every
 surface. `/model` does the same for the model: with no argument it lists the current provider's, with one
-it switches. Adding a provider or a key is still `milo setup` → **Provider & model**. On a bot that answers
+it switches. Adding a provider (preset or custom OpenAI/Anthropic/Responses endpoint) or a key is done in `milo setup` → **Provider & model**, web/iPhone Settings, or the `providers` tool. On a bot that answers
 more than one person both are **locked**, like `/effort`.
 
 OpenCode Zen serves each family on its own endpoint, so the preset uses the same auto wire: Claude ids
@@ -290,11 +292,13 @@ and said again, and a session's own id copied. **Sessions** is a drawer that rea
 starts a new session; the **model picker** is searched by slug, display name and the daemon's shortened
 label. **Routines** is a page of its own — run one now, pause or remove it, and read its run history as
 the same thread the chat draws — with a **local reminder** set at each routine's next fire times,
-because a closed phone cannot be reached any other way. **Task lists** is a page of its own, showing the
-lists the `task_lists` tool keeps, and any session can choose a folder from the chat bar to inspect
-its files, git changes and rules or start another session there. **Settings** draws the install's own — the model, the theme and the GenUI
-toggle, memory, tools and web search, the skills, the MCP servers, the permission mode, the
-connections, the reply notice, the daemon and Unpair. The **Panel** sits beside the chat: the `panel`
+because a closed phone cannot be reached any other way. **Crew**, **Analytics**, **Memory**, **Skills**,
+**Folders**, and **Task lists** each have their own views, and any session can search saved sessions,
+choose a folder from the chat bar to inspect its files, git changes and rules, or attach files via
+clipboard paste and the system Share Sheet. **Settings** draws the install's own — the model, custom
+providers, the theme and the GenUI toggle, memory, tools and web search, the skills, the MCP servers,
+the permission mode, the connections, the reply notice, the daemon and Unpair. The **Panel** sits beside
+the chat: the `panel`
 tool shows a document, a PDF, an HTML page or the **live browser** Milo is driving, and it is
 interactive — which is where Milo hands over a login, a 2FA code or a payment it must not do itself.
 A picture is the chat's, not the panel's. The phone draws a **generated interface** (the `genui` fence
@@ -308,7 +312,7 @@ it and can end it under pressure. A real push would need an Apple Developer acco
 so an answer that outlives even that is read on return, with no banner.
 
 `milo serve --no-web` closes the phone's door with the browser's: the phone is a client of that server
-and of nothing else. What it still lacks against the browser — session search and clear, the Email and
+and of nothing else. What it still lacks against the browser — session clear, the Email and
 Google screens, and the settings the browser still has over it — has not been built yet.
 
 ### Pairing a phone
@@ -431,7 +435,7 @@ token → access → enable. The allowlist is read when `milo serve` starts, so 
 it.
 
 Commands typed in the chat: `/help`, `/new`, `/sessions`, `/resume`, `/fork`, `/folder [path|none]`, `/stats`, `/jobs`,
-`/compact`, `/export`, `/skills`, `/memory`, `/mode ask|auto|yolo`, `/yolo`, `/tools full|name|off`,
+`/crew`, `/delegated`, `/compact`, `/export`, `/skills`, `/computer setup`, `/memory`, `/mode ask|auto|yolo`, `/yolo`, `/tools full|name|off`,
 `/thinking expanded|collapsed`, `/effort low|medium|high`, `/provider [id]`, `/model [id]`, `/clear`,
 `/status`.
 A mode change from a chat is written to `config.yml` and survives a restart; sessions are written to
