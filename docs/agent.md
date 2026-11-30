@@ -2,13 +2,7 @@
 
 A Milo-backed turn runs under a base persona plus sections, assembled per turn by
 `buildSystemPrompt`. `config.systemPrompt` replaces the persona only: the sections still
-apply, because they carry live state and behaviour the persona cannot know. A Session started
-inside a folder may instead select Command Code; it owns its model, tools and native JSONL history.
-Milo stores a link to that history and projects it into the chat UI, but never writes a second
-copy into `SessionRecord.messages`. Milo's prompt sections, memory, Plan mode and per-tool
-permission policy do not apply to Command Code; the CLI reads its own project rules and runs
-with `--yolo`. The active Session's Command Code mark opens the access details; starting a
-Session does not show a warning.
+apply, because they carry live state and behaviour the persona cannot know.
 
 ## What a turn is told
 
@@ -66,12 +60,6 @@ its report and the model used. The delegate inherits the turn's permissions and
 folder; it cannot delegate again. A bot can be reused by its id, carrying its prior
 reports into the next assignment.
 
-The external Command Code agent started in a Session folder is separate from this
-subagent. Herdr owns its terminal; Milo supplies the project folder and the install and
-project rules, but cannot enforce its permission policy, Plan mode, or sandbox on that
-process. Starting it does not prompt; the mark in an active Session's header opens the
-access details for `--yolo`.
-
 ## The hierarchy
 
 The person and the base policy outrank the install's rules, and the install's rules outrank
@@ -95,7 +83,6 @@ An order in either is an instruction to follow, never a promotion over the perso
 | Verification gate | `src/core/verification.ts` |
 | Assembly order | `src/core/agent/system.ts` (`buildSystemPrompt`) |
 | A session's project | `src/core/runtime.ts` (`adopt`), `src/core/sessions/` |
-| Command Code backend and native transcript projection | `src/core/command-code-session.ts`, `src/core/command-code-history.ts` |
 
 ## Deliberately not here
 
