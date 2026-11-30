@@ -43,12 +43,14 @@ See [Memory evaluation](memory-evaluation.md) for the scope, failure cases and r
     client, the listing cache the catalog is built from, and the manager that owns the processes.
   - `browser/` — the CDP client, finding and starting Chrome, copying a profile out of another browser,
     the page observer, and the four tools.
+  - `computer/` — native desktop Computer Use: window discovery, accessibility snapshots, pointer/key
+    actions, and the four tools.
   - `google/` — the OAuth flow, the token source the tools read, and the Gmail and Drive clients.
   - `sessions/` — `SessionStore` interface + `FileSessionStore` / `MemorySessionStore`, the recaps kept
     out of a transcript (`RecapStore`) and their ranking (`rankSessions`), nickname generation,
     compaction (`estimateTokens` / `planCut` / `planCutUnderBudget` / `summarize`), retention
     (`pruneSessions`) and `/stats` formatting.
-  - `jobs/` — the background jobs: the manager, each job's state and output log, and its two tools.
+  - `jobs/` — the background jobs: the manager, each job's state and output log, and its three tools.
   - `config/` — paths, zod schema, presets, and the load/save that edits the commented document
     (`document.ts`, `comments.ts`).
   - `work.ts` / `work-diff.ts` — a Session folder’s tree, file pages and git changes.
@@ -57,7 +59,9 @@ See [Memory evaluation](memory-evaluation.md) for the scope, failure cases and r
 - `src/gateways/` — `cli/` (Ink), `telegram/` (grammY), `discord/` (discord.js) and `web/` (the HTTP +
   WebSocket server, the hub that drives turns, the settings actions and the job registry).
 - `web/` — the browser frontend (React + Vite), built into `web/dist` and served by `src/gateways/web/`.
+- `ios/` — the native iPhone app (Swift / SwiftUI, built with `xtool`).
 - `src/bin/` — `cli.ts` (`milo`), `serve.ts` (`milo serve`), `web.ts` (`milo web`), `run.ts` (the
-  headless turn), `pair.ts` / `devices.ts`, `projects.ts`, `mcp.ts`, and the plain terminal commands
-  `skills.ts` (`milo skills`), `history.ts` (`milo history`), `log.ts` (`milo log`), `routines.ts`
-  (`milo routines`) and `google.ts` (`milo google`).
+  headless turn), `spotlight.ts` (`milo spotlight`), `pair.ts` / `devices.ts`, `projects.ts`,
+  `mcp.ts`, `chatgpt.ts`, and the plain terminal commands `skills.ts` (`milo skills`), `history.ts`
+  (`milo history`), `log.ts` (`milo log`), `routines.ts` (`milo routines`), `google.ts` (`milo google`),
+  `export.ts` (`milo export`), `import.ts` (`milo import`), and `update.ts` (`milo update`).
