@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 const home = mkdtempSync(path.join(os.tmpdir(), 'milo-analytics-'))
 process.env.MILO_HOME = home
 const { fileTraces } = await import('../src/core/traces.js')
-const { analyticsDetail, analyticsReport, analyticsTurns, sessionTraces } = await import('../src/core/analytics.js')
+const { analyticsDetail, analyticsReport, analyticsSeries, analyticsTurns, sessionTraces } = await import('../src/core/analytics.js')
 const file = path.join(home, 'traces.jsonl')
 
 beforeEach(() => rmSync(file, { force: true }))
@@ -39,6 +39,32 @@ describe('analytics', () => {
     expect((await analyticsReport()).total).toBe(1)
     writeFileSync(file, '{bad}\n')
     await expect(analyticsReport()).rejects.toThrow('invalid JSON')
+  })
+
+  it('picks up events appended after a read and starts over when the log is replaced', async () => {
+    const at = new Date().toISOString()
+    fileTraces.record({ id: 'first', at, event: 'turn', ok: true, ms: 1 })
+    expect((await analyticsReport()).total).toBe(1)
+    fileTraces.record({ id: 'second', at, event: 'turn', ok: true, ms: 2, output: 'later' })
+    expect((await analyticsReport()).total).toBe(2)
+    expect((await analyticsDetail('second')).event.output).toBe('later')
+    writeFileSync(file, `${JSON.stringify({ id: 'fresh', at, event: 'turn', ok: true, ms: 3 })}\n`)
+    expect((await analyticsReport()).events.map((item) => item.id)).toEqual(['fresh'])
+  })
+
+  it('buckets model requests by day with empty days filled in and latency percentiles', async () => {
+    const day = 86_400_000
+    const now = Date.now()
+    fileTraces.record({ id: 'today', at: new Date(now).toISOString(), event: 'model.request', ok: true, ms: 100, inputTokens: 10, outputTokens: 5 })
+    fileTraces.record({ id: 'failed', at: new Date(now).toISOString(), event: 'model.request', ok: false, ms: 900 })
+    fileTraces.record({ id: 'old', at: new Date(now - 2 * day).toISOString(), event: 'model.request', ok: true, ms: 300 })
+    fileTraces.record({ id: 'tool', at: new Date(now).toISOString(), event: 'tool.call', ok: true, ms: 5 })
+    const series = await analyticsSeries({ days: 3 })
+    expect(series.unit).toBe('day')
+    expect(series.buckets.map((bucket) => bucket.requests)).toEqual([1, 0, 2])
+    expect(series.buckets[2]).toMatchObject({ failures: 1, inputTokens: 10, outputTokens: 5 })
+    expect(series.latency).toEqual({ count: 3, p50: 300, p90: 900, p99: 900 })
+    expect((await analyticsSeries({ days: 1 })).buckets).toHaveLength(24)
   })
 
   it('reads Unicode line separators inside recorded text', async () => {

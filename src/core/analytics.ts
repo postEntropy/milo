@@ -1,4 +1,5 @@
 import { createReadStream } from 'node:fs'
+import { open, stat } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { tracesFile } from './config/paths.js'
 import type { TraceEvent } from './traces.js'
@@ -85,43 +86,100 @@ export interface SessionTraceReport {
   turns: SessionTraceTurn[]
 }
 
-async function readEvents(detailId?: string): Promise<Array<{ id: string; event: AnalyticsEvent; full?: TraceEvent }>> {
-  const entries: Array<{ id: string; event: AnalyticsEvent; full?: TraceEvent }> = []
-  const stream = createReadStream(tracesFile(), { encoding: 'utf8' })
-  let index = 0
-  let pending = ''
-  const readLine = (line: string, complete: boolean): void => {
-    index += 1
-    if (!line.trim()) return
-    let event: TraceEvent
-    try {
-      event = JSON.parse(line) as TraceEvent
-    } catch {
-      if (!complete) return // A crash can leave the last append incomplete.
-      throw new Error(`Execution log contains invalid JSON on line ${index}.`)
-    }
-    if (!event || typeof event.at !== 'string' || typeof event.event !== 'string' || typeof event.ok !== 'boolean' || typeof event.ms !== 'number') throw new Error(`Execution log contains an invalid event on line ${index}.`)
-    const id = typeof event.id === 'string' ? event.id : `legacy-${createHash('sha256').update(line).digest('hex')}`
-    entries.push({ id, event: summary(id, event), ...(id === detailId ? { full: event } : {}) })
-  }
+interface LogEntry { id: string; event: AnalyticsEvent; start: number; end: number }
+
+/**
+ * The summaries of every complete line read so far. The log only grows, so a request
+ * reads the bytes appended since the last one instead of parsing the whole file again;
+ * a file that was replaced or trimmed is detected and read from the top.
+ */
+interface LogCache { file: string; ino: number; offset: number; tail: Buffer; lines: number; entries: LogEntry[] }
+let cache: LogCache | null = null
+let queue: Promise<unknown> = Promise.resolve()
+const FINGERPRINT_BYTES = 64
+
+function parseLine(line: string, number: number, complete: boolean): { id: string; event: TraceEvent } | null {
+  if (!line.trim()) return null
+  let event: TraceEvent
   try {
-    for await (const chunk of stream) {
-      pending += chunk
-      let newline = pending.indexOf('\n')
-      while (newline !== -1) {
-        readLine(pending.slice(0, newline).replace(/\r$/, ''), true)
-        pending = pending.slice(newline + 1)
-        newline = pending.indexOf('\n')
-      }
-    }
-    if (pending) readLine(pending, false)
+    event = JSON.parse(line) as TraceEvent
+  } catch {
+    if (!complete) return null // A crash can leave the last append incomplete.
+    throw new Error(`Execution log contains invalid JSON on line ${number}.`)
+  }
+  if (!event || typeof event.at !== 'string' || typeof event.event !== 'string' || typeof event.ok !== 'boolean' || typeof event.ms !== 'number') throw new Error(`Execution log contains an invalid event on line ${number}.`)
+  const id = typeof event.id === 'string' ? event.id : `legacy-${createHash('sha256').update(line).digest('hex')}`
+  return { id, event }
+}
+
+async function readBytes(file: string, start: number, length: number): Promise<Buffer> {
+  const handle = await open(file, 'r')
+  try {
+    const buffer = Buffer.alloc(length)
+    const { bytesRead } = await handle.read(buffer, 0, length, start)
+    return buffer.subarray(0, bytesRead)
+  } finally {
+    await handle.close()
+  }
+}
+
+async function loadEntries(): Promise<{ entries: LogEntry[]; partial?: { id: string; event: TraceEvent; start: number; end: number } }> {
+  const file = tracesFile()
+  let info: Awaited<ReturnType<typeof stat>>
+  try {
+    info = await stat(file)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') { cache = null; return { entries: [] } }
     throw error
+  }
+  let current = cache
+  if (current && (current.file !== file || current.ino !== info.ino || info.size < current.offset)) current = null
+  if (current && current.offset > 0 && !(await readBytes(file, current.offset - current.tail.length, current.tail.length)).equals(current.tail)) current = null
+  const base: LogCache = current ?? { file, ino: info.ino, offset: 0, tail: Buffer.alloc(0), lines: 0, entries: [] }
+  const added: LogEntry[] = []
+  let offset = base.offset
+  let lines = base.lines
+  let carry: Buffer = Buffer.alloc(0)
+  const stream = createReadStream(file, { start: offset })
+  try {
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      const buffer = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk
+      let position = 0
+      let newline = buffer.indexOf(10, position)
+      while (newline !== -1) {
+        lines += 1
+        const parsed = parseLine(buffer.toString('utf8', position, newline).replace(/\r$/, ''), lines, true)
+        if (parsed) added.push({ id: parsed.id, event: summary(parsed.id, parsed.event), start: offset + position, end: offset + newline + 1 })
+        position = newline + 1
+        newline = buffer.indexOf(10, position)
+      }
+      carry = buffer.subarray(position)
+      offset += position
+    }
   } finally {
     stream.destroy()
   }
-  return entries
+  const entries = [...base.entries, ...added]
+  const tailStart = Math.max(0, offset - FINGERPRINT_BYTES)
+  cache = { file, ino: info.ino, offset, tail: offset > 0 ? await readBytes(file, tailStart, offset - tailStart) : Buffer.alloc(0), lines, entries }
+  if (carry.length === 0) return { entries }
+  const parsed = parseLine(carry.toString('utf8'), lines + 1, false)
+  return parsed ? { entries, partial: { ...parsed, start: offset, end: offset + carry.length } } : { entries }
+}
+
+async function readEvents(detailId?: string): Promise<Array<{ id: string; event: AnalyticsEvent; full?: TraceEvent }>> {
+  const run = queue.then(loadEntries)
+  queue = run.catch(() => undefined)
+  const { entries, partial } = await run
+  const all: Array<{ id: string; event: AnalyticsEvent; full?: TraceEvent }> = entries.map(({ id, event }) => ({ id, event }))
+  if (partial) all.push({ id: partial.id, event: summary(partial.id, partial.event), ...(partial.id === detailId ? { full: partial.event } : {}) })
+  const found = detailId ? entries.find((entry) => entry.id === detailId) : undefined
+  if (found) {
+    const line = (await readBytes(tracesFile(), found.start, found.end - found.start)).toString('utf8').replace(/\r?\n$/, '')
+    const target = all.find((item) => item.id === detailId)
+    if (target) target.full = JSON.parse(line) as TraceEvent
+  }
+  return all
 }
 
 function summary(id: string, event: TraceEvent): AnalyticsEvent {
@@ -275,6 +333,54 @@ export async function analyticsReport(options: { query?: string; event?: string;
     total: entries.length,
     ...summarizeEvents(allEvents),
   }
+}
+
+export interface AnalyticsSeries {
+  unit: 'hour' | 'day'
+  buckets: Array<{ at: string; requests: number; failures: number; inputTokens: number; outputTokens: number }>
+  latency: { count: number; p50: number | null; p90: number | null; p99: number | null }
+}
+
+const MAX_SERIES_DAYS = 90
+
+function percentile(sorted: number[], fraction: number): number | null {
+  if (sorted.length === 0) return null
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))]!
+}
+
+/** Model requests over time, one bucket per hour for a day and per day beyond it, empty buckets included. */
+export async function analyticsSeries(options: { query?: string; days?: number } = {}): Promise<AnalyticsSeries> {
+  const query = options.query?.trim().toLowerCase() ?? ''
+  const requests = (await readEvents())
+    .map(({ event }) => event)
+    .filter((item) => item.event === 'model.request' && (!query || JSON.stringify(item).toLowerCase().includes(query)))
+  const unit = options.days === 1 ? 'hour' : 'day'
+  const step = unit === 'hour' ? 3_600_000 : 86_400_000
+  const floor = (time: number): number => {
+    const date = new Date(time)
+    if (unit === 'day') date.setHours(0, 0, 0, 0)
+    else date.setMinutes(0, 0, 0)
+    return date.getTime()
+  }
+  const now = Date.now()
+  const earliest = Math.min(now, ...requests.map((item) => Date.parse(item.at)).filter(Number.isFinite))
+  const span = unit === 'hour' ? 24 : Math.min(MAX_SERIES_DAYS, options.days ?? Math.max(1, Math.ceil((now - earliest) / step)))
+  const first = floor(now) - (span - 1) * step
+  const buckets = Array.from({ length: span }, (_, index) => ({ at: new Date(first + index * step).toISOString(), requests: 0, failures: 0, inputTokens: 0, outputTokens: 0 }))
+  const times: number[] = []
+  for (const item of requests) {
+    const at = Date.parse(item.at)
+    if (!Number.isFinite(at) || at < first) continue
+    const bucket = buckets[Math.min(span - 1, Math.floor((floor(at) - first) / step))]
+    if (!bucket) continue
+    bucket.requests += 1
+    if (!item.ok) bucket.failures += 1
+    bucket.inputTokens += item.inputTokens ?? 0
+    bucket.outputTokens += item.outputTokens ?? 0
+    times.push(item.ms)
+  }
+  times.sort((a, b) => a - b)
+  return { unit, buckets, latency: { count: times.length, p50: percentile(times, 0.5), p90: percentile(times, 0.9), p99: percentile(times, 0.99) } }
 }
 
 export async function analyticsTurns(options: { query?: string; event?: string; session?: string; offset?: number; limit?: number; days?: number } = {}): Promise<AnalyticsTurnsReport> {

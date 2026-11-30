@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { AnalyticsEvent, AnalyticsReport, AnalyticsTurnsReport, SessionTraceReport, SessionTraceTurn } from '../../../src/core/analytics.js'
+import type { AnalyticsEvent, AnalyticsReport, AnalyticsSeries, AnalyticsTurnsReport, SessionTraceReport, SessionTraceTurn } from '../../../src/core/analytics.js'
 import { formatWhen } from '../../../src/core/time.js'
 import { shortModel } from '../../../src/gateways/model-label.ts'
 import { formatTokens } from '../../../src/util/format.ts'
@@ -118,127 +118,389 @@ function PayloadBlock({ label, value }: { label: string; value: unknown }) {
   )
 }
 
-function TurnTimeline({
-  turn,
-  selected,
-  showSession = false,
-  onSelect,
-  onOpenSession,
-}: {
-  turn: SessionTraceTurn
-  selected: string | null
-  showSession?: boolean
-  onSelect: (id: string) => void
-  onOpenSession?: (sessionId: string) => void
-}) {
-  const turnOrigin = Date.parse(turn.startedAt)
-  const span = Math.max(1, turn.spanMs || turn.ms || 1)
-  const steps = turnSteps(turn)
-  const toolCallIds = new Set(steps.filter((item) => item.event === 'tool.call' && item.callId).map((item) => item.callId!))
-  const turnSummaryEvent = turn.events.find((item) => item.event === 'turn')
-  const metaParts = [
-    formatTime(turn.startedAt),
-    showSession && turn.model ? shortModel(turn.model) : null,
-    showSession && turn.surface ? turn.surface : null,
-    turn.inputTokens || turn.outputTokens ? `${formatTokens(turn.inputTokens)} / ${formatTokens(turn.outputTokens)}` : null,
-  ].filter(Boolean)
+function Dot({ ok }: { ok: boolean }) {
+  return <span className={`an-dot${ok ? '' : ' fail'}`} role="img" aria-label={ok ? 'Succeeded' : 'Failed'} />
+}
 
+function Stat({ label, value, sub, hint, danger = false }: { label: string; value: string; sub?: string | null; hint?: string; danger?: boolean }) {
   return (
-    <article className="an-turn">
-      <header className="an-turn-head">
-        <div className="an-turn-info">
-          <div className="an-turn-title-row">
-            <span className={`an-dot ${turn.ok ? 'ok' : 'fail'}`} />
-            <span className="an-turn-title">Turn {turn.index}</span>
-            <span className="an-turn-ms">{duration(turn.ms)}</span>
-            {!turn.ok && <span className="an-badge danger">Failed</span>}
-          </div>
-          <div className="an-turn-sub" title={new Date(turn.startedAt).toLocaleString()}>
-            {metaParts.join(' · ')}
-          </div>
-        </div>
-        <div className="an-turn-actions">
-          {showSession && turn.session && onOpenSession && (
-            <button type="button" className="an-mini-btn" onClick={() => onOpenSession(turn.session!)}>Session</button>
-          )}
-          {turnSummaryEvent && (
-            <button
-              type="button"
-              className={`an-mini-btn${selected === turnSummaryEvent.id ? ' active' : ''}`}
-              onClick={() => onSelect(turnSummaryEvent.id)}
-            >
-              Inspect
-            </button>
-          )}
-        </div>
-      </header>
-      <div className="an-steps">
-        {steps.map((item, idx) => {
-          const start = eventStart(item)
-          const offsetMs = Math.max(0, start - turnOrigin)
-          const leftPct = Math.max(0, Math.min(96, (offsetMs / span) * 100))
-          const widthPct = Math.max(2, Math.min(100 - leftPct, (Math.max(0, item.ms) / span) * 100))
-          const ttftPct = item.event === 'model.request' && typeof item.ttftMs === 'number' && item.ms > 0
-            ? Math.max(0, Math.min(100, (item.ttftMs / item.ms) * 100))
-            : 0
-          const nested = item.event !== 'tool.call' && Boolean(item.callId && toolCallIds.has(item.callId))
-          const stepMeta = [
-            `+${duration(offsetMs)}`,
-            item.model && item.model !== turn.model ? shortModel(item.model) : null,
-            item.inputTokens !== undefined && item.outputTokens !== undefined ? `${formatTokens(item.inputTokens)} / ${formatTokens(item.outputTokens)}` : null,
-            typeof item.ttftMs === 'number' ? `TTFT ${duration(item.ttftMs)}` : null,
-          ].filter(Boolean).join(' · ')
-
-          return (
-            <button
-              type="button"
-              key={item.id}
-              className={`an-step${nested ? ' nested' : ''}${selected === item.id ? ' selected' : ''}`}
-              onClick={() => onSelect(item.id)}
-            >
-              <div className="an-step-top">
-                <span className={`an-dot ${item.ok ? 'ok' : 'fail'}`} />
-                <span className="an-step-idx">{idx + 1}</span>
-                <span className="an-step-name">{eventTitle(item)}</span>
-                {eventTitle(item) !== eventLabel(item.event) && <span className="an-badge">{eventLabel(item.event)}</span>}
-                <span className="an-step-ms">{duration(item.ms)}</span>
-              </div>
-              <div className="an-step-bottom">
-                <div className="an-waterfall" aria-hidden="true">
-                  <span className={`an-waterfall-bar${item.ok ? '' : ' fail'}`} style={{ left: `${leftPct}%`, width: `${widthPct}%` }}>
-                    {ttftPct > 0 && <span className="an-waterfall-ttft" style={{ width: `${ttftPct}%` }} />}
-                  </span>
-                </div>
-                <span className="an-step-meta">{stepMeta}</span>
-              </div>
-            </button>
-          )
-        })}
-      </div>
-    </article>
+    <div className="an-stat" title={hint}>
+      <span className="an-stat-label">{label}</span>
+      <strong className={`an-stat-value${danger ? ' danger' : ''}`}>{value}</strong>
+      {sub && <span className="an-stat-sub">{sub}</span>}
+    </div>
   )
 }
 
-function PaginationBar({ offset, total, pageSize = 30, singular, plural, onPage }: {
+type Summary = Pick<AnalyticsReport, 'requests' | 'requestsWithUsage' | 'inputTokens' | 'outputTokens' | 'averageMs' | 'failures' | 'models'>
+
+const MODEL_COLORS = [
+  'var(--accent)',
+  'var(--success)',
+  'color-mix(in oklab, var(--accent) 50%, var(--surface))',
+  'color-mix(in oklab, var(--success) 50%, var(--surface))',
+  'color-mix(in oklab, var(--fg) 40%, var(--surface))',
+]
+const modelColor = (index: number) => MODEL_COLORS[index % MODEL_COLORS.length]!
+
+const bucketLabel = (iso: string, unit: AnalyticsSeries['unit']) =>
+  unit === 'hour'
+    ? new Date(iso).toLocaleTimeString([], { hour: 'numeric' })
+    : new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' })
+
+function Activity({ series, summary, label }: { series: AnalyticsSeries | null; summary: Summary; label: string }) {
+  const [metric, setMetric] = useState<'requests' | 'tokens'>('requests')
+  const [hovered, setHovered] = useState<number | null>(null)
+  const buckets = series?.buckets ?? []
+  const total = (bucket: AnalyticsSeries['buckets'][number]) => metric === 'requests' ? bucket.requests : bucket.inputTokens + bucket.outputTokens
+  const peak = Math.max(1, ...buckets.map(total))
+  const tracked = summary.requestsWithUsage < summary.requests ? `Only ${number(summary.requestsWithUsage)} of ${number(summary.requests)} requests reported token usage` : undefined
+  const shown = hovered === null ? null : buckets[hovered]
+  const format = (value: number) => metric === 'requests' ? number(value) : formatTokens(value)
+  return (
+    <section className="an-hero" aria-label="Activity">
+      <div className="an-hero-top">
+        <div className="an-hero-figure" title={tracked}>
+          <span className="an-hero-label">{metric === 'requests' ? label : 'Tokens'}</span>
+          <strong className="an-hero-value">{metric === 'requests' ? number(summary.requests) : formatTokens(summary.inputTokens + summary.outputTokens)}</strong>
+          <span className="an-hero-sub">
+            {metric === 'requests'
+              ? `${summary.failures > 0 ? `${number(summary.failures)} failed` : 'None failed'}`
+              : `${formatTokens(summary.inputTokens)} in · ${formatTokens(summary.outputTokens)} out`}
+          </span>
+        </div>
+        <fieldset className="settings-segmented" aria-label="Chart metric">
+          {(['requests', 'tokens'] as const).map((item) => (
+            <button key={item} type="button" aria-pressed={metric === item} className={`settings-segmented-item${metric === item ? ' active' : ''}`} onClick={() => setMetric(item)}>
+              {item === 'requests' ? 'Requests' : 'Tokens'}
+            </button>
+          ))}
+        </fieldset>
+      </div>
+
+      <div className="an-chart" role="img" aria-label={`${metric} over time`} onMouseLeave={() => setHovered(null)}>
+        <span className="an-chart-max">{format(peak)}</span>
+        <div className="an-bars">
+          {buckets.map((bucket, index) => {
+            const upper = metric === 'requests' ? bucket.failures : bucket.outputTokens
+            const lower = total(bucket) - upper
+            return (
+              <button
+                type="button"
+                key={bucket.at}
+                className={`an-bar${hovered === index ? ' hover' : ''}`}
+                aria-label={`${bucketLabel(bucket.at, series!.unit)}: ${format(total(bucket))}`}
+                onMouseEnter={() => setHovered(index)}
+                onFocus={() => setHovered(index)}
+              >
+                <div className="an-bar-stack" style={{ height: `${(total(bucket) / peak) * 100}%` }}>
+                  {upper > 0 && <span className={metric === 'requests' ? 'an-bar-fail' : 'an-bar-out'} style={{ flexGrow: upper }} />}
+                  {lower > 0 && <span className="an-bar-main" style={{ flexGrow: lower }} />}
+                </div>
+              </button>
+            )
+          })}
+          {shown && hovered !== null && (
+            <div className="an-tip" style={{ left: `${((hovered + 0.5) / buckets.length) * 100}%` }} data-edge={hovered < 3 ? 'start' : hovered > buckets.length - 4 ? 'end' : undefined}>
+              <strong>{bucketLabel(shown.at, series!.unit)}</strong>
+              {metric === 'requests' ? (
+                <>
+                  <span>{number(shown.requests)} requests</span>
+                  {shown.failures > 0 && <span className="danger">{number(shown.failures)} failed</span>}
+                </>
+              ) : (
+                <>
+                  <span>{formatTokens(shown.inputTokens)} in</span>
+                  <span>{formatTokens(shown.outputTokens)} out</span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+        {series && buckets.length > 0 && (
+          <div className="an-axis">
+            <span>{bucketLabel(buckets[0]!.at, series.unit)}</span>
+            <span>{bucketLabel(buckets[buckets.length - 1]!.at, series.unit)}</span>
+          </div>
+        )}
+        {!series && <p className="an-chart-note">Reading the execution log…</p>}
+      </div>
+    </section>
+  )
+}
+
+function Spread({ models, query, onPick }: { models: AnalyticsReport['models']; query: string; onPick: (model: string) => void }) {
+  const total = models.reduce((sum, item) => sum + item.requests, 0)
+  return (
+    <section className="an-panel" aria-label="Models">
+      <h2 className="an-panel-title">Models</h2>
+      {models.length === 0 ? <p className="an-panel-note">No model requests in this period.</p> : (
+        <>
+          <div className="an-share" aria-hidden="true">
+            {models.map((item, index) => <span key={item.model} style={{ flexGrow: item.requests, background: modelColor(index) }} />)}
+          </div>
+          <div className="an-legend">
+            {models.map((item, index) => {
+              const active = query === item.model
+              return (
+                <button
+                  type="button"
+                  key={item.model}
+                  className={`an-legend-row${active ? ' active' : ''}`}
+                  aria-pressed={active}
+                  title={`${item.model} · ${number(item.inputTokens)} in / ${number(item.outputTokens)} out`}
+                  onClick={() => onPick(active ? '' : item.model)}
+                >
+                  <span className="an-legend-swatch" style={{ background: modelColor(index) }} />
+                  <span className="an-legend-name">{shortModel(item.model)}</span>
+                  {item.failures > 0 && <span className="an-legend-fail">{number(item.failures)} failed</span>}
+                  <span className="an-legend-share">{Math.round((item.requests / total) * 100)}%</span>
+                </button>
+              )
+            })}
+          </div>
+        </>
+      )}
+    </section>
+  )
+}
+
+function Speed({ series, average }: { series: AnalyticsSeries | null; average: number | null }) {
+  const latency = series?.latency
+  const ready = latency && latency.p50 !== null && latency.p90 !== null && latency.p99 !== null
+  const top = ready ? Math.max(1, latency.p99!) : 1
+  return (
+    <section className="an-panel" aria-label="Speed">
+      <h2 className="an-panel-title">Response time</h2>
+      {!ready ? <p className="an-panel-note">{series ? 'No model requests in this period.' : 'Reading the execution log…'}</p> : (
+        <>
+          <div className="an-speed">
+            {([['Typical', latency.p50!], ['Slow', latency.p90!], ['Slowest', latency.p99!]] as const).map(([name, value]) => (
+              <div key={name}>
+                <span>{name}</span>
+                <strong>{duration(value)}</strong>
+              </div>
+            ))}
+          </div>
+          <div className="an-rail" aria-hidden="true">
+            <span style={{ flexGrow: latency.p50! / top }} />
+            <span style={{ flexGrow: (latency.p90! - latency.p50!) / top }} />
+            <span style={{ flexGrow: (latency.p99! - latency.p90!) / top }} />
+          </div>
+          <p className="an-panel-note">
+            Typical is the median; Slow and Slowest are the 90th and 99th percentile of {number(latency.count)} requests{average === null ? '' : `, ${duration(average)} on average`}.
+          </p>
+        </>
+      )}
+    </section>
+  )
+}
+
+function EventDetail({ id, onOpenSession }: { id: string; onOpenSession?: (sessionId: string) => void }) {
+  const [event, setEvent] = useState<Record<string, unknown> | null>(null)
+  const [error, setError] = useState('')
+  const [attachmentsOpen, setAttachmentsOpen] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    setEvent(null)
+    setError('')
+    api<Detail>('analytics-detail', { id }).then((value) => { if (active) setEvent(value.event) })
+      .catch((reason: unknown) => { if (active) setError(message(reason)) })
+    return () => { active = false }
+  }, [id])
+
+  if (error) return <p className="an-error" role="alert">{error}</p>
+  if (!event) return <p className="an-detail-note">Loading…</p>
+
+  const hidden = new Set(['input', 'output', 'attachments', 'at', 'event', 'ms', 'ttftMs', 'inputTokens', 'outputTokens', 'ok', 'id'])
+  const meta = Object.entries(event).filter(([key, value]) => !hidden.has(key) && value !== undefined && value !== null && value !== '')
+  const facts: Array<[string, string]> = [
+    ['Status', event.ok ? 'Succeeded' : 'Failed'],
+    ...(typeof event.ms === 'number' ? [['Duration', duration(event.ms)] as [string, string]] : []),
+    ...(typeof event.ttftMs === 'number' ? [['First token', duration(event.ttftMs)] as [string, string]] : []),
+    ...(typeof event.inputTokens === 'number' || typeof event.outputTokens === 'number'
+      ? [['Tokens', `${number(Number(event.inputTokens ?? 0))} in · ${number(Number(event.outputTokens ?? 0))} out`] as [string, string]]
+      : []),
+    ['When', new Date(String(event.at)).toLocaleString()],
+  ]
+  return (
+    <div className="an-detail">
+      <dl className="an-facts">
+        {facts.map(([label, value]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd className={label === 'Status' && !event.ok ? 'danger' : ''}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {typeof event.error === 'string' && event.error && <p className="an-error" role="alert">{event.error}</p>}
+      {meta.filter(([key]) => key !== 'error').length > 0 && (
+        <dl className="an-meta">
+          {meta.filter(([key]) => key !== 'error').map(([key, value]) => (
+            <div key={key}>
+              <dt>{FIELD_LABELS[key] ?? key}</dt>
+              <dd>{fieldValue(key, value)}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {event.input !== undefined && <PayloadBlock label="Input" value={event.input} />}
+      {event.output !== undefined && <PayloadBlock label="Output" value={event.output} />}
+      {event.attachments !== undefined && (
+        <details className="settings-disclosure an-attachments" onToggle={(e) => setAttachmentsOpen(e.currentTarget.open)}>
+          <summary className="settings-disclosure-summary"><span className="settings-disclosure-label">Attachments</span></summary>
+          {attachmentsOpen && <div className="settings-disclosure-body"><PayloadBlock label="Attachment data" value={event.attachments} /></div>}
+        </details>
+      )}
+      {typeof event.session === 'string' && onOpenSession && (
+        <button type="button" className="an-btn an-detail-action" onClick={() => onOpenSession(String(event.session))}>Open Session timeline</button>
+      )}
+    </div>
+  )
+}
+
+function Step({ item, turn, index, nested, offsetMs, span }: {
+  item: AnalyticsEvent
+  turn: SessionTraceTurn
+  index: number
+  nested: boolean
+  offsetMs: number
+  span: number
+}) {
+  const [open, setOpen] = useState(false)
+  const left = Math.max(0, Math.min(96, (offsetMs / span) * 100))
+  const width = Math.max(2, Math.min(100 - left, (Math.max(0, item.ms) / span) * 100))
+  const meta = [
+    item.model && item.model !== turn.model ? shortModel(item.model) : null,
+    item.inputTokens !== undefined && item.outputTokens !== undefined ? `${formatTokens(item.inputTokens)} in · ${formatTokens(item.outputTokens)} out` : null,
+    typeof item.ttftMs === 'number' ? `first token ${duration(item.ttftMs)}` : null,
+  ].filter(Boolean).join(' · ')
+  return (
+    <li className={`an-step${nested ? ' nested' : ''}${open ? ' open' : ''}`}>
+      <button type="button" className="an-step-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span className="an-step-idx">{index}</span>
+        {!item.ok && <Dot ok={false} />}
+        <span className="an-step-name">{eventTitle(item)}</span>
+        <span className="an-step-track" aria-hidden="true">
+          <span className={item.ok ? '' : 'fail'} style={{ left: `${left}%`, width: `${width}%` }} />
+        </span>
+        <span className="an-step-ms">{duration(item.ms)}</span>
+      </button>
+      {meta && <p className="an-step-meta">{meta}</p>}
+      {open && <EventDetail id={item.id} />}
+    </li>
+  )
+}
+
+function TurnStrip({ steps }: { steps: AnalyticsEvent[] }) {
+  const parts = steps.filter((item) => item.ms > 0)
+  if (parts.length === 0) return null
+  return (
+    <span className="an-strip" aria-hidden="true">
+      {parts.map((item) => <span key={item.id} className={item.event === 'model.request' ? 'model' : item.event === 'tool.call' ? 'tool' : ''} style={{ flexGrow: item.ms }} />)}
+    </span>
+  )
+}
+
+function TurnCard({ turn, showSession = false, onOpenSession }: {
+  turn: SessionTraceTurn
+  showSession?: boolean
+  onOpenSession?: (sessionId: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const origin = Date.parse(turn.startedAt)
+  const span = Math.max(1, turn.spanMs || turn.ms || 1)
+  const steps = turnSteps(turn)
+  const toolCalls = new Set(steps.filter((item) => item.event === 'tool.call' && item.callId).map((item) => item.callId!))
+  const sub = [
+    formatTime(turn.startedAt),
+    showSession && turn.model ? shortModel(turn.model) : null,
+    showSession && turn.surface ? turn.surface : null,
+    turn.inputTokens || turn.outputTokens ? `${formatTokens(turn.inputTokens + turn.outputTokens)} tokens` : null,
+    `${steps.length} ${steps.length === 1 ? 'step' : 'steps'}`,
+  ].filter(Boolean).join(' · ')
+  return (
+    <li className={`an-card${open ? ' open' : ''}`}>
+      <button type="button" className="an-card-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span className="an-card-chevron"><Icon name="chevron" size={14} /></span>
+        <span className="an-card-text">
+          <span className="an-card-title">
+            {!turn.ok && <Dot ok={false} />}
+            Turn {turn.index}
+            {!turn.ok && <span className="an-fail-note">Failed</span>}
+          </span>
+          <span className="an-card-sub" title={new Date(turn.startedAt).toLocaleString()}>{sub}</span>
+        </span>
+        <TurnStrip steps={steps} />
+        <span className="an-card-ms">{duration(turn.ms)}</span>
+      </button>
+      {open && (
+        <div className="an-card-body">
+          {showSession && turn.session && onOpenSession && (
+            <button type="button" className="an-btn an-card-action" onClick={() => onOpenSession(turn.session!)}>Open Session timeline</button>
+          )}
+          <ol className="an-steps">
+            {steps.map((item, idx) => (
+              <Step
+                key={item.id}
+                item={item}
+                turn={turn}
+                index={idx + 1}
+                span={span}
+                offsetMs={Math.max(0, eventStart(item) - origin)}
+                nested={item.event !== 'tool.call' && Boolean(item.callId && toolCalls.has(item.callId))}
+              />
+            ))}
+          </ol>
+        </div>
+      )}
+    </li>
+  )
+}
+
+function EventCard({ item, onOpenSession }: { item: AnalyticsEvent; onOpenSession?: (sessionId: string) => void }) {
+  const [open, setOpen] = useState(false)
+  const sub = [
+    eventLabel(item.event),
+    item.model ? shortModel(item.model) : null,
+    item.surface,
+    formatTime(item.at),
+    item.inputTokens !== undefined && item.outputTokens !== undefined ? `${formatTokens(item.inputTokens)} in · ${formatTokens(item.outputTokens)} out` : null,
+  ].filter(Boolean).join(' · ')
+  return (
+    <li className={`an-card${open ? ' open' : ''}`}>
+      <button type="button" className="an-card-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <span className="an-card-chevron"><Icon name="chevron" size={14} /></span>
+        <span className="an-card-text">
+          <span className="an-card-title">
+            {!item.ok && <Dot ok={false} />}
+            {eventTitle(item)}
+            {!item.ok && <span className="an-fail-note">Failed</span>}
+          </span>
+          <span className="an-card-sub" title={new Date(item.at).toLocaleString()}>{sub}</span>
+        </span>
+        <span className="an-card-ms">{duration(item.ms)}</span>
+      </button>
+      {open && <div className="an-card-body"><EventDetail id={item.id} onOpenSession={onOpenSession} /></div>}
+    </li>
+  )
+}
+
+function Pager({ offset, total, pageSize = 30, noun, onPage }: {
   offset: number
   total: number
   pageSize?: number
-  singular: string
-  plural: string
+  noun: string
   onPage: (next: number) => void
 }) {
   if (total === 0) return null
-  const from = offset + 1
   const to = Math.min(total, offset + pageSize)
   return (
-    <div className="an-pages">
-      <span className="an-pages-count">
-        {total <= pageSize
-          ? `${number(total)} ${total === 1 ? singular : plural}`
-          : `${number(from)}–${number(to)} of ${number(total)} ${plural}`}
-      </span>
+    <div className="an-pager">
+      <span>{total <= pageSize ? `${number(total)} ${noun}` : `${number(offset + 1)}–${number(to)} of ${number(total)} ${noun}`}</span>
       {total > pageSize && (
-        <div className="an-pages-actions">
+        <div className="an-pager-actions">
           <button className="an-btn" type="button" disabled={offset === 0} onClick={() => onPage(Math.max(0, offset - pageSize))}>Previous</button>
           <button className="an-btn" type="button" disabled={offset + pageSize >= total} onClick={() => onPage(offset + pageSize)}>Next</button>
         </div>
@@ -247,6 +509,13 @@ function PaginationBar({ offset, total, pageSize = 30, singular, plural, onPage 
   )
 }
 
+const PERIODS = [
+  { value: '1', label: '24 hours' },
+  { value: '7', label: '7 days' },
+  { value: '30', label: '30 days' },
+  { value: '0', label: 'All time' },
+]
+
 export function Analytics({
   session = null,
   onSessionChange,
@@ -254,105 +523,66 @@ export function Analytics({
   session?: AnalyticsSessionTarget | null
   onSessionChange?: (next: AnalyticsSessionTarget | null) => void
 } = {}) {
-  const [view, setView] = useState<'traces' | 'turns'>('traces')
-  const [report, setReport] = useState<AnalyticsReport | null>(null)
-  const [turnsReport, setTurnsReport] = useState<AnalyticsTurnsReport | null>(null)
+  const [view, setView] = useState<'turns' | 'events'>('turns')
+  const [events, setEvents] = useState<AnalyticsReport | null>(null)
+  const [turns, setTurns] = useState<AnalyticsTurnsReport | null>(null)
+  const [series, setSeries] = useState<AnalyticsSeries | null>(null)
   const [sessionReport, setSessionReport] = useState<SessionTraceReport | null>(null)
-  const [detail, setDetail] = useState<Detail | null>(null)
-  const [selected, setSelected] = useState<string | null>(null)
   const [query, setQuery] = useState('')
-  const [event, setEvent] = useState('all')
-  const [days, setDays] = useState('0')
+  const [kind, setKind] = useState('all')
+  const [days, setDays] = useState('7')
   const [offset, setOffset] = useState(0)
   const [refresh, setRefresh] = useState(0)
   const [error, setError] = useState('')
-  const [attachmentsOpen, setAttachmentsOpen] = useState(false)
-  const [ascending, setAscending] = useState(false)
+  const [oldestFirst, setOldestFirst] = useState(false)
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: refresh explicitly reloads the report
   useEffect(() => {
     let active = true
+    const fail = (reason: unknown) => { if (active) setError(message(reason)) }
     if (session) {
       setSessionReport(null)
-      api<SessionTraceReport>('session-traces', { session: session.id }).then((value) => {
-        if (!active) return
-        setSessionReport(value)
-        setError('')
-        const firstStep = value.turns[0] ? turnSteps(value.turns[0])[0] : undefined
-        setSelected((current) => current && value.turns.some((turn) => turn.events.some((item) => item.id === current)) ? current : (firstStep?.id ?? null))
-      }).catch((reason: unknown) => { if (active) setError(message(reason)) })
-      return () => { active = false }
+      api<SessionTraceReport>('session-traces', { session: session.id })
+        .then((value) => { if (active) { setSessionReport(value); setError('') } }).catch(fail)
+    } else if (view === 'turns') {
+      api<AnalyticsTurnsReport>('analytics-turns', { query, event: kind, days: Number(days), offset })
+        .then((value) => { if (active) { setTurns(value); setError('') } }).catch(fail)
+    } else {
+      api<AnalyticsReport>('analytics', { query, event: kind, days: Number(days), offset })
+        .then((value) => { if (active) { setEvents(value); setError('') } }).catch(fail)
     }
-    if (view === 'turns') {
-      api<AnalyticsTurnsReport>('analytics-turns', { query, event, days: Number(days), offset }).then((value) => {
-        if (active) { setTurnsReport(value); setError('') }
-      }).catch((reason: unknown) => { if (active) setError(message(reason)) })
-      return () => { active = false }
-    }
-    api<AnalyticsReport>('analytics', { query, event, days: Number(days), offset }).then((value) => {
-      if (active) { setReport(value); setError('') }
-    }).catch((reason: unknown) => { if (active) setError(message(reason)) })
     return () => { active = false }
-  }, [session?.id, view, query, event, days, offset, refresh])
+  }, [session?.id, view, query, kind, days, offset, refresh])
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refresh explicitly reloads the series
   useEffect(() => {
-    if (!selected) { setDetail(null); return }
+    if (session) return
     let active = true
-    setDetail(null)
-    setAttachmentsOpen(false)
-    api<Detail>('analytics-detail', { id: selected }).then((value) => { if (active) { setDetail(value); setError('') } })
-      .catch((reason: unknown) => { if (active) setError(message(reason)) })
+    api<AnalyticsSeries>('analytics-series', { query, days: Number(days) })
+      .then((value) => { if (active) setSeries(value) }).catch((reason: unknown) => { if (active) setError(message(reason)) })
     return () => { active = false }
-  }, [selected])
+  }, [session, query, days, refresh])
 
-  const update = (action: () => void) => { setOffset(0); action() }
-  const switchView = (next: 'traces' | 'turns') => {
-    if (next === view) return
-    setSelected(null)
-    setOffset(0)
-    setView(next)
-  }
-  const openSessionTraces = (id: string, label?: string) => {
-    setSelected(null)
-    onSessionChange?.({ id, label: label || id })
-  }
-
-  const orderedTurns = sessionReport ? (ascending ? [...sessionReport.turns].reverse() : sessionReport.turns) : []
-  const summary = view === 'turns' ? turnsReport : report
-
-  // Detail inspector summary fields vs metadata table fields
-  const detailEvent = detail?.event
-  const detailSummaryKeys = new Set(['ms', 'ttftMs', 'inputTokens', 'outputTokens', 'ok'])
-  const detailHiddenKeys = new Set(['input', 'output', 'attachments', 'at', 'event', ...detailSummaryKeys])
-  const detailMetaEntries = detailEvent
-    ? Object.entries(detailEvent).filter(([key, value]) => !detailHiddenKeys.has(key) && value !== undefined && value !== null && value !== '')
-    : []
+  const change = (action: () => void) => { setOffset(0); action() }
+  const openSession = (id: string) => onSessionChange?.({ id, label: id })
+  const summary: Summary | null = view === 'turns' ? turns : events
+  const sessionTurns = sessionReport ? (oldestFirst ? [...sessionReport.turns].reverse() : sessionReport.turns) : []
 
   return (
     <div className="settings-workspace">
       <div className="settings-inner analytics">
         <PageHeader
           back={session && onSessionChange ? (
-            <button type="button" className="settings-back" onClick={() => { setSelected(null); onSessionChange(null) }}>
+            <button type="button" className="settings-back" onClick={() => onSessionChange(null)}>
               <Icon name="arrow-left" size={15} />
               <span>All analytics</span>
             </button>
           ) : undefined}
           title={session ? session.label : 'Analytics'}
-          description={session ? `Execution timeline for Session ${session.id}` : 'Model requests, tool calls, and turn latencies.'}
+          description={session ? 'Everything this Session did, turn by turn.' : 'How Milo is doing: requests, tokens, speed and failures.'}
           action={
             <div className="an-head-actions">
-              {!session && (
-                <fieldset className="settings-segmented" aria-label="Analytics view">
-                  <button type="button" aria-pressed={view === 'traces'} className={`settings-segmented-item${view === 'traces' ? ' active' : ''}`} onClick={() => switchView('traces')}>Traces</button>
-                  <button type="button" aria-pressed={view === 'turns'} className={`settings-segmented-item${view === 'turns' ? ' active' : ''}`} onClick={() => switchView('turns')}>Turns</button>
-                </fieldset>
-              )}
-              {session && (
-                <button className="an-btn" type="button" onClick={() => setAscending((prev) => !prev)}>
-                  {ascending ? 'Oldest first' : 'Newest first'}
-                </button>
-              )}
+              {session && <button className="an-btn" type="button" onClick={() => setOldestFirst(!oldestFirst)}>{oldestFirst ? 'Oldest first' : 'Newest first'}</button>}
               <button className="an-btn an-btn-icon" type="button" title="Refresh" aria-label="Refresh analytics" onClick={() => setRefresh((n) => n + 1)}>
                 <Icon name="refresh" size={15} />
               </button>
@@ -362,315 +592,97 @@ export function Analytics({
 
         {error && <p className="an-error" role="alert">{error}</p>}
 
-        {/* ── KPI Strip ─────────────────────────────────────────────── */}
-        {session ? sessionReport && (
-          <div className="an-kpis">
-            <div className="an-kpi">
-              <span className="an-kpi-label">Turns</span>
-              <strong className="an-kpi-value">{number(sessionReport.turnsCount)}</strong>
-              <span className="an-kpi-sub">{number(sessionReport.requests)} req · {number(sessionReport.toolCalls)} tools</span>
-            </div>
-            <div className="an-kpi">
-              <span className="an-kpi-label">Tokens</span>
-              <strong className="an-kpi-value">{formatTokens(sessionReport.inputTokens + sessionReport.outputTokens)}</strong>
-              <span className="an-kpi-sub">{formatTokens(sessionReport.inputTokens)} in · {formatTokens(sessionReport.outputTokens)} out</span>
-            </div>
-            <div className="an-kpi">
-              <span className="an-kpi-label">Total time</span>
-              <strong className="an-kpi-value">{duration(sessionReport.totalMs)}</strong>
-            </div>
-            <div className="an-kpi">
-              <span className="an-kpi-label">Errors</span>
-              <strong className={`an-kpi-value${sessionReport.failures > 0 ? ' danger' : ''}`}>{number(sessionReport.failures)}</strong>
-            </div>
-          </div>
-        ) : summary && (
-          <div className="an-kpis">
-            <div className="an-kpi">
-              <span className="an-kpi-label">{view === 'turns' ? 'Turns' : 'Requests'}</span>
-              <strong className="an-kpi-value">{number(view === 'turns' && turnsReport ? turnsReport.total : summary.requests)}</strong>
-              {view === 'turns'
-                ? <span className="an-kpi-sub">{number(summary.requests)} model req</span>
-                : summary.embeddingRequests > 0
-                  ? <span className="an-kpi-sub">{number(summary.embeddingRequests)} embeddings</span>
-                  : null}
-            </div>
-            <div className="an-kpi">
-              <span className="an-kpi-label">Tokens</span>
-              <strong className="an-kpi-value">{formatTokens(summary.inputTokens + summary.outputTokens)}</strong>
-              <span className="an-kpi-sub">
-                {formatTokens(summary.inputTokens)} in · {formatTokens(summary.outputTokens)} out
-                {summary.requestsWithUsage < summary.requests ? ` · ${number(summary.requestsWithUsage)}/${number(summary.requests)} tracked` : ''}
-              </span>
-            </div>
-            <div className="an-kpi">
-              <span className="an-kpi-label">Avg latency</span>
-              <strong className="an-kpi-value">{summary.averageMs === null ? '—' : duration(summary.averageMs)}</strong>
-            </div>
-            <div className="an-kpi">
-              <span className="an-kpi-label">Errors</span>
-              <strong className={`an-kpi-value${summary.failures > 0 ? ' danger' : ''}`}>{number(summary.failures)}</strong>
-            </div>
-          </div>
-        )}
-
-        {/* ── Model Filter Strip & Toolbar ─────────────────────────── */}
-        {!session && (
+        {session ? (
           <>
-            {summary && summary.models.length > 0 && (
-              <section className="an-models" aria-label="Models">
-                {summary.models.map((item) => {
-                  const active = query === item.model
-                  return (
-                    <button
-                      type="button"
-                      key={item.model}
-                      title={`${item.model} · ${number(item.inputTokens)} in / ${number(item.outputTokens)} out`}
-                      className={`an-model-chip${active ? ' active' : ''}`}
-                      aria-pressed={active}
-                      onClick={() => update(() => setQuery(active ? '' : item.model))}
-                    >
-                      <span className="an-model-chip-name">{shortModel(item.model)}</span>
-                      <span className="an-model-chip-meta">{number(item.requests)}</span>
-                      {item.failures > 0 && <span className="an-model-chip-fail">{number(item.failures)} err</span>}
-                    </button>
-                  )
-                })}
+            {sessionReport && (
+              <section className="an-stats" aria-label="Overview">
+                <Stat label="Turns" value={number(sessionReport.turnsCount)} sub={`${number(sessionReport.requests)} requests · ${number(sessionReport.toolCalls)} tool calls`} />
+                <Stat label="Tokens" value={formatTokens(sessionReport.inputTokens + sessionReport.outputTokens)} sub={`${formatTokens(sessionReport.inputTokens)} in · ${formatTokens(sessionReport.outputTokens)} out`} />
+                <Stat label="Time" value={duration(sessionReport.totalMs)} />
+                <Stat label="Failed" value={number(sessionReport.failures)} danger={sessionReport.failures > 0} />
               </section>
             )}
-
-            <div className="an-toolbar">
-              <div className="an-search">
-                <Icon name="search" size={15} />
-                <input
-                  aria-label="Search traces"
-                  placeholder="Filter by model, Session, or tool…"
-                  value={query}
-                  onChange={(e) => update(() => setQuery(e.target.value))}
-                />
-                {query && (
-                  <button type="button" className="an-search-clear" aria-label="Clear search" onClick={() => update(() => setQuery(''))}>
-                    <Icon name="x" size={13} />
-                  </button>
-                )}
-              </div>
-              <div className="an-toolbar-selects">
-                <div className="an-select-wrap">
-                  <Select
-                    label="Event type"
-                    value={event}
-                    choices={[
-                      { value: 'all', label: 'All events' },
-                      { value: 'model.request', label: 'Model requests' },
-                      { value: 'tool.call', label: 'Tool calls' },
-                      { value: 'turn', label: 'Turns' },
-                      { value: 'classifier.request', label: 'Classifier' },
-                      { value: 'embedding.request', label: 'Embeddings' },
-                      { value: 'verification', label: 'Verification' },
-                    ]}
-                    onChange={(next) => update(() => setEvent(next))}
-                  />
-                </div>
-                <div className="an-select-wrap">
-                  <Select
-                    label="Period"
-                    value={days}
-                    choices={[
-                      { value: '0', label: 'All time' },
-                      { value: '1', label: 'Last 24 hours' },
-                      { value: '7', label: 'Last 7 days' },
-                      { value: '30', label: 'Last 30 days' },
-                    ]}
-                    onChange={(next) => update(() => setDays(next))}
-                  />
-                </div>
-              </div>
-            </div>
+            {!sessionReport && !error && <p className="an-empty">Loading this Session…</p>}
+            {sessionReport?.turns.length === 0 && <p className="an-empty">Nothing was recorded for this Session yet.</p>}
+            <ul className="an-list">{sessionTurns.map((turn) => <TurnCard key={turn.id} turn={turn} />)}</ul>
           </>
-        )}
+        ) : (
+          <>
+            <div className="an-controls">
+              <fieldset className="settings-segmented" aria-label="Period">
+                {PERIODS.map((period) => (
+                  <button key={period.value} type="button" aria-pressed={days === period.value} className={`settings-segmented-item${days === period.value ? ' active' : ''}`} onClick={() => change(() => setDays(period.value))}>{period.label}</button>
+                ))}
+              </fieldset>
+            </div>
 
-        {/* ── Master-Detail Workspace ───────────────────────────────── */}
-        <div className="an-split">
-          <section aria-label={session ? 'Session turn timeline' : view === 'turns' ? 'Turn history' : 'Trace history'} className="an-list-col">
-            {session ? (
-              <>
-                {!sessionReport && !error && <div className="an-empty">Loading session traces…</div>}
-                {sessionReport?.turns.length === 0 && <div className="an-empty">No traces recorded for this Session yet.</div>}
-                <div className="an-turns-stack">
-                  {orderedTurns.map((turn) => <TurnTimeline key={turn.id} turn={turn} selected={selected} onSelect={setSelected} />)}
-                </div>
-              </>
-            ) : view === 'turns' ? (
-              <>
-                {!turnsReport && !error && <div className="an-empty">Loading turns…</div>}
-                {turnsReport?.turns.length === 0 && <div className="an-empty">No turns match these filters.</div>}
-                <div className="an-turns-stack">
-                  {turnsReport?.turns.map((turn) => (
-                    <TurnTimeline
-                      key={`${turn.session ?? ''}:${turn.id}:${turn.startedAt}`}
-                      turn={turn}
-                      selected={selected}
-                      showSession
-                      onSelect={setSelected}
-                      onOpenSession={onSessionChange ? openSessionTraces : undefined}
-                    />
-                  ))}
-                </div>
-                {turnsReport && <PaginationBar offset={offset} total={turnsReport.total} singular="turn" plural="turns" onPage={setOffset} />}
-              </>
-            ) : (
-              <>
-                {!report && !error && <div className="an-empty">Loading traces…</div>}
-                {report?.events.length === 0 && <div className="an-empty">No traces match these filters.</div>}
-                {report && report.events.length > 0 && (
-                  <div className="an-list-surface">
-                    {report.events.map((item) => {
-                      const sub = [
-                        item.model ? shortModel(item.model) : null,
-                        item.surface,
-                        formatTime(item.at),
-                      ].filter(Boolean).join(' · ')
-                      return (
-                        <button
-                          type="button"
-                          key={item.id}
-                          className={`an-row${selected === item.id ? ' selected' : ''}`}
-                          onClick={() => setSelected(item.id)}
-                        >
-                          <div className="an-row-top">
-                            <span className={`an-dot ${item.ok ? 'ok' : 'fail'}`} />
-                            <span className="an-row-title">{eventTitle(item)}</span>
-                            {eventTitle(item) !== eventLabel(item.event) && <span className="an-badge">{eventLabel(item.event)}</span>}
-                            <span className="an-row-ms">{duration(item.ms)}</span>
-                          </div>
-                          <div className="an-row-sub" title={new Date(item.at).toLocaleString()}>
-                            <span>{sub}</span>
-                            {item.inputTokens !== undefined && item.outputTokens !== undefined && (
-                              <span className="an-row-tokens">{formatTokens(item.inputTokens)} / {formatTokens(item.outputTokens)}</span>
-                            )}
-                          </div>
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
-                {report && <PaginationBar offset={offset} total={report.total} singular="event" plural="events" onPage={setOffset} />}
-              </>
-            )}
-          </section>
-
-          <aside aria-label="Trace details" className="an-inspector">
-            {!selected && (
-              <div className="an-inspector-empty">
-                <Icon name="chart" size={24} />
-                <p>Select a trace or step to inspect its latency, tokens, and payloads.</p>
+            {summary && <Activity series={series} summary={summary} label="Model requests" />}
+            {summary && (
+              <div className="an-pair">
+                <Spread models={summary.models} query={query} onPick={(model) => change(() => setQuery(model))} />
+                <Speed series={series} average={summary.averageMs} />
               </div>
             )}
-            {selected && !detail && !error && <div className="an-inspector-empty"><p>Loading event…</p></div>}
-            {detail && detailEvent && (
-              <div className="an-inspector-body">
-                <header className="an-inspector-head">
-                  <div className="an-inspector-title-row">
-                    <span className={`an-dot ${detailEvent.ok ? 'ok' : 'fail'}`} />
-                    <h3>{eventTitle(detailEvent as unknown as AnalyticsEvent)}</h3>
-                    {eventTitle(detailEvent as unknown as AnalyticsEvent) !== eventLabel(String(detailEvent.event)) && (
-                      <span className="an-badge">{eventLabel(String(detailEvent.event))}</span>
-                    )}
-                  </div>
-                  <div className="an-inspector-sub">
-                    <span>{new Date(String(detailEvent.at)).toLocaleString()}</span>
-                    {typeof detailEvent.session === 'string' && !session && onSessionChange && (
-                      <button type="button" className="an-inline-action" onClick={() => openSessionTraces(String(detailEvent.session))}>
-                        Open Session timeline
+
+            <section className="an-section" aria-label="History">
+              <div className="an-section-head">
+                <fieldset className="settings-segmented" aria-label="History view">
+                  <button type="button" aria-pressed={view === 'turns'} className={`settings-segmented-item${view === 'turns' ? ' active' : ''}`} onClick={() => { setOffset(0); setView('turns') }}>Turns</button>
+                  <button type="button" aria-pressed={view === 'events'} className={`settings-segmented-item${view === 'events' ? ' active' : ''}`} onClick={() => { setOffset(0); setView('events') }}>Events</button>
+                </fieldset>
+                <div className="an-filters">
+                  <div className="an-search">
+                    <Icon name="search" size={15} />
+                    <input aria-label="Search history" placeholder="Search model, Session or tool" value={query} onChange={(e) => change(() => setQuery(e.target.value))} />
+                    {query && (
+                      <button type="button" className="an-search-clear" aria-label="Clear search" onClick={() => change(() => setQuery(''))}>
+                        <Icon name="x" size={13} />
                       </button>
                     )}
                   </div>
-                </header>
-
-                {/* Vital stats strip */}
-                <div className="an-detail-metrics">
-                  <div>
-                    <span>Status</span>
-                    <strong className={detailEvent.ok ? 'ok' : 'fail'}>{detailEvent.ok ? 'Succeeded' : 'Failed'}</strong>
-                  </div>
-                  {typeof detailEvent.ms === 'number' && (
-                    <div>
-                      <span>Duration</span>
-                      <strong>{duration(detailEvent.ms)}</strong>
-                    </div>
-                  )}
-                  {typeof detailEvent.ttftMs === 'number' && (
-                    <div>
-                      <span>First token</span>
-                      <strong>{duration(detailEvent.ttftMs)}</strong>
-                    </div>
-                  )}
-                  {(typeof detailEvent.inputTokens === 'number' || typeof detailEvent.outputTokens === 'number') && (
-                    <div>
-                      <span>Tokens</span>
-                      <strong>
-                        {number(Number(detailEvent.inputTokens ?? 0))} / {number(Number(detailEvent.outputTokens ?? 0))}
-                      </strong>
-                    </div>
-                  )}
+                  {view === 'events' && <div className="an-select-wrap">
+                    <Select
+                      label="Event type"
+                      value={kind}
+                      choices={[
+                        { value: 'all', label: 'All events' },
+                        { value: 'model.request', label: 'Model requests' },
+                        { value: 'tool.call', label: 'Tool calls' },
+                        { value: 'turn', label: 'Turns' },
+                        { value: 'classifier.request', label: 'Classifier' },
+                        { value: 'embedding.request', label: 'Embeddings' },
+                        { value: 'verification', label: 'Verification' },
+                      ]}
+                      onChange={(next) => change(() => setKind(next))}
+                    />
+                  </div>}
                 </div>
-
-                {/* Metadata key-value list */}
-                {detailMetaEntries.length > 0 && (
-                  <dl className="an-meta-grid">
-                    {detailMetaEntries.map(([key, value]) => (
-                      <div className="an-meta-row" key={key}>
-                        <dt>{FIELD_LABELS[key] ?? key}</dt>
-                        <dd className={key === 'error' ? 'an-meta-error' : ''}>{fieldValue(key, value)}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                )}
-
-                {/* Input / Output payloads */}
-                {detailEvent.input !== undefined && <PayloadBlock label="Input" value={detailEvent.input} />}
-                {detailEvent.output !== undefined && <PayloadBlock label="Output" value={detailEvent.output} />}
-
-                {detailEvent.attachments !== undefined && (
-                  <details className="settings-disclosure an-attachments" onToggle={(e) => setAttachmentsOpen(e.currentTarget.open)}>
-                    <summary className="settings-disclosure-summary">
-                      <span className="settings-disclosure-label">Attachments</span>
-                    </summary>
-                    {attachmentsOpen && (
-                      <div className="settings-disclosure-body">
-                        <PayloadBlock label="Attachment data" value={detailEvent.attachments} />
-                      </div>
-                    )}
-                  </details>
-                )}
-
-                {/* Related steps in the same turn */}
-                {!session && view === 'traces' && detail.related.length > 0 && (
-                  <div className="an-related">
-                    <h4>Turn timeline</h4>
-                    <div className="an-related-list">
-                      {detail.related.map(({ id, event: related }) => (
-                        <button
-                          type="button"
-                          key={id}
-                          className={`an-related-row${id === selected ? ' selected' : ''}`}
-                          onClick={() => setSelected(id)}
-                        >
-                          <span className={`an-dot ${related.ok === false ? 'fail' : 'ok'}`} />
-                          <span className="an-related-name">{eventTitle(related as unknown as AnalyticsEvent)}</span>
-                          {eventTitle(related as unknown as AnalyticsEvent) !== eventLabel(String(related.event)) && (
-                            <span className="an-badge">{eventLabel(String(related.event))}</span>
-                          )}
-                          <span className="an-related-time">{new Date(String(related.at)).toLocaleTimeString()}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
               </div>
-            )}
-          </aside>
-        </div>
+
+              {view === 'turns' ? (
+                <>
+                  {!turns && !error && <p className="an-empty">Reading the execution log…</p>}
+                  {turns?.turns.length === 0 && <p className="an-empty">No turns match these filters.</p>}
+                  <ul className="an-list">
+                    {turns?.turns.map((turn) => (
+                      <TurnCard key={`${turn.session ?? ''}:${turn.id}:${turn.startedAt}`} turn={turn} showSession onOpenSession={onSessionChange ? openSession : undefined} />
+                    ))}
+                  </ul>
+                  {turns && <Pager offset={offset} total={turns.total} noun={turns.total === 1 ? 'turn' : 'turns'} onPage={setOffset} />}
+                </>
+              ) : (
+                <>
+                  {!events && !error && <p className="an-empty">Reading the execution log…</p>}
+                  {events?.events.length === 0 && <p className="an-empty">No events match these filters.</p>}
+                  <ul className="an-list">
+                    {events?.events.map((item) => <EventCard key={item.id} item={item} onOpenSession={onSessionChange ? openSession : undefined} />)}
+                  </ul>
+                  {events && <Pager offset={offset} total={events.total} noun={events.total === 1 ? 'event' : 'events'} onPage={setOffset} />}
+                </>
+              )}
+            </section>
+          </>
+        )}
       </div>
     </div>
   )

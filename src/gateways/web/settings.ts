@@ -1,4 +1,4 @@
-import { analyticsDetail, analyticsReport, analyticsTurns, sessionTraces } from '../../core/analytics.js'
+import { analyticsDetail, analyticsReport, analyticsSeries, analyticsTurns, sessionTraces } from '../../core/analytics.js'
 import path from 'node:path'
 import { readFile } from 'node:fs/promises'
 import {
@@ -166,6 +166,7 @@ export class WebSettings {
       case 'forget-note': return this.forgetNote(body)
       case 'update-note': return this.updateNote(body)
       case 'analytics': return analyticsReport(analyticsFilters(body))
+      case 'analytics-series': return analyticsSeries(analyticsFilters(body))
       case 'analytics-turns': return analyticsTurns(analyticsFilters(body))
       case 'analytics-detail': return analyticsDetail(typeof body.id === 'string' ? body.id : '')
       case 'session-traces': return sessionTraces(typeof body.session === 'string' ? body.session : '')
