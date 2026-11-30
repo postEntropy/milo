@@ -19,21 +19,13 @@ A missing or unreadable folder is reported explicitly, never silently replaced.
 ## Starting and inspecting
 
 New session remains the primary action. Its recent-folder menu can create a Session in a
-remembered directory, using Milo or an available Command Code backend. Existing Sessions
-retain their backend, folder and history. No transcript migration is required.
+remembered directory. Existing Sessions retain their folder and history. No transcript
+migration is required.
 
 The folder name in a Session opens Files, Changes and Rules. These inspect the host folder;
 there is no editor. Git remains the source of truth for changes. An unavailable repository,
 unreadable rules or truncated listing must be explained with an appropriate recovery path.
 Rules are read from AGENTS.md, or CLAUDE.md when appropriate, by the shared instruction reader.
-
-## Native backends
-
-Command Code runs with its own tools, permissions and native history under Herdr. Its
-folder is fixed for the native Session; choose New session in another folder to change it.
-Milo's Plan mode and permission policy do not apply to Command Code. Removing its Milo
-link does not remove native history. Existing external Sessions stay discoverable in the
-same unified list.
 
 ## Shared implementation
 
