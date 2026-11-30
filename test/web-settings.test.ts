@@ -72,7 +72,6 @@ function build(
   memory: Record<string, unknown> = {},
   mcp: McpServers | null = null,
   classifier: Classifier | null = null,
-  commandCode?: Record<string, unknown>,
 ): InstanceType<typeof AgentRuntime> {
   return new AgentRuntime({
     provider: { id: 'test', stream: async function* () {} },
@@ -90,7 +89,6 @@ function build(
     project: placeProject,
     mcp,
     classifier,
-    ...(commandCode ? { commandCode: commandCode as never } : {}),
   })
 }
 
@@ -395,16 +393,6 @@ describe('web Settings routines', () => {
 })
 
 describe('web Settings sessions', () => {
-  it('refuses Command Code when a new Session has no Work project', async () => {
-    const settings = new WebSettings(build(), home)
-
-    await expect(settings.handle('new-session', {
-      chatId: CHAT,
-      backend: 'command-code',
-      confirmed: true,
-    })).rejects.toThrow('must be started in a Work project')
-  })
-
   it('starts a work session in plan mode when the project page asks for it', async () => {
     writeConfig()
     const runtime = build({})
@@ -421,7 +409,6 @@ describe('web Settings sessions', () => {
     const building = await runtime.getSession(scope)
     expect(building.id).toBe(plain.id)
     expect(building.planMode).toBe(false)
-    expect(building.backend.kind).toBe('milo')
   })
 
   it('deletes a saved session but refuses the one being looked at', async () => {
@@ -484,37 +471,6 @@ describe('web Settings sessions', () => {
     // than a failure, and an id that is not one is refused as such.
     expect(await settings.handle('session-peek', { id: 'peek-goose-9' })).toEqual([])
     await expect(settings.handle('session-peek', {})).rejects.toThrow('Invalid session id')
-  })
-
-  it('peeks at Command Code messages from its native history', async () => {
-    writeConfig()
-    const runtime = build({}, null, null, {
-      availability: async () => ({ id: 'command-code', available: true }),
-      history: async () => ({
-        messages: [
-          { role: 'user', content: [{ type: 'text', text: 'native question' }] },
-          { role: 'assistant', content: [{ type: 'text', text: 'native answer' }] },
-        ],
-        preview: 'native question',
-        messageCount: 2,
-        updatedAt: 2,
-      }),
-    } as never)
-    const settings = new WebSettings(runtime, home)
-    const projectPath = path.join(home, 'native-history-project')
-    mkdirSync(projectPath)
-    const added = await settings.handle('project-action', { action: 'add', path: projectPath, name: 'Native history' }) as {
-      projects: Array<{ id: string; name: string }>
-    }
-    const project = added.projects[0]!.id
-    const session = await runtime.newSession({ gateway: 'web', chatId: CHAT }, undefined, {
-      backend: 'command-code', confirmed: true, project,
-    })
-
-    expect(await settings.handle('session-peek', { id: session.id })).toEqual([
-      { who: 'you', text: 'native question' },
-      { who: 'milo', text: 'native answer' },
-    ])
   })
 
   it('renames a saved session', async () => {

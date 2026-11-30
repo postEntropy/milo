@@ -246,13 +246,7 @@ final class AppModel {
     private(set) var sessionBot: BotAuthor?
     private(set) var crewBots: [BotAuthor] = []
     private(set) var crewTick = 0
-    private(set) var commandCodeModels: [CommandCodeModel] = []
     private var turnSawBotStart = false
-    private(set) var sessionBackend: SessionBackendView?
-    private(set) var sessionBackends: [SessionBackendChoice] = [SessionBackendChoice(id: "milo", available: true, reason: nil)]
-    private(set) var sessionBackendsLoading = false
-    private(set) var sessionBackendsLoaded = false
-    private(set) var sessionBackendsError: String?
     /// Whether the thread is the screen in front — kept by `ChatView`, which knows when a
     /// page is over it or the sessions are up. A reply that lands while this is false is
     /// unread: it arrived after the person left the chat.
@@ -1223,22 +1217,6 @@ final class AppModel {
         sessions = cached.sessions.map(\.settled).sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    func refreshSessionBackends() async {
-        guard let account, !sessionBackendsLoading else { return }
-        sessionBackendsLoading = true
-        defer {
-            sessionBackendsLoading = false
-            sessionBackendsLoaded = true
-        }
-        do {
-            sessionBackends = try await MiloApi.sessionBackends(account)
-            sessionBackendsError = nil
-        } catch {
-            sessionBackends = [SessionBackendChoice(id: "milo", available: true, reason: nil)]
-            sessionBackendsError = error.localizedDescription
-        }
-    }
-
     func newSession() async {
         _ = await startFreshSession(prompt: nil)
     }
@@ -1535,7 +1513,6 @@ final class AppModel {
             if pendingRestoreSessionId == nil {
                 AccountStore.lastSessionId = nil
             }
-            sessionBackend = nil
         }
         pending = nil
         began = false
@@ -1916,42 +1893,16 @@ final class AppModel {
         return try await MiloApi.projectTrack(account, id: id)
     }
 
-    func retryPendingCommandCodeTurn(confirmed: Bool) {
-        guard confirmed,
-              sessionBackend?.kind == "command-code",
-              let pending = sessionBackend?.pendingTurn else { return }
-        client.send(.control(.retryCommandCode, id: pending.id, confirmed: true))
-    }
-
-    func loadCommandCodeModels() async {
-        guard let account else { return }
-        do {
-            commandCodeModels = try await MiloApi.commandCodeModels(account)
-        } catch {
-            // Leave existing list intact; non-fatal if Command Code CLI is unavailable.
-        }
-    }
-
-    func setCommandCodeModel(_ modelId: String) {
-        let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, sessionBackend?.kind == "command-code" else { return }
-        guard !busy else {
-            note = Note("Wait for the current turn to finish before changing its model.")
-            return
-        }
-        client.send(.control(.setCommandCodeModel, model: trimmed))
-    }
-
     /**
      Opens a work session in a project: `newSession`'s move, with the folder the session
      works in. The daemon binds this conversation to that project, so the chat that comes
      back to is the ordinary one, working there.
      */
     @discardableResult
-    func startWorkSession(project: String, plan: Bool = false, backend: String = "milo", confirmed: Bool = false) async -> Bool {
+    func startWorkSession(project: String, plan: Bool = false) async -> Bool {
         guard let account else { return false }
         cancelPendingRestoration()
-        return await openFresh(account) { try await MiloApi.newSession($0, project: project, plan: plan, backend: backend, confirmed: confirmed) }
+        return await openFresh(account) { try await MiloApi.newSession($0, project: project, plan: plan) }
     }
 
     @discardableResult
@@ -2959,7 +2910,6 @@ final class AppModel {
             sessionProject = ready.project
             sessionBot = ready.bot
             turnSawBotStart = false
-            sessionBackend = ready.backend ?? SessionBackendView(kind: "milo", state: nil, nativeSessionId: nil, error: nil, pendingTurn: nil)
             planMode = ready.plan ?? false
             // A reload joins the plan where it stands; a new proposal is what earns approval.
             planProposed = false
@@ -3067,8 +3017,6 @@ final class AppModel {
                 await refreshRoutines()
                 await refreshCrewBots()
             }
-        case .sessionBackend(let backend):
-            sessionBackend = backend
         case .history(let chunk):
             // The rest of a session too long for the handshake, whole rows in the order
             // they happened — above a turn that is still running, so the turn keeps the end

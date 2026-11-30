@@ -59,9 +59,6 @@ struct SessionRow: View, Equatable {
                             .foregroundStyle(MiloTheme.muted)
                             .lineLimit(1)
                     }
-                    if session.backend?.kind == "command-code" {
-                        SessionBackendMark(backend: "command-code", size: 16)
-                    }
                 }
             }
             Spacer(minLength: MiloTheme.Space.two)
@@ -79,7 +76,6 @@ struct SessionRow: View, Equatable {
         .onTapGesture(perform: onOpen)
         .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(current ? .isSelected : [])
-        .accessibilityValue(session.backend?.kind == "command-code" ? "Command Code backend" : "")
         .sessionMenu(session, renaming: $renaming, onTraces: onTraces)
     }
 
@@ -166,7 +162,7 @@ private struct SessionMenu: ViewModifier {
                 sessionActions(
                     onRename: { renaming = session.id },
                     onTraces: onTraces,
-                    onExport: session.backend?.kind == "command-code" ? nil : { Task { await model.export(session.id) } },
+                    onExport: { Task { await model.export(session.id) } },
                     onCopy: { model.copyId(session.id) },
                     onDelete: { deleting = true }
                 )

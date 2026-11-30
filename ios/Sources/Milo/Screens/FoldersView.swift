@@ -219,7 +219,7 @@ private struct FolderDetailView: View {
                                 guard !startingSession else { return }
                                 startingSession = true
                                 Task {
-                                    let opened = await model.startWorkSession(project: project.id, confirmed: true)
+                                    let opened = await model.startWorkSession(project: project.id)
                                     startingSession = false
                                     if opened { onOpenChat() }
                                 }
@@ -254,7 +254,7 @@ private struct FolderDetailView: View {
                             guard !startingSession else { return }
                             startingSession = true
                             Task {
-                                let opened = await model.startWorkSession(project: project.id, confirmed: true)
+                                let opened = await model.startWorkSession(project: project.id)
                                 startingSession = false
                                 if opened {
                                     model.send(prompt)

@@ -75,7 +75,7 @@ import {
   findProject,
   unknownProjectError,
 } from '../../core/projects.js'
-import { SESSION_SURFACES, type SessionBackendKind, type SessionSurface } from '../../core/sessions/types.js'
+import { SESSION_SURFACES, type SessionSurface } from '../../core/sessions/types.js'
 import { browseFolders } from '../../core/browse.js'
 import { JobRegistry } from './jobs.js'
 import type { RegisterFile } from './transcript.js'
@@ -84,7 +84,6 @@ import { WebWorkSettings } from './settings/work.js'
 import { WebRoutineSettings } from './settings/routines.js'
 import { describeWhen, parseWhen } from '../../core/routines.js'
 import { optionalText, sessionId } from './settings/input.js'
-import { listCommandCodeModels } from '../../core/command-code-models.js'
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
@@ -138,9 +137,7 @@ export class WebSettings {
       case 'chatgpt-status': return this.chatGptReport()
       case 'chatgpt-logout': return this.chatGptSignOut()
       case 'models': return this.models(body)
-      case 'command-code-models': return listCommandCodeModels()
       case 'sessions': return this.work.sessionSummaries()
-      case 'session-backends': return this.runtime.sessionBackends()
       case 'new-session': return this.newSession(body)
       case 'session-folder': {
         if (body.path !== null && typeof body.path !== 'string') throw new Error('Enter a folder path, or null to clear it.')
@@ -740,33 +737,14 @@ export class WebSettings {
     if (surface !== undefined && !(SESSION_SURFACES as readonly string[]).includes(surface)) {
       throw new Error(`Unknown surface "${surface}". Use one of: ${SESSION_SURFACES.join(', ')}.`)
     }
-    const rawBackend = body.backend
-    if (rawBackend !== undefined && rawBackend !== 'milo' && rawBackend !== 'command-code') {
-      throw new Error(`Unknown Session backend "${String(rawBackend)}". Use one of: milo, command-code.`)
-    }
-    const backend = rawBackend as SessionBackendKind | undefined
-    if (backend === 'command-code' && !project) {
-      throw new Error('Command Code Sessions must be started in a Work project.')
-    }
-    if (backend === 'command-code' && body.confirmed !== true) {
-      throw new Error('Confirm Command Code access before creating this Session.')
-    }
-    if (backend === 'command-code' && body.plan === true) {
-      throw new Error('Plan mode is controlled by Command Code for this Session.')
-    }
     const botId = optionalText(body.botId)
-    if (botId && backend === 'command-code') {
-      throw new Error('Direct Crew bot Sessions are not supported with the Command Code backend.')
-    }
     const session = await this.runtime.newSession(
       scope,
       typeof body.title === 'string' ? body.title : undefined,
       {
         ...(project ? { project } : {}),
         ...(surface ? { surface: surface as SessionSurface } : {}),
-        ...(backend ? { backend } : {}),
         ...(botId ? { botId } : {}),
-        ...(backend === 'command-code' ? { confirmed: true, creationKey: chatId } : {}),
       },
     )
     if (body.plan === true) session.setPlan(true)
@@ -850,16 +828,8 @@ export class WebSettings {
    * on the phone. A read and nothing else: a peek at a session is not a visit to it, so
    * this never opens, moves or renames one.
    */
-  private async sessionPeek(body: Record<string, unknown>): Promise<unknown> {
-    const id = sessionId(body.id)
-    const native = await this.runtime.nativeSessionHistory(id)
-    if (!native) return peekSession(id)
-    return native.messages.flatMap((message) => {
-      if (message.role !== 'user' && message.role !== 'assistant') return []
-      const text = message.content.filter((part) => part.type === 'text').map((part) => part.text).join('').trim()
-      if (!text) return []
-      return [{ who: message.role === 'user' ? 'you' as const : 'milo' as const, text: text.length > 240 ? `${text.slice(0, 239)}…` : text }]
-    }).slice(-3)
+  private sessionPeek(body: Record<string, unknown>): unknown {
+    return peekSession(sessionId(body.id))
   }
 
   private async export(body: Record<string, unknown>): Promise<unknown> {

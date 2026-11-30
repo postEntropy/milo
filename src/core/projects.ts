@@ -577,10 +577,9 @@ export async function updateProject(
     const problem = folderProblem(folder)
     if (problem) return { ok: false, error: problem }
   }
-  return changeProjects<ProjectOutcome>(async (projects, assertLock) => {
+  return changeProjects<ProjectOutcome>(async (projects) => {
     const target = projects.find((project) => project.id === id)
     if (!target) return { result: { ok: false, error: `no project with the id ${id}` } }
-    if (folder !== undefined && folder !== target.path) await ensureProjectCanMove(target, assertLock)
     if (folder !== undefined) {
       const taken = projects.find((project) => project.path === folder && project.id !== id)
       if (taken) return { result: { ok: false, error: `${folder} is already the project ${taken.name}` } }
@@ -603,36 +602,12 @@ export async function removeProject(id: string): Promise<RemoveProjectResult> {
     await persistIncarnations(projects, lock.assert)
     const project = projects.find((entry) => entry.id === id)
     if (!project) return { removed: false }
-    await ensureProjectCanMove(project, lock.assert)
     lock.assert()
     await writePrivateFile(projectsFile(), serialize(projects.filter((entry) => entry.id !== id)))
-    const { removeAgentMarker } = await import('./agent-runner.js')
-    try {
-      lock.assert()
-      await removeAgentMarker(project)
-      return { removed: true }
-    } catch (error) {
-      const warning = `The project was removed, but its external-agent record could not be cleaned up: ${errorMessage(error)}`
-      logWarn(warning)
-      return { removed: true, warning }
-    }
+    return { removed: true }
   } finally {
     await lock.release()
   }
-}
-
-async function ensureProjectCanMove(project: Project, assertLock: () => void): Promise<void> {
-  const [{ FileSessionStore }, { sessionsDir }] = await Promise.all([
-    import('./sessions/file-store.js'),
-    import('./config/paths.js'),
-  ])
-  const linked = (await new FileSessionStore({ dir: sessionsDir() }).list())
-    .filter((session) => session.project === project.id && session.backend?.kind === 'command-code')
-  if (linked.length > 0) {
-    throw new Error(`Remove or resume these Command Code Sessions before moving or removing this project: ${linked.map((session) => session.id).join(', ')}.`)
-  }
-  const { assertProjectAgentsSettled, hasAgentMarker } = await import('./agent-runner.js')
-  if (hasAgentMarker(project)) await assertProjectAgentsSettled(project, assertLock)
 }
 
 /** Why this folder cannot be a project's, or nothing when it can. */

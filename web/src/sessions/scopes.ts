@@ -14,7 +14,7 @@ export function chatSessions(
 ): SessionSummary[] {
   const asked = query.trim().toLowerCase()
   return sessions
-    .filter((session) => (session.messageCount > 0 || session.backend?.kind === 'command-code'))
+    .filter((session) => session.messageCount > 0)
     .filter((session) => asked === '' || matches(session, asked))
     .sort((a, b) => b.updatedAt - a.updatedAt)
 }

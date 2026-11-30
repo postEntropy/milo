@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { formatWhen } from '../../../src/core/time.js'
 import { Icon } from '../ui/Icons.js'
-import { SessionBackendMark } from '../ui/SessionBackendMark.js'
 import { BotAvatar, botAvatarOf } from '../crew/BotAvatar.js'
 import type { SessionSummary } from './types.js'
 
@@ -115,12 +114,6 @@ export function SessionRow({
             </span>
             <span className="session-preview-row">
               <span className="session-preview">{projectName ? `${sessionMeta(session)} · ${projectName}` : sessionMeta(session)}</span>
-              {session.backend?.kind === 'command-code' && <span
-                className={`session-backend-label ${session.backend.state === 'error' ? 'needs-recovery' : ''}`}
-                role="img"
-                aria-label={session.backend.state === 'error' ? 'Command Code Session needs recovery' : 'Command Code Session'}
-                title={session.backend.error ?? 'Command Code'}
-              ><SessionBackendMark backend="command-code" size={15} /></span>}
             </span>
           </span>
         </button>
@@ -158,7 +151,7 @@ export function SessionRow({
               <Icon name="edit" size={16} />
               <span>Rename</span>
             </button>
-            {session.backend?.kind !== 'command-code' && <button
+            <button
               className="session-dropdown-item"
               type="button"
               role="menuitem"
@@ -170,7 +163,7 @@ export function SessionRow({
             >
               <Icon name="download" size={16} />
               <span>Export</span>
-            </button>}
+            </button>
             <button
               className="session-dropdown-item"
               type="button"

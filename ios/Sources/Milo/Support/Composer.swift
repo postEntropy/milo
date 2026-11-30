@@ -97,7 +97,6 @@ struct Composer: View {
     /// the work surface keeps the plan switch and the model on the bar, an ordinary chat
     /// keeps the model in the `+` panel.
     let work: Bool
-    var sessionBackend = "milo"
     /// Which composer this is: the one the open session is spoken into, or the one a project's
     /// own page carries, where the words being written are what starts a session.
     ///
@@ -149,7 +148,7 @@ struct Composer: View {
 
             // The plan's own line, said once, with the one action it has. Only in a
             // work session: a plan is about the folder the turn is working in.
-            if role == .session, work, sessionBackend != "command-code", model.planMode {
+            if role == .session, work, model.planMode {
                 planBanner
             }
 
@@ -194,7 +193,7 @@ struct Composer: View {
                     // Centred against the field: the send control is shorter than a line of
                     // text, so bottom-aligning it left the air above it and read as a bump.
                     HStack(alignment: .center, spacing: MiloTheme.Space.one) {
-                        if sessionBackend != "command-code" { actionsButton }
+                        actionsButton
                         field
                         sendControl
                     }
@@ -485,14 +484,11 @@ struct Composer: View {
     }
 
     /// A work session's second line: the files, the shape of the turn with what it runs on,
-    /// and the way to send. Command Code brings its own tools and model, and takes no files
-    /// here, so its line is the way to send alone.
+    /// and the way to send.
     private var workRow: some View {
         HStack(spacing: MiloTheme.Space.one) {
-            if sessionBackend != "command-code" {
-                actionsButton
-                turnMenu
-            }
+            actionsButton
+            turnMenu
             Spacer(minLength: MiloTheme.Space.two)
             sendControl
         }

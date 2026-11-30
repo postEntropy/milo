@@ -51,7 +51,6 @@ import type { Project, ProjectPlacement } from './projects.js'
 import { verificationText, type VerificationResult } from './verification.js'
 import { readProjectInstructions, type ProjectInstructions } from './agent/instructions.js'
 import type { ClientKind } from './client.js'
-import type { CommandCodeSessionDriver, NativeSessionHistory, NativeSessionTurn } from './session-backend.js'
 import {
   contextBudget,
   countMessages,
@@ -77,8 +76,6 @@ import {
   type SessionLease,
   type SessionRecord,
   type SessionStats,
-  type SessionBackend,
-  type SessionBackendView,
   type SessionStore,
   type SessionSummary,
 } from './sessions/index.js'
@@ -220,7 +217,6 @@ export interface SessionOptions {
    */
   derive?: boolean
   permissionPolicy?: PermissionPolicy
-  commandCode?: CommandCodeSessionDriver
   /** The record this session reads from and writes back to. */
   record: SessionRecord
   store: SessionStore
@@ -500,7 +496,7 @@ export class Session {
     this.recaps = options.recaps ?? new MemoryRecapStore()
     this.id = options.record.id
     this.scope = options.scope
-    this.messages = options.record.backend?.kind === 'command-code' ? [] : options.record.messages
+    this.messages = options.record.messages
     this.record.attachments ??= this.messages.flatMap((message) => message.content.filter(isAttachmentPart))
     this.summary = options.record.summary
     this.baseVersion = options.record.version
@@ -650,9 +646,6 @@ export class Session {
    * ready to work rather than stuck proposing.
    */
   setPlan(plan: boolean): void {
-    if (this.record.backend?.kind === 'command-code' && plan) {
-      throw new Error('Plan mode is managed by Command Code for this Session.')
-    }
     this.plan = plan
   }
 
@@ -737,59 +730,6 @@ export class Session {
     return this.options.project
   }
 
-  get backend(): SessionBackend {
-    return this.record.backend ?? { kind: 'milo' }
-  }
-
-  get backendSummary() {
-    const backend = this.record.backend
-    return backend?.kind === 'command-code'
-      ? {
-          kind: backend.kind,
-          state: backend.state,
-          ...(backend.nativeSessionId ? { nativeSessionId: backend.nativeSessionId } : {}),
-          ...(backend.pendingTurn ? { pendingTurnId: backend.pendingTurn.id } : {}),
-          ...(backend.error ? { error: backend.error } : {}),
-        }
-      : undefined
-  }
-
-  get backendView(): SessionBackendView {
-    const backend = this.record.backend
-    if (backend?.kind !== 'command-code') return { kind: 'milo' }
-    return {
-      kind: backend.kind,
-      state: backend.state,
-      ...(backend.model ? { model: backend.model } : {}),
-      ...(backend.nativeSessionId ? { nativeSessionId: backend.nativeSessionId } : {}),
-      ...(backend.error ? { error: backend.error } : {}),
-      ...(backend.pendingTurn ? { pendingTurn: { id: backend.pendingTurn.id, input: backend.pendingTurn.input, baseMessageCount: backend.pendingTurn.baseMessageCount } } : {}),
-    }
-  }
-
-  async refreshHistory(): Promise<Message[]> {
-    if (this.backend.kind !== 'command-code') return this.messages
-    const driver = this.options.commandCode
-    if (!driver) throw new Error('Command Code sessions are unavailable in this Milo runtime.')
-    const history = await driver.history(this.record)
-    this.applyNativeHistory(history)
-    return this.messages
-  }
-
-  private applyNativeHistory(history: NativeSessionHistory): void {
-    const backend = this.record.backend
-    if (backend?.kind !== 'command-code') return
-    this.messages.splice(0, this.messages.length, ...history.messages)
-    if (!this.record.title && history.title && history.title !== backend.nativeTitle) this.record.title = history.title
-    this.record.backend = {
-      ...backend,
-      ...(history.nativeSessionId ? { nativeSessionId: history.nativeSessionId } : {}),
-      preview: history.preview,
-      messageCount: history.messageCount,
-      nativeUpdatedAt: history.updatedAt,
-    }
-  }
-
   /**
    * Renames the session and writes it down. Under the lease, for the reason
    * `clear` gives: a rename sent from a copy the file has already moved past would
@@ -825,9 +765,6 @@ export class Session {
       if (!lease.latest) throw new Error(`Session ${this.id} was not found.`)
       this.adoptLatest(lease.latest)
       if (this.record.project === project) return false
-      if (this.record.backend?.kind === 'command-code') {
-        throw new Error('A Command Code Session keeps its native folder. Start a new Session to use another folder.')
-      }
       const context = this.options.resolveFolder?.(project)
       if (!context) throw new Error('Folder selection is unavailable in this runtime.')
       if (context.project && !context.project.ok) throw new Error(context.project.error)
@@ -844,21 +781,6 @@ export class Session {
       this.approved.clear()
       this.setPlan(false)
       return true
-    } finally {
-      await lease.release()
-    }
-  }
-
-  async setCommandCodeModel(model: string): Promise<void> {
-    const lease = await this.store.acquire(this.id)
-    try {
-      if (lease.latest) this.adoptLatest(lease.latest)
-      const backend = this.record.backend
-      if (backend?.kind !== 'command-code') throw new Error(`Session ${this.id} is not a Command Code Session.`)
-      backend.model = model
-      this.record.version = this.baseVersion + 1
-      await this.store.save(this.record, this.baseVersion)
-      this.baseVersion = this.record.version
     } finally {
       await lease.release()
     }
@@ -974,24 +896,7 @@ export class Session {
     return this.send('', { ...opts, notice: instruction })
   }
 
-  async *retryPendingCommandCode(confirmed: boolean, options?: Omit<SendOptions, 'retryPendingId'>): AsyncGenerator<AgentEvent> {
-    if (!confirmed) {
-      yield { type: 'error', message: 'Confirm retrying the unresolved Command Code message.' }
-      return
-    }
-    const pendingTurn = this.record.backend?.kind === 'command-code' ? this.record.backend.pendingTurn : undefined
-    if (!pendingTurn) {
-      yield { type: 'error', message: 'This Session has no unresolved Command Code message.' }
-      return
-    }
-    yield* this.send(pendingTurn.input, { ...options, retryPendingId: pendingTurn.id })
-  }
-
   private async *turn(rawInput: string, opts?: SendOptions): AsyncGenerator<AgentEvent> {
-    if (this.record.backend?.kind === 'command-code') {
-      yield* this.commandCodeTurn(rawInput, opts)
-      return
-    }
     const redactedInput = opts?.notice ? { text: rawInput, redacted: false } : redactSecrets(rawInput)
     const input = redactedInput.text
     const redactedDisplay = opts?.displayText !== undefined ? redactSecrets(opts.displayText) : undefined
@@ -1871,187 +1776,8 @@ export class Session {
     }
   }
 
-  private async *commandCodeTurn(rawInput: string, opts?: SendOptions): AsyncGenerator<AgentEvent> {
-    const redactedInput = opts?.retryPendingId ? { text: rawInput, redacted: false } : redactSecrets(rawInput)
-    const input = redactedInput.text
-    const driver = this.options.commandCode
-    if (!driver) {
-      yield { type: 'error', message: 'Command Code is unavailable in this Milo runtime.' }
-      return
-    }
-    if (opts?.notice || opts?.aside) {
-      yield { type: 'error', message: 'Command Code Sessions cannot receive background notices.' }
-      return
-    }
-    if (opts?.model) {
-      yield { type: 'error', message: 'Change the model in Command Code for this Session.' }
-      return
-    }
-    if (opts?.images?.length || opts?.audio?.length || opts?.documents?.length) {
-      yield { type: 'error', message: 'Attachments are not supported in Command Code Sessions yet.' }
-      return
-    }
-    if (!input.trim()) {
-      yield { type: 'error', message: 'A message is required.' }
-      return
-    }
-    const initialBackend = this.record.backend
-    if (initialBackend?.kind !== 'command-code') {
-      yield { type: 'error', message: 'This Session does not have a Command Code backend.' }
-      return
-    }
-    const existingPending = initialBackend.pendingTurn
-    if (existingPending && opts?.retryPendingId !== existingPending.id) {
-      yield { type: 'error', message: 'A previous Command Code turn is unresolved. Review or explicitly retry it before sending another message.' }
-      return
-    }
-    if (existingPending && input !== existingPending.input) {
-      yield { type: 'error', message: 'Retry the exact unresolved Command Code message before sending a different one.' }
-      return
-    }
-    if (!existingPending && opts?.retryPendingId) {
-      yield { type: 'error', message: 'The pending Command Code turn was already resolved.' }
-      return
-    }
-    if (!existingPending) {
-      try {
-        await this.refreshHistory()
-      } catch (error) {
-        yield { type: 'error', message: `Could not read the Command Code history: ${errorMessage(error)}` }
-        return
-      }
-    }
-    const readyBackend = this.record.backend
-    if (readyBackend?.kind !== 'command-code') {
-      yield { type: 'error', message: 'This Session no longer has a Command Code backend.' }
-      return
-    }
-    const pendingTurn = existingPending ?? {
-      id: randomUUID(),
-      input,
-      startedAt: Date.now(),
-      baseMessageCount: this.messages.length,
-    }
-    this.record.backend = {
-      ...readyBackend,
-      state: 'running',
-      pendingTurn,
-      error: undefined,
-    }
-    if (!existingPending) await this.persist()
-    if (redactedInput.redacted) {
-      yield { type: 'text-delta', delta: `⚠ ${SECRET_REDACTED_NOTICE}\n\n` }
-    }
-    let attempted = false
-    const traceStarted = Date.now()
-    let traceError: string | undefined = 'Command Code turn was interrupted.'
-    const nativeEvents: AgentEvent[] = []
-    const traceEnabled = Boolean(this.options.traces)
-    try {
-      attempted = true
-      const stream = driver.send(this.record, input, {
-        signal: opts?.signal,
-        retryPending: existingPending !== undefined,
-        newTurn: existingPending === undefined,
-        onBackendUpdate: async (backend) => {
-          this.record.backend = backend
-          await this.persist()
-        },
-      })
-      const recorded = async function* (): AsyncGenerator<AgentEvent, NativeSessionTurn, void> {
-        let finished = false
-        try {
-          while (true) {
-            const next = await stream.next()
-            if (next.done) {
-              finished = true
-              return next.value
-            }
-            const event = next.value
-            if (traceEnabled) {
-              const last = nativeEvents.at(-1)
-              if (event.type === 'text-delta' && last?.type === 'text-delta') last.delta += event.delta
-              else if (event.type === 'reasoning-delta' && last?.type === 'reasoning-delta') last.delta += event.delta
-              else nativeEvents.push({ ...event })
-            }
-            yield event
-          }
-        } finally {
-          if (!finished) await stream.return(undefined as never)
-        }
-      }
-      const result = yield* recorded()
-      this.record.backend = { ...result.backend }
-      this.applyNativeHistory(result.history)
-      if (result.error) {
-        traceError = result.error
-        const failedBackend = this.record.backend
-        if (failedBackend?.kind === 'command-code') {
-          this.record.backend = { ...failedBackend, state: 'error', error: result.error }
-        }
-        yield { type: 'error', message: result.error }
-      } else if (this.record.backend?.kind === 'command-code' && this.record.backend.pendingTurn) {
-        traceError = 'Command Code did not confirm that the message reached its native transcript.'
-        this.record.backend = {
-          ...this.record.backend,
-          state: 'error',
-          error: 'Command Code did not confirm that the message reached its native transcript.',
-        }
-        yield { type: 'error', message: this.record.backend.error ?? 'Command Code could not verify the pending turn.' }
-      } else {
-        traceError = undefined
-      }
-      await this.persist()
-    } catch (error) {
-      traceError = isAbort(error, opts?.signal) ? 'Command Code turn was stopped.' : errorMessage(error)
-      if (isAbort(error, opts?.signal)) {
-        yield { type: 'aborted' }
-      } else {
-        logWarn(`Command Code Session ${this.id} failed: ${errorMessage(error)}`)
-        yield { type: 'error', message: errorMessage(error) }
-      }
-      const backend = this.record.backend
-      if (backend?.kind === 'command-code') {
-        this.record.backend = {
-          ...backend,
-          state: isAbort(error, opts?.signal) ? 'stopped' : 'error',
-          pendingTurn,
-          error: isAbort(error, opts?.signal) ? undefined : errorMessage(error),
-        }
-      }
-      try {
-        const history = await driver.history(this.record)
-        this.applyNativeHistory(history)
-        await this.persist()
-      } catch (historyError) {
-        logWarn(`could not refresh Command Code Session ${this.id}: ${errorMessage(historyError)}`)
-      }
-    } finally {
-      if (attempted) {
-        this.options.traces?.record({
-          at: new Date().toISOString(),
-          startedAt: new Date(traceStarted).toISOString(),
-          event: 'turn',
-          ok: traceError === undefined,
-          ms: Date.now() - traceStarted,
-          purpose: 'chat',
-          backend: 'command-code',
-          session: this.id,
-          surface: this.scope.gateway,
-          turn: pendingTurn.id,
-          ...(readyBackend.model ? { model: readyBackend.model } : {}),
-          input,
-          output: { transcript: this.messages.slice(pendingTurn.baseMessageCount), events: nativeEvents },
-          ...(traceError ? { error: traceError } : {}),
-        })
-      }
-    }
-    if (attempted) this.options.onSideEffect?.()
-  }
-
   /** Whether this finished turn is the one that names the session. */
   private shouldBeNamed(errored: boolean): boolean {
-    if (this.record.backend?.kind === 'command-code') return false
     if (errored) return false
     if (this.options.sessions?.generateTitles !== true) return false
     if (this.record.title) return false
@@ -2157,15 +1883,13 @@ export class Session {
     // Compared before `summary` is replaced: a summary that was not there, or
     // reads differently, is the other Milo having summarized the older turns.
     const compacted = latest.summary !== this.summary
-    // In place, not reassigned: Milo's transcript is the record's array. A Command Code
-    // Session instead holds a read-only projection of its native transcript in memory.
-    if (latest.backend?.kind !== 'command-code') this.messages.splice(0, this.messages.length, ...latest.messages)
+    // In place, not reassigned: Milo's transcript is the record's array.
+    this.messages.splice(0, this.messages.length, ...latest.messages)
     if (this.record.project !== latest.project) {
       this.record.project = latest.project
       if (this.options.resolveFolder) Object.assign(this.options, this.options.resolveFolder(latest.project))
       this.approved.clear()
     }
-    this.record.backend = latest.backend
     this.summary = latest.summary
     this.record.title = latest.title ?? this.record.title
     this.record.droppedTokens = latest.droppedTokens
@@ -2181,9 +1905,6 @@ export class Session {
 
   /** Forgets the transcript (and any summary) but keeps the session's identity. */
   async clear(): Promise<void> {
-    if (this.record.backend?.kind === 'command-code') {
-      throw new Error('Clear the native transcript in Command Code for this Session.')
-    }
     // Under the lease for the same reason a turn is: clearing from a stale copy
     // would either be refused or would drop turns written since. Adopting first
     // is what makes this the session as it actually stands.
@@ -2222,9 +1943,6 @@ export class Session {
    * from a stale copy would be refused, or would erase the turns written since.
    */
   async appendNotice(text: string, files: OutgoingFile[] = [], routine?: RoutineDelivery): Promise<void> {
-    if (this.record.backend?.kind === 'command-code') {
-      throw new Error('Background notices cannot be appended to a Command Code Session.')
-    }
     const lease = await this.store.acquire(this.id)
     try {
       if (lease.latest) this.adoptLatest(lease.latest)
@@ -2258,7 +1976,7 @@ export class Session {
    * simply no longer a match, and the next one will be.
    */
   async recap(): Promise<void> {
-    if (this.record.backend?.kind === 'command-code' || this.messages.length === 0) return
+    if (this.messages.length === 0) return
     const seenAt = this.record.updatedAt
     const existing = await this.recaps.read(this.id)
     // Current, or written from a transcript newer than this copy knows about:
@@ -2286,8 +2004,7 @@ export class Session {
    * would erase the turns the other writer added.
    */
   async persist(): Promise<void> {
-    const sanitizedMessages =
-      this.record.backend?.kind === 'command-code' ? [] : sanitizeMessagesForPersistence(this.messages)
+    const sanitizedMessages = sanitizeMessagesForPersistence(this.messages)
     this.record.messages = sanitizedMessages
     this.record.summary = this.summary
     // Strictly increasing: a recap names the transcript version it was written
@@ -2351,9 +2068,6 @@ export class Session {
    * hand, so it keeps the same rule about how much stays (the last `keepTurns`).
    */
   async compact(signal?: AbortSignal): Promise<CompactResult> {
-    if (this.record.backend?.kind === 'command-code') {
-      return { folded: 0, tokens: 0, ms: 0, summarized: false, reason: 'compaction is managed by Command Code for this Session' }
-    }
     const config = this.options.sessions
     const nothing = (reason: string): CompactResult => ({
       folded: 0,

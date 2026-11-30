@@ -130,21 +130,6 @@ describe('FileSessionStore', () => {
     expect(readFileSync(file, 'utf8')).toBe(original)
   })
 
-  it('rejects malformed pending-turn positions when loading a session', async () => {
-    const dir = tempDir()
-    const backend = {
-      kind: 'command-code',
-      state: 'error',
-      nativeTitle: 'Milo Session',
-      requestId: 'web:chat',
-      workingDirectory: dir,
-      pendingTurn: { id: 'turn-1', input: 'hello', startedAt: Number.NaN, baseMessageCount: -1 },
-    }
-    writeFileSync(path.join(dir, 'calm-otter-1.json'), JSON.stringify({ ...record('calm-otter-1'), backend }))
-
-    expect(await new FileSessionStore({ dir }).load('calm-otter-1')).toBeNull()
-  })
-
   it('writes atomically, leaving no temp files behind', async () => {
     const dir = tempDir()
     const store = new FileSessionStore({ dir })

@@ -111,18 +111,11 @@ export function Shell({
       if (cancelled) return
       setSessionId(session.id)
       setSessionFolder(session.project?.ok ? session.project.project.path : null)
-      setSessionBackend(session.backend?.kind ?? 'milo')
+      setSessionBackend('milo')
       setSessionBot(session.bot ?? null)
       const stats = typeof session.stats === 'function' ? session.stats() : undefined
       setMaxInputTokens(stats?.maxInputTokens)
-      let messages = Array.isArray(session.messages) ? session.messages : []
-      if (session.backend?.kind === 'command-code' && typeof session.refreshHistory === 'function') {
-        try {
-          messages = await session.refreshHistory()
-        } catch {
-          messages = Array.isArray(session.messages) ? session.messages : []
-        }
-      }
+      const messages = Array.isArray(session.messages) ? session.messages : []
       if (!cancelled && !hydratedStartupRef.current) {
         hydratedStartupRef.current = true
         if (messages.length > 0) {

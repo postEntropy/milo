@@ -45,8 +45,6 @@ enum ClientFrame {
     enum Intent: String { case steer, queue }
     enum Control: String {
         case stop, allow, always, deny
-        case retryCommandCode = "retry-command-code"
-        case setCommandCodeModel = "set-command-code-model"
     }
 
     case hello(chatId: String)
@@ -570,7 +568,6 @@ struct Ready: Decodable {
     /// be worked in, when the folder has gone. Set on a session that has said nothing yet
     /// too: which folder the work happens in is a fact of the session, not of its words.
     let project: Project?
-    let backend: SessionBackendView?
     let bot: BotAuthor?
     /// Whether this session's turns are planning turns. Kept on the session, so a screen
     /// that arrives mid-plan opens with the switch already on.
@@ -591,7 +588,6 @@ enum ServerFrame: Decodable {
     /// The rest of a session whose transcript did not fit in the `ready`, whole rows in
     /// the order they happened.
     case history([WireMessage])
-    case sessionBackend(SessionBackendView)
     case turnStart(id: String, text: String, retryPendingId: String?, requestId: String?)
     case event(turnId: String, event: AgentEvent, says: String?)
     case permission(id: String, request: PermissionRequest, expiresAt: Double)
@@ -623,7 +619,7 @@ enum ServerFrame: Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case type, id, text, turnId, event, request, expiresAt, allowed, status, raw, rawNoOutput, says
-        case busy, queued, plan, jobs, items, message, panel, messages, backend, retryPendingId, requestId, ok, error, steered
+        case busy, queued, plan, jobs, items, message, panel, messages, retryPendingId, requestId, ok, error, steered
         case sync, palette, project
     }
 
@@ -635,8 +631,6 @@ enum ServerFrame: Decodable {
         case "ready": self = .ready(try Ready(from: decoder))
         case "history":
             self = .history(try container.decode([WireMessage].self, forKey: .messages))
-        case "session-backend":
-            self = .sessionBackend(try container.decode(SessionBackendView.self, forKey: .backend))
         case "turn-start":
             self = .turnStart(
                 id: try container.decode(String.self, forKey: .id),

@@ -1,6 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import type { SessionBackendChoice, SessionBackendKind } from '../../../src/core/sessions/types.js'
-import { api } from '../lib/api.js'
 import type { ProjectView } from '../../../src/core/projects.js'
 import { FolderPicker } from '../work/FolderInspector.js'
 import { projectMark } from '../work/marks.js'
@@ -14,16 +12,9 @@ export function SessionFolder({ current, recent, disabled, onChoose, onInspect, 
   disabled: boolean
   onChoose(path: string | null): Promise<void>
   onInspect(id: string): void
-  onStart(id: string, backend: SessionBackendKind): void
+  onStart(id: string): void
   onClose(): void
 }) {
-  const [backend, setBackend] = useState<SessionBackendKind>('milo')
-  const [backends, setBackends] = useState<SessionBackendChoice[]>([{ id: 'milo', available: true }])
-  useEffect(() => {
-    let live = true
-    void api<SessionBackendChoice[]>('session-backends').then((choices) => { if (live) setBackends(choices) }).catch((error) => { if (live) setError(message(error)) })
-    return () => { live = false }
-  }, [])
   const dialog = useRef<HTMLDialogElement>(null)
   const [path, setPath] = useState(current?.path ?? '')
   const [browsing, setBrowsing] = useState(false)
@@ -56,7 +47,7 @@ export function SessionFolder({ current, recent, disabled, onChoose, onInspect, 
       <div className="save-actions">
         <button className="button" type="button" onClick={() => onInspect(current.id)}>Files, changes &amp; rules</button>
         <button className="button" type="button" disabled={saving || disabled} onClick={() => void choose(null)}>Clear folder</button>
-        <button className="button primary" type="button" disabled={saving || !!current.error} onClick={() => onStart(current.id, backend)}>New session here</button>
+        <button className="button primary" type="button" disabled={saving || !!current.error} onClick={() => onStart(current.id)}>New session here</button>
       </div>
     </section>}
     <form className="session-folder-form" onSubmit={(event) => { event.preventDefault(); void choose(path.trim()) }}>
@@ -66,7 +57,6 @@ export function SessionFolder({ current, recent, disabled, onChoose, onInspect, 
         <button className="button primary" type="submit" disabled={saving || disabled || !path.trim()}>{saving ? 'Changing folder…' : 'Use folder'}</button>
       </div>
     </form>
-    <fieldset className="session-folder-backends" disabled={saving}><legend>New Session backend</legend><div className="save-actions">{backends.map((choice) => <button key={choice.id} className="button session-folder-backend" type="button" disabled={!choice.available} title={choice.reason} aria-pressed={backend === choice.id} onClick={() => setBackend(choice.id)}>{choice.id === 'milo' ? 'Milo' : 'Command Code'}</button>)}</div></fieldset>
     {recent.length > 0 && <section className="session-folder-recent"><h3>Recent folders</h3><div className="session-folder-list">{recent.map((project) => <div className="entry-row" key={project.id}>
       <div className="session-folder-meta">
         <span className="session-folder-name"><Icon name={projectMark(project.icon)} size={14} /><span>{project.name}</span></span>
@@ -74,10 +64,10 @@ export function SessionFolder({ current, recent, disabled, onChoose, onInspect, 
       </div>
       <div className="save-actions">
         <button className="button" type="button" disabled={saving || disabled || !!project.error} onClick={() => void choose(project.path)}>Use</button>
-        <button className="icon-button" type="button" disabled={saving || !!project.error} title={`New session in ${project.name}`} aria-label={`New session in ${project.name}`} onClick={() => onStart(project.id, backend)}><Icon name="plus" size={16} /></button>
+        <button className="icon-button" type="button" disabled={saving || !!project.error} title={`New session in ${project.name}`} aria-label={`New session in ${project.name}`} onClick={() => onStart(project.id)}><Icon name="plus" size={16} /></button>
       </div>
     </div>)}</div></section>}
-    {disabled && <p className="session-folder-note">Folder changes are unavailable during a turn or in a Command Code Session.</p>}
+    {disabled && <p className="session-folder-note">Folder changes are unavailable during a turn.</p>}
     {browsing && <FolderPicker onClose={() => setBrowsing(false)} onChoose={(path) => { setBrowsing(false); setPath(path); void choose(path) }} />}
   </dialog>
 }

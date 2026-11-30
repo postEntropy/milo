@@ -10,7 +10,7 @@ import { CLIENT_KINDS, type ClientKind } from '../../core/client.js'
 import type { ExplicitMentionRef } from '../../core/crew-mentions.js'
 import type { BotAuthor } from '../../core/providers/types.js'
 export type { BotAuthor, ExplicitMentionRef as MessageMentionRef }
-import { SESSION_SURFACES, type SessionBackendView, type SessionSurface } from '../../core/sessions/types.js'
+import { SESSION_SURFACES, type SessionSurface } from '../../core/sessions/types.js'
 import {
   finalThoughtMs,
   initialTurnWaitState,
@@ -197,7 +197,7 @@ export interface SessionCardItem {
  * so does the parser. Two spellings of one vocabulary is how `always` — the button
  * every surface draws — came to be refused by the parser while the type promised it.
  */
-const CONTROL_ACTIONS = ['stop', 'allow', 'always', 'deny', 'plan', 'approve-plan', 'retry-command-code', 'set-command-code-model'] as const
+const CONTROL_ACTIONS = ['stop', 'allow', 'always', 'deny', 'plan', 'approve-plan'] as const
 
 export type ClientFrame =
   | { type: 'hello'; version: number; chatId: string; genui?: boolean; client?: ClientKind; surface?: SessionSurface }
@@ -316,7 +316,7 @@ export interface ActiveTurn {
 export type ServerFrame =
   | { type: 'send-result'; requestId: string; ok: true; steered?: boolean }
   | { type: 'send-result'; requestId: string; ok: false; error: string }
-  | { type: 'ready'; version: number; sessionId: string; messages: TranscriptMessage[]; continues?: boolean; thinking: ThinkingDisplay; provider: string; providerName: string; model: string; effort?: 'low' | 'medium' | 'high'; panel?: PanelView | null; jobs?: JobView[]; activeTurn?: ActiveTurn; project?: ProjectView; backend?: SessionBackendView; bot?: BotAuthor; plan?: boolean; commands?: CommandEntry[] }
+  | { type: 'ready'; version: number; sessionId: string; messages: TranscriptMessage[]; continues?: boolean; thinking: ThinkingDisplay; provider: string; providerName: string; model: string; effort?: 'low' | 'medium' | 'high'; panel?: PanelView | null; jobs?: JobView[]; activeTurn?: ActiveTurn; project?: ProjectView; bot?: BotAuthor; plan?: boolean; commands?: CommandEntry[] }
   /**
    * The rest of a transcript too large for the `ready` alone, in order, each one whole
    * rows. A surface appends them to the thread the `ready` opened — before the running
@@ -324,7 +324,6 @@ export type ServerFrame =
    * one is the end of the replay.
    */
   | { type: 'history'; messages: TranscriptMessage[] }
-  | { type: 'session-backend'; backend: SessionBackendView }
   /** The session's planning turn went on or off, for every screen watching it. */
   | { type: 'plan'; plan: boolean }
   | { type: 'turn-start'; id: string; text: string; retryPendingId?: string; requestId?: string }
@@ -526,12 +525,6 @@ export function parseClientFrame(value: unknown): ClientFrame | null {
       return typeof frame.plan === 'boolean' ? (frame as ClientFrame) : null
     }
     if (frame.action === 'approve-plan') return frame as ClientFrame
-    if (frame.action === 'retry-command-code') {
-      return typeof frame.id === 'string' && frame.id !== '' && frame.confirmed === true ? (frame as ClientFrame) : null
-    }
-    if (frame.action === 'set-command-code-model') {
-      return typeof frame.model === 'string' && frame.model.trim() !== '' ? (frame as ClientFrame) : null
-    }
     if ((CONTROL_ACTIONS as readonly string[]).includes(String(frame.action))) return frame as ClientFrame
   }
   if (frame.type === 'job-kill' && typeof frame.id === 'string' && frame.id !== '') {

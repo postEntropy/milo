@@ -35,9 +35,7 @@ import { errorMessage } from '../../util/errors.js'
 import { logWarn } from '../../util/log.js'
 import { prepareTurnMedia } from '../media.js'
 import { MAX_INCOMING_TOTAL_BYTES, type IncomingFile } from '../../core/media.js'
-import { saveCommandCodeAttachments } from '../../core/command-code-attachments.js'
 import { ComputerPreviewStore } from '../../core/computer/preview-store.js'
-import { listCommandCodeModels } from '../../core/command-code-models.js'
 import { redactSecrets } from '../../core/secrets.js'
 import type { ImagePart } from '../../core/providers/types.js'
 
@@ -267,14 +265,6 @@ export class WebHub {
     if (genui !== undefined) chat.genui = genui
     if (clientKind !== undefined) chat.client = clientKind
     chat.clients.add(client)
-    let historyError: string | undefined
-    if (chat.session.backend.kind === 'command-code') {
-      try {
-        await chat.session.refreshHistory()
-      } catch (error) {
-        historyError = errorMessage(error)
-      }
-    }
     // The turn running now, when there is one: this client missed its `turn-start`,
     // so the id it is drawn under rides with the ready and the events it has already
     // said are replayed under it, in order, before anything new arrives.
@@ -298,7 +288,6 @@ export class WebHub {
       // trusts this field was being told `1` while the server spoke `10`.
       version: PROTOCOL_VERSION,
       sessionId: chat.session.id,
-      backend: chat.session.backendView,
       ...(chat.session.bot ? { bot: chat.session.bot } : {}),
       ...(project ? { project } : {}),
       messages: firstChunk,
@@ -337,11 +326,10 @@ export class WebHub {
     if (asking) {
       client.send({ type: 'permission', id: asking.id, request: asking.request, expiresAt: asking.expiresAt })
     }
-    if (historyError) client.send({ type: 'error', message: `Could not read this Session's Command Code history: ${historyError}` })
     this.sendState(chatId)
     const paletteState = readPalette()
     client.send({ type: 'palette-state', sync: paletteState.sync, palette: paletteState.palette })
-    if (chat.session.backend.kind === 'milo' && chat.session.messages.length === 0) this.ensureIdeas()
+    if (chat.session.messages.length === 0) this.ensureIdeas()
   }
 
   /**
@@ -387,34 +375,6 @@ export class WebHub {
     if (!chat?.clients.has(client)) return
 
     if (frame.type === 'control') {
-      if (frame.action === 'set-command-code-model') {
-        if (chat.session.backend.kind !== 'command-code') {
-          client.send({ type: 'error', message: 'Model selection is only available in Command Code Sessions.' })
-          return
-        }
-        const model = frame.model!.trim()
-        if (this.turns.busy(this.liveOwner(chat.session.id) ?? chatId)) {
-          client.send({ type: 'error', message: 'Wait for the current turn to finish before changing its model.' })
-          return
-        }
-        void (async () => {
-          const models = await listCommandCodeModels()
-          if (!models.some((item) => item.id === model)) throw new Error(`Unknown Command Code model "${model}".`)
-          await this.runtime.setCommandCodeModel(chat.session.id, model)
-          chat.session = await this.runtime.getSession(chat.scope)
-          this.emitTurn(chat.session.id, { type: 'session-backend', backend: chat.session.backendView })
-        })().catch((error: unknown) => client.send({ type: 'error', message: errorMessage(error) }))
-        return
-      }
-      if (frame.action === 'retry-command-code') {
-        const pending = chat.session.backend.kind === 'command-code' ? chat.session.backend.pendingTurn : undefined
-        if (!pending || pending.id !== frame.id || frame.confirmed !== true) {
-          client.send({ type: 'error', message: 'This Command Code turn is no longer awaiting recovery.' })
-          return
-        }
-        this.startTurn(this.liveOwner(chat.session.id) ?? chatId, pending.input, undefined, [], undefined, pending.id, undefined, undefined, client.principal)
-        return
-      }
       if (frame.action === 'stop') {
         // The turn may be running in a sibling's queue: stopping is the session's own
         // act, not the asking chat's, so it lands on whoever owns it.
@@ -422,10 +382,6 @@ export class WebHub {
         this.sendState(chatId)
         if (!result.stopped) client.send({ type: 'error', message: 'Nothing is running to stop.' })
       } else if (frame.action === 'plan') {
-        if (chat.session.backend.kind === 'command-code') {
-          client.send({ type: 'error', message: 'Plan mode is controlled by Command Code for this Session.' })
-          return
-        }
         // The switch is the session's, not the tab's: a sibling watching the same
         // session is proposing with it, and has to see the same state.
         chat.session.setPlan(frame.plan === true)
@@ -478,12 +434,6 @@ export class WebHub {
       const accept = (steered = false): void => {
         if (frame.requestId) client.send({ type: 'send-result', requestId: frame.requestId, ok: true, ...(steered ? { steered: true } : {}) })
       }
-      const pendingCodeTurn = chat.session.backend.kind === 'command-code' ? chat.session.backend.pendingTurn : undefined
-      const currentOwner = this.liveOwner(chat.session.id) ?? chatId
-      if (pendingCodeTurn && !this.turns.busy(currentOwner)) {
-        reject('A Command Code turn is awaiting recovery. Review its status before sending another message.')
-        return
-      }
       let files: IncomingFile[] = []
       try {
         files = frame.uploadIds?.map((uploadId) => this.takeUpload(uploadId)) ?? []
@@ -531,7 +481,7 @@ export class WebHub {
         accept()
         return
       }
-      if (frame.intent === 'steer' && chat.session.backend.kind === 'milo') {
+      if (frame.intent === 'steer') {
         const steered = this.turns.steer(key, frame.text)
         if (steered) {
           const turnId = this.live.get(sessionId)?.id
@@ -571,12 +521,6 @@ export class WebHub {
     }
 
     if (frame.type === 'command') {
-      if (chat.session.backend.kind === 'command-code') {
-        const error = 'Milo slash commands are not available in Command Code Sessions.'
-        if (frame.requestId) client.send({ type: 'send-result', requestId: frame.requestId, ok: false, error })
-        else client.send({ type: 'error', message: error })
-        return
-      }
       void this.command(client, chat, frame.text).then(() => {
         if (frame.requestId) client.send({ type: 'send-result', requestId: frame.requestId, ok: true })
       }).catch((error: unknown) => {
@@ -1188,7 +1132,7 @@ export class WebHub {
     if (!items || items.length === 0) return
     const frame: ServerFrame = { type: 'suggestions', items }
     for (const [id, chat] of this.chats) {
-      if (chat.session.backend.kind === 'milo' && chat.session.messages.length === 0) this.broadcast(id, frame)
+      if (chat.session.messages.length === 0) this.broadcast(id, frame)
     }
   }
 
@@ -1278,13 +1222,7 @@ export class WebHub {
           // and what a late client's ready is cut at.
           if (live) live.from = runFrom
           const hasFiles = Boolean(currentFiles?.length)
-          if (currentFiles?.length && session.backend.kind === 'command-code') {
-            const placement = session.project
-            if (!placement?.ok) throw new Error('Command Code attachments require an available Work project.')
-            const paths = await saveCommandCodeAttachments(placement.project.path, session.id, currentFiles)
-            currentText = [currentText || 'Please inspect the attached files.', 'Attached project files:', ...paths.map((filePath) => `- ${filePath}`)].join('\n')
-            currentFiles = undefined
-          } else if (currentFiles?.length) {
+          if (currentFiles?.length) {
             const prepared = await prepareTurnMedia(session, currentText, currentFiles, signal)
             currentText = prepared.prompt
             currentImages = [...currentImages, ...prepared.images]
@@ -1381,9 +1319,7 @@ export class WebHub {
               return result
             },
           }
-          const turn = pendingRetry
-            ? session.retryPendingCommandCode(true, sendOptions)
-            : session.send(currentText, sendOptions)
+          const turn = session.send(currentText, sendOptions)
           currentMentions = undefined
           pendingRetry = undefined
           let inBot = false
@@ -1478,8 +1414,6 @@ export class WebHub {
         const noOutput = messages ? rawTurn(messages, { output: false }) : null
         if (sessionId && turnStarted) {
           this.emitTurn(sessionId, { type: 'turn-end', id, status, ...(raw ? { raw } : {}), ...(noOutput && noOutput !== raw ? { rawNoOutput: noOutput } : {}) })
-          const updated = this.chatsOf(sessionId)[0]?.session
-          if (updated?.backend.kind === 'command-code') this.emitTurn(sessionId, { type: 'session-backend', backend: updated.backendView })
         }
         // The refusal the turn reported is taken down with the turn, so it is written
         // after the turn-end: the live screens have the message's own status, and this

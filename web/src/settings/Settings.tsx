@@ -4,7 +4,6 @@ import { message, splitNames } from '../lib/format.js'
 import { formatWhen } from '../../../src/core/time.js'
 import { CLASSIFIER_LABELS, PERMISSION_LABELS, SEARCH_LABELS, skillOriginLabel } from '../lib/labels.js'
 import type { ModelInfo } from '../../../src/core/providers/models.js'
-import type { SessionBackendSummary } from '../../../src/core/sessions/types.js'
 import { humanSize } from '../../../src/util/format.ts'
 import { Icon } from '../ui/Icons.js'
 import { Notice, useAutoDismiss } from '../ui/Notice.js'
@@ -134,7 +133,7 @@ type SettingsData = {
   presets: ProviderPreset[]
   chatgpt?: ChatGptStatus
   skills: Skill[]
-  sessions: Array<{ id: string; title?: string; preview: string; updatedAt: number; messageCount: number; backend?: SessionBackendSummary }>
+  sessions: Array<{ id: string; title?: string; preview: string; updatedAt: number; messageCount: number }>
   memoryStats: MemoryStats
   mcp: McpReport
   live: { model: string; effort: string; permissionMode: string; skills: Skill[]; browser: boolean; computer?: boolean }
@@ -1869,11 +1868,9 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                     >
                       <div className="settings-inline-actions">
                         <button className="button settings-btn-sm" type="button" onClick={async () => { await api('resume-session', { chatId, id: session.id }); onSessionChange(session.id) }}>Open</button>
-                        {session.backend?.kind !== 'command-code' && (
-                          <button className="button button-icon settings-btn-icon" type="button" title="Export markdown" aria-label="Export session" onClick={() => void exportSession(session.id)}><Icon name="download" size={14} /></button>
-                        )}
+                        <button className="button button-icon settings-btn-icon" type="button" title="Export markdown" aria-label="Export session" onClick={() => void exportSession(session.id)}><Icon name="download" size={14} /></button>
                         {session.id === sessionId
-                          ? session.backend?.kind !== 'command-code' && (
+                          ? (
                             <button className="button settings-btn-sm" type="button" onClick={async () => { await api('clear-session', { chatId }); await load(); setNotice({ text: 'Session cleared.', error: false }) }}>Clear</button>
                           )
                           : (

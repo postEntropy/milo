@@ -18,7 +18,6 @@ import { settingsSectionFromPath } from './settings/sections.js'
 import { Panel } from './panel/Panel.js'
 import type { BotAuthor, ClientFrame, ServerFrame, PermissionRequest, PanelInput, PanelView, JobView, MessageMentionRef, SendTarget, ThinkingDisplay } from '@protocol'
 import type { CrewBot } from '../../src/core/crew.js'
-import type { SessionBackendKind, SessionBackendView } from '../../src/core/sessions/types.js'
 import { BotAvatar, botAvatarOf } from './crew/BotAvatar.js'
 import { SessionRow } from './sessions/SessionRow.js'
 import type { SessionSummary } from './sessions/types.js'
@@ -62,7 +61,6 @@ function readPendingMessages(): PendingMessage[] {
 type SessionGroup = { label: string; sessions: SessionSummary[] }
 type NewSessionContext = {
   project?: string
-  backend?: SessionBackendKind
   firstMessage?: string
   plan?: boolean
   botId?: string
@@ -142,7 +140,6 @@ export default function App() {
   /** Remembered folders across this install, ordered by most recent use. */
   const [projects, setProjects] = useState<ProjectView[] | null>(null)
   const [sessionProject, setSessionProject] = useState<ProjectView | null>(null)
-  const [backend, setBackend] = useState<SessionBackendView>({ kind: 'milo' })
   const [sessionBot, setSessionBot] = useState<BotAuthor | null>(null)
   const [crewBots, setCrewBots] = useState<CrewBot[]>([])
   /** Bumped when the server says a routine ran, so the history on screen re-reads. */
@@ -652,7 +649,6 @@ export default function App() {
       // own history, so a reload comes back to the same view.
       setPanel(frame.panel ?? null)
       setSessionProject(frame.project ?? null)
-      setBackend(frame.backend ?? { kind: 'milo' })
       setPlan(frame.plan ?? false)
       // A reload joins the plan where it stands; a new proposal is what earns approval.
       setPlanSince(frame.messages.length)
@@ -716,10 +712,6 @@ export default function App() {
     if (frame.type === 'session-folder') {
       setSessionProject(frame.project)
       void refreshProjects()
-      return
-    }
-    if (frame.type === 'session-backend') {
-      setBackend(frame.backend)
       return
     }
     if (frame.type === 'panel') {
@@ -897,7 +889,6 @@ export default function App() {
     try {
       const session = await api<{ id: string }>('new-session', {
         chatId: nextChatId,
-        backend: context.backend ?? 'milo',
         ...(context.project ? { project: context.project } : {}),
         ...(context.botId ? { botId: context.botId } : {}),
         ...(context.plan ? { plan: true } : {}),
@@ -913,7 +904,6 @@ export default function App() {
       setPanel(null)
       setPlan(false)
       setSessionProject(context.project ? ((projects ?? []).find((p) => p.id === context.project) ?? null) : null)
-      setBackend({ kind: context.backend ?? 'milo' })
       setSessionBot(targetBot ? { id: targetBot.id, name: targetBot.name, handle: targetBot.handle, avatar: targetBot.avatar } : null)
       setSessionId(session.id)
       if (context.force) {
@@ -1513,13 +1503,6 @@ export default function App() {
         ? <FolderInspector project={workProject} tick={turnEnds} onClose={() => setView('chat')} onAskRules={(prompt) => { void send(prompt, 'queue'); setView('chat') }} />
         : view === 'chat'
         ? <section className="chat-view">
-          {backend.kind === 'command-code' && backend.pendingTurn && <section className="command-code-recovery" role="status">
-            <div className="command-code-recovery-copy">
-              <strong>Command Code turn awaiting recovery</strong>
-              <span>{backend.pendingTurn.input}</span>
-            </div>
-            <button className="button primary" type="button" onClick={() => sendSocket({ type: 'control', action: 'retry-command-code', id: backend.pendingTurn!.id, confirmed: true })}>Retry turn</button>
-          </section>}
           <div className="messages" id="messages" ref={messagesRef} onScroll={updateMessagesTop}>{thread}</div>
           <Notice notice={notice} onDismiss={() => setNotice(null)} />
           <div className="composer-dock" ref={composerDockRef}>
@@ -1527,7 +1510,7 @@ export default function App() {
             {pendingPermission && <div className="composer-approval">
               <Permissions key={pendingPermission.id} request={pendingPermission.request} expiresAt={pendingPermission.expiresAt} onDecision={decide} />
             </div>}
-            <Composer ref={composerRef} busy={busy} queued={queued} jobs={jobs} onKillJob={(id) => sendSocket({ type: 'job-kill', id })} folders={projects ?? []} bots={sessionBot ? [] : crewBots} provider={identity.provider} providerName={identity.providerName} draftKey={sessionId || chatId} pendingDraftKey={chatId} model={identity.model} context={contextBudget && contextUsed > 0 ? { used: contextUsed, budget: contextBudget } : undefined} effort={effort} focusSignal={composerFocus} plan={plan} planReady={planReady} canPlan={Boolean(sessionProject) && backend.kind !== 'command-code'} onPlanChange={(next) => { setPlan(next); setPlanSince(next ? messages.length : 0); sendSocket({ type: 'control', action: 'plan', plan: next }) }} onApprovePlan={() => sendSocket({ type: 'control', action: 'approve-plan' })} onSend={(text, intent, files, mentions) => send(text, intent, files, undefined, mentions)} onStop={() => sendSocket({ type: 'control', action: 'stop' })} onModelChange={pickModel} onEffortChange={(effort) => void changeEffort(effort)} />
+            <Composer ref={composerRef} busy={busy} queued={queued} jobs={jobs} onKillJob={(id) => sendSocket({ type: 'job-kill', id })} folders={projects ?? []} bots={sessionBot ? [] : crewBots} provider={identity.provider} providerName={identity.providerName} draftKey={sessionId || chatId} pendingDraftKey={chatId} model={identity.model} context={contextBudget && contextUsed > 0 ? { used: contextUsed, budget: contextBudget } : undefined} effort={effort} focusSignal={composerFocus} plan={plan} planReady={planReady} canPlan={Boolean(sessionProject)} onPlanChange={(next) => { setPlan(next); setPlanSince(next ? messages.length : 0); sendSocket({ type: 'control', action: 'plan', plan: next }) }} onApprovePlan={() => sendSocket({ type: 'control', action: 'approve-plan' })} onSend={(text, intent, files, mentions) => send(text, intent, files, undefined, mentions)} onStop={() => sendSocket({ type: 'control', action: 'stop' })} onModelChange={pickModel} onEffortChange={(effort) => void changeEffort(effort)} />
           </div>
         </section>
         : null}

@@ -2348,20 +2348,10 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
 .panel-toggle { position: relative; }
 .panel-toggle.has-new::after { content: ''; position: absolute; inset-block-start: var(--space-3); inset-inline-end: var(--space-3); width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: fade-in var(--motion-base) var(--ease-standard) backwards; }
 
-.command-code-recovery { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-5); margin: var(--space-6) auto; max-width: 760px; border-radius: var(--radius-lg); background: var(--surface-warm); padding: var(--space-6); }
-.command-code-recovery-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: var(--space-3); color: var(--fg-2); font-size: var(--text-xs); overflow-wrap: anywhere; }
-section.command-code-recovery[role='status'] .command-code-recovery-copy strong { color: var(--warn); font-size: var(--text-sm); }
-section.command-code-recovery[role='status'] .command-code-recovery-copy blockquote { margin: 0; border-radius: var(--radius-sm); background: var(--surface); padding: var(--space-4) var(--space-5); white-space: pre-wrap; overflow-wrap: anywhere; }
-.command-code-recovery .button { flex: none; }
-
-@media (max-width: 620px) {
-  .command-code-recovery { flex-direction: column; }
-  .command-code-recovery .button { align-self: flex-start; }
-}
 .session-folder-dialog { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 64px); overflow: auto; border: 0; border-radius: var(--radius-lg); background: var(--bg); color: var(--fg); padding: var(--space-7); box-shadow: var(--shadow-menu); }
 .session-folder-dialog::backdrop { background: color-mix(in oklab, var(--fg) 38%, transparent); }
 .session-folder-current { display: flex; flex-direction: column; gap: var(--space-5); margin-top: var(--space-6); border-radius: var(--radius-lg); background: var(--surface); padding: var(--space-6); }
-.session-folder-form, .session-folder-recent, .session-folder-backends { margin-top: var(--space-7); }
+.session-folder-form, .session-folder-recent { margin-top: var(--space-7); }
 .session-folder-form { display: flex; flex-direction: column; gap: var(--space-4); }
 .session-folder-meta { min-width: 0; }
 .session-folder-current h3, .session-folder-recent h3 { font-size: var(--text-md); font-weight: 600; }

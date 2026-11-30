@@ -233,7 +233,7 @@ struct SessionsDrawer: View, Equatable {
             }
 
             let chats = sessions.filter {
-                $0.messageCount > 0 || $0.backend?.kind == "command-code" || $0.id == sessionId
+                $0.messageCount > 0 || $0.id == sessionId
             }
             let filtered = query.isEmpty ? chats : chats.filter { $0.searchText.contains(query) }
 

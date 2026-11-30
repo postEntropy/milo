@@ -1354,51 +1354,6 @@ struct ChatView: View {
         .animation(.smooth(duration: 0.22), value: model.connectionLine)
     }
 
-    /// What this Session's backend is allowed to do, said once where the mark is: a header with
-    /// the backend, then one short line per fact, each with its own glyph.
-    private func commandCodeInfoPopover(path: String) -> some View {
-        VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
-            HStack(spacing: MiloTheme.Space.three) {
-                SessionBackendMark(backend: "command-code", size: 22)
-                    .frame(width: 40, height: 40)
-                    .background(MiloTheme.surfaceWarm, in: Circle())
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Command Code")
-                        .font(MiloTheme.Text.body.weight(.semibold))
-                        .foregroundStyle(MiloTheme.foreground)
-                    Text("Runs this Session instead of Milo")
-                        .font(MiloTheme.Text.small)
-                        .foregroundStyle(MiloTheme.muted)
-                }
-            }
-            VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
-                commandCodeFact("hammer", "Its own tools", "Milo's Plan mode, per-tool approvals and model do not apply.")
-                commandCodeFact("lock.open", "Full access", "Runs with --yolo: it can edit files and run commands, also outside \(path).")
-                commandCodeFact("clock.arrow.circlepath", "History", "Kept in Command Code's own history and in Herdr's run record.")
-            }
-        }
-        .padding(MiloTheme.Space.four)
-        .frame(maxWidth: 340, alignment: .leading)
-    }
-
-    private func commandCodeFact(_ symbol: String, _ title: String, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: MiloTheme.Space.three) {
-            Image(systemName: symbol)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(MiloTheme.foreground2)
-                .frame(width: 20, height: 20)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(MiloTheme.Text.small.weight(.semibold))
-                    .foregroundStyle(MiloTheme.foreground)
-                Text(text)
-                    .font(MiloTheme.Text.small)
-                    .foregroundStyle(MiloTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
     /// The mark a glass control in the top bar wears: one size, so the row's buttons
     /// cannot come out at three different weights — and one tone, the foreground's own,
     /// so the bar's controls are not the accent the pointer is spent on.
@@ -1427,7 +1382,6 @@ struct ChatView: View {
                 // switch and the model on the field's line. An ordinary chat keeps the model
                 // in the `+` panel.
                 work: model.sessionProject != nil,
-                sessionBackend: model.sessionBackend?.kind ?? "milo",
                 onModel: {
                     closeMenu()
                     picker = true

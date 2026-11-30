@@ -17,7 +17,6 @@ import {
   SessionConflictError,
   SESSION_SURFACES,
   toSummary,
-  type SessionBackend,
   type SessionLease,
   type SessionRecord,
   type SessionStore,
@@ -138,7 +137,6 @@ export class FileSessionStore implements SessionStore {
     scope?: MemoryScope,
     project?: string,
     surface?: SessionSurface,
-    backend?: SessionBackend,
     botId?: string,
   ): Promise<SessionRecord> {
     return this.run(() => {
@@ -156,7 +154,6 @@ export class FileSessionStore implements SessionStore {
         // came from even if the process dies before the first turn lands.
         ...(scope ? { scope } : {}),
         ...(project ? { project } : {}),
-        ...(backend ? { backend } : {}),
         ...(botId ? { botId } : {}),
         ...(surface ? { surface } : {}),
       } satisfies SessionRecord
@@ -419,9 +416,6 @@ export class FileSessionStore implements SessionStore {
     return this.run(async () => {
       const source = await this.load(sourceId)
       if (!source) return null
-      if (source.backend?.kind === 'command-code') {
-        throw new Error('Forking a Command Code Session is not supported; use Command Code to branch its native history.')
-      }
 
       const timestamp = this.now()
       const id = generateNickname(
@@ -472,16 +466,14 @@ export class FileSessionStore implements SessionStore {
 
   async prune(options: { keep: number; protect?: Iterable<string> }): Promise<string[]> {
     if (options.keep <= 0) return []
-    // Newest first. Exclude routine runs and Command Code sessions before slicing
+    // Newest first. Exclude protected sessions (such as routine runs) before slicing
     // so they never crowd ordinary sessions out of `keep`; still spare any bound
     // conversation past the limit so an active scope is never dropped.
     const summaries = await this.list()
     const protect = new Set(options.protect ?? [])
     const bound = new Set(this.boundIds())
 
-    const candidates = summaries.filter(
-      (summary) => !protect.has(summary.id) && summary.backend?.kind !== 'command-code',
-    )
+    const candidates = summaries.filter((summary) => !protect.has(summary.id))
     if (candidates.length <= options.keep) return []
 
     const removed: string[] = []
@@ -503,7 +495,7 @@ export class FileSessionStore implements SessionStore {
   async pruneEmpty(): Promise<string[]> {
     const removed: string[] = []
     for (const summary of await this.list()) {
-      if (summary.backend?.kind === 'command-code' || summary.messageCount > 0) continue
+      if (summary.messageCount > 0) continue
       await this.remove(summary.id)
       removed.push(summary.id)
     }
@@ -602,8 +594,6 @@ function parseRecord(value: unknown): SessionRecord | null {
   if (!value || typeof value !== 'object') return null
   const raw = value as Partial<SessionRecord>
   if (typeof raw.id !== 'string' || !Array.isArray(raw.messages)) return null
-  const backend = raw.backend === undefined ? undefined : parseBackend(raw.backend)
-  if (raw.backend !== undefined && !backend) return null
   const createdAt = typeof raw.createdAt === 'number' ? raw.createdAt : Date.now()
   return {
     id: raw.id,
@@ -622,58 +612,8 @@ function parseRecord(value: unknown): SessionRecord | null {
     scope: readScope(raw.scope),
     project: typeof raw.project === 'string' && raw.project.length > 0 ? raw.project : undefined,
     ...(typeof raw.botId === 'string' && raw.botId.length > 0 ? { botId: raw.botId } : {}),
-    ...(backend ? { backend } : {}),
     ...(typeof raw.surface === 'string' && SESSION_SURFACES.includes(raw.surface as SessionSurface)
       ? { surface: raw.surface as SessionSurface }
       : {}),
-  }
-}
-
-function parseBackend(value: unknown): SessionBackend | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const backend = value as Record<string, unknown>
-  if (backend.kind === 'milo') return { kind: 'milo' }
-  if (backend.kind !== 'command-code' ||
-    !['starting', 'ready', 'running', 'waiting', 'stopped', 'error'].includes(String(backend.state)) ||
-    typeof backend.nativeTitle !== 'string' || typeof backend.workingDirectory !== 'string' ||
-    typeof backend.requestId !== 'string' ||
-    (backend.terminalId !== undefined && typeof backend.terminalId !== 'string') ||
-    (backend.nativeSessionId !== undefined && typeof backend.nativeSessionId !== 'string') ||
-    (backend.model !== undefined && typeof backend.model !== 'string') ||
-    (backend.projectIncarnation !== undefined && typeof backend.projectIncarnation !== 'string') ||
-    (backend.preview !== undefined && typeof backend.preview !== 'string') ||
-    (backend.messageCount !== undefined && (!Number.isInteger(backend.messageCount) || Number(backend.messageCount) < 0)) ||
-    (backend.nativeUpdatedAt !== undefined && (typeof backend.nativeUpdatedAt !== 'number' || !Number.isFinite(backend.nativeUpdatedAt))) ||
-    (backend.pendingTurn !== undefined && (!backend.pendingTurn || typeof backend.pendingTurn !== 'object' ||
-      typeof (backend.pendingTurn as Record<string, unknown>).id !== 'string' ||
-      typeof (backend.pendingTurn as Record<string, unknown>).input !== 'string' ||
-      typeof (backend.pendingTurn as Record<string, unknown>).startedAt !== 'number' ||
-      !Number.isFinite((backend.pendingTurn as Record<string, unknown>).startedAt) ||
-      typeof (backend.pendingTurn as Record<string, unknown>).baseMessageCount !== 'number' ||
-      !Number.isInteger((backend.pendingTurn as Record<string, unknown>).baseMessageCount) ||
-      Number((backend.pendingTurn as Record<string, unknown>).baseMessageCount) < 0)) ||
-    (backend.error !== undefined && typeof backend.error !== 'string')) return null
-  return {
-    kind: 'command-code',
-    state: backend.state as Extract<SessionBackend, { kind: 'command-code' }>['state'],
-    nativeTitle: backend.nativeTitle,
-    workingDirectory: backend.workingDirectory,
-    requestId: backend.requestId,
-    ...(backend.terminalId ? { terminalId: backend.terminalId } : {}),
-    ...(backend.nativeSessionId ? { nativeSessionId: backend.nativeSessionId } : {}),
-    ...(typeof backend.model === 'string' ? { model: backend.model } : {}),
-    ...(backend.projectIncarnation ? { projectIncarnation: backend.projectIncarnation } : {}),
-    ...(typeof backend.preview === 'string' ? { preview: backend.preview } : {}),
-    ...(typeof backend.messageCount === 'number' ? { messageCount: backend.messageCount } : {}),
-    ...(typeof backend.nativeUpdatedAt === 'number' ? { nativeUpdatedAt: backend.nativeUpdatedAt } : {}),
-    ...(backend.pendingTurn ? {
-      pendingTurn: {
-        id: (backend.pendingTurn as Record<string, string | number>).id as string,
-        input: (backend.pendingTurn as Record<string, string | number>).input as string,
-        startedAt: (backend.pendingTurn as Record<string, string | number>).startedAt as number,
-        baseMessageCount: (backend.pendingTurn as Record<string, string | number>).baseMessageCount as number,
-      },
-    } : {}),
-    ...(backend.error ? { error: backend.error } : {}),
   }
 }

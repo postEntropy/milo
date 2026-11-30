@@ -12,61 +12,6 @@ export const SESSION_SURFACES = ['spotlight'] as const
 
 export type SessionSurface = (typeof SESSION_SURFACES)[number]
 
-/**
- * A session is the conversation itself — a named entity that outlives the
- * transport address it happens to be bound to. The gateway address
- * (`MemoryScope`) is only a pointer to one of these.
- */
-export type SessionBackendKind = 'milo' | 'command-code'
-
-export type CommandCodeSessionState = 'waiting' | 'starting' | 'ready' | 'running' | 'stopped' | 'error'
-
-export interface CommandCodeSessionBackend {
-  kind: 'command-code'
-  state: CommandCodeSessionState
-  terminalId?: string
-  nativeSessionId?: string
-  nativeTitle: string
-  model?: string
-  requestId: string
-  workingDirectory: string
-  projectIncarnation?: string
-  preview?: string
-  messageCount?: number
-  nativeUpdatedAt?: number
-  pendingTurn?: { id: string; input: string; startedAt: number; baseMessageCount: number }
-  error?: string
-}
-
-export interface MiloSessionBackend {
-  kind: 'milo'
-}
-
-export type SessionBackend = MiloSessionBackend | CommandCodeSessionBackend
-
-export interface SessionBackendSummary {
-  kind: SessionBackendKind
-  state?: CommandCodeSessionState
-  nativeSessionId?: string
-  pendingTurnId?: string
-  error?: string
-}
-
-export interface SessionBackendView {
-  kind: SessionBackendKind
-  state?: CommandCodeSessionState
-  model?: string
-  nativeSessionId?: string
-  error?: string
-  pendingTurn?: { id: string; input: string; baseMessageCount: number }
-}
-
-export interface SessionBackendChoice {
-  id: SessionBackendKind
-  available: boolean
-  reason?: string
-}
-
 export interface SessionRecord {
   id: string
   title?: string
@@ -90,7 +35,6 @@ export interface SessionRecord {
    * rather than quietly working somewhere else.
    */
   project?: string
-  backend?: SessionBackend
   /** Crew bot bound to a direct conversation Session, by stable bot id. */
   botId?: string
   /** The surface that asked for this session; see `SessionSurface`. */
@@ -131,7 +75,6 @@ export interface SessionSummary {
   botId?: string
   /** Current Crew bot identity resolved from `botId` when available. */
   bot?: BotAuthor
-  backend?: SessionBackendSummary
   /**
    * Whether a turn holds this session right now — read off the lease, so it is
    * true for a turn running anywhere, a daemon or a terminal. Absent means no.
@@ -208,7 +151,6 @@ export interface SessionStore {
     scope?: MemoryScope,
     project?: string,
     surface?: SessionSurface,
-    backend?: SessionBackend,
     botId?: string,
   ): Promise<SessionRecord>
   load(id: string): Promise<SessionRecord | null>
@@ -356,14 +298,13 @@ export function previewOf(messages: Message[], limit = 80): string {
 }
 
 export function toSummary(record: SessionRecord): SessionSummary {
-  const commandCode = record.backend?.kind === 'command-code' ? record.backend : undefined
-  const preview = commandCode?.preview ?? previewOf(record.messages)
+  const preview = previewOf(record.messages)
   return {
     id: record.id,
     title: record.title,
     createdAt: record.createdAt,
-    updatedAt: Math.max(record.updatedAt, commandCode?.nativeUpdatedAt ?? 0),
-    messageCount: commandCode?.messageCount ?? countMessages(record.messages),
+    updatedAt: record.updatedAt,
+    messageCount: countMessages(record.messages),
     preview,
     // A recap is kept in a store of its own, so it is not here to fall back on: the list
     // that adds one says the label again with it. Same rule, one function.
@@ -372,16 +313,5 @@ export function toSummary(record: SessionRecord): SessionSummary {
     project: record.project,
     ...(record.surface ? { surface: record.surface } : {}),
     ...(record.botId ? { botId: record.botId } : {}),
-    ...(commandCode
-      ? {
-          backend: {
-            kind: commandCode.kind,
-            state: commandCode.state,
-            ...(commandCode.nativeSessionId ? { nativeSessionId: commandCode.nativeSessionId } : {}),
-            ...(commandCode.pendingTurn ? { pendingTurnId: commandCode.pendingTurn.id } : {}),
-            ...(commandCode.error ? { error: commandCode.error } : {}),
-          },
-        }
-      : {}),
   }
 }

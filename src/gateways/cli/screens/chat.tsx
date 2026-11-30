@@ -21,7 +21,6 @@ import { probeComputerStatus } from '../../../core/computer/index.js'
 import { redactSecrets } from '../../../core/secrets.js'
 import { formatBotAvatarBadge, normalizeBotHandle, resolveBotAvatar } from '../../../core/crew.js'
 import { incomingMime, MAX_INCOMING_BYTES, MAX_INCOMING_TOTAL_BYTES } from '../../../core/media.js'
-import { saveCommandCodeAttachments } from '../../../core/command-code-attachments.js'
 import { prepareTurnMedia } from '../../media.js'
 import {
   describeRebase,
@@ -712,10 +711,8 @@ export function ChatScreen({
       id: string
       messages?: Message[]
       project?: { ok: true; project: { path: string } } | { ok: false; error: string }
-      backend?: { kind: string }
       bot?: BotAuthor
       stats?: () => SessionStats
-      refreshHistory?: () => Promise<Message[]>
     },
     hydrate: boolean,
   ) => {
@@ -723,18 +720,10 @@ export function ChatScreen({
     setContextTokens(0)
     setLastDuration(null)
     setScrollOffset(0)
-    let loadedMessages = nextSession.messages
-    if (nextSession.refreshHistory) {
-      try {
-        const refreshed = await nextSession.refreshHistory()
-        if (refreshed.length > 0) loadedMessages = refreshed
-      } catch {
-        // Fall back to whatever messages are already loaded in memory.
-      }
-    }
+    const loadedMessages = nextSession.messages
     const nextFolder = nextSession.project?.ok ? nextSession.project.project.path : null
     updateFolder(nextFolder)
-    updateBackend(nextSession.backend?.kind ?? 'milo')
+    updateBackend('milo')
     updateBot(nextSession.bot ?? null)
     const nextStats = nextSession.stats?.()
     updateMaxTokens(nextStats?.maxInputTokens)
@@ -1407,22 +1396,15 @@ export function ChatScreen({
           return { name, mimeType: incomingMime({ name, mimeType: 'application/octet-stream', data }), data }
         }))
         const session = await runtime.getSession(scope)
-        if (session.backend?.kind === 'command-code') {
-          const placement = session.project
-          if (!placement?.ok) throw new Error('Command Code attachments require an available Work project.')
-          const paths = await saveCommandCodeAttachments(placement.project.path, session.id, files)
-          prompt = [text || 'Please inspect the attached files.', 'Attached project files:', ...paths.map((filePath) => `- ${filePath}`)].join('\n')
-        } else {
-          const prepared = await prepareTurnMedia(session, text, files)
-          prompt = prepared.prompt
-          images = prepared.images
-          audio = prepared.audio
-          documents = prepared.documents
-          imagesForDisplayOnly = prepared.imagesForDisplayOnly
-          mediaNotices = prepared.notices
-          mediaModel = prepared.model
-          for (const notice of prepared.notices) push({ kind: 'error', text: notice })
-        }
+        const prepared = await prepareTurnMedia(session, text, files)
+        prompt = prepared.prompt
+        images = prepared.images
+        audio = prepared.audio
+        documents = prepared.documents
+        imagesForDisplayOnly = prepared.imagesForDisplayOnly
+        mediaNotices = prepared.notices
+        mediaModel = prepared.model
+        for (const notice of prepared.notices) push({ kind: 'error', text: notice })
       }
     } catch (error) {
       push({ kind: 'error', text: `Could not read attachment: ${errorMessage(error)}` })

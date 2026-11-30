@@ -20,7 +20,6 @@ import {
   updateRoutine,
 } from './routines.js'
 import { createProvider } from './providers/create.js'
-import { HerdrCommandCodeSessionDriver } from './command-code-session.js'
 import type { Provider } from './providers/types.js'
 import { placeProject } from './projects.js'
 import { readOwnInstructions, readProjectInstructions } from './agent/instructions.js'
@@ -208,7 +207,6 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
 
   runtime = new AgentRuntime({
     provider: traced(createProvider(loaded.provider, loaded.model, { onOutputCap: learnOutputCap(loaded.model, loaded.provider.id) })),
-    commandCode: new HerdrCommandCodeSessionDriver(),
     // One entry, and the model it is on: `auto` picks its wire from the model
     // id, so a model switched later resolves a provider of its own instead of
     // keeping the wire of the one it replaced.
