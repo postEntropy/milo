@@ -30,6 +30,7 @@ export function MobileModelSheet({
   onClose(): void
 }) {
   const [filter, setFilter] = useState('')
+  const sheetRef = useRef<HTMLDivElement>(null)
   const backRef = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     const previous = document.activeElement
@@ -38,6 +39,24 @@ export function MobileModelSheet({
       if (event.key === 'Escape') {
         event.preventDefault()
         onClose()
+        return
+      }
+      if (event.key === 'Tab' && sheetRef.current) {
+        const focusable = Array.from(
+          sheetRef.current.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        )
+        if (focusable.length === 0) return
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault()
+          first.focus()
+        }
       }
     }
     document.addEventListener('keydown', onKey)
@@ -54,7 +73,7 @@ export function MobileModelSheet({
   const canUseManual = catalog !== null && trimmedFilter.length > 0 && !catalog.some((item) => item.id === trimmedFilter)
 
   return (
-    <div className="mobile-model-sheet" role="dialog" aria-modal="true" aria-label="Select model">
+    <div ref={sheetRef} className="mobile-model-sheet" role="dialog" aria-modal="true" aria-label="Select model">
       <header className="mobile-model-sheet-head">
         <button
           ref={backRef}

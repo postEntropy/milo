@@ -52,16 +52,42 @@ export function SessionRow({
   const [editTitle, setEditTitle] = useState(session.title ?? '')
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     if (!menuOpen) return
+    const items = (): HTMLButtonElement[] =>
+      Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])
+    items()[0]?.focus()
     const onDocClick = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setMenuOpen(false)
       }
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        setMenuOpen(false)
+        moreBtnRef.current?.focus()
+        return
+      }
+      if (!menuRef.current?.contains(document.activeElement)) return
+      const list = items()
+      if (list.length === 0) return
+      const index = list.indexOf(document.activeElement as HTMLButtonElement)
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        list[(index + 1) % list.length]?.focus()
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        list[(index - 1 + list.length) % list.length]?.focus()
+      } else if (e.key === 'Home') {
+        e.preventDefault()
+        list[0]?.focus()
+      } else if (e.key === 'End') {
+        e.preventDefault()
+        list[list.length - 1]?.focus()
+      }
     }
     window.addEventListener('click', onDocClick)
     window.addEventListener('keydown', onKey)
@@ -123,10 +149,13 @@ export function SessionRow({
 
       <div className="session-row-actions" ref={menuRef}>
         <button
+          ref={moreBtnRef}
           className={`session-more-btn ${menuOpen ? 'open' : ''}`}
           type="button"
           title="Session actions"
           aria-label="Session actions"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
           onClick={(e) => {
             e.stopPropagation()
             setMenuOpen((prev) => !prev)

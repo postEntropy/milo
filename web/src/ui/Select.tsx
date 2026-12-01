@@ -206,7 +206,7 @@ export function Select({
           </label>}
           {filterExtra}
         </div>}
-        <div className="select-options" role="listbox" aria-label={label}>
+        <div className="select-options" role="listbox" aria-label={label} onKeyDown={key}>
           {shown.length === 0
             ? <div className="select-note">{note ?? 'Nothing here.'}</div>
             : shown.map((choice, index) => <button

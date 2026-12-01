@@ -20,8 +20,14 @@ export function ImageViewer({ src, name, onClose }: { src: string; name: string;
   useEffect(() => {
     if (!origin.current) origin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return
-      close()
+      if (event.key === 'Escape') {
+        close()
+        return
+      }
+      if (event.key === 'Tab') {
+        event.preventDefault()
+        closer.current?.focus()
+      }
     }
     document.addEventListener('keydown', onKey)
     closer.current?.focus()
