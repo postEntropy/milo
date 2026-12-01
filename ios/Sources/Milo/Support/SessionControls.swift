@@ -486,7 +486,7 @@ private struct SessionDeletion: ViewModifier {
             }
             Button("Cancel", role: .cancel) { isPresented = false }
         } message: {
-            Text("This removes the Session from Milo. It cannot be restored here. Command Code's native history, if any, stays on the host.")
+            Text("This removes the Session from Milo. It cannot be restored here.")
         }
     }
 }
