@@ -27,6 +27,7 @@ import { Icon } from './ui/Icons.js'
 import { ConnectionChip } from './ui/ConnectionChip.js'
 import { Notice, useAutoDismiss, type Report } from './ui/Notice.js'
 import { MiloMark } from './ui/MiloMark.js'
+import type { RoutinesRoute } from './routines/Routines.js'
 
 const Analytics = lazy(() => import('./analytics/Analytics.js').then((m) => ({ default: m.Analytics })))
 const Crew = lazy(() => import('./crew/Crew.js').then((m) => ({ default: m.Crew })))
@@ -80,6 +81,9 @@ function viewFromPath(pathname: string): View {
   const path = pathname.replace(/\/+$/, '') || '/'
   if (path === VIEW_PATH.settings || settingsSectionFromPath(path)) return 'settings'
   if (path === VIEW_PATH.email || path.startsWith(`${VIEW_PATH.email}/`)) return 'email'
+  if (path === VIEW_PATH.tasks || path.startsWith(`${VIEW_PATH.tasks}/`)) return 'tasks'
+  if (path === VIEW_PATH.routines || path.startsWith(`${VIEW_PATH.routines}/`)) return 'routines'
+  if (path === VIEW_PATH.work || path.startsWith(`${VIEW_PATH.work}/`)) return 'work'
   for (const [view, at] of Object.entries(VIEW_PATH) as Array<[View, string]>) {
     if (at === path) return view
   }
@@ -96,6 +100,34 @@ function emailRouteFromPath(pathname: string): string | null {
   if (path === VIEW_PATH.email) return null
   const match = /^\/email\/(.+)$/.exec(path)
   return match ? decodeURIComponent(match[1]!) : null
+}
+
+function tasksRouteFromPath(pathname: string): string | null {
+  const path = pathname.replace(/\/+$/, '') || '/'
+  const match = /^\/tasks\/(.+)$/.exec(path)
+  return match ? decodeURIComponent(match[1]!) : null
+}
+
+function routinesRouteFromPath(pathname: string): RoutinesRoute {
+  const path = pathname.replace(/\/+$/, '') || '/'
+  const match = /^\/routines\/([^/]+)(?:\/([^/]+))?$/.exec(path)
+  if (!match) return { routineId: null, runId: null }
+  return {
+    routineId: decodeURIComponent(match[1]!),
+    runId: match[2] ? decodeURIComponent(match[2]) : null,
+  }
+}
+
+function workRouteFromPath(pathname: string): string | null {
+  const path = pathname.replace(/\/+$/, '') || '/'
+  const match = /^\/work\/(.+)$/.exec(path)
+  return match ? decodeURIComponent(match[1]!) : null
+}
+
+function chatSessionFromPath(pathname: string): string | null {
+  const path = pathname.replace(/\/+$/, '') || '/'
+  const match = /^\/s\/([a-z]+-[a-z]+-\d{1,3})$/.exec(path)
+  return match ? match[1]! : null
 }
 
 export default function App() {
@@ -154,6 +186,10 @@ export default function App() {
   const viewRef = useRef<View>(view)
   /** The Email screen's place within its own path: null inbox, `new` compose, else a thread. */
   const [emailRoute, setEmailRoute] = useState<string | null>(() => emailRouteFromPath(location.pathname))
+  const [tasksRoute, setTasksRoute] = useState<string | null>(() => tasksRouteFromPath(location.pathname))
+  const [routinesRoute, setRoutinesRoute] = useState<RoutinesRoute>(() => routinesRouteFromPath(location.pathname))
+  const [workRoute, setWorkRoute] = useState<string | null>(() => workRouteFromPath(location.pathname))
+  const pendingSessionPath = useRef<string | null>(chatSessionFromPath(location.pathname))
   /** Mail that arrived since the person last looked at the inbox, for the Email tab's badge. */
   const [mailUnread, setMailUnread] = useState<{ count: number; more: boolean } | null>(null)
   const [mailConnected, setMailConnected] = useState(false)
@@ -416,27 +452,29 @@ export default function App() {
    * section pushes a step; the Back button reads the path back.
    */
   useEffect(() => {
-    const target = view === 'settings'
-      ? settingsSection ? `/settings/${settingsSection}` : VIEW_PATH.settings
-      : view === 'email' && emailRoute
-        ? `${VIEW_PATH.email}/${encodeURIComponent(emailRoute)}`
-        : VIEW_PATH[view]
+    let target: string = VIEW_PATH[view]
+    if (view === 'settings') {
+      target = settingsSection ? `/settings/${settingsSection}` : VIEW_PATH.settings
+    } else if (view === 'email' && emailRoute) {
+      target = `${VIEW_PATH.email}/${encodeURIComponent(emailRoute)}`
+    } else if (view === 'tasks' && tasksRoute) {
+      target = `${VIEW_PATH.tasks}/${encodeURIComponent(tasksRoute)}`
+    } else if (view === 'routines' && routinesRoute.routineId) {
+      target = routinesRoute.runId
+        ? `${VIEW_PATH.routines}/${encodeURIComponent(routinesRoute.routineId)}/${encodeURIComponent(routinesRoute.runId)}`
+        : `${VIEW_PATH.routines}/${encodeURIComponent(routinesRoute.routineId)}`
+    } else if (view === 'work' && workRoute) {
+      target = `${VIEW_PATH.work}/${encodeURIComponent(workRoute)}`
+    } else if (view === 'chat') {
+      if (pendingSessionPath.current && !sessionId) return
+      if (sessionId) target = `/s/${encodeURIComponent(sessionId)}`
+    }
     if (location.pathname === target) return
     // The token rides on every address the app writes, so moving between screens
     // never drops it: an icon added from any of them has to carry it home.
     const address = withToken(target)
     window.history.pushState(null, '', address)
-  }, [view, settingsSection, emailRoute])
-
-  useEffect(() => {
-    const fromPath = (): void => {
-      setViewRaw(viewFromPath(location.pathname))
-      setSettingsSection(settingsSectionFromPath(location.pathname))
-      setEmailRoute(emailRouteFromPath(location.pathname))
-    }
-    window.addEventListener('popstate', fromPath)
-    return () => window.removeEventListener('popstate', fromPath)
-  }, [])
+  }, [view, settingsSection, emailRoute, tasksRoute, routinesRoute, workRoute, sessionId])
 
   /** Bumped per read, so a slower earlier answer cannot overwrite a newer one. */
   const projectsSeq = useRef(0)
@@ -1182,11 +1220,36 @@ export default function App() {
   useEffect(() => {
     if (openedLink.current) return
     openedLink.current = true
+    const wantedFromPath = pendingSessionPath.current
+    if (wantedFromPath) {
+      void openSession(wantedFromPath).finally(() => { pendingSessionPath.current = null })
+      return
+    }
     const wanted = new URLSearchParams(location.search).get('open')
     if (wanted === null) return
     window.history.replaceState(null, '', withToken('/'))
     if (/^[a-z]+-[a-z]+-\d{1,3}$/.test(wanted)) void openSession(wanted)
     else setNotice({ text: 'That link does not name a session.', error: true })
+  }, [openSession])
+
+  useEffect(() => {
+    const fromPath = (): void => {
+      const nextView = viewFromPath(location.pathname)
+      setViewRaw(nextView)
+      setSettingsSection(settingsSectionFromPath(location.pathname))
+      setEmailRoute(emailRouteFromPath(location.pathname))
+      setTasksRoute(tasksRouteFromPath(location.pathname))
+      setRoutinesRoute(routinesRouteFromPath(location.pathname))
+      setWorkRoute(workRouteFromPath(location.pathname))
+      if (nextView === 'chat') {
+        const pathSession = chatSessionFromPath(location.pathname)
+        if (pathSession && pathSession !== sessionIdRef.current) {
+          void openSession(pathSession)
+        }
+      }
+    }
+    window.addEventListener('popstate', fromPath)
+    return () => window.removeEventListener('popstate', fromPath)
   }, [openSession])
 
   const currentSession = sessions.find((session) => session.id === sessionId)
@@ -1317,7 +1380,8 @@ export default function App() {
   }
 
   async function deleteSession(id: string, report: Report = setNotice): Promise<void> {
-    if (!window.confirm('Delete this session permanently? The history log keeps its record, but it disappears from the session list.')) return
+    const label = sessions.find((s) => s.id === id)?.label ?? 'this Session'
+    if (!window.confirm(`Delete "${label}" permanently? The history log keeps its record, but it disappears from the Session list.`)) return
     try {
       if (id === sessionId) {
         // Move off the session first — and only delete it if that worked. Ending
@@ -1423,7 +1487,7 @@ export default function App() {
     }} onDismissPending={(id) => { try { changePending((items) => items.filter((item) => item.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) } }} suggestions={suggestions} hasIdeas={Boolean(ideas?.length)} sessionBot={sessionBot} crewBots={crewBots} sessionId={sessionId || undefined} />
   </>
 
-  const workProject = sessionProject ?? projects?.[0] ?? null
+  const workProject = (workRoute ? projects?.find((p) => p.id === workRoute) : null) ?? sessionProject ?? projects?.[0] ?? null
 
   return <div className={`app-shell ${sidebarOpen ? 'drawer-open' : ''} ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${view === 'chat' && panelOpen && panel && panel.tabs.length > 0 ? 'panel-open' : ''}`}>
     {sidebarOpen && <button className="sidebar-scrim" type="button" aria-label="Close menu" onClick={() => setSidebarOpen(false)} />}
@@ -1492,15 +1556,15 @@ export default function App() {
       {view === 'settings'
         ? <Settings section={settingsSection} onSection={setSettingsSection} chatId={chatId} sessionId={sessionId} onClose={leaveSettings} onSessionChange={handleSessionChange} onOpenSession={(id) => void openSession(id)} onStartSession={startSessionFromSettings} theme={theme} onThemeChange={setTheme} palette={effectivePalette} paletteSync={sharedPalette.sync} onPaletteChange={changePalette} onPaletteSyncChange={changePaletteSync} onPaletteStateLoaded={syncSharedPalette} onDirtyChange={noteDirty} />
         : view === 'routines'
-        ? <Routines chatId={chatId} tick={routinesTick} chat={{ messages, thinking, busy, connection: connection.state, turnEnds, pendingPermission, send: askRoutine, decide }} />
+        ? <Routines chatId={chatId} tick={routinesTick} route={routinesRoute} onRoute={setRoutinesRoute} chat={{ messages, thinking, busy, connection: connection.state, turnEnds, pendingPermission, send: askRoutine, decide }} />
         : view === 'analytics'
         ? <Analytics session={analyticsSession} onSessionChange={setAnalyticsSession} />
         : view === 'crew'
         ? <Crew tick={crewTick} onChatWithBot={(botId) => void newChat({ botId })} />
         : view === 'tasks'
-        ? <TaskLists tick={turnEnds} />
+        ? <TaskLists tick={turnEnds} selectedId={tasksRoute} onSelect={setTasksRoute} />
         : view === 'work' && workProject
-        ? <FolderInspector project={workProject} tick={turnEnds} onClose={() => setView('chat')} onAskRules={(prompt) => { void send(prompt, 'queue'); setView('chat') }} />
+        ? <FolderInspector project={workProject} tick={turnEnds} onClose={() => { setWorkRoute(null); setView('chat') }} onAskRules={(prompt) => { void send(prompt, 'queue'); setWorkRoute(null); setView('chat') }} />
         : view === 'chat'
         ? <section className="chat-view">
           <div className="messages" id="messages" ref={messagesRef} onScroll={updateMessagesTop}>{thread}</div>

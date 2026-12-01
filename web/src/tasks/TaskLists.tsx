@@ -26,9 +26,28 @@ const TASK_LIST_STARTERS: ReadonlyArray<{ icon: IconName; title: string; detail:
  * level in. Everything lives in the store, so every action reads the whole set
  * back rather than guessing at what it became.
  */
-export function TaskLists({ tick }: { tick: number }) {
+export function TaskLists({
+  tick,
+  selectedId: controlledSelectedId,
+  onSelect,
+}: {
+  tick: number
+  selectedId?: string | null
+  onSelect?: (id: string | null) => void
+}) {
   const [lists, setLists] = useState<TaskList[] | null>(null)
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [localSelectedId, setLocalSelectedId] = useState<string | null>(null)
+  const selectedId = controlledSelectedId !== undefined ? controlledSelectedId : localSelectedId
+  const selectedIdRef = useRef(selectedId)
+  selectedIdRef.current = selectedId
+  const setSelectedId = useCallback(
+    (next: string | null | ((current: string | null) => string | null)) => {
+      const resolved = typeof next === 'function' ? next(selectedIdRef.current) : next
+      if (onSelect) onSelect(resolved)
+      else setLocalSelectedId(resolved)
+    },
+    [onSelect],
+  )
   const [notice, setNotice] = useState<Notice | null>(null)
   useAutoDismiss(notice, setNotice)
   const [saving, setSaving] = useState(false)
@@ -51,7 +70,7 @@ export function TaskLists({ tick }: { tick: number }) {
       if (mine !== loadSeq.current) return
       setLoadError(message(error))
     }
-  }, [])
+  }, [setSelectedId])
 
   useEffect(() => { void refresh() }, [refresh])
   // A chat turn may have changed a list through Milo; redraw its persisted state.
@@ -82,7 +101,7 @@ export function TaskLists({ tick }: { tick: number }) {
     } finally {
       setSaving(false)
     }
-  }, [lists])
+  }, [lists, setSelectedId])
 
   const selected = lists?.find((list) => list.id === selectedId) ?? null
   const openCount = useMemo(

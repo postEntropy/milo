@@ -116,12 +116,34 @@ const ROUTINE_STARTERS: ReadonlyArray<{ icon: IconName; title: string; detail: s
  * person's. It lives here rather than in Settings because a routine is a thing
  * you use, not a setting you configure.
  */
-export function Routines({ chatId, chat, tick }: { chatId: string; chat: RoutinesChat; tick: number }) {
+export type RoutinesRoute = { routineId: string | null; runId: string | null }
+
+export function Routines({
+  chatId,
+  chat,
+  tick,
+  route: controlledRoute,
+  onRoute,
+}: {
+  chatId: string
+  chat: RoutinesChat
+  tick: number
+  route?: RoutinesRoute
+  onRoute?: (next: RoutinesRoute) => void
+}) {
   const [routines, setRoutines] = useState<RoutineSummary[] | null>(null)
   const [feed, setFeed] = useState<FeedEntry[]>([])
-  const [routineId, setRoutineId] = useState<string | null>(null)
-  /** The run a timeline row asked for, opened when its routine's page mounts. */
-  const [openedRun, setOpenedRun] = useState<string | null>(null)
+  const [localRoute, setLocalRoute] = useState<RoutinesRoute>({ routineId: null, runId: null })
+  const route = controlledRoute ?? localRoute
+  const routineId = route.routineId
+  const openedRun = route.runId
+  const setRoute = useCallback(
+    (next: RoutinesRoute) => {
+      if (onRoute) onRoute(next)
+      else setLocalRoute(next)
+    },
+    [onRoute],
+  )
   const [composing, setComposing] = useState(false)
   const [initialAsk, setInitialAsk] = useState('')
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -179,15 +201,14 @@ export function Routines({ chatId, chat, tick }: { chatId: string; chat: Routine
   /** A routine that is gone leaves the page, rather than being drawn without one. */
   useEffect(() => {
     if (routines === null || routineId === null) return
-    if (!routines.some((routine) => routine.id === routineId)) setRoutineId(null)
-  }, [routines, routineId])
+    if (!routines.some((routine) => routine.id === routineId)) setRoute({ routineId: null, runId: null })
+  }, [routines, routineId, setRoute])
 
   /** Back to the list, from a routine's page or from the field that makes one. */
   function close(): void {
     setComposing(false)
     setInitialAsk('')
-    setRoutineId(null)
-    setOpenedRun(null)
+    setRoute({ routineId: null, runId: null })
   }
 
   function openCompose(seed = ''): void {
@@ -216,8 +237,8 @@ export function Routines({ chatId, chat, tick }: { chatId: string; chat: Routine
       feed={feed}
       notice={notice}
       onDismiss={() => setNotice(null)}
-      onSelect={(id) => { setOpenedRun(null); setRoutineId(id) }}
-      onOpen={(id, runId) => { setOpenedRun(runId); setRoutineId(id) }}
+      onSelect={(id) => setRoute({ routineId: id, runId: null })}
+      onOpen={(id, runId) => setRoute({ routineId: id, runId })}
       onCompose={openCompose}
       onRetry={() => { setNotice(null); void refresh() }}
       onRun={runNow}
@@ -250,8 +271,7 @@ export function Routines({ chatId, chat, tick }: { chatId: string; chat: Routine
         activeId={activeRoutine?.id ?? null}
         onSelect={(id) => {
           setComposing(false)
-          setOpenedRun(null)
-          setRoutineId(id)
+          setRoute({ routineId: id, runId: null })
         }}
         onRun={runNow}
         onToggle={toggle}
@@ -259,7 +279,7 @@ export function Routines({ chatId, chat, tick }: { chatId: string; chat: Routine
     </>}
     {routines.some((routine) => routine.finished) && <section className="routine-finished" aria-labelledby="routine-finished-title">
       <h3 id="routine-finished-title" className="routine-group-title">Finished</h3>
-      <RoutineCards routines={routines.filter((routine) => routine.finished)} activeId={activeRoutine?.id ?? null} onSelect={(id) => { setComposing(false); setOpenedRun(null); setRoutineId(id) }} onRun={runNow} onToggle={toggle} />
+      <RoutineCards routines={routines.filter((routine) => routine.finished)} activeId={activeRoutine?.id ?? null} onSelect={(id) => { setComposing(false); setRoute({ routineId: id, runId: null }) }} onRun={runNow} onToggle={toggle} />
     </section>}
   </>
 
@@ -276,7 +296,7 @@ export function Routines({ chatId, chat, tick }: { chatId: string; chat: Routine
       inSplit
     /> : <RoutineFeedSection
       feed={feed}
-      onOpen={(id, runId) => { setComposing(false); setOpenedRun(runId); setRoutineId(id) }}
+      onOpen={(id, runId) => { setComposing(false); setRoute({ routineId: id, runId }) }}
       inSplit
       limit={RECENT_OUTPUTS.web}
     />}
