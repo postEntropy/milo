@@ -496,8 +496,20 @@ export class FileSessionStore implements SessionStore {
     const removed: string[] = []
     for (const summary of await this.list()) {
       if (summary.messageCount > 0) continue
-      await this.remove(summary.id)
-      removed.push(summary.id)
+      // Skip sessions with an active turn rather than stalling the sweep behind
+      // a long turn lock; an active turn will either populate it or leave it
+      // idle for the next sweep.
+      const lease = await this.tryAcquire(summary.id)
+      if (!lease) continue
+      try {
+        if (lease.latest && lease.latest.messages.length > 0) continue
+        this.pending.delete(summary.id)
+        rmSync(this.fileFor(summary.id), { force: true })
+        this.summaries.delete(summary.id)
+        removed.push(summary.id)
+      } finally {
+        await lease.release()
+      }
     }
     return removed
   }

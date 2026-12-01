@@ -184,8 +184,15 @@ export class MemorySessionStore implements SessionStore {
     const removed: string[] = []
     for (const [id, record] of [...this.records]) {
       if (record.messages.length > 0) continue
-      await this.remove(id)
-      removed.push(id)
+      const lease = await this.tryAcquire(id)
+      if (!lease) continue
+      try {
+        if (lease.latest && lease.latest.messages.length > 0) continue
+        this.records.delete(id)
+        removed.push(id)
+      } finally {
+        await lease.release()
+      }
     }
     return removed
   }

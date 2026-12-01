@@ -393,6 +393,25 @@ describe('pruning sessions nothing was said in', () => {
     expect(await store.pruneEmpty()).toEqual(['calm-otter-1'])
     expect((await store.list()).map((entry) => entry.id)).toEqual(['brave-wolf-2'])
   })
+
+  it('skips an empty session whose turn lock is held without stalling', async () => {
+    for (const store of [new FileSessionStore({ dir: tempDir() }), new MemorySessionStore()]) {
+      await store.save(empty('busy-lynx-1', 100), INITIAL_SESSION_VERSION)
+      await store.save(empty('idle-otter-2', 100), INITIAL_SESSION_VERSION)
+
+      const lease = await store.tryAcquire('busy-lynx-1')
+      expect(lease).not.toBeNull()
+      try {
+        expect(await store.pruneEmpty()).toEqual(['idle-otter-2'])
+        expect((await store.list()).map((entry) => entry.id)).toEqual(['busy-lynx-1'])
+      } finally {
+        await lease?.release()
+      }
+
+      expect(await store.pruneEmpty()).toEqual(['busy-lynx-1'])
+      expect((await store.list()).map((entry) => entry.id)).toEqual([])
+    }
+  })
 })
 
 // Two store instances over one directory stand in for two processes.
