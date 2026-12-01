@@ -118,6 +118,9 @@ export class Classifier {
     questions: Record<string, ClassifierQuestion>,
     options: AskOptions = {},
   ): Promise<ClassifierAnswers> {
+    if (options.signal?.aborted) {
+      throw abortError(options.signal)
+    }
     const purpose = options.purpose ?? 'classify'
     const key = this.keyFor(state, questions)
     const cached = this.cacheEnabled ? this.cache.get(key) : undefined
@@ -139,10 +142,10 @@ export class Classifier {
 
     const controller = new AbortController()
     const timeout = setTimeout(
-      () => controller.abort(new Error('classifier review timed out')),
+      () => controller.abort(new Error(`classifier ${purpose} timed out`)),
       options.timeoutMs ?? this.options.timeoutMs ?? DEFAULT_TIMEOUT,
     )
-    const onAbort = () => controller.abort()
+    const onAbort = () => controller.abort(abortError(options.signal))
     options.signal?.addEventListener('abort', onAbort, { once: true })
 
     const started = Date.now()
@@ -267,11 +270,20 @@ export class Classifier {
   /** The answers as a name-keyed record, whichever shape the wire returned. */
   private decode(json: unknown): ClassifierAnswers {
     if (this.wire === 'openai') return decodeOpenAiAnswers(json)
-    const answers = (json as { answers?: ClassifierAnswers } | null)?.answers
-    if (!answers || typeof answers !== 'object') {
+    const answers = (json as { answers?: unknown } | null)?.answers
+    if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
       throw new Error('classifier request returned no answers')
     }
-    return answers
+    for (const [name, answer] of Object.entries(answers as Record<string, unknown>)) {
+      if (!answer || typeof answer !== 'object') {
+        throw new Error(`classifier request returned malformed answer for "${name}"`)
+      }
+      const record = answer as Record<string, unknown>
+      if (record.type === 'refusal' || 'refusal' in record) {
+        throw new Error(`decision model refused to answer "${name}"`)
+      }
+    }
+    return answers as ClassifierAnswers
   }
 
   private remember(key: string, answers: ClassifierAnswers): void {
@@ -374,6 +386,10 @@ function decodeOpenAiAnswers(json: unknown): ClassifierAnswers {
     }
   }
   return decoded
+}
+
+function abortError(signal?: AbortSignal): Error {
+  return signal?.reason instanceof Error ? signal.reason : new Error('classifier request aborted')
 }
 
 /** Reads a `noul` probability, clamped to 0..1. Throws when it is not there. */

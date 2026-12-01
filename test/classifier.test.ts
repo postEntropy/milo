@@ -291,4 +291,48 @@ describe('Classifier', () => {
       vi.useRealTimers()
     }
   })
+
+  it('rejects a pre-aborted signal without calling the endpoint', async () => {
+    const fetchMock = answering(0.1)
+    vi.stubGlobal('fetch', fetchMock)
+    const controller = new AbortController()
+    controller.abort(new Error('caller cancelled'))
+
+    const classifier = new Classifier({ baseURL: 'https://x.test/v1' })
+    await expect(classifier.reviewDanger('s', controller.signal)).rejects.toThrow('caller cancelled')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('names the request purpose when a call times out', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        (_url: string, init: { signal: AbortSignal }) =>
+          new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => reject(init.signal.reason))
+          }),
+      ),
+    )
+
+    const classifier = new Classifier({ baseURL: 'https://x.test/v1', timeoutMs: 10 })
+    await expect(
+      classifier.ask('s', { dangerous: DANGER_QUESTION }, { purpose: 'mail-labels' }),
+    ).rejects.toThrow('classifier mail-labels timed out')
+  })
+
+  it('fails closed when the TypeSafe wire returns a refusal', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ answers: { dangerous: { refusal: 'policy' } } }), {
+            status: 200,
+          }),
+      ),
+    )
+
+    await expect(new Classifier({ baseURL: 'https://x.test/v1' }).reviewDanger('s')).rejects.toThrow(
+      /refused/,
+    )
+  })
 })
