@@ -21,7 +21,9 @@ marked.use({
       // A fence with nothing in it is dropped below rather than drawn as an empty box, and it
       // is handed over in the same shape so that rule keeps holding.
       if (code === '') return '<pre><code></code></pre>\n'
-      return `<pre><code>${codeHtml(code, lang?.trim().split(/\s+/)[0])}</code></pre>\n`
+      const tag = lang?.trim().split(/\s+/)[0]
+      const attr = tag ? ` data-lang="${tag.replace(/"/g, '&quot;')}"` : ''
+      return `<pre${attr}><code>${codeHtml(code, tag)}</code></pre>\n`
     },
   },
 })
@@ -63,14 +65,14 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
     try {
       clean = DOMPurify.sanitize(marked.parse(text) as string, {
         USE_PROFILES: { html: true },
-        ADD_ATTR: ['target', 'rel'],
+        ADD_ATTR: ['target', 'rel', 'data-lang'],
       })
     } finally {
       DOMPurify.removeHook('afterSanitizeAttributes', away)
     }
     // A fence the model closes with nothing inside it would draw as an empty box, since
     // the block carries its own padding — drop it instead of painting the gap.
-    return clean.replace(/<pre><code[^>]*>\s*<\/code><\/pre>/g, '')
+    return clean.replace(/<pre[^>]*><code[^>]*>\s*<\/code><\/pre>/g, '')
   }, [text])
   const container = useRef<HTMLDivElement>(null)
   const [blocks, setBlocks] = useState<HTMLElement[]>([])
@@ -87,15 +89,22 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return <>
     {/* biome-ignore lint/security/noDangerouslySetInnerHtml: the HTML is produced by marked and sanitized with DOMPurify above. */}
     <div ref={container} className="message-prose" dangerouslySetInnerHTML={{ __html: html }} />
-    {blocks.map((block, index) => createPortal(<CodeCopy code={block.querySelector('code')?.textContent ?? ''} />, block, index))}
+    {blocks.map((block, index) => createPortal(
+      <CodeHead lang={block.dataset.lang} code={block.querySelector('code')?.textContent ?? ''} />,
+      block,
+      index,
+    ))}
   </>
 })
 
-function CodeCopy({ code }: { code: string }) {
+function CodeHead({ lang, code }: { lang?: string; code: string }) {
   const { state, copy } = useCopy(code)
   const label = state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed — select the code and copy it by hand' : 'Copy code'
-  return <button className={`code-copy-btn${state === 'failed' ? ' failed' : ''}`} type="button" title={label} aria-label={label} onClick={copy}>
-    <Icon name={state === 'copied' ? 'check' : 'copy'} size={15} />
-    {state === 'failed' && <span>Copy failed</span>}
-  </button>
+  return <div className="code-block-head">
+    <span className="code-lang">{lang ?? ''}</span>
+    <button className={`code-copy-btn${state === 'failed' ? ' failed' : ''}`} type="button" title={label} aria-label={label} onClick={copy}>
+      <Icon name={state === 'copied' ? 'check' : 'copy'} size={15} />
+      {state === 'failed' && <span>Copy failed</span>}
+    </button>
+  </div>
 }
