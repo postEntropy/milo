@@ -1027,6 +1027,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 /* Compact filled buttons inside setting rows. */
 .button.settings-btn-sm { min-height: var(--control-sm); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-5); font-size: var(--text-xs); background: var(--surface-raised); box-shadow: var(--shadow-sm); }
 .button.settings-btn-sm:hover { background: var(--border-soft); }
+.settings-group-action .button.settings-btn-sm { background: var(--surface); box-shadow: none; }
+.settings-group-action .button.settings-btn-sm:hover { background: var(--border-soft); }
 .button.settings-btn-sm.primary { background: var(--accent); color: var(--accent-on); box-shadow: none; }
 .button.settings-btn-sm.primary:hover { background: var(--accent-hover); }
 .button.settings-btn-sm.danger { background: color-mix(in oklab, var(--danger) 11%, var(--surface-raised)); color: var(--danger); box-shadow: none; }
@@ -1075,8 +1077,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .settings-key-main { display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); }
 .settings-key-identity { display: flex; min-width: 0; align-items: center; gap: var(--space-4); }
 .settings-key-identity > svg.provider-mark { flex: none; color: inherit; }
-.settings-key-status { flex: none; color: var(--muted); font: var(--text-xs) var(--font-mono); white-space: nowrap; }
-.settings-key-status.is-set { color: var(--success); }
+.settings-key-status { flex: none; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--fg) 6%, transparent); padding: 1px var(--space-4); color: var(--muted); font: var(--text-2xs) var(--font-mono); white-space: nowrap; }
+.settings-key-status.is-set { background: color-mix(in oklab, var(--success) 14%, transparent); color: var(--success); }
 .settings-key-editor { width: 100%; }
 
 /* Selectable choice rows (Recall by meaning). */
@@ -1126,6 +1128,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .settings-preview { border: 1px solid var(--border-soft); border-radius: var(--radius-lg); background: var(--bg); padding: var(--space-5) var(--space-6); }
 .settings-preview .thread-inner { padding: 0; gap: var(--space-4); }
 .settings-preview .message { padding: 0; }
+.settings-preview .tool-line.running .tool-name { color: var(--fg); }
+.settings-preview .tool-line.running .tool-value { color: var(--muted); }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-7); }
 .form-grid ~ .form-grid { margin-top: var(--space-7); }
 .field { display: grid; align-content: start; min-width: 0; gap: var(--space-3); }

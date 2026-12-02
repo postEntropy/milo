@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { api } from '../lib/api.js'
+import { copyText } from '../lib/clipboard.js'
 import { message, splitNames } from '../lib/format.js'
 import { formatWhen } from '../../../src/core/time.js'
 import { CLASSIFIER_LABELS, PERMISSION_LABELS, SEARCH_LABELS, skillOriginLabel } from '../lib/labels.js'
@@ -303,6 +304,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   const [editingSecret, setEditingSecret] = useState<string | null>(null)
   const noteRequest = useRef(0)
   const [notes, setNotes] = useState<Note[] | null>(null)
+  const [notesError, setNotesError] = useState<string | null>(null)
   const [noteQuery, setNoteQuery] = useState('')
   const [noteOffset, setNoteOffset] = useState(0)
   const [notesMore, setNotesMore] = useState(false)
@@ -378,8 +380,17 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
 
   const refreshNotes = useCallback(async (): Promise<void> => {
     const request = ++noteRequest.current
-    try { const page = await api<{ notes: Note[]; hasMore: boolean }>('memory-notes', { query: noteQuery, offset: noteOffset }); if (request === noteRequest.current) { setNotes(page.notes); setNotesMore(page.hasMore) } }
-    catch (error) { if (request === noteRequest.current) setNotice({ text: message(error), error: true }) }
+    setNotesError(null)
+    try {
+      const page = await api<{ notes: Note[]; hasMore: boolean }>('memory-notes', { query: noteQuery, offset: noteOffset })
+      if (request === noteRequest.current) {
+        setNotes(page.notes)
+        setNotesMore(page.hasMore)
+        setNotesError(null)
+      }
+    } catch (error) {
+      if (request === noteRequest.current) setNotesError(message(error))
+    }
   }, [noteQuery, noteOffset])
 
   useEffect(() => { if (current === 'memory') void refreshNotes() }, [current, refreshNotes])
@@ -742,9 +753,28 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
               <ChatGptAccount status={data.chatgpt} onChanged={refreshChatGpt} />
             )}
 
+            {(() => {
+              const activeMeta = allProviders.find((item) => item.id === currentProvider)
+              const needsKey = Boolean(activeMeta && !('keyless' in activeMeta && activeMeta.keyless) && !('oauth' in activeMeta && activeMeta.oauth) && activeMeta.id !== 'chatgpt')
+              if (!needsKey || data.auth.providers?.[currentProvider]?.set) return null
+              return (
+                <SettingsGroup>
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <span className="settings-row-label">No API key configured for {activeMeta?.name ?? currentProvider}</span>
+                      <p className="settings-row-desc">Add a key under API keys before starting sessions with this provider.</p>
+                    </div>
+                    <button className="button settings-btn-sm" type="button" onClick={() => onSection('keys')}>
+                      Add API key
+                    </button>
+                  </div>
+                </SettingsGroup>
+              )
+            })()}
+
             <SettingsGroup
               title="Custom providers"
-              action={!providerForm && (
+              action={!providerForm && customProviders.length > 0 && (
                 <button className="button settings-btn-sm" type="button" onClick={openAddProvider}>
                   Add provider
                 </button>
@@ -752,9 +782,14 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
             >
               {customProviders.length === 0 && !providerForm && (
                 <div className="settings-row">
-                  <p className="settings-row-desc">
-                    Connect any OpenAI-compatible, Anthropic, or local endpoint with its own API key.
-                  </p>
+                  <div className="settings-row-info">
+                    <p className="settings-row-desc">
+                      Connect any OpenAI-compatible, Anthropic, or local endpoint with its own API key.
+                    </p>
+                  </div>
+                  <button className="button settings-btn-sm" type="button" onClick={openAddProvider}>
+                    Add provider
+                  </button>
                 </div>
               )}
               {customProviders.map((item) => {
@@ -1033,81 +1068,86 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
           <Section title="Appearance" description="Theme, colour palette, and how turns appear in the chat." active={current === 'display'}>
             <DisplayPreview tools={draft.display.tools} thinking={draft.display.thinking} />
 
-            <SettingsGroup title="Interface">
-              <SettingRow label="Theme" description="Applies to this browser only.">
-                <Segmented
-                  label="Theme"
-                  value={theme}
-                  choices={[
-                    { value: 'system', label: 'System' },
-                    { value: 'light', label: 'Light' },
-                    { value: 'dark', label: 'Dark' },
-                  ]}
-                  onChange={onThemeChange}
-                />
-              </SettingRow>
-              <SettingRow label="Tool detail" description="How much of each tool call shows in the thread.">
-                <Segmented
-                  label="Tool detail"
-                  value={draft.display.tools}
-                  choices={TOOL_LEVELS.map((value) => ({ value, label: TOOL_DETAIL_LABELS[value] }))}
-                  onChange={(next) => update(['display', 'tools'], next)}
-                />
-              </SettingRow>
-              <SettingRow label="Reasoning" description="Whether thoughts start open or folded.">
-                <Segmented
-                  label="Reasoning"
-                  value={draft.display.thinking}
-                  choices={THINKING_LEVELS.map((value) => ({ value, label: REASONING_LABELS[value] }))}
-                  onChange={(next) => update(['display', 'thinking'], next)}
-                />
-              </SettingRow>
-              <SettingRow
-                label="GenUI"
-                badge={<span className="experimental-tag">Experimental</span>}
-                description="Draw tables, plans, and forms directly inline instead of describing them in prose."
-              >
-                <Switch
-                  label="GenUI"
-                  checked={draft.display.genui === true}
-                  onChange={(next) => update(['display', 'genui'], next)}
-                />
-              </SettingRow>
-            </SettingsGroup>
+            <div className="settings-groups-stack">
+              <SettingsGroup title="This browser" footer="Theme applies immediately in this browser.">
+                <SettingRow label="Theme" description="Follows your system or overrides it here.">
+                  <Segmented
+                    label="Theme"
+                    value={theme}
+                    choices={[
+                      { value: 'system', label: 'System' },
+                      { value: 'light', label: 'Light' },
+                      { value: 'dark', label: 'Dark' },
+                    ]}
+                    onChange={onThemeChange}
+                  />
+                </SettingRow>
+              </SettingsGroup>
 
-            <SettingsGroup
-              title="Colour palette"
-              footer={paletteSync ? 'Shared between Web and iPhone.' : 'Applies to this browser while sync is off. Peach is the default.'}
-            >
-              <div className="settings-row settings-row-stack">
-                <div className="palette-picker" role="radiogroup" aria-label="Colour palette">
-                  {COLOR_PALETTES.map((option) => (
-                    <button
-                      key={option.id}
-                      type="button"
-                      className={`palette-option ${palette === option.id ? 'active' : ''}`}
-                      aria-pressed={palette === option.id}
-                      disabled={paletteSaving}
-                      onClick={() => void selectPalette(option.id)}
-                    >
-                      <MiloMark palette={option.id} size={20} />
-                      <span className="palette-option-name">{option.label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <SettingRow
-                label="Sync across Web and iPhone"
-                description={paletteSync ? 'Choosing a palette updates both surfaces.' : 'Each surface keeps its own palette.'}
+              <SettingsGroup title="Chat thread">
+                <SettingRow label="Tool detail" description="How much of each tool call shows in the thread.">
+                  <Segmented
+                    label="Tool detail"
+                    value={draft.display.tools}
+                    choices={TOOL_LEVELS.map((value) => ({ value, label: TOOL_DETAIL_LABELS[value] }))}
+                    onChange={(next) => update(['display', 'tools'], next)}
+                  />
+                </SettingRow>
+                <SettingRow label="Reasoning" description="Whether thoughts start open or folded.">
+                  <Segmented
+                    label="Reasoning"
+                    value={draft.display.thinking}
+                    choices={THINKING_LEVELS.map((value) => ({ value, label: REASONING_LABELS[value] }))}
+                    onChange={(next) => update(['display', 'thinking'], next)}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="GenUI"
+                  badge={<span className="experimental-tag">Experimental</span>}
+                  description="Draw tables, plans, and forms directly inline instead of describing them in prose."
+                >
+                  <Switch
+                    label="GenUI"
+                    checked={draft.display.genui === true}
+                    onChange={(next) => update(['display', 'genui'], next)}
+                  />
+                </SettingRow>
+              </SettingsGroup>
+
+              <SettingsGroup
+                title="Colour palette"
+                footer={paletteSync ? 'Shared between Web and iPhone.' : 'Applies to this browser while sync is off. Peach is the default.'}
               >
-                <Switch
-                  label="Sync palette across Web and iPhone"
-                  checked={paletteSync}
-                  disabled={paletteSaving}
-                  onChange={(next) => void togglePaletteSync(next)}
-                />
-              </SettingRow>
-            </SettingsGroup>
+                <div className="settings-row settings-row-stack">
+                  <div className="palette-picker" role="radiogroup" aria-label="Colour palette">
+                    {COLOR_PALETTES.map((option) => (
+                      <button
+                        key={option.id}
+                        type="button"
+                        className={`palette-option ${palette === option.id ? 'active' : ''}`}
+                        aria-pressed={palette === option.id}
+                        disabled={paletteSaving}
+                        onClick={() => void selectPalette(option.id)}
+                      >
+                        <MiloMark palette={option.id} size={20} />
+                        <span className="palette-option-name">{option.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <SettingRow
+                  label="Sync across Web and iPhone"
+                  description={paletteSync ? 'Choosing a palette updates both surfaces.' : 'Each surface keeps its own palette.'}
+                >
+                  <Switch
+                    label="Sync palette across Web and iPhone"
+                    checked={paletteSync}
+                    disabled={paletteSaving}
+                    onChange={(next) => void togglePaletteSync(next)}
+                  />
+                </SettingRow>
+              </SettingsGroup>
+            </div>
           </Section>
 
           {/* ── Tools ────────────────────────────────────────────────── */}
@@ -1127,6 +1167,18 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                     />
                   </div>
                 </SettingRow>
+                {draft.search?.provider && !data.auth.search?.[draft.search.provider]?.set && (
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <p className="settings-row-desc">
+                        No {SEARCH_LABELS[draft.search.provider]} key configured yet.
+                      </p>
+                    </div>
+                    <button className="button settings-btn-sm" type="button" onClick={() => onSection('keys')}>
+                      Add API key
+                    </button>
+                  </div>
+                )}
               </SettingsGroup>
 
               <SettingsGroup
@@ -1140,7 +1192,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
               >
                 <SettingRow
                   label="Gmail and Drive"
-                  badge={<span className="settings-tag">Restart</span>}
+                  badge={<span className="settings-tag" title="Requires restarting milo serve">Restart server</span>}
                   description={
                     data.google.kind === 'connected'
                       ? `${data.google.email ?? 'Connected account'}${data.google.connectedAt ? ` · since ${data.google.connectedAt.slice(0, 10)}` : ''}`
@@ -1190,7 +1242,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
               >
                 <SettingRow
                   label="Enable browser"
-                  badge={<span className="settings-tag">Restart</span>}
+                  badge={<span className="settings-tag" title="Requires restarting milo serve">Restart server</span>}
                   description="Let Milo open pages, click, and inspect web apps."
                 >
                   <Switch
@@ -1280,7 +1332,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
               <SettingsGroup title="Computer Use">
                 <SettingRow
                   label="Enable Computer Use"
-                  badge={<span className="settings-tag">Restart</span>}
+                  badge={<span className="settings-tag" title="Requires restarting milo serve">Restart server</span>}
                   description="Drive native desktop apps on this machine."
                 >
                   <Switch
@@ -1387,7 +1439,18 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
               title="Configured servers"
               meta={mcp ? `${mcp.servers.length}` : undefined}
               action={<button className="button settings-btn-sm" type="button" onClick={() => void reloadMcp()}>Reload mcp.json</button>}
-              footer={<>Configured in <code className="mono">{mcp?.file ?? '~/.milo/mcp.json'}</code>. Save changes does not touch this file.</>}
+              footer={
+                <>
+                  Configured in <code className="mono">{mcp?.file ?? '~/.milo/mcp.json'}</code>. Save changes does not touch this file.{' '}
+                  <button
+                    className="settings-inline-link"
+                    type="button"
+                    onClick={() => void copyText(mcp?.file ?? '~/.milo/mcp.json').then((ok) => setNotice(ok ? { text: 'Path copied.', error: false } : { text: 'Could not copy path.', error: true }))}
+                  >
+                    Copy path
+                  </button>
+                </>
+              }
             >
               {mcp?.error && (
                 <div className="settings-row">
@@ -1565,6 +1628,14 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                   </span>
                   {embeddingMode === 'off' && <Icon name="check" size={15} />}
                 </button>
+                {!data.auth.providers?.openrouter?.set && (
+                  <div className="settings-row">
+                    <div className="settings-row-info">
+                      <p className="settings-row-desc">OpenRouter embedding requires an OpenRouter key.</p>
+                    </div>
+                    <button className="button settings-btn-sm" type="button" onClick={() => onSection('keys')}>Add OpenRouter key</button>
+                  </div>
+                )}
               </SettingsGroup>
 
               <SettingsGroup
@@ -1584,8 +1655,16 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                     />
                   </div>
                 </div>
+                {notesError && (
+                  <div className="settings-row" role="alert">
+                    <div className="settings-row-info">
+                      <p className="settings-row-desc settings-error-text">{notesError}</p>
+                    </div>
+                    <button className="button settings-btn-sm" type="button" onClick={() => void refreshNotes()}>Retry</button>
+                  </div>
+                )}
                 {notes === null ? (
-                  <div className="settings-row"><p className="settings-empty-inline">Reading…</p></div>
+                  notesError ? null : <div className="settings-row"><p className="settings-empty-inline">Reading…</p></div>
                 ) : notes.length === 0 ? (
                   <div className="settings-row"><p className="settings-empty-inline">{noteQuery ? 'No notes match your search.' : 'Nothing is remembered yet.'}</p></div>
                 ) : (
@@ -1692,7 +1771,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                   </SettingRow>
                   <SettingRow
                     label="Classifier backend"
-                    badge={<span className="settings-tag">Restart</span>}
+                    badge={<span className="settings-tag" title="Requires restarting milo serve">Restart server</span>}
                     description="Service used to review tool calls in Auto mode."
                   >
                     <div className="settings-select-wrap">
@@ -1868,7 +1947,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                     >
                       <div className="settings-inline-actions">
                         <button className="button settings-btn-sm" type="button" onClick={async () => { await api('resume-session', { chatId, id: session.id }); onSessionChange(session.id) }}>Open</button>
-                        <button className="button button-icon settings-btn-icon" type="button" title="Export markdown" aria-label="Export session" onClick={() => void exportSession(session.id)}><Icon name="download" size={14} /></button>
+                        <button className="button settings-btn-sm" type="button" title="Export markdown" onClick={() => void exportSession(session.id)}>Export</button>
                         {session.id === sessionId
                           ? (
                             <button className="button settings-btn-sm" type="button" onClick={async () => { await api('clear-session', { chatId }); await load(); setNotice({ text: 'Session cleared.', error: false }) }}>Clear</button>
@@ -1894,13 +1973,24 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                   <SettingsGroup key={gateway} title={name} meta={enabled ? 'Enabled' : 'Off'}>
                     <SettingRow
                       label={`Enable ${name}`}
-                      description={`Add your ${name} bot token under API keys.`}
+                      description={
+                        data.auth.gateways?.[gateway]?.set
+                          ? `Bot token configured under API keys.`
+                          : `Add your ${name} bot token under API keys.`
+                      }
                     >
-                      <Switch
-                        label={`Enable ${name}`}
-                        checked={enabled}
-                        onChange={(next) => update(['gateways', gateway], { enabled: next, allowlist: draft.gateways[gateway]?.allowlist ?? [] })}
-                      />
+                      <div className="settings-inline-actions">
+                        {!data.auth.gateways?.[gateway]?.set && (
+                          <button className="button settings-btn-sm" type="button" onClick={() => onSection('keys')}>
+                            Add token
+                          </button>
+                        )}
+                        <Switch
+                          label={`Enable ${name}`}
+                          checked={enabled}
+                          onChange={(next) => update(['gateways', gateway], { enabled: next, allowlist: draft.gateways[gateway]?.allowlist ?? [] })}
+                        />
+                      </div>
                     </SettingRow>
                     <SettingStack
                       label="Allowed people"
@@ -1910,7 +2000,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                       <input
                         id={`gateway-${gateway}-allow`}
                         className="settings-input"
-                        placeholder="Anyone"
+                        placeholder="Leave empty to allow anyone"
                         value={(draft.gateways[gateway]?.allowlist ?? []).join(', ')}
                         onChange={(event) => update(['gateways', gateway], { enabled, allowlist: splitNames(event.target.value) })}
                       />
@@ -1929,7 +2019,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
             >
               <SettingRow
                 label="Serve with milo serve"
-                badge={<span className="settings-tag">Restart</span>}
+                badge={<span className="settings-tag" title="Requires restarting milo serve">Restart server</span>}
                 description="Start the web UI alongside your chat gateways."
               >
                 <Switch
