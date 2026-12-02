@@ -46,6 +46,7 @@ struct GenUiView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(MiloTheme.Space.four)
         .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
+        .overlay(RoundedRectangle(cornerRadius: MiloTheme.Radius.lg).stroke(MiloTheme.accent.opacity(0.28), lineWidth: 1))
         .onChange(of: defaults) { _, next in
             for (id, value) in next where !touched.contains(id) {
                 values[id] = value
