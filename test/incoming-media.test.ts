@@ -9,7 +9,7 @@ const oldGroqKey = process.env.GROQ_API_KEY
 const home = mkdtempSync(path.join(tmpdir(), 'milo-incoming-'))
 process.env.MILO_HOME = home
 delete process.env.GROQ_API_KEY
-const { prepareIncoming, readIncomingResponse, MAX_INCOMING_BYTES } = await import('../src/core/media.js')
+const { incomingMime, prepareIncoming, readIncomingResponse, MAX_INCOMING_BYTES } = await import('../src/core/media.js')
 const { ConfigSchema } = await import('../src/core/config/schema.js')
 const { saveConfig } = await import('../src/core/config/load.js')
 
@@ -296,5 +296,42 @@ describe('incoming media', () => {
     expect(result.images).toHaveLength(0)
     expect(result.text[0]).toContain('could not be converted')
     expect(result.text[0]).toContain('png or a jpeg')
+  })
+
+  it('detects heic and heif attachments from magic bytes and extensions', () => {
+    expect(incomingMime({
+      name: 'upload.bin',
+      mimeType: 'application/octet-stream',
+      data: Buffer.from('\x00\x00\x00\x18ftypheic\x00\x00\x00\x00', 'latin1'),
+    })).toBe('image/heic')
+    expect(incomingMime({
+      name: 'upload.bin',
+      mimeType: 'application/octet-stream',
+      data: Buffer.from('\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00', 'latin1'),
+    })).toBe('image/heif')
+    expect(incomingMime({
+      name: 'photo.heif',
+      mimeType: 'application/octet-stream',
+      data: Buffer.from('opaque'),
+    })).toBe('image/heif')
+  })
+
+  it.skipIf(!existsSync('/usr/bin/magick') || !existsSync('/usr/bin/heif-convert'))('converts heic and heif images to jpeg for vision models', async () => {
+    configure({ model: 'heif-vision', models: { 'heif-vision': { vision: true } } })
+    const dir = mkdtempSync(path.join(home, 'heif-'))
+    const heicPath = path.join(dir, 'sample.heic')
+    execFileSync('magick', ['-size', '16x16', 'xc:steelblue', heicPath])
+    const heicBytes = readFileSync(heicPath)
+
+    const result = await prepareIncoming([
+      { name: 'pasted-image-1.heic', mimeType: 'image/heic', data: heicBytes },
+      { name: 'pasted-image-2.heif', mimeType: 'application/octet-stream', data: heicBytes },
+    ])
+
+    expect(result.notices).toEqual([])
+    expect(result.images).toHaveLength(2)
+    expect(result.images[0]?.mimeType).toBe('image/jpeg')
+    expect(result.images[1]?.mimeType).toBe('image/jpeg')
+    expect(readFileSync(result.images[0]!.path).subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]))
   })
 })

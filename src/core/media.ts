@@ -155,44 +155,49 @@ export async function prepareIncoming(files: IncomingFile[], options: PrepareInc
         // second way here is how the answer on disk and the answer in this check
         // drift apart, and it once meant refusing a picture for a model Milo had
         // already recorded as reading them.
-        if (!(await canSee())) {
-          let picture: ImagePart | undefined
-          if (mimeType === 'image/png' || mimeType === 'image/jpeg') {
-            picture = await saveIncomingImage({ mimeType, data: file.data, name: safeName })
-            picture.analysisOnly = true
-            prepared.images.push(picture)
-            prepared.imagesForDisplayOnly = true
+        const needsConversion = mimeType !== 'image/png' && mimeType !== 'image/jpeg'
+        const converted = needsConversion ? path.join(MEDIA_DIR, `${randomUUID()}.jpg`) : undefined
+        let normalizedData: Uint8Array | undefined = needsConversion ? undefined : file.data
+        const normalizedMime = needsConversion ? 'image/jpeg' : mimeType
+        try {
+          if (converted) {
+            try {
+              await convertImageToJpeg(stored, converted, mimeType, options.signal)
+              normalizedData = await readFile(converted)
+            } catch {
+              options.signal?.throwIfAborted()
+            }
           }
-          const reason = visionSupport === false
-            ? `The selected model "${visionModel ?? 'unknown'}" does not accept images.`
-            : `Milo could not confirm that the selected model "${visionModel ?? 'unknown'}" accepts images.`
-          const extracted = await ocrImage(stored, options.signal)
-          if (extracted) {
-            if (picture) await writePrivateFile(`${picture.path}.txt`, extracted)
-            await addText(`OCR text from image ${safeName}`, extracted)
-            notice(`${safeName} was read with OCR because ${reason} OCR only reads text, not visual content.`)
+          if (!(await canSee())) {
+            let picture: ImagePart | undefined
+            if (normalizedData) {
+              picture = await saveIncomingImage({ mimeType: normalizedMime, data: normalizedData, name: safeName })
+              picture.analysisOnly = true
+              prepared.images.push(picture)
+              prepared.imagesForDisplayOnly = true
+            }
+            const reason = visionSupport === false
+              ? `The selected model "${visionModel ?? 'unknown'}" does not accept images.`
+              : `Milo could not confirm that the selected model "${visionModel ?? 'unknown'}" accepts images.`
+            const extracted = await ocrImage(normalizedData && converted ? converted : stored, options.signal)
+            if (extracted) {
+              if (picture) await writePrivateFile(`${picture.path}.txt`, extracted)
+              await addText(`OCR text from image ${safeName}`, extracted)
+              notice(`${safeName} was read with OCR because ${reason} OCR only reads text, not visual content.`)
+            } else {
+              notice(`${safeName} was attached but not sent: ${reason} OCR could not extract text. Set a vision model in Settings to analyze images.`)
+            }
+            continue
+          }
+          if (normalizedData) {
+            prepared.images.push(await saveIncomingImage({ mimeType: normalizedMime, data: normalizedData, name: safeName }))
           } else {
-            notice(`${safeName} was attached but not sent: ${reason} OCR could not extract text. Set a vision model in Settings to analyze images.`)
-          }
-          await unlink(stored).catch(() => undefined)
-          continue
-        }
-        if (mimeType === 'image/png' || mimeType === 'image/jpeg') {
-          prepared.images.push(await saveIncomingImage({ mimeType, data: file.data, name: safeName }))
-        } else {
-          const converted = path.join(MEDIA_DIR, `${randomUUID()}.jpg`)
-          try {
-            await execFile('ffmpeg', ['-v', 'error', '-i', stored, '-frames:v', '1', converted], { timeout: 10_000, maxBuffer: 1_000_000, signal: options.signal })
-            prepared.images.push(await saveIncomingImage({ mimeType: 'image/jpeg', data: await readFile(converted), name: safeName }))
-          } catch {
-            options.signal?.throwIfAborted()
-            // A format this machine's ffmpeg cannot open — a heic from a phone, as a
-            // rule. Said plainly, because a turn that loses the picture in silence
-            // reads as a model that looked and saw nothing.
+            // A format none of the installed decoders could open. Said plainly, because
+            // a turn that loses the picture in silence reads as a model that looked and saw nothing.
             notice(`${safeName} was attached, but it could not be converted to a picture. Send it as a png or a jpeg.`)
-          } finally {
-            await unlink(converted).catch(() => undefined)
           }
+        } finally {
+          if (converted) await unlink(converted).catch(() => undefined)
         }
         await unlink(stored).catch(() => undefined)
         continue
@@ -392,6 +397,39 @@ async function renderPdfPages(file: string, name: string, count: number, signal?
   return pages
 }
 
+/** Convert non-PNG/JPEG images to JPEG, trying native HEIF/HEIC tools before ffmpeg. */
+async function convertImageToJpeg(source: string, target: string, mimeType: string, signal?: AbortSignal): Promise<void> {
+  const isHeif = mimeType === 'image/heic' || mimeType === 'image/heif' || mimeType === 'image/avif'
+  const converters: Array<[string, string[]]> = isHeif
+    ? [
+        ['heif-convert', ['--quiet', source, target]],
+        ['heif-dec', ['--quiet', source, target]],
+        ['magick', [source, target]],
+        ['convert', [source, target]],
+        ['sips', ['-s', 'format', 'jpeg', source, '--out', target]],
+        ['ffmpeg', ['-v', 'error', '-i', source, '-frames:v', '1', target]],
+      ]
+    : [
+        ['ffmpeg', ['-v', 'error', '-i', source, '-frames:v', '1', target]],
+        ['magick', [source, target]],
+        ['convert', [source, target]],
+        ['sips', ['-s', 'format', 'jpeg', source, '--out', target]],
+      ]
+  let lastError: unknown
+  for (const [command, args] of converters) {
+    signal?.throwIfAborted()
+    try {
+      await execFile(command, args, { timeout: 10_000, maxBuffer: 1_000_000, signal })
+      return
+    } catch (error) {
+      signal?.throwIfAborted()
+      lastError = error
+      await unlink(target).catch(() => undefined)
+    }
+  }
+  throw lastError ?? new Error('No image converter could decode the file.')
+}
+
 /** Resolve missing or generic MIME types consistently on every surface. */
 export function incomingMime(file: IncomingFile): string {
   const bytes = Buffer.from(file.data.buffer, file.data.byteOffset, Math.min(file.data.byteLength, 16))
@@ -400,12 +438,19 @@ export function incomingMime(file: IncomingFile): string {
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
   if (/^GIF8[79]a$/.test(bytes.subarray(0, 6).toString('ascii'))) return 'image/gif'
   if (bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
+  if (bytes.length >= 12 && bytes.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = bytes.subarray(8, 12).toString('ascii')
+    if (brand === 'heic' || brand === 'heix' || brand === 'hevc' || brand === 'hevx') return 'image/heic'
+    if (brand === 'mif1' || brand === 'msf1') return 'image/heif'
+    if (brand === 'avif' || brand === 'avis') return 'image/avif'
+  }
   const declared = file.mimeType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
   if (declared && declared !== 'application/octet-stream') return declared
   const extension = path.extname(file.name).toLowerCase()
   const types: Record<string, string> = {
     '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
-    '.webp': 'image/webp', '.heic': 'image/heic', '.pdf': 'application/pdf',
+    '.webp': 'image/webp', '.heic': 'image/heic', '.heif': 'image/heif', '.avif': 'image/avif',
+    '.pdf': 'application/pdf',
     '.txt': 'text/plain', '.md': 'text/markdown', '.csv': 'text/csv', '.json': 'application/json',
     '.xml': 'application/xml', '.yaml': 'application/x-yaml', '.yml': 'application/x-yaml',
     '.js': 'text/javascript', '.ts': 'text/plain', '.log': 'text/plain',
