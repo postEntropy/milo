@@ -1017,8 +1017,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .settings-input:hover { border-color: var(--border); }
 .settings-input:focus { outline: 0; border-color: var(--border); box-shadow: var(--focus-ring); }
 .settings-input::placeholder { color: var(--muted); }
-.settings-input-num { width: 104px; text-align: end; font-variant-numeric: tabular-nums; }
-.settings-input-md { width: 180px; }
+.settings-input-num { width: 80px; text-align: end; font-variant-numeric: tabular-nums; }
+.settings-input-md { width: 148px; }
 .settings-textarea { min-height: 76px; resize: vertical; }
 .settings-select-wrap { min-width: 176px; }
 .settings-select-wrap .select-trigger { min-height: var(--control-md); border-radius: var(--radius-sm); background: var(--bg); padding: var(--space-2) var(--space-5); }
