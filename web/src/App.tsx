@@ -28,6 +28,7 @@ import { ConnectionChip } from './ui/ConnectionChip.js'
 import { Notice, useAutoDismiss, type Report } from './ui/Notice.js'
 import { MiloMark } from './ui/MiloMark.js'
 import type { RoutinesRoute } from './routines/Routines.js'
+import type { CrewRoute } from './crew/Crew.js'
 
 const Analytics = lazy(() => import('./analytics/Analytics.js').then((m) => ({ default: m.Analytics })))
 const Crew = lazy(() => import('./crew/Crew.js').then((m) => ({ default: m.Crew })))
@@ -84,6 +85,7 @@ function viewFromPath(pathname: string): View {
   if (path === VIEW_PATH.tasks || path.startsWith(`${VIEW_PATH.tasks}/`)) return 'tasks'
   if (path === VIEW_PATH.routines || path.startsWith(`${VIEW_PATH.routines}/`)) return 'routines'
   if (path === VIEW_PATH.work || path.startsWith(`${VIEW_PATH.work}/`)) return 'work'
+  if (path === VIEW_PATH.crew || path.startsWith(`${VIEW_PATH.crew}/`)) return 'crew'
   for (const [view, at] of Object.entries(VIEW_PATH) as Array<[View, string]>) {
     if (at === path) return view
   }
@@ -128,6 +130,21 @@ function chatSessionFromPath(pathname: string): string | null {
   const path = pathname.replace(/\/+$/, '') || '/'
   const match = /^\/s\/([a-z]+-[a-z]+-\d{1,3})$/.exec(path)
   return match ? match[1]! : null
+}
+
+function crewRouteFromPath(pathname: string): CrewRoute {
+  const path = pathname.replace(/\/+$/, '') || '/'
+  const botMatch = /^\/crew\/bot\/([^/]+)$/.exec(path)
+  if (botMatch) return { kind: 'bot', id: decodeURIComponent(botMatch[1]!) }
+  const workMatch = /^\/crew\/work\/([^/]+)(?:\/([^/]+))?$/.exec(path)
+  if (workMatch) {
+    return {
+      kind: 'work',
+      id: decodeURIComponent(workMatch[1]!),
+      runId: workMatch[2] ? decodeURIComponent(workMatch[2]) : null,
+    }
+  }
+  return null
 }
 
 export default function App() {
@@ -189,6 +206,7 @@ export default function App() {
   const [tasksRoute, setTasksRoute] = useState<string | null>(() => tasksRouteFromPath(location.pathname))
   const [routinesRoute, setRoutinesRoute] = useState<RoutinesRoute>(() => routinesRouteFromPath(location.pathname))
   const [workRoute, setWorkRoute] = useState<string | null>(() => workRouteFromPath(location.pathname))
+  const [crewRoute, setCrewRoute] = useState<CrewRoute>(() => crewRouteFromPath(location.pathname))
   const pendingSessionPath = useRef<string | null>(chatSessionFromPath(location.pathname))
   /** Mail that arrived since the person last looked at the inbox, for the Email tab's badge. */
   const [mailUnread, setMailUnread] = useState<{ count: number; more: boolean } | null>(null)
@@ -465,6 +483,12 @@ export default function App() {
         : `${VIEW_PATH.routines}/${encodeURIComponent(routinesRoute.routineId)}`
     } else if (view === 'work' && workRoute) {
       target = `${VIEW_PATH.work}/${encodeURIComponent(workRoute)}`
+    } else if (view === 'crew' && crewRoute) {
+      target = crewRoute.kind === 'bot'
+        ? `${VIEW_PATH.crew}/bot/${encodeURIComponent(crewRoute.id)}`
+        : crewRoute.runId
+          ? `${VIEW_PATH.crew}/work/${encodeURIComponent(crewRoute.id)}/${encodeURIComponent(crewRoute.runId)}`
+          : `${VIEW_PATH.crew}/work/${encodeURIComponent(crewRoute.id)}`
     } else if (view === 'chat') {
       if (pendingSessionPath.current && !sessionId) return
       if (sessionId) target = `/s/${encodeURIComponent(sessionId)}`
@@ -474,7 +498,7 @@ export default function App() {
     // never drops it: an icon added from any of them has to carry it home.
     const address = withToken(target)
     window.history.pushState(null, '', address)
-  }, [view, settingsSection, emailRoute, tasksRoute, routinesRoute, workRoute, sessionId])
+  }, [view, settingsSection, emailRoute, tasksRoute, routinesRoute, workRoute, crewRoute, sessionId])
 
   /** Bumped per read, so a slower earlier answer cannot overwrite a newer one. */
   const projectsSeq = useRef(0)
@@ -1241,6 +1265,7 @@ export default function App() {
       setTasksRoute(tasksRouteFromPath(location.pathname))
       setRoutinesRoute(routinesRouteFromPath(location.pathname))
       setWorkRoute(workRouteFromPath(location.pathname))
+      setCrewRoute(crewRouteFromPath(location.pathname))
       if (nextView === 'chat') {
         const pathSession = chatSessionFromPath(location.pathname)
         if (pathSession && pathSession !== sessionIdRef.current) {
@@ -1560,7 +1585,7 @@ export default function App() {
         : view === 'analytics'
         ? <Analytics session={analyticsSession} onSessionChange={setAnalyticsSession} />
         : view === 'crew'
-        ? <Crew tick={crewTick} onChatWithBot={(botId) => void newChat({ botId })} />
+        ? <Crew tick={crewTick} route={crewRoute} onRoute={setCrewRoute} onChatWithBot={(botId) => void newChat({ botId })} />
         : view === 'tasks'
         ? <TaskLists tick={turnEnds} selectedId={tasksRoute} onSelect={setTasksRoute} />
         : view === 'work' && workProject

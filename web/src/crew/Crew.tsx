@@ -65,11 +65,43 @@ function formatTiming(startedAt?: number, finishedAt?: number): string {
   return when
 }
 
-export function Crew({ tick = 0, onChatWithBot }: { tick?: number; onChatWithBot?: (botId: string) => void }) {
+export type CrewRoute =
+  | { kind: 'bot'; id: string }
+  | { kind: 'work'; id: string; runId?: string | null }
+  | null
+
+export function Crew({
+  tick = 0,
+  onChatWithBot,
+  route: controlledRoute,
+  onRoute,
+}: {
+  tick?: number
+  onChatWithBot?: (botId: string) => void
+  route?: CrewRoute
+  onRoute?: (next: CrewRoute) => void
+}) {
   const [bots, setBots] = useState<CrewBot[] | null>(null)
-  const [selected, setSelected] = useState<string | null>(null)
   const [work, setWork] = useState<WorkView[] | null>(null)
-  const [selectedWork, setSelectedWork] = useState<string | null>(null)
+  const [localRoute, setLocalRoute] = useState<CrewRoute>(null)
+  const route = controlledRoute !== undefined ? controlledRoute : localRoute
+  const setRoute = useCallback(
+    (next: CrewRoute) => {
+      if (onRoute) onRoute(next)
+      else setLocalRoute(next)
+    },
+    [onRoute],
+  )
+  const selected = route?.kind === 'bot' ? route.id : null
+  const selectedWork = route?.kind === 'work' ? route.id : null
+  const openRun = route?.kind === 'work' ? (route.runId ?? null) : null
+  const setOpenRun = useCallback(
+    (runId: string | null) => {
+      if (route?.kind !== 'work') return
+      setRoute({ kind: 'work', id: route.id, runId })
+    },
+    [route, setRoute],
+  )
   const [customizing, setCustomizing] = useState(false)
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
@@ -83,7 +115,6 @@ export function Crew({ tick = 0, onChatWithBot }: { tick?: number; onChatWithBot
   const [objective, setObjective] = useState('')
   const [scheduleKind, setScheduleKind] = useState('every')
   const [scheduleValue, setScheduleValue] = useState('')
-  const [openRun, setOpenRun] = useState<string | null>(null)
   const [transcript, setTranscript] = useState<ChatMessage[] | null>(null)
   const [runError, setRunError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -93,10 +124,8 @@ export function Crew({ tick = 0, onChatWithBot }: { tick?: number; onChatWithBot
   const generation = useRef(0)
 
   const openBot = (entry: CrewBot) => {
-    setSelectedWork(null)
-    setOpenRun(null)
     setCreating(false)
-    setSelected(entry.id)
+    setRoute({ kind: 'bot', id: entry.id })
     setName(entry.name)
     setHandle(entry.handle ?? '')
     setInstructions(entry.instructions ?? '')
@@ -105,10 +134,8 @@ export function Crew({ tick = 0, onChatWithBot }: { tick?: number; onChatWithBot
   }
 
   const openWorkItem = (entry: WorkView) => {
-    setSelected(null)
     setCustomizing(false)
-    setOpenRun(null)
-    setSelectedWork(entry.id)
+    setRoute({ kind: 'work', id: entry.id, runId: null })
     setObjective(entry.objective)
     const restricted = entry.schedule?.kind === 'at' && Boolean(entry.schedule.days || entry.schedule.dayOfMonth || entry.schedule.month)
     setScheduleKind(restricted ? 'existing' : entry.schedule?.kind ?? 'once')
@@ -134,7 +161,6 @@ export function Crew({ tick = 0, onChatWithBot }: { tick?: number; onChatWithBot
     if (aborted) return
     if (botsResult.status === 'fulfilled') setBots(botsResult.value)
     if (workResult.status === 'fulfilled') setWork(workResult.value)
-    else if (botsResult.status === 'fulfilled') setWork((current) => current ?? [])
     const failed = [botsResult, workResult].find((result): result is PromiseRejectedResult => result.status === 'rejected')
     setRefreshError(failed ? message(failed.reason) : null)
   }, [])
@@ -167,13 +193,13 @@ export function Crew({ tick = 0, onChatWithBot }: { tick?: number; onChatWithBot
 
   useEffect(() => {
     if (!openRun) { setTranscript(null); setRunError(null); return }
-    let live = true
+    const controller = new AbortController()
     setTranscript(null)
     setRunError(null)
-    void api<TranscriptMessage[]>('run-transcript', { id: openRun })
-      .then((messages) => { if (live) setTranscript(messages.map((entry, index) => ({ ...entry, id: `run-${index}` }))) })
-      .catch((cause) => { if (live) setRunError(message(cause)) })
-    return () => { live = false }
+    void api<TranscriptMessage[]>('run-transcript', { id: openRun }, controller.signal)
+      .then((messages) => { if (!controller.signal.aborted) setTranscript(messages.map((entry, index) => ({ ...entry, id: `run-${index}` }))) })
+      .catch((cause) => { if (!controller.signal.aborted) setRunError(message(cause)) })
+    return () => controller.abort()
   }, [openRun])
 
   const bot = bots?.find((entry) => entry.id === selected)
@@ -297,7 +323,7 @@ export function Crew({ tick = 0, onChatWithBot }: { tick?: number; onChatWithBot
       await api('crew-remove', { id: bot.id })
       generation.current += 1
       setBots((current) => current?.filter((item) => item.id !== bot.id) ?? current)
-      setSelected(null)
+      setRoute(null)
       setCustomizing(false)
       setError(null)
     }
@@ -306,6 +332,7 @@ export function Crew({ tick = 0, onChatWithBot }: { tick?: number; onChatWithBot
   }
   async function control(action: 'pause' | 'resume' | 'cancel') {
     if (!job) return
+    if (action === 'cancel' && !window.confirm(`Cancel "${job.name}"? Cancelled work cannot be resumed.`)) return
     setSaving(true)
     try {
       const updated = await api<WorkView>('delegated-work-control', { id: job.id, action })
@@ -342,14 +369,21 @@ export function Crew({ tick = 0, onChatWithBot }: { tick?: number; onChatWithBot
   }
 
   const head = job
-    ? <PageHeader title={job.name} description={job.scheduleLabel} back={<button className="settings-back" type="button" onClick={() => { setSelectedWork(null); setOpenRun(null) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
+    ? <PageHeader title={job.name} description={job.scheduleLabel} back={<button className="settings-back" type="button" onClick={() => setRoute(null)}><Icon name="arrow-left" /><span>Crew</span></button>} />
     : bot
-      ? <PageHeader title={bot.name} description="Bot assignments and appearance." back={<button className="settings-back" type="button" onClick={() => { setSelected(null); setCustomizing(false) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
+      ? <PageHeader title={bot.name} description="Bot assignments and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
       : <PageHeader title="Crew" description="The work and bots Milo is looking after." />
 
   return <div className="crew-page"><Panel head={head}>
-    {((!creating && error) || refreshError) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}
-    {bots === null || work === null ? <SkeletonList rows={4} label="Loading Crew…" /> : job ? <>
+    {((!creating && error) || (refreshError && bots !== null && work !== null)) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}
+    {bots === null || work === null
+      ? (refreshError
+        ? <div className="panel-state" role="alert">
+            <span>{refreshError}</span>
+            <button className="button" type="button" onClick={() => void refresh()}>Retry</button>
+          </div>
+        : <SkeletonList rows={4} label="Loading Crew…" />)
+      : job ? <>
       <div className="crew-work-hero">
         <div className="crew-work-hero-head">
           <h3>Objective</h3>
@@ -617,6 +651,7 @@ function NewBotDrawer({
 }) {
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+  const drawerRef = useRef<HTMLDivElement>(null)
   const nameRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -626,6 +661,24 @@ function NewBotDrawer({
       if (event.key === 'Escape') {
         event.preventDefault()
         closeRef.current()
+        return
+      }
+      if (event.key === 'Tab' && drawerRef.current) {
+        const focusable = Array.from(
+          drawerRef.current.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+          ),
+        )
+        if (focusable.length === 0) return
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault()
+          first.focus()
+        }
       }
     }
     document.addEventListener('keydown', onKey)
@@ -641,7 +694,7 @@ function NewBotDrawer({
 
   return <div className="routine-drawer-layer" role="dialog" aria-modal="true" aria-label="New bot">
     <button className="routine-drawer-scrim" type="button" aria-label="Close new bot" onClick={onClose} />
-    <div className="routine-drawer">
+    <div ref={drawerRef} className="routine-drawer">
       <Panel head={<PageHeader
         back={<button className="settings-back" type="button" onClick={onClose}><Icon name="x" /><span>Close</span></button>}
         title="New bot"
