@@ -2390,7 +2390,7 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
 .an-btn:disabled { opacity: .45; }
 .an-btn-icon { width: var(--control-md); padding: 0; }
 .an-error { margin: 0; border-radius: var(--radius-md); background: color-mix(in oklab, var(--danger) 10%, var(--surface)); padding: var(--space-6) var(--space-7); color: var(--danger); font-size: var(--text-sm); overflow-wrap: anywhere; }
-.an-empty { margin: 0; padding: var(--space-10) var(--space-7); color: var(--muted); font-size: var(--text-sm); text-align: center; }
+.an-empty { margin: 0; border-radius: var(--radius-lg); background: var(--surface); padding: var(--space-10) var(--space-7); color: var(--muted); font-size: var(--text-sm); text-align: center; }
 
 .an-controls { display: flex; margin-bottom: var(--space-9); }
 
@@ -2537,6 +2537,7 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
 }
 @media (max-width: 620px) {
   .empty-starters { grid-template-columns: 1fr; margin-top: var(--space-8); }
+  .analytics .page-header-main { flex-direction: row; align-items: flex-start; }
   .an-filters { flex-basis: 100%; flex-wrap: wrap; justify-content: stretch; }
   .an-search { max-width: none; }
   .an-select-wrap { flex: 1; }
