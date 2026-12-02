@@ -980,6 +980,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .settings-inner { display: flex; flex: 1; width: min(1040px, 100%); flex-direction: column; margin: 0 auto; padding: var(--space-10) var(--space-10) 0; }
 .settings-layout .settings-inner { width: auto; min-width: 0; flex: 1; margin: 0; padding: var(--space-10) var(--space-10) 0 var(--space-9); }
 .settings-panel-stack { flex: 1; width: 100%; max-width: 680px; }
+.settings-inner > .settings-panel-stack { margin-inline: auto; }
+.settings-layout .settings-panel-stack { margin-inline: 0; }
 .settings-loading { color: var(--muted); font-size: var(--text-sm); }
 .settings-section { width: 100%; margin-bottom: var(--space-10); }
 .settings-section[hidden] { display: none; }
@@ -2310,7 +2312,7 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
    left while the chosen routine or task list opens beside it. On a phone each
    screen keeps its single-pane push flow via `usePhone()`. The two panes are
    told apart by their own spacing and surface, never by a dividing line. */
-.empty-starters { margin-top: 0; margin-bottom: var(--space-8); }
+.empty-starters { grid-template-columns: repeat(3, minmax(0, 1fr)); width: min(680px, 100%); margin-top: var(--space-9); margin-bottom: var(--space-8); }
 .routine-starters { justify-content: flex-start; width: 100%; margin-top: 0; margin-bottom: var(--space-7); }
 
 .settings-workspace:has(.workspace-split) { overflow: hidden; }
@@ -2533,6 +2535,7 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
   .an-pair { grid-template-columns: 1fr; }
 }
 @media (max-width: 620px) {
+  .empty-starters { grid-template-columns: 1fr; margin-top: var(--space-8); }
   .an-filters { flex-basis: 100%; flex-wrap: wrap; justify-content: stretch; }
   .an-search { max-width: none; }
   .an-select-wrap { flex: 1; }
