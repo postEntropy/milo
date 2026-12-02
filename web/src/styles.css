@@ -523,11 +523,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-prose strong { color: var(--fg); font-weight: 600; }
 .message-prose code, .message-prose pre { font-family: var(--font-mono); }
 .message-prose code { border: 1px solid var(--border-soft); border-radius: var(--radius-xs); background: var(--surface-warm); padding: 1px var(--space-3); font-size: .86em; }
-.message-prose pre { position: relative; overflow: auto; margin: var(--space-6) 0; border: 1px solid var(--border-soft); border-radius: var(--radius-lg); background: var(--surface-warm); padding: var(--space-6) calc(var(--control-sm) + var(--space-8)) var(--space-6) var(--space-7); font-size: var(--text-sm); line-height: 1.6; }
-.code-copy-btn { position: absolute; top: var(--space-4); right: var(--space-4); display: inline-flex; align-items: center; justify-content: center; gap: var(--space-3); min-width: var(--control-sm); height: var(--control-sm); border: 0; border-radius: var(--radius-xs); background: var(--surface); padding: 0 var(--space-3); color: var(--muted); }
+.message-prose pre { position: relative; display: flex; flex-direction: column; gap: var(--space-3); margin: var(--space-6) 0; border: 1px solid var(--border-soft); border-radius: var(--radius-lg); background: var(--surface-warm); padding: var(--space-4) var(--space-6) var(--space-6); font-size: var(--text-sm); line-height: 1.6; }
+.code-copy-btn { order: -1; align-self: flex-end; display: inline-flex; align-items: center; justify-content: center; gap: var(--space-3); min-width: var(--control-sm); height: var(--control-sm); border: 0; border-radius: var(--radius-xs); background: var(--surface); padding: 0 var(--space-3); color: var(--muted); }
 .code-copy-btn:hover { background: var(--border-soft); color: var(--fg); }
 .code-copy-btn.failed { color: var(--danger); }
-.message-prose pre code { border: 0; background: none; padding: 0; }
+.message-prose pre code { display: block; overflow-x: auto; border: 0; background: none; padding: 0; }
 /* Syntax colouring, from the roles `src/core/highlight.ts` reads out of a block: one class per
    role, worn wherever code is drawn — a fenced block in a reply, a project's file, the lines of
    a diff. `plain` is the colour code already had. */
