@@ -1335,7 +1335,7 @@ export class Session {
             let watchFailure: string | undefined
             const watch = entry ? setInterval(() => {
               try {
-                const assignment = crew!.list().find((bot) => bot.id === entry.bot.id)?.assignments.find((item) => item.id === entry.assignment.id)
+                const assignment = crew!.get(entry.bot.id)?.assignments.find((item) => item.id === entry.assignment.id)
                 if (!assignment) throw new Error('The bot assignment disappeared.')
                 if (assignment.stopRequestedAt) botStop.abort()
                 for (const guidance of assignment.guidance ?? []) {
