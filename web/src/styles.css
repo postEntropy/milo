@@ -1758,6 +1758,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .tasklist-card-chevron { color: var(--muted); }
 .tasklist-footer { display: flex; margin-top: var(--space-8); }
 .tasklist-new { display: flex; align-items: center; gap: var(--space-6); width: min(430px, 100%); }
+.workspace-rail .tasklist-new { gap: var(--space-3); }
 /* The one field both the create row and the add-task row wear. */
 .tasklist-input { flex: 1; min-width: 0; min-height: var(--control-lg); border: 0; border-radius: var(--radius-md); background: var(--surface); padding: var(--space-5) var(--space-6); color: var(--fg); font-size: var(--text-sm); transition: box-shadow var(--motion-fast); }
 .tasklist-input:focus { outline: 0; box-shadow: var(--focus-ring); }
@@ -1775,8 +1776,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .tasklist-row:hover { background: var(--surface-warm); }
 /* An empty box has to read as a control on the page's own background, which
    `--surface` is too close to: the neutral `--border` is what shows. */
-.tasklist-check { display: grid; width: 20px; height: 20px; flex: none; place-items: center; border: 0; border-radius: var(--radius-xs); background: var(--muted); color: var(--accent-on); transition: background var(--motion-fast); }
-.tasklist-check:not(:disabled):hover { background: var(--secondary); }
+.tasklist-check { display: grid; width: 20px; height: 20px; flex: none; place-items: center; border: 0; border-radius: var(--radius-xs); background: var(--border); color: var(--accent-on); transition: background var(--motion-fast); }
+.tasklist-check:not(:disabled):hover { background: var(--muted); }
 .tasklist-row.completed .tasklist-check { background: var(--success); }
 .tasklist-row-text { min-width: 0; flex: 1; color: var(--fg-2); font-size: var(--text-sm); line-height: 1.55; overflow-wrap: anywhere; }
 .tasklist-row.completed .tasklist-row-text { color: var(--muted); text-decoration: line-through; }
