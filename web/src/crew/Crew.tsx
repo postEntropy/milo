@@ -375,8 +375,8 @@ export function Crew({
       : <PageHeader title="Crew" description="The work and bots Milo is looking after." />
 
   return <div className="crew-page"><Panel head={head}>
-    {((!creating && error) || (refreshError && bots !== null && work !== null)) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}
-    {bots === null || work === null
+    {((!creating && error) || (refreshError && bots !== null)) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}
+    {bots === null
       ? (refreshError
         ? <div className="panel-state" role="alert">
             <span>{refreshError}</span>
@@ -436,7 +436,7 @@ export function Crew({
           </div>
         </div></section>
       })}
-    </> : !creating && bots.length === 0 && work.length === 0 ? <div className="panel-empty">
+    </> : !creating && bots.length === 0 && (work ?? []).length === 0 ? <div className="panel-empty">
       <h3>No bots yet</h3>
       <p className="panel-empty-copy">Create a bot with permanent instructions to chat with it or mention it with @, or ask Milo to delegate a task.</p>
       <button className="button primary" type="button" onClick={() => setCreating(true)}>New bot</button>
@@ -556,7 +556,7 @@ export function Crew({
         </section>
       })}
     </> : <>
-    {bots.length === 0 && work.length === 0 ? <div className="crew-empty-card">
+    {bots.length === 0 && (work ?? []).length === 0 ? <div className="crew-empty-card">
       <h3>No bots yet</h3>
       <p>Create a bot with permanent instructions to chat with it or mention it with @, or ask Milo to delegate a task.</p>
       <div className="crew-actions-row">
@@ -581,9 +581,9 @@ export function Crew({
       </button>
       {showArchived && <div className="crew-grid">{archivedBots.map(renderBotCard)}</div>}
     </div>}
-    {work.length > 0 && <>
+    {(work ?? []).length > 0 && <>
       <h3 className="crew-section-title">Delegated work</h3>
-      <div className="crew-work-grid">{work.map((entry) => {
+      <div className="crew-work-grid">{(work ?? []).map((entry) => {
         const runIds = new Set(entry.runs.map((r) => r.sessionId).filter(Boolean))
         const assignedBots = bots.filter((b) => b.assignments.some((a) => runIds.has(a.sessionId)))
         return <button className="crew-work-card" type="button" key={entry.id} onClick={() => openWorkItem(entry)}>
