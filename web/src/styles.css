@@ -523,7 +523,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-prose strong { color: var(--fg); font-weight: 600; }
 .message-prose code, .message-prose pre { font-family: var(--font-mono); }
 .message-prose code { border: 1px solid var(--border-soft); border-radius: var(--radius-xs); background: var(--surface-warm); padding: 1px var(--space-3); font-size: .86em; }
-.message-prose pre { position: relative; overflow: auto; margin: var(--space-6) 0; border: 1px solid var(--border-soft); border-radius: var(--radius-lg); background: var(--surface-warm); padding: var(--space-6) var(--space-7); font-size: var(--text-sm); line-height: 1.6; }
+.message-prose pre { position: relative; overflow: auto; margin: var(--space-6) 0; border: 1px solid var(--border-soft); border-radius: var(--radius-lg); background: var(--surface-warm); padding: var(--space-6) calc(var(--control-sm) + var(--space-8)) var(--space-6) var(--space-7); font-size: var(--text-sm); line-height: 1.6; }
 .code-copy-btn { position: absolute; top: var(--space-4); right: var(--space-4); display: inline-flex; align-items: center; justify-content: center; gap: var(--space-3); min-width: var(--control-sm); height: var(--control-sm); border: 0; border-radius: var(--radius-xs); background: var(--surface); padding: 0 var(--space-3); color: var(--muted); }
 .code-copy-btn:hover { background: var(--border-soft); color: var(--fg); }
 .code-copy-btn.failed { color: var(--danger); }
@@ -539,7 +539,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-prose blockquote { margin: var(--space-6) 0; border-inline-start: 2px solid var(--secondary); padding-inline-start: var(--space-7); color: var(--muted); }
 .message-prose ul, .message-prose ol { padding-inline-start: var(--space-9); }
 .message-prose li + li { margin-top: var(--space-2); }
-.message-prose table { display: block; overflow: auto; margin: var(--space-6) 0; border-collapse: collapse; background: var(--surface-warm); font-size: var(--text-sm); }
+.message-prose table { display: block; width: max-content; max-width: 100%; overflow: auto; margin: var(--space-6) 0; border-collapse: collapse; background: var(--surface-warm); font-size: var(--text-sm); }
 .message-prose th, .message-prose td { border: 1px solid var(--border-soft); padding: var(--space-4) var(--space-6); text-align: start; }
 .message-prose th { background: var(--surface); color: var(--fg); font-weight: 600; }
 /* A thought is a line, not a card: its name in the quiet tone, and the thought under
@@ -599,7 +599,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-content .tool-line .tool-value { overflow: hidden; flex: 0 1 auto; min-width: 0; color: var(--muted); text-overflow: ellipsis; }
 .message-content .tool-line .tool-failed { flex: none; color: var(--danger); font-family: var(--font-body); }
 .tool-line code .tool-mark { flex: none; align-self: center; }
-.message-content .tool-line.running code { --glare-dim: var(--muted); }
+:where(.message-content .tool-line).running code { --glare-dim: var(--muted); }
 .message-content .tool-line.running .tool-name,
 .message-content .tool-line.running .tool-value { color: transparent; }
 .message-content .tool-line code::before { content: ''; box-sizing: border-box; flex: none; align-self: center; width: 10px; height: 10px; margin-inline: -23px 4px; border-radius: 50%; border: 1.5px solid var(--border); background: var(--bg); }
@@ -755,7 +755,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .composer-approval { width: 100%; background: var(--bg); padding: var(--space-4) 28px 0; }
 /* Kept mounted and shown by class, so it can settle in and out rather than pop:
    the fade-out finishes before the button stops taking a pointer. */
-.jump-latest { position: absolute; z-index: 3; bottom: calc(100% + 8px); left: 50%; display: grid; width: var(--control-md); height: var(--control-md); place-items: center; border: 0; border-radius: 50%; background: var(--surface); color: var(--fg-2); box-shadow: var(--shadow); opacity: 0; visibility: hidden; transform: translate(-50%, 6px); transition: opacity var(--motion-base) var(--ease-standard), transform var(--motion-base) var(--ease-standard), visibility 0s linear var(--motion-base); }
+.jump-latest { position: absolute; z-index: 3; bottom: calc(100% + 8px); left: 50%; display: grid; width: var(--control-md); height: var(--control-md); place-items: center; border: 0; border-radius: 50%; background: var(--surface-raised); color: var(--fg-2); box-shadow: var(--shadow-menu); opacity: 0; visibility: hidden; transform: translate(-50%, 6px); transition: opacity var(--motion-base) var(--ease-standard), transform var(--motion-base) var(--ease-standard), visibility 0s linear var(--motion-base); }
 .jump-latest.on { opacity: 1; visibility: visible; transform: translate(-50%, 0); transition: opacity var(--motion-base) var(--ease-standard), transform var(--motion-base) var(--ease-standard), visibility 0s; }
 .jump-latest.on:hover { background: var(--surface-warm); color: var(--fg); transform: translate(-50%, -1px); }
 /* Quote: what appears over a picked-out stretch of a reply, so the answer can
@@ -818,7 +818,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
    provider mark, short model slug, and a downward chevron that flips when open. */
 .composer-pill { display: inline-flex; width: auto; max-width: 240px; min-height: var(--control-sm); align-items: center; gap: var(--space-3); border: 0; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--fg) 5%, transparent); padding: var(--space-2) var(--space-4) var(--space-2) var(--space-4); color: var(--fg-2); font-size: var(--text-xs); font-weight: 500; transition: background var(--motion-fast), color var(--motion-fast), box-shadow var(--motion-fast); }
 .composer-pill:hover { background: color-mix(in oklab, var(--fg) 9%, transparent); color: var(--fg); }
-.composer-pill.icon-only { width: var(--control-sm); height: var(--control-sm); justify-content: center; gap: 0; border: 0; border-radius: var(--radius-md); background: transparent; padding: 0; }
+.composer-pill.icon-only { width: var(--control-md); height: var(--control-md); justify-content: center; gap: 0; border: 0; border-radius: var(--radius-md); background: transparent; padding: 0; }
 .composer-pill.icon-only:hover { background: color-mix(in oklab, var(--fg) 8%, transparent); }
 .composer-pill.icon-only .select-value, .composer-pill.icon-only .select-caret { display: none; }
 .composer-model-pill { gap: var(--space-2); padding: 0 var(--space-4) 0 var(--space-3); }
@@ -2333,6 +2333,7 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
 :where(.message.user) .message-prose a,
 :where(.message.user) .message-prose strong,
 :where(.message.user) .message-prose blockquote { color: var(--palette-user-bubble-text, #FFE8D3); }
+:where(.message.user) .message-prose code { background: rgb(0 0 0 / 18%); border-color: rgb(0 0 0 / 14%); color: inherit; }
 
 .palette-picker { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: var(--space-3); }
 .palette-option { display: flex; align-items: center; gap: var(--space-3); min-height: var(--control-md); border: 0; border-radius: var(--radius-sm); background: var(--bg); padding: var(--space-3) var(--space-4); color: var(--fg); font-size: var(--text-xs); font-weight: 500; text-align: left; transition: background var(--motion-fast), color var(--motion-fast); }
