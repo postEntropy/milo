@@ -44,6 +44,7 @@ Usage:
   milo export [path]         Export this Milo installation (~/.milo) to a .tar.gz archive
   milo import <archive>      Restore a Milo installation from an exported archive (--dry-run | --yes)
   milo serve                 Run the enabled bot gateways and the web UI
+  milo service               Manage the background service (install | uninstall | start | stop | restart | status | logs)
   milo web                   Run only the web UI (opens the browser)
   milo spotlight             Milo in a desktop popup, a keystroke away
   milo serve --no-web        Run the bot gateways without the web UI
@@ -216,6 +217,11 @@ async function main(): Promise<void> {
       case 'update': {
         const { runUpdate } = await import('./update.js')
         process.exitCode = await runUpdate(argv)
+        return
+      }
+      case 'service': {
+        const { runService } = await import('./service.js')
+        process.exitCode = await runService(argv)
         return
       }
       case 'export': {

@@ -4,6 +4,7 @@ import type { Args } from './args.js'
 
 export type Command =
   | 'serve'
+  | 'service'
   | 'model'
   | 'setup'
   | 'chat'
@@ -47,6 +48,7 @@ const RESOURCE_COMMANDS = new Set<Command>([
   'spotlight',
   'version',
   'update',
+  'service',
   'export',
   'import',
 ])
@@ -69,6 +71,7 @@ const RESOURCE_FLAGS: Record<string, readonly string[]> = {
   log: ['-f', '--follow', '--full', '--older-than', '--before', '--yes', '-y'],
   projects: ['--name', '--icon'],
   routines: ['--every', '--at', '--days', '--day-of-month', '--month', '--gateway', '--to', '--chat', '--limit', '--silent', '--name', '--yes'],
+  service: ['--system', '--no-web', '--web-port', '-f', '--follow', '-n', '--lines'],
   skills: ['--skill', '-s', '--yes', '-y'],
   update: ['--check', '--branch', '--to', '--force'],
   web: ['--no-open', '--host', '--port'],
@@ -111,6 +114,7 @@ export function resolveInitialMode(args: Args): PermissionMode | undefined {
 export function resolveCommand(command: string): Command | null {
   switch (command) {
     case 'serve':
+    case 'service':
     case 'model':
     case 'setup':
     case 'skills':

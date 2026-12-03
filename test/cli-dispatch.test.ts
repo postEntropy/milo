@@ -46,6 +46,7 @@ describe('resolveCommand', () => {
     expect(resolveCommand('chat')).toBe('chat')
     expect(resolveCommand('version')).toBe('version')
     expect(resolveCommand('update')).toBe('update')
+    expect(resolveCommand('service')).toBe('service')
     expect(resolveCommand('export')).toBe('export')
     expect(resolveCommand('import')).toBe('import')
   })
@@ -57,6 +58,7 @@ describe('resolveCommand', () => {
   it('accepts resource flags on update, export, and import', () => {
     expect(validateArgs(parseArgs(['update', '--check', '--branch', 'main']))).toBeNull()
     expect(validateArgs(parseArgs(['update', '--to', 'v0.1.0']))).toBeNull()
+    expect(validateArgs(parseArgs(['service', 'install', '--system', '--no-web']))).toBeNull()
     expect(validateArgs(parseArgs(['export', '--all', '--no-secrets']))).toBeNull()
     expect(validateArgs(parseArgs(['import', 'backup.tar.gz', '--dry-run', '-y']))).toBeNull()
     expect(validateArgs(parseArgs(['import', 'backup.tar.gz', '--banana']))).toContain('Unknown option')

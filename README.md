@@ -40,6 +40,12 @@ the CLI and Web UI, and installs `milo` and `milo-web` on `PATH`:
 curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash
 ```
 
+To also install and start `milo serve` as a background service (`systemd` on Linux, `launchd` on macOS):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash -s -- --service
+```
+
 Requirements: `git`, `npm`, and Node.js >= 22.13 (`node:sqlite`).
 
 To check the installed version + commit, pull new commits from GitHub, or migrate `~/.milo` between
@@ -47,6 +53,8 @@ machines:
 
 ```bash
 milo version                     # print package version + checked-out git commit and branch
+milo service install             # install and start milo serve as a background service
+milo service status              # check the background service (start|stop|restart|logs|uninstall)
 milo update --check              # check for new commits on origin without changing anything
 milo update                      # pull commits from GitHub and rebuild CLI + Web UI
 milo update --to <tag|commit>    # check out and build a specific commit SHA or tag

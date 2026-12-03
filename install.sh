@@ -8,6 +8,7 @@ MIN_NODE_MINOR=13
 
 REPO_URL="${MILO_REPO_URL:-$DEFAULT_REPO}"
 BRANCH="${MILO_BRANCH:-$DEFAULT_BRANCH}"
+INSTALL_SERVICE="${MILO_SERVICE:-0}"
 
 if [[ "$(id -u)" -eq 0 ]]; then
   INSTALL_DIR="${MILO_INSTALL_DIR:-/opt/milo}"
@@ -23,6 +24,7 @@ Milo installer (clones or updates from GitHub and builds CLI + Web UI)
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash -s -- --service
   curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash -s -- [options]
 
 Options:
@@ -30,10 +32,11 @@ Options:
   --bin-dir <path>  Executable directory (default: ~/.local/bin, or /usr/local/bin as root)
   --branch <ref>    Git branch to install/update (default: main)
   --repo <url>      Git repository URL (default: https://github.com/postEntropy/milo.git)
+  --service         Install and start milo serve as a background service (systemd/launchd)
   -h, --help        Show this help
 
 Environment variables:
-  MILO_INSTALL_DIR, MILO_BIN_DIR, MILO_BRANCH, MILO_REPO_URL
+  MILO_INSTALL_DIR, MILO_BIN_DIR, MILO_BRANCH, MILO_REPO_URL, MILO_SERVICE
 EOF
 }
 
@@ -58,6 +61,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "Error: --repo requires a value." >&2; exit 1; }
       REPO_URL="$2"
       shift 2
+      ;;
+    --service)
+      INSTALL_SERVICE=1
+      shift
       ;;
     -h|--help)
       usage
@@ -164,6 +171,16 @@ echo "  Source:  ${INSTALL_DIR}"
 echo "  Command: ${BIN_DIR}/milo"
 echo "  Web UI:  ${BIN_DIR}/milo-web"
 
+if [[ "$INSTALL_SERVICE" == "1" || "$INSTALL_SERVICE" == "true" ]]; then
+  echo ""
+  echo "Installing background service..."
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "${BIN_DIR}/milo" service install --system
+  else
+    "${BIN_DIR}/milo" service install
+  fi
+fi
+
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *)
@@ -176,6 +193,12 @@ esac
 echo ""
 echo "Next steps:"
 echo "  milo setup                 # configure provider, API key, and gateways"
-echo "  milo serve                 # run bot gateways and web UI"
+if [[ "$INSTALL_SERVICE" == "1" || "$INSTALL_SERVICE" == "true" ]]; then
+  echo "  milo service status        # check the background service"
+  echo "  milo service logs -f       # follow service logs"
+else
+  echo "  milo serve                 # run bot gateways and web UI"
+  echo "  milo service install       # or install milo serve as a background service"
+fi
 echo "  milo update                # pull new commits from GitHub and rebuild"
 echo "  milo export / milo import  # back up or migrate ~/.milo"

@@ -5,6 +5,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { findInstallRoot, formatInstallVersion, readInstallVersion } from '../core/version.js'
 import { errorMessage } from '../util/errors.js'
+import { restartInstalledServiceIfActive } from './service.js'
 
 export interface UpdateIo {
   out(line: string): void
@@ -400,7 +401,16 @@ export async function runUpdate(
     } else {
       out(`Switched ${beforeCommit} -> ${afterCommit}${refLabel}.`)
     }
-    out('If `milo serve` is running, restart it to load the new build.')
+    const service = restartInstalledServiceIfActive()
+    if (service.restarted) {
+      out('Restarted the Milo background service.')
+    } else if (service.error) {
+      err(`Updated build, but failed to restart the background service: ${service.error}`)
+    } else if (service.installed) {
+      out('Milo background service is installed but stopped; start it with `milo service start`.')
+    } else {
+      out('If `milo serve` is running, restart it to load the new build.')
+    }
     return 0
   } catch (error) {
     err(errorMessage(error))
