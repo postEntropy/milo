@@ -38,10 +38,25 @@ describe('milo service', () => {
     })
 
     expect(unit).toContain('ExecStart=/usr/local/bin/node /opt/milo/dist/bin/serve.js --no-web --web-port 8080')
+    expect(unit).toContain('After=network-online.target graphical-session.target')
+    expect(unit).toContain('PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR')
     expect(unit).toContain('Environment=HOME=/home/leo')
     expect(unit).toContain('Environment=MILO_HOME=/home/leo/.milo')
     expect(unit).toContain('WantedBy=default.target')
     expect(unit).toContain('Restart=on-failure')
+
+    const systemUnit = renderSystemdUnit({
+      nodePath: '/usr/local/bin/node',
+      serveScript: '/opt/milo/dist/bin/serve.js',
+      serveArgs: [],
+      workingDirectory: '/root',
+      homeDir: '/root',
+      envPath: '/usr/local/bin:/usr/bin',
+      system: true,
+    })
+    expect(systemUnit).toContain('After=network-online.target\n')
+    expect(systemUnit).not.toContain('PassEnvironment=')
+    expect(systemUnit).toContain('WantedBy=multi-user.target')
   })
 
   it('renders a launchd plist with escaped values and log paths', () => {

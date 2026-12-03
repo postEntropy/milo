@@ -2384,4 +2384,133 @@ describe('Computer Use capability', () => {
       }
     }
   })
+
+  it('hydrates Linux display variables from systemctl --user show-environment when unset', async () => {
+    const keys = [
+      'WAYLAND_DISPLAY',
+      'DISPLAY',
+      'HYPRLAND_INSTANCE_SIGNATURE',
+      'XDG_RUNTIME_DIR',
+      'DBUS_SESSION_BUS_ADDRESS',
+      'XDG_CURRENT_DESKTOP',
+      'XDG_SESSION_TYPE',
+    ] as const
+    const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
+    for (const k of keys) delete process.env[k]
+
+    try {
+      const adapter = new CuaDriverAdapter({
+        platform: 'linux',
+        fileExists: () => false,
+        readDir: () => [],
+        runCommand: async (file, args) => {
+          if (file === 'systemctl' && args.join(' ') === '--user show-environment') {
+            return {
+              stdout: [
+                'HOME=/home/leo',
+                'WAYLAND_DISPLAY=wayland-1',
+                'DISPLAY=:0',
+                'HYPRLAND_INSTANCE_SIGNATURE=sig-from-systemd',
+                'XDG_RUNTIME_DIR=/run/user/1000',
+              ].join('\n'),
+              stderr: '',
+            }
+          }
+          throw new Error(`unexpected command: ${file}`)
+        },
+      })
+
+      const status = await adapter.probe()
+      expect(process.env.WAYLAND_DISPLAY).toBe('wayland-1')
+      expect(process.env.DISPLAY).toBe(':0')
+      expect(process.env.HYPRLAND_INSTANCE_SIGNATURE).toBe('sig-from-systemd')
+      expect(process.env.XDG_RUNTIME_DIR).toBe('/run/user/1000')
+      expect(status.displayServer).toBe('wayland+xwayland')
+      expect(status.reason ?? '').not.toContain('WAYLAND_DISPLAY and DISPLAY are both unset')
+      await adapter.close()
+    } finally {
+      for (const k of keys) {
+        if (prev[k] === undefined) delete process.env[k]
+        else process.env[k] = prev[k]
+      }
+    }
+  })
+
+  it('falls back to runtime socket discovery when systemctl --user show-environment fails', async () => {
+    const keys = [
+      'WAYLAND_DISPLAY',
+      'DISPLAY',
+      'HYPRLAND_INSTANCE_SIGNATURE',
+      'XDG_RUNTIME_DIR',
+      'DBUS_SESSION_BUS_ADDRESS',
+      'XDG_CURRENT_DESKTOP',
+      'XDG_SESSION_TYPE',
+    ] as const
+    const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
+    for (const k of keys) delete process.env[k]
+    process.env.XDG_RUNTIME_DIR = '/run/user/1000'
+
+    try {
+      const adapter = new CuaDriverAdapter({
+        platform: 'linux',
+        fileExists: (p) =>
+          p === '/run/user/1000/bus' || p === '/run/user/1000/hypr/sig-from-sock/.socket.sock',
+        readDir: (dir) => {
+          if (dir === '/run/user/1000') return ['wayland-1.lock', 'wayland-1', 'bus', 'hypr']
+          if (dir === '/run/user/1000/hypr') return ['sig-from-sock']
+          return []
+        },
+        runCommand: async () => {
+          throw new Error('systemctl unavailable')
+        },
+      })
+
+      const status = await adapter.probe()
+      expect(process.env.WAYLAND_DISPLAY).toBe('wayland-1')
+      expect(process.env.DBUS_SESSION_BUS_ADDRESS).toBe('unix:path=/run/user/1000/bus')
+      expect(process.env.HYPRLAND_INSTANCE_SIGNATURE).toBe('sig-from-sock')
+      expect(status.displayServer).toBe('wayland')
+      await adapter.close()
+    } finally {
+      for (const k of keys) {
+        if (prev[k] === undefined) delete process.env[k]
+        else process.env[k] = prev[k]
+      }
+    }
+  })
+
+  it('reports no active desktop display when neither env, systemd, nor sockets exist', async () => {
+    const keys = [
+      'WAYLAND_DISPLAY',
+      'DISPLAY',
+      'HYPRLAND_INSTANCE_SIGNATURE',
+      'XDG_RUNTIME_DIR',
+      'DBUS_SESSION_BUS_ADDRESS',
+      'XDG_CURRENT_DESKTOP',
+      'XDG_SESSION_TYPE',
+    ] as const
+    const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
+    for (const k of keys) delete process.env[k]
+
+    try {
+      const adapter = new CuaDriverAdapter({
+        platform: 'linux',
+        fileExists: () => false,
+        readDir: () => [],
+        runCommand: async () => {
+          throw new Error('systemctl unavailable')
+        },
+      })
+
+      const status = await adapter.probe()
+      expect(status.available).toBe(false)
+      expect(status.displayServer).toBe('none')
+      expect(status.reason).toBe('No active desktop display found (WAYLAND_DISPLAY and DISPLAY are both unset).')
+    } finally {
+      for (const k of keys) {
+        if (prev[k] === undefined) delete process.env[k]
+        else process.env[k] = prev[k]
+      }
+    }
+  })
 })

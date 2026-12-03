@@ -188,11 +188,19 @@ export function renderSystemdUnit(options: {
     envLines.push(`Environment=${systemdQuote(`MILO_HOME=${options.miloHome}`)}`)
   }
   const wantedBy = options.system ? 'multi-user.target' : 'default.target'
+  const afterLine = options.system
+    ? 'After=network-online.target'
+    : 'After=network-online.target graphical-session.target'
+  const passEnvLine = options.system
+    ? []
+    : [
+        'PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR',
+      ]
 
   return [
     '[Unit]',
     'Description=Milo agent server',
-    'After=network-online.target',
+    afterLine,
     'Wants=network-online.target',
     '',
     '[Service]',
@@ -200,6 +208,7 @@ export function renderSystemdUnit(options: {
     `ExecStart=${execParts.join(' ')}`,
     `WorkingDirectory=${systemdQuote(options.workingDirectory)}`,
     ...envLines,
+    ...passEnvLine,
     'Restart=on-failure',
     'RestartSec=5',
     '',

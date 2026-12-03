@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
+import path from 'node:path'
 import { promisify } from 'node:util'
 import type {
   ActionResult,
@@ -55,8 +56,121 @@ export type CommandProbeFn = (
 export interface HyprlandProbeDeps {
   runCommand?: CommandProbeFn
   fileExists?: (filePath: string) => boolean
+  readDir?: (dirPath: string) => string[]
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
+}
+
+function defaultReadDir(dirPath: string): string[] {
+  try {
+    return readdirSync(dirPath)
+  } catch {
+    return []
+  }
+}
+
+const DISPLAY_ENV_KEYS = new Set([
+  'WAYLAND_DISPLAY',
+  'DISPLAY',
+  'XDG_RUNTIME_DIR',
+  'DBUS_SESSION_BUS_ADDRESS',
+  'HYPRLAND_INSTANCE_SIGNATURE',
+  'XDG_CURRENT_DESKTOP',
+  'XDG_SESSION_TYPE',
+])
+
+function unquoteSystemdEnvValue(raw: string): string {
+  if (raw.length >= 3 && raw.startsWith("$'") && raw.endsWith("'")) {
+    return raw.slice(2, -1)
+  }
+  if (
+    raw.length >= 2 &&
+    ((raw.startsWith("'") && raw.endsWith("'")) || (raw.startsWith('"') && raw.endsWith('"')))
+  ) {
+    return raw.slice(1, -1)
+  }
+  return raw
+}
+
+/**
+ * Hydrates missing Linux desktop display variables into `env` when Milo runs
+ * inside a background service (such as `milo.service` installed via `install.sh`)
+ * that started before the graphical session exported `WAYLAND_DISPLAY` / `DISPLAY`.
+ */
+async function hydrateLinuxDisplayEnv(
+  deps: HyprlandProbeDeps = {},
+  signal?: AbortSignal,
+): Promise<void> {
+  const platform = deps.platform ?? process.platform
+  if (platform !== 'linux') return
+
+  const env = deps.env ?? process.env
+  const hasDisplay = Boolean(env.WAYLAND_DISPLAY || env.DISPLAY)
+  const hasCompositorMeta = Boolean(env.HYPRLAND_INSTANCE_SIGNATURE || env.XDG_CURRENT_DESKTOP)
+  if (hasDisplay && hasCompositorMeta) return
+
+  const runCommand = deps.runCommand ?? defaultRunCommand
+  const fileExists = deps.fileExists ?? existsSync
+  const readDir = deps.readDir ?? defaultReadDir
+
+  try {
+    const { stdout } = await runCommand('systemctl', ['--user', 'show-environment'], {
+      timeout: PROBE_TIMEOUT_MS,
+      maxBuffer: PROBE_MAX_BUFFER,
+      ...(signal ? { signal } : {}),
+    })
+    for (const line of stdout.split('\n')) {
+      const eq = line.indexOf('=')
+      if (eq <= 0) continue
+      const key = line.slice(0, eq).trim()
+      if (!DISPLAY_ENV_KEYS.has(key) || env[key]) continue
+      const value = unquoteSystemdEnvValue(line.slice(eq + 1).trim())
+      if (value) env[key] = value
+    }
+  } catch {
+    // systemd --user may be unavailable (e.g. non-systemd desktop or container)
+  }
+
+  if ((env.WAYLAND_DISPLAY || env.DISPLAY) && (env.HYPRLAND_INSTANCE_SIGNATURE || env.XDG_CURRENT_DESKTOP)) {
+    return
+  }
+
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  const runtimeDir =
+    env.XDG_RUNTIME_DIR || (!deps.env && uid !== undefined && uid !== 0 ? `/run/user/${uid}` : undefined)
+
+  if (runtimeDir) {
+    if (!env.WAYLAND_DISPLAY) {
+      const waylandSocket = readDir(runtimeDir)
+        .filter((entry) => /^wayland-\d+$/.test(entry))
+        .sort()[0]
+      if (waylandSocket) {
+        env.WAYLAND_DISPLAY = waylandSocket
+        if (!env.XDG_RUNTIME_DIR) env.XDG_RUNTIME_DIR = runtimeDir
+      }
+    }
+
+    if (!env.DBUS_SESSION_BUS_ADDRESS && fileExists(path.join(runtimeDir, 'bus'))) {
+      env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${path.join(runtimeDir, 'bus')}`
+    }
+
+    if (!env.HYPRLAND_INSTANCE_SIGNATURE) {
+      const hyprDir = path.join(runtimeDir, 'hypr')
+      const sig = readDir(hyprDir).find((entry) =>
+        fileExists(path.join(hyprDir, entry, '.socket.sock')),
+      )
+      if (sig) env.HYPRLAND_INSTANCE_SIGNATURE = sig
+    }
+  }
+
+  if (!env.DISPLAY && (!deps.env || deps.readDir)) {
+    const x11Socket = readDir('/tmp/.X11-unix')
+      .filter((entry) => /^X\d+$/.test(entry))
+      .sort()[0]
+    if (x11Socket) {
+      env.DISPLAY = `:${x11Socket.slice(1)}`
+    }
+  }
 }
 
 function defaultRunCommand(
@@ -489,8 +603,10 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     if (this.closed) throw new Error('Desktop driver has been closed.')
     const sdk = await this.loadSdk()
     if (this.driver) return { sdk, driver: this.driver }
+    const platform = this.probeDeps.platform ?? process.platform
+    await hydrateLinuxDisplayEnv({ ...this.probeDeps, env: process.env, platform })
     if (
-      process.platform === 'linux' &&
+      platform === 'linux' &&
       process.env.WAYLAND_DISPLAY &&
       process.env.CUA_DRIVER_RS_ENABLE_WAYLAND === undefined
     ) {
@@ -501,11 +617,12 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
   }
 
   async probe(signal?: AbortSignal): Promise<ComputerCapabilityStatus> {
-    if (process.platform !== 'linux') {
-      const reason = `Computer Use currently targets Linux (Omarchy/Hyprland); host platform is ${process.platform}.`
+    const platform = this.probeDeps.platform ?? process.platform
+    if (platform !== 'linux') {
+      const reason = `Computer Use currently targets Linux (Omarchy/Hyprland); host platform is ${platform}.`
       return {
         available: false,
-        platform: process.platform,
+        platform,
         sdkVersion: null,
         displayServer: 'unsupported',
         waylandEnabled: false,
@@ -514,10 +631,11 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
         inputModes: { accessibility: false, windowScopedPointer: false, xsendEvent: false, hyprlandPlugin: false },
         limitations: [reason],
         reason,
-        summary: `Unavailable (${process.platform} is not supported yet)`,
+        summary: `Unavailable (${platform} is not supported yet)`,
       }
     }
 
+    await hydrateLinuxDisplayEnv({ ...this.probeDeps, env: process.env, platform }, signal)
     const hasWayland = Boolean(process.env.WAYLAND_DISPLAY)
     const hasX11 = Boolean(process.env.DISPLAY)
     if (!hasWayland && !hasX11) {
