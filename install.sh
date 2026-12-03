@@ -8,7 +8,7 @@ MIN_NODE_MINOR=13
 
 REPO_URL="${MILO_REPO_URL:-$DEFAULT_REPO}"
 BRANCH="${MILO_BRANCH:-$DEFAULT_BRANCH}"
-INSTALL_SERVICE="${MILO_SERVICE:-0}"
+INSTALL_SERVICE="${MILO_SERVICE:-}"
 
 if [[ "$(id -u)" -eq 0 ]]; then
   INSTALL_DIR="${MILO_INSTALL_DIR:-/opt/milo}"
@@ -24,7 +24,6 @@ Milo installer (clones or updates from GitHub and builds CLI + Web UI)
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash -s -- --service
   curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash -s -- [options]
 
 Options:
@@ -32,7 +31,8 @@ Options:
   --bin-dir <path>  Executable directory (default: ~/.local/bin, or /usr/local/bin as root)
   --branch <ref>    Git branch to install/update (default: main)
   --repo <url>      Git repository URL (default: https://github.com/postEntropy/milo.git)
-  --service         Install and start milo serve as a background service (systemd/launchd)
+  --service         Install and start milo serve as a background service without prompting
+  --no-service      Skip the background service prompt
   -h, --help        Show this help
 
 Environment variables:
@@ -64,6 +64,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --service)
       INSTALL_SERVICE=1
+      shift
+      ;;
+    --no-service)
+      INSTALL_SERVICE=0
       shift
       ;;
     -h|--help)
@@ -170,6 +174,38 @@ echo "Installed Milo ${VERSION_STR}"
 echo "  Source:  ${INSTALL_DIR}"
 echo "  Command: ${BIN_DIR}/milo"
 echo "  Web UI:  ${BIN_DIR}/milo-web"
+
+HAS_TTY=0
+if [[ -r /dev/tty ]] && (exec </dev/tty) 2>/dev/null; then
+  HAS_TTY=1
+fi
+
+CONFIG_FILE="${MILO_HOME:-$HOME/.milo}/config.yml"
+if [[ "$HAS_TTY" -eq 1 && ! -f "$CONFIG_FILE" ]]; then
+  echo ""
+  printf "No Milo config found at %s. Run 'milo setup' now? [Y/n] " "$CONFIG_FILE"
+  read -r setup_reply </dev/tty || setup_reply=""
+  case "$setup_reply" in
+    [nN]|[nN][oO]) ;;
+    *)
+      "${BIN_DIR}/milo" setup </dev/tty
+      ;;
+  esac
+fi
+
+if [[ -z "$INSTALL_SERVICE" ]]; then
+  if [[ "$HAS_TTY" -eq 1 ]]; then
+    echo ""
+    printf "Install and start 'milo serve' as a background service? [y/N] "
+    read -r service_reply </dev/tty || service_reply=""
+    case "$service_reply" in
+      [yY]|[yY][eE][sS]) INSTALL_SERVICE=1 ;;
+      *) INSTALL_SERVICE=0 ;;
+    esac
+  else
+    INSTALL_SERVICE=0
+  fi
+fi
 
 if [[ "$INSTALL_SERVICE" == "1" || "$INSTALL_SERVICE" == "true" ]]; then
   echo ""

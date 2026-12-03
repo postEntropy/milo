@@ -40,11 +40,7 @@ the CLI and Web UI, and installs `milo` and `milo-web` on `PATH`:
 curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash
 ```
 
-To also install and start `milo serve` as a background service (`systemd` on Linux, `launchd` on macOS):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash -s -- --service
-```
+During installation, it offers to run `milo setup` (if no config exists yet) and install `milo serve` as a background service (`systemd` on Linux, `launchd` on macOS). For unattended installs, pass `--service` or `--no-service`.
 
 Requirements: `git`, `npm`, and Node.js >= 22.13 (`node:sqlite`).
 
