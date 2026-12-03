@@ -5,6 +5,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { findInstallRoot, formatInstallVersion, readInstallVersion } from '../core/version.js'
 import { errorMessage } from '../util/errors.js'
+import { installShellCompletions } from './completions.js'
 import { restartInstalledServiceIfActive } from './service.js'
 
 export interface UpdateIo {
@@ -401,6 +402,7 @@ export async function runUpdate(
     } else {
       out(`Switched ${beforeCommit} -> ${afterCommit}${refLabel}.`)
     }
+    installShellCompletions()
     const service = restartInstalledServiceIfActive()
     if (service.restarted) {
       out('Restarted the Milo background service.')

@@ -43,6 +43,7 @@ Usage:
   milo update                Pull commits from GitHub and rebuild (--check | --branch | --to | --force)
   milo export [path]         Export this Milo installation (~/.milo) to a .tar.gz archive
   milo import <archive>      Restore a Milo installation from an exported archive (--dry-run | --yes)
+  milo completions           Shell tab completion (bash | zsh | install)
   milo serve                 Run the enabled bot gateways and the web UI
   milo service               Manage the background service (install | uninstall | start | stop | restart | status | logs)
   milo web                   Run only the web UI (opens the browser)
@@ -222,6 +223,11 @@ async function main(): Promise<void> {
       case 'service': {
         const { runService } = await import('./service.js')
         process.exitCode = await runService(argv)
+        return
+      }
+      case 'completions': {
+        const { runCompletions } = await import('./completions.js')
+        process.exitCode = runCompletions(argv)
         return
       }
       case 'export': {

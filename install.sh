@@ -172,6 +172,7 @@ npm --prefix "${INSTALL_DIR}/web" run build
 
 write_wrapper "milo" "${INSTALL_DIR}/dist/bin/cli.js" "$NODE_BIN"
 write_wrapper "milo-web" "${INSTALL_DIR}/dist/bin/web.js" "$NODE_BIN"
+"${BIN_DIR}/milo" completions install >/dev/null 2>&1 || true
 
 VERSION_STR="$("${BIN_DIR}/milo" --version)"
 echo ""

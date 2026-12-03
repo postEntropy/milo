@@ -25,6 +25,7 @@ export type Command =
   | 'export'
   | 'import'
   | 'run'
+  | 'completions'
 
 export const SERVE_USAGE = [
   'Usage:',
@@ -51,6 +52,7 @@ const RESOURCE_COMMANDS = new Set<Command>([
   'service',
   'export',
   'import',
+  'completions',
 ])
 
 export function isResourceCommand(command: Command | null): command is Command {
