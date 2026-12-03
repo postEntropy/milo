@@ -75,7 +75,7 @@ private struct AnalyticsEvent: Decodable, Identifiable, Equatable, Sendable {
         if let model, !model.isEmpty { parts.append(model) }
         parts.append(duration(ms))
         if let inputTokens, let outputTokens {
-            parts.append("\(inputTokens.formatted()) in / \(outputTokens.formatted()) out")
+            parts.append("\(compactCount(inputTokens)) in / \(compactCount(outputTokens)) out")
         }
         if let surface, !surface.isEmpty { parts.append(surface) }
         if let session, !session.isEmpty { parts.append(session) }
@@ -437,6 +437,10 @@ struct AnalyticsView: View {
     @State private var catalogModels: [AnalyticsModel] = []
     @State private var selectedModel: String?
     @State private var showAllModels = false
+    /// Whether the page has scrolled past the Traces / Turns switch.
+    @State private var scrolledPastPicker = false
+    /// The token card showing its exact figure instead of the shortened one.
+    @State private var exactMetric: String?
     @State private var collapsedTurns: Set<String> = []
     @State private var inspectedSession: InspectedSession?
     @State private var error: String?
@@ -517,19 +521,25 @@ struct AnalyticsView: View {
                 VStack(alignment: .leading, spacing: MiloTheme.Space.six) {
                     heroCard
 
-                    if let error, !(errorIsConnection && appModel.connectionLine != nil) {
-                        MiloErrorPill(text: error)
-                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                    }
+                    viewPicker
 
-                    if let summary = activeSummary {
-                        metricsSection(summary)
-                        if !displayedModels.isEmpty {
-                            modelsSection(displayedModels)
+                    LazyVStack(alignment: .leading, spacing: MiloTheme.Space.six) {
+                        Group {
+                            if let error, !(errorIsConnection && appModel.connectionLine != nil) {
+                                MiloErrorPill(text: error)
+                                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                            }
+
+                            if let summary = activeSummary {
+                                metricsSection(summary)
+                                if !displayedModels.isEmpty {
+                                    modelsSection(displayedModels)
+                                }
+                            }
+
+                            tracesSection
                         }
                     }
-
-                    tracesSection
                 }
                 .padding(.horizontal, MiloTheme.margin)
                 .padding(.top, MiloTheme.Space.four)
@@ -538,13 +548,16 @@ struct AnalyticsView: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y > 250 } action: { _, past in
+                withAnimation(.snappy(duration: 0.2)) { scrolledPastPicker = past }
+            }
             .miloWallpaperBackground()
             .safeAreaInset(edge: .top, spacing: 0) {
                 if externalPath == nil || appModel.connectionLine != nil {
                     VStack(spacing: MiloTheme.Space.one) {
                         if externalPath == nil {
-                            HStack(spacing: 0) {
-                                Spacer(minLength: 0)
+                            HStack(spacing: MiloTheme.Space.two) {
+                                if scrolledPastPicker { barPicker(fill: true) } else { Spacer(minLength: 0) }
                                 refreshButton
                                     .buttonStyle(.glass)
                                     .buttonBorderShape(.circle)
@@ -564,6 +577,9 @@ struct AnalyticsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if externalPath != nil {
+                    if scrolledPastPicker {
+                        ToolbarItem(placement: .principal) { barPicker(fill: false) }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         refreshButton
                             .tint(MiloTheme.foreground)
@@ -663,18 +679,29 @@ struct AnalyticsView: View {
                 .contentTransition(.numericText())
                 .padding(.top, MiloTheme.Space.one)
             }
-
-            Picker("View", selection: $viewMode) {
-                ForEach(AnalyticsViewMode.allCases) { mode in
-                    Text(mode.label).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.top, MiloTheme.Space.one)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(MiloTheme.Space.five)
-        .glassCard(radius: MiloTheme.Radius.xl)
+        .padding(.horizontal, MiloTheme.Space.two)
+    }
+
+    /// The Traces / Turns switch, kept in view while the page scrolls under it.
+    private var viewPicker: some View {
+        Picker("View", selection: $viewMode) {
+            ForEach(AnalyticsViewMode.allCases) { mode in
+                Text(mode.label).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+    }
+
+    /// The same switch, small enough to sit in the top bar beside refresh once the page
+    /// has scrolled past its place in the flow.
+    private func barPicker(fill: Bool) -> some View {
+        viewPicker
+            .frame(maxWidth: fill ? .infinity : 190)
+            .padding(MiloTheme.Space.one)
+            .glassEffect(.regular, in: Capsule())
+            .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .trailing)))
     }
 
     @ViewBuilder
@@ -687,59 +714,50 @@ struct AnalyticsView: View {
                     icon: "cpu",
                     iconTone: MiloTheme.accent
                 )
-                if let count = summary.embeddingRequests, count > 0 {
-                    metric(
-                        "Embedding requests",
-                        count.formatted(),
-                        icon: "point.3.connected.trianglepath.dotted",
-                        iconTone: MiloTheme.secondary
-                    )
-                }
-            }
-
-            HStack(spacing: MiloTheme.Space.two) {
                 metric(
                     "Average request",
                     summary.averageMs.map { duration($0) } ?? "—",
                     icon: "timer",
                     iconTone: MiloTheme.muted
                 )
-                metric(
-                    "Failed events",
-                    summary.failures.formatted(),
-                    icon: summary.failures > 0 ? "exclamationmark.triangle.fill" : "checkmark.circle",
-                    iconTone: summary.failures > 0 ? MiloTheme.danger : MiloTheme.success,
-                    failed: summary.failures > 0
-                )
             }
 
             HStack(spacing: MiloTheme.Space.two) {
                 metric(
                     "Input tokens",
-                    summary.inputTokens.formatted(),
+                    compactCount(summary.inputTokens),
                     icon: "arrow.down.circle",
-                    iconTone: MiloTheme.secondary
+                    iconTone: MiloTheme.secondary,
+                    exact: summary.inputTokens.formatted()
                 )
                 metric(
                     "Output tokens",
-                    summary.outputTokens.formatted(),
+                    compactCount(summary.outputTokens),
                     icon: "arrow.up.circle",
-                    iconTone: MiloTheme.accent
+                    iconTone: MiloTheme.accent,
+                    exact: summary.outputTokens.formatted()
                 )
             }
 
-            if summary.requestsWithUsage < summary.requests {
-                Label(
-                    "Token counts are available for \(summary.requestsWithUsage.formatted()) of \(summary.requests.formatted()) requests.",
-                    systemImage: "info.circle"
-                )
-                .font(MiloTheme.Text.small)
-                .foregroundStyle(MiloTheme.muted)
-                .padding(MiloTheme.Space.four)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .glassCard(fill: MiloTheme.surfaceWarm)
+            if let note = metricsNote(summary) {
+                Text(note)
+                    .font(MiloTheme.Text.meta)
+                    .foregroundStyle(MiloTheme.muted)
+                    .padding(.horizontal, MiloTheme.Space.two)
             }
         }
+    }
+
+    /// What the cards leave out: embeddings, and the requests that reported no tokens.
+    private func metricsNote(_ summary: AnalyticsSummary) -> String? {
+        var parts: [String] = []
+        if let count = summary.embeddingRequests, count > 0 {
+            parts.append("\(count.formatted()) embedding requests")
+        }
+        if summary.requestsWithUsage < summary.requests {
+            parts.append("Tokens counted for \(summary.requestsWithUsage.formatted()) of \(summary.requests.formatted()) requests")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func metric(
@@ -747,7 +765,8 @@ struct AnalyticsView: View {
         _ value: String,
         icon: String,
         iconTone: Color,
-        failed: Bool = false
+        failed: Bool = false,
+        exact: String? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
             HStack(spacing: MiloTheme.Space.two) {
@@ -759,7 +778,7 @@ struct AnalyticsView: View {
                     .foregroundStyle(MiloTheme.muted)
                     .lineLimit(1)
             }
-            Text(value)
+            Text(exactMetric == label ? (exact ?? value) : value)
                 .font(MiloTheme.Text.title.monospacedDigit())
                 .foregroundStyle(failed ? MiloTheme.danger : MiloTheme.foreground)
                 .lineLimit(1)
@@ -769,6 +788,12 @@ struct AnalyticsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(MiloTheme.Space.four)
         .glassCard(tint: failed ? MiloTheme.danger.opacity(0.14) : nil)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard exact != nil else { return }
+            withAnimation(.snappy(duration: 0.2)) { exactMetric = exactMetric == label ? nil : label }
+        }
+        .accessibilityValue(exact ?? value)
     }
 
     private func toggleModel(_ modelName: String) {
@@ -828,10 +853,7 @@ struct AnalyticsView: View {
                     } label: {
                         VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
                             HStack(alignment: .center, spacing: MiloTheme.Space.two) {
-                                Image(systemName: isSelected ? "checkmark.circle.fill" : "cpu")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(isSelected ? MiloTheme.accent : MiloTheme.muted)
-                                    .contentTransition(.symbolEffect(.replace))
+                                ProviderMark(id: providerId(forModel: item.model), size: 18)
 
                                 Text(item.model)
                                     .font(MiloTheme.Text.body.weight(.semibold))
@@ -860,38 +882,22 @@ struct AnalyticsView: View {
                             }
                             .frame(height: 5)
 
-                            Text("\(item.inputTokens.formatted()) input · \(item.outputTokens.formatted()) output")
-                                .font(MiloTheme.Text.small.monospacedDigit())
-                                .foregroundStyle(MiloTheme.muted)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-
-                            HStack(spacing: MiloTheme.Space.two) {
+                            HStack(spacing: MiloTheme.Space.one) {
                                 Text("\(item.requests.formatted()) \(item.requests == 1 ? "request" : "requests")")
-                                    .font(MiloTheme.Text.meta.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(isSelected ? MiloTheme.accent : MiloTheme.foreground2)
-                                    .lineLimit(1)
-                                    .fixedSize()
-                                    .padding(.horizontal, MiloTheme.Space.three)
-                                    .padding(.vertical, MiloTheme.Space.one + 1)
-                                    .background(
-                                        isSelected ? MiloTheme.accent.opacity(0.18) : MiloTheme.surfaceRaised,
-                                        in: Capsule()
-                                    )
-
                                 if item.failures > 0 {
+                                    Text("·").foregroundStyle(MiloTheme.muted)
                                     Text("\(item.failures.formatted()) failed")
-                                        .font(MiloTheme.Text.meta.weight(.semibold).monospacedDigit())
                                         .foregroundStyle(MiloTheme.danger)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                        .padding(.horizontal, MiloTheme.Space.three)
-                                        .padding(.vertical, MiloTheme.Space.one + 1)
-                                        .background(MiloTheme.danger.opacity(0.14), in: Capsule())
                                 }
-
+                                Text("·").foregroundStyle(MiloTheme.muted)
+                                Text("\(compactCount(item.inputTokens)) in / \(compactCount(item.outputTokens)) out")
+                                    .foregroundStyle(MiloTheme.muted)
                                 Spacer(minLength: 0)
                             }
+                            .font(MiloTheme.Text.small.weight(.medium).monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(MiloTheme.Space.four)
@@ -990,7 +996,7 @@ struct AnalyticsView: View {
                     )
                     .transition(.opacity)
                 } else {
-                    LazyVStack(spacing: MiloTheme.Space.four) {
+                    LazyVStack(spacing: 0) {
                         ForEach(turnsReport.turns, id: \.listKey) { turn in
                             let key = turn.listKey
                             TurnTimelineCard(
@@ -1028,7 +1034,7 @@ struct AnalyticsView: View {
                     )
                     .transition(.opacity)
                 } else {
-                    LazyVStack(spacing: MiloTheme.Space.two) {
+                    LazyVStack(spacing: 0) {
                         ForEach(report.events) { item in
                             TraceEventRow(item: item) {
                                 pushDetail(item.id)
@@ -1377,11 +1383,9 @@ private struct TraceEventRow: View, Equatable {
 
                 HStack(spacing: MiloTheme.Space.two) {
                     Text(EventKindFilter.displayLabel(for: item.event))
-                        .font(MiloTheme.Text.meta.weight(.medium))
+                        .font(MiloTheme.Text.small.weight(.medium))
                         .foregroundStyle(MiloTheme.foreground2)
-                        .padding(.horizontal, MiloTheme.Space.two + 2)
-                        .padding(.vertical, 3)
-                        .background(MiloTheme.surfaceRaised, in: Capsule())
+                        .fixedSize()
 
                     Text(item.detailsLine)
                         .font(MiloTheme.Text.small.monospacedDigit())
@@ -1396,13 +1400,43 @@ private struct TraceEventRow: View, Equatable {
                         .lineLimit(2)
                 }
             }
-            .padding(MiloTheme.Space.four)
+            .padding(.vertical, MiloTheme.Space.three)
+            .padding(.horizontal, MiloTheme.Space.two)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
+            .contentShape(Rectangle())
         }
         .buttonStyle(PressableStyle())
-        .glassCard(interactive: true)
+        .listDivider()
     }
+}
+
+/// A hairline under a row in a flat list, the way the system lists rule their rows.
+private extension View {
+    func listDivider() -> some View {
+        overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color(.separator))
+                .frame(height: 0.5)
+                .padding(.horizontal, MiloTheme.Space.two)
+        }
+    }
+}
+
+/// The provider whose mark a model wears: a `vendor/model` slug is routed through
+/// OpenRouter, and the first-party families name their own provider. Anything else
+/// has no mark and gets the generic one.
+private func providerId(forModel model: String) -> String {
+    let name = model.lowercased()
+    if name.contains("/") { return "openrouter" }
+    if name.hasPrefix("claude") { return "anthropic" }
+    if name.hasPrefix("gpt") || name.hasPrefix("chatgpt") || name.hasPrefix("codex")
+        || name.range(of: #"^o\d"#, options: .regularExpression) != nil { return "openai" }
+    return ""
+}
+
+/// A count shortened to what fits a line: 332M, 2.96M, 1.5K.
+private func compactCount(_ value: Int) -> String {
+    value.formatted(.number.notation(.compactName).precision(.significantDigits(1...3)))
 }
 
 private func duration(_ ms: Double) -> String {
@@ -2288,7 +2322,7 @@ struct SessionTracesSheet: View {
                             emptyState
                         } else {
                             timelineHeader(report)
-                            LazyVStack(spacing: MiloTheme.Space.four) {
+                            LazyVStack(spacing: 0) {
                                 ForEach(orderedTurns) { turn in
                                     TurnTimelineCard(
                                         turn: turn,
@@ -2677,9 +2711,10 @@ private struct TurnTimelineCard: View {
                 .transition(.opacity)
             }
         }
-        .padding(MiloTheme.Space.four)
+        .padding(.vertical, MiloTheme.Space.three)
+        .padding(.horizontal, MiloTheme.Space.two)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard()
+        .listDivider()
     }
 
     private var turnMetadataLine: String {
