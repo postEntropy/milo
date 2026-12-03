@@ -626,6 +626,7 @@ struct CrewView: View {
             work: work,
             loading: loading,
             error: error ?? visibleRefreshError,
+            isTab: externalPath == nil,
             onDismissError: { error = nil; refreshError = nil; refreshErrorIsConnection = false },
             onNewBot: {
                 error = nil
@@ -2219,6 +2220,9 @@ private struct CrewHome<BotCardView: View, WorkRowView: View>: View {
     let work: [DelegatedWork]
     let loading: Bool
     let error: String?
+    /// Whether this page is the tab itself, with no navigation bar above it. It keeps the
+    /// row the other tabs reserve for their buttons, so every header starts at one height.
+    let isTab: Bool
     let onDismissError: () -> Void
     let onNewBot: () -> Void
     let onRefresh: () async -> Void
@@ -2295,8 +2299,7 @@ private struct CrewHome<BotCardView: View, WorkRowView: View>: View {
                         .padding(.top, MiloTheme.Space.one)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(MiloTheme.Space.five)
-                .miloGlassCard(radius: MiloTheme.Radius.xl)
+                .padding(.horizontal, MiloTheme.Space.two)
 
                 if let error { HStack { MiloErrorPill(text: error); Button("Dismiss", action: onDismissError) } }
 
@@ -2371,11 +2374,14 @@ private struct CrewHome<BotCardView: View, WorkRowView: View>: View {
         }
         .miloWallpaperBackground()
         .safeAreaInset(edge: .top, spacing: 0) {
-            if model.connectionLine != nil {
-                ConnectionPill()
-                    .padding(.horizontal, MiloTheme.margin)
-                    .padding(.bottom, MiloTheme.Space.two)
-                    .animation(.smooth(duration: 0.22), value: model.connectionLine)
+            if isTab || model.connectionLine != nil {
+                VStack(spacing: MiloTheme.Space.one) {
+                    if isTab { Color.clear.frame(height: 46) }
+                    ConnectionPill()
+                }
+                .padding(.horizontal, MiloTheme.margin)
+                .padding(.bottom, MiloTheme.Space.two)
+                .animation(.smooth(duration: 0.22), value: model.connectionLine)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {

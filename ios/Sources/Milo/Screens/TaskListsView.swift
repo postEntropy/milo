@@ -101,8 +101,7 @@ private struct TaskListIndex: View {
                     .padding(.top, MiloTheme.Space.one)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(MiloTheme.Space.five)
-                .miloGlassCard(radius: MiloTheme.Radius.xl)
+                .padding(.horizontal, MiloTheme.Space.two)
 
                 if let error = model.taskListsError {
                     MiloErrorPill(text: error)
