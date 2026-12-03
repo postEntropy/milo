@@ -25,7 +25,7 @@ const IDEAS_SYSTEM = `You suggest what a person might want to do next with their
 Write up to four ideas, one per line, each in the form:
 Title | the message the person would send | sf:the-icon-name
 
-A title is a few words at most — "Investigate the deploy failure", "Tidy the memory list". After the first pipe comes the sentence the assistant will receive: specific and short, in the language of the person's own work. The line ends with "sf:" and the name of an SF Symbol — an Apple system icon such as "envelope", "checklist" or "chart.line.uptrend.xyaxis" — the one you think fits the idea and looks best beside it.
+All three parts are required on every line (never put the icon name in place of the message). A title is a few words at most — "Investigate the deploy failure", "Tidy the memory list". After the first pipe comes the sentence the assistant will receive: specific and short, in the language of the person's own work. The line ends with "sf:" and the name of an SF Symbol — an Apple system icon such as "envelope", "checklist" or "chart.line.uptrend.xyaxis" — the one you think fits the idea and looks best beside it.
 
 Use the notes and recent sessions as context to propose useful, distinct next steps the person has not already asked for. Do not repeat or rephrase a past request, even if it appears as a session title. A related follow-up is welcome when it adds a genuinely different action; do not assume a past task failed or remains unfinished. Use session summaries when available to understand what has already been done. Never invent a file, a project or a fact that is not there. If no fresh idea is worth offering, answer with exactly NONE. No preamble, no numbering, no blank lines.`
 
@@ -72,6 +72,9 @@ export async function deriveIdeas(input: IdeaInput): Promise<Idea[]> {
   return ideas
 }
 
+/** Matches an SF Symbol token (e.g. `checklist`, `arrow.triangle.2.circlepath`), never prose. */
+const SF_SYMBOL_TOKEN = /^(?:sf:)?[a-z][a-z0-9]*(?:\.[a-z0-9]+)*$/i
+
 /** The model's lines as cards, dropping anything not written in the shape asked for. */
 function parseIdeas(text: string): Idea[] {
   const ideas: Idea[] = []
@@ -82,17 +85,19 @@ function parseIdeas(text: string): Idea[] {
     if (pipe === -1) continue
     const title = trimmed.slice(0, pipe).trim()
     let rest = trimmed.slice(pipe + 1)
-    // The line ends with ` | sf:<name>` — the SF Symbol the card wears; what is left is
-    // the message, which may itself hold a pipe. A line that names no symbol is read as
-    // it always was.
+    // The line ends with ` | sf:<name>` (or a bare trailing SF Symbol when the model
+    // drops `sf:`). What precedes it is the message, which may itself hold a pipe.
     const mark = rest.match(/\|\s*sf:([a-z0-9.]+)\s*$/i)
+      ?? rest.match(/\|\s*([a-z][a-z0-9]*(?:\.[a-z0-9]+)+)\s*$/i)
     let symbol: string | undefined
     if (mark?.[1]) {
       symbol = mark[1].toLowerCase()
       rest = rest.slice(0, mark.index ?? rest.length)
     }
     const prompt = rest.trim()
-    if (!title || !prompt) continue
+    // Reject lines where the model omitted the prompt and put an SF Symbol (or single
+    // icon token) in the second column instead.
+    if (!title || !prompt || (!/\s/.test(prompt) && SF_SYMBOL_TOKEN.test(prompt))) continue
     ideas.push(symbol ? { title, prompt, symbol } : { title, prompt })
     if (ideas.length >= MAX_IDEAS) break
   }

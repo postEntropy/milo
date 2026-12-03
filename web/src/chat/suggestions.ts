@@ -23,9 +23,22 @@ export interface SuggestInput {
   /** Saved sessions, newest first, as the sidebar lists them. */
   sessions: { id: string; title?: string; preview: string; messageCount: number; recap?: string }[]
   /** Ideas the model drew from what Milo knows; null until they arrive. */
-  ideas?: { title: string; prompt: string }[] | null
+  ideas?: { title: string; prompt: string; symbol?: string }[] | null
   /** The session on screen, which is never offered back to itself. */
   currentId?: string
+}
+
+/** Maps an optional SF Symbol name from `deriveIdeas` to a web suggestion icon. */
+function iconForSymbol(symbol?: string): SuggestionIcon {
+  if (!symbol) return 'spark'
+  const s = symbol.toLowerCase()
+  if (s.includes('checklist') || s.includes('checkmark') || s.startsWith('list.')) return 'list-check'
+  if (s.includes('envelope') || s.includes('mail') || s.includes('tray')) return 'mail'
+  if (s.includes('circlepath') || s.includes('repeat') || s.includes('clockwise')) return 'repeat'
+  if (s.includes('terminal') || s.includes('chevron.left.forwardslash') || s.includes('hammer') || s.includes('wrench')) return 'terminal'
+  if (s.includes('doc') || s.includes('folder')) return 'file'
+  if (s.includes('gear') || s.includes('slider')) return 'settings'
+  return 'spark'
 }
 
 /**
@@ -49,7 +62,7 @@ export function buildSuggestions({ sessions, ideas, currentId }: SuggestInput): 
   }
 
   const generated: Suggestion[] = (ideas ?? []).map((idea) => ({
-    icon: 'spark',
+    icon: iconForSymbol(idea.symbol),
     title: idea.title,
     detail: idea.prompt,
     prompt: idea.prompt,

@@ -78,6 +78,21 @@ describe('buildSuggestions', () => {
     expect(cards[1].title).toBe('Investigate the deploy')
   })
 
+  it('maps SF Symbols on generated ideas to web suggestion icons', () => {
+    const cards = buildSuggestions({
+      sessions: [],
+      ideas: [
+        { title: 'Check build', prompt: 'Validate the build output.', symbol: 'checklist' },
+        { title: 'Sync loop', prompt: 'Review the livesync cycle.', symbol: 'arrow.triangle.2.circlepath' },
+        { title: 'Unknown', prompt: 'Do something novel.', symbol: 'wand.and.stars' },
+      ],
+    })
+
+    expect(cards[0].icon).toBe('list-check')
+    expect(cards[1].icon).toBe('repeat')
+    expect(cards[2].icon).toBe('spark')
+  })
+
   it('stands on the four when no ideas have arrived', () => {
     expect(buildSuggestions({ sessions: [], ideas: null })).toEqual(defaultSuggestions)
   })

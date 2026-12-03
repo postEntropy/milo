@@ -50,6 +50,25 @@ describe('deriveIdeas', () => {
     ])
   })
 
+  it('drops lines that put an SF Symbol where the prompt belongs, and reads bare dotted symbols', async () => {
+    const provider = new ScriptedProvider([
+      answered(
+        'Validar compile_mod.sh | checklist\n' +
+          'Adicionar testes | checkmark\n' +
+          'Revisar Livesync | arrow.triangle.2.circlepath\n' +
+          'Check build output | Run the build script and check the artifact. | arrow.triangle.2.circlepath',
+      ),
+    ])
+
+    expect(await deriveIdeas(input(provider))).toEqual([
+      {
+        title: 'Check build output',
+        prompt: 'Run the build script and check the artifact.',
+        symbol: 'arrow.triangle.2.circlepath',
+      },
+    ])
+  })
+
   it('drops lines that are not in the shape, and blank ones', async () => {
     const provider = new ScriptedProvider([
       answered('\n- No pipe here\nPlan a change | Help me plan this.\nA title with nothing after |\n'),
