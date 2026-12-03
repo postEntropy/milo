@@ -127,7 +127,7 @@ NODE_BIN="$(command -v node)"
 mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
 
 if [[ -d "${INSTALL_DIR}/.git" ]]; then
-  echo "Updating Milo in ${INSTALL_DIR} (branch: ${BRANCH})..."
+  echo "[1/5] Updating Milo in ${INSTALL_DIR} (branch: ${BRANCH})..."
   if [[ -n "$(git -C "$INSTALL_DIR" status --porcelain)" ]]; then
     echo "Error: ${INSTALL_DIR} has uncommitted local changes. Commit or stash them first." >&2
     exit 1
@@ -143,26 +143,31 @@ elif [[ -e "$INSTALL_DIR" && -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]]
   echo "Error: ${INSTALL_DIR} exists and is not a git repository." >&2
   exit 1
 else
-  echo "Cloning Milo (${BRANCH}) into ${INSTALL_DIR}..."
+  echo "[1/5] Cloning Milo (${BRANCH}) into ${INSTALL_DIR}..."
   git clone --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR"
 fi
 
-echo "Installing dependencies and building Milo..."
 # Keep devDependencies even if NODE_ENV=production is set in the shell.
 export NODE_ENV=development
+
+echo "[2/5] Installing CLI dependencies..."
 if [[ -f "${INSTALL_DIR}/package-lock.json" ]]; then
-  npm --prefix "$INSTALL_DIR" ci --include=dev
+  npm --prefix "$INSTALL_DIR" ci --include=dev --no-audit --no-fund --loglevel=info
 else
-  npm --prefix "$INSTALL_DIR" install --include=dev
+  npm --prefix "$INSTALL_DIR" install --include=dev --no-audit --no-fund --loglevel=info
 fi
+
+echo "[3/5] Building CLI..."
 npm --prefix "$INSTALL_DIR" run build
 
-echo "Building Web UI..."
+echo "[4/5] Installing Web UI dependencies..."
 if [[ -f "${INSTALL_DIR}/web/package-lock.json" ]]; then
-  npm --prefix "${INSTALL_DIR}/web" ci --include=dev
+  npm --prefix "${INSTALL_DIR}/web" ci --include=dev --no-audit --no-fund --loglevel=info
 else
-  npm --prefix "${INSTALL_DIR}/web" install --include=dev
+  npm --prefix "${INSTALL_DIR}/web" install --include=dev --no-audit --no-fund --loglevel=info
 fi
+
+echo "[5/5] Building Web UI..."
 npm --prefix "${INSTALL_DIR}/web" run build
 
 write_wrapper "milo" "${INSTALL_DIR}/dist/bin/cli.js" "$NODE_BIN"
