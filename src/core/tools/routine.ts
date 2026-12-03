@@ -13,6 +13,7 @@ import {
   type RoutineGateway,
   type RoutineTarget,
 } from '../routines.js'
+import { isProjectIcon, projectIconNames, type ProjectIcon } from '../project-icons.js'
 import { plural } from '../../util/format.js'
 import type { RoutineStore, Tool, ToolContext, ToolResult } from './types.js'
 
@@ -40,6 +41,12 @@ const schema = z.object({
     .optional()
     .describe(
       'What to call the routine — a short title of two or three words, capitalised, e.g. "Daily briefing" or "Deploy status", never the sentence it was asked as. Name every routine you create rather than leaving this out: the name is how the person refers to it and how its message is signed in the chat. Absent: the first words of the prompt are used.',
+    ),
+  icon: z
+    .string()
+    .optional()
+    .describe(
+      `An icon id from (${projectIconNames()}) that fits what the routine does — e.g. "mail" for inbox checks, "branch" for repo digests, "tasks" for planning, "chart" for metrics, "server" for ops. Pick one whenever you create a routine so it is easy to spot in the Routines list; pass "" on update to reset it.`,
     ),
   every: z
     .string()
@@ -121,6 +128,14 @@ function validateRoutineAllow(allow: string[] | undefined, availableTools: strin
   return null
 }
 
+function validateRoutineIcon(icon: string | undefined): string | null {
+  if (icon === undefined || icon === '') return null
+  if (!isProjectIcon(icon)) {
+    return `Unknown icon "${icon}". Valid icons: ${projectIconNames()}.`
+  }
+  return null
+}
+
 export const routineTool: Tool<RoutineArgs> = {
   name: 'routine',
   description:
@@ -182,6 +197,8 @@ async function handleCreate(args: RoutineArgs, ctx: ToolContext, routines: Routi
   }
   const grantError = validateRoutineAllow(args.allow, ctx.availableTools)
   if (grantError) return { content: grantError, isError: true }
+  const iconError = validateRoutineIcon(args.icon)
+  if (iconError) return { content: iconError, isError: true }
   const when = parseWhen({
     every: args.every,
     at: args.at,
@@ -204,6 +221,7 @@ async function handleCreate(args: RoutineArgs, ctx: ToolContext, routines: Routi
     const routine = await routines.create({
       prompt,
       name: args.name,
+      icon: args.icon && isProjectIcon(args.icon) ? args.icon : undefined,
       when,
       target,
       limit: args.limit && args.limit > 0 ? args.limit : undefined,
@@ -230,6 +248,8 @@ async function handleUpdate(args: RoutineArgs, ctx: ToolContext, routines: Routi
   }
   const grantError = validateRoutineAllow(args.allow, ctx.availableTools)
   if (grantError) return { content: grantError, isError: true }
+  const iconError = validateRoutineIcon(args.icon)
+  if (iconError) return { content: iconError, isError: true }
   const existing = routines.list().find((routine) => routine.id === id)
   if (!existing) return { content: `No routine ${id}.`, isError: true }
 
@@ -264,6 +284,7 @@ async function handleUpdate(args: RoutineArgs, ctx: ToolContext, routines: Routi
   const patch: Partial<Omit<Routine, 'id' | 'createdAt'>> = {}
   if (args.prompt !== undefined) patch.prompt = args.prompt.trim()
   if (args.name !== undefined) patch.name = args.name
+  if (args.icon !== undefined) patch.icon = isProjectIcon(args.icon) ? (args.icon as ProjectIcon) : undefined
   if (when !== undefined) patch.when = when
   if (target !== undefined) patch.target = target
   // `0` is a ceiling taken off, which the store is the one that reads — the same way an

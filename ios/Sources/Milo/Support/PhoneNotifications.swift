@@ -148,8 +148,10 @@ final class PhoneNotifications: NSObject, UNUserNotificationCenterDelegate {
         guard await authorization() == true else { return }
 
         let now = Date().timeIntervalSince1970 * 1000
+        // Silent routines only speak when there is something to report; a blind local
+        // reminder cannot know whether a run stayed quiet, so it must not fire on schedule.
         let upcoming = routines
-            .filter(\.enabled)
+            .filter { $0.enabled && !$0.finished && $0.silentLabel == nil }
             .flatMap { routine in routine.upcoming.filter { $0 > now }.map { (routine: routine, at: $0) } }
             .sorted { $0.at < $1.at }
 

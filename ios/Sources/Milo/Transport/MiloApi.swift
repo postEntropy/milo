@@ -485,6 +485,23 @@ enum MiloApi {
         _ = try await call("routine-enable", ["id": id, "enabled": enabled], account: account, as: Ack.self)
     }
 
+    static func updateRoutine(_ account: Account, update: RoutineUpdate) async throws {
+        var body: [String: Any] = [
+            "id": update.id,
+            "name": update.name,
+            "icon": update.icon,
+            "prompt": update.prompt,
+            "silent": update.silent,
+            "target": update.target.dictionary,
+        ]
+        if let every = update.every { body["every"] = every }
+        if let at = update.at { body["at"] = at }
+        if let days = update.days { body["days"] = days }
+        if let dayOfMonth = update.dayOfMonth { body["dayOfMonth"] = dayOfMonth }
+        if let month = update.month { body["month"] = month }
+        _ = try await call("routine-update", body, account: account, as: Ack.self)
+    }
+
     static func removeRoutine(_ account: Account, id: String) async throws {
         _ = try await call("routine-remove", ["id": id], account: account, as: Ack.self)
     }
@@ -1049,10 +1066,46 @@ struct SetupJobStatus: Decodable, Equatable {
 /// A scheduled routine, as the Routines screen lists it. Read leniently, like a session
 /// row: the daemon's own labels are drawn rather than recomputed here, so a shape this
 /// build does not know costs that field, never the list.
+struct RoutineWhenSpec: Decodable, Hashable {
+    let kind: String
+    let minutes: Double?
+    let time: String?
+    let days: [Int]?
+    let dayOfMonth: [Int]?
+    let month: [Int]?
+}
+
+struct RoutineTargetSpec: Decodable, Hashable, Sendable {
+    let gateway: String
+    let chatId: String?
+
+    var dictionary: [String: Any] {
+        if gateway == "none" { return ["gateway": "none"] }
+        return ["gateway": gateway, "chatId": chatId ?? ""]
+    }
+}
+
+struct RoutineUpdate: Sendable {
+    let id: String
+    let name: String
+    let icon: String
+    let prompt: String
+    let every: String?
+    let at: String?
+    let days: [String]?
+    let dayOfMonth: [String]?
+    let month: [String]?
+    let target: RoutineTargetSpec
+    let silent: Bool
+}
+
 struct RoutineSummary: Decodable, Identifiable, Hashable {
     let id: String
     let name: String?
+    let icon: String?
     let prompt: String
+    let when: RoutineWhenSpec?
+    let target: RoutineTargetSpec?
     /// The schedule and the destination, said by the daemon's own describers.
     let whenLabel: String
     let targetLabel: String
@@ -1066,6 +1119,7 @@ struct RoutineSummary: Decodable, Identifiable, Hashable {
     let finished: Bool
     /// The tools it may use unattended, approved when it was made.
     let allow: [String]
+    let silent: Bool?
     /// What a run that had nothing to report does, in the daemon's words. Nil when
     /// every run speaks, and on a daemon that predates the mode.
     let silentLabel: String?
@@ -1073,15 +1127,18 @@ struct RoutineSummary: Decodable, Identifiable, Hashable {
     let lastResult: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, prompt, whenLabel, targetLabel, nextRunAt, nextRuns, enabled, allow, lastRunAt, lastResult
-        case finished, silentLabel
+        case id, name, icon, prompt, when, target, whenLabel, targetLabel, nextRunAt, nextRuns, enabled, allow, lastRunAt, lastResult
+        case finished, silent, silentLabel
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         name = try container.decodeIfPresent(String.self, forKey: .name)
+        icon = try container.decodeIfPresent(String.self, forKey: .icon)
         prompt = try container.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+        when = try container.decodeIfPresent(RoutineWhenSpec.self, forKey: .when)
+        target = try container.decodeIfPresent(RoutineTargetSpec.self, forKey: .target)
         whenLabel = try container.decodeIfPresent(String.self, forKey: .whenLabel) ?? ""
         targetLabel = try container.decodeIfPresent(String.self, forKey: .targetLabel) ?? ""
         nextRunAt = try container.decodeIfPresent(Double.self, forKey: .nextRunAt)
@@ -1089,6 +1146,7 @@ struct RoutineSummary: Decodable, Identifiable, Hashable {
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         finished = try container.decodeIfPresent(Bool.self, forKey: .finished) ?? false
         allow = try container.decodeIfPresent([String].self, forKey: .allow) ?? []
+        silent = try container.decodeIfPresent(Bool.self, forKey: .silent)
         silentLabel = try container.decodeIfPresent(String.self, forKey: .silentLabel)
         lastRunAt = try container.decodeIfPresent(Double.self, forKey: .lastRunAt)
         lastResult = try container.decodeIfPresent(String.self, forKey: .lastResult)
@@ -1154,6 +1212,7 @@ struct RoutineFeedEntry: Decodable, Identifiable, Hashable {
     let runId: String
     /// The routine's name, or the words it opened with.
     let routine: String
+    let icon: String?
     let at: Double
     let answer: String
 
@@ -1163,7 +1222,7 @@ struct RoutineFeedEntry: Decodable, Identifiable, Hashable {
 
     private enum CodingKeys: String, CodingKey {
         case routineId = "id"
-        case runId, routine, at, answer
+        case runId, routine, icon, at, answer
     }
 
     init(from decoder: Decoder) throws {
@@ -1171,6 +1230,7 @@ struct RoutineFeedEntry: Decodable, Identifiable, Hashable {
         routineId = try container.decode(String.self, forKey: .routineId)
         runId = try container.decodeIfPresent(String.self, forKey: .runId) ?? routineId
         routine = try container.decodeIfPresent(String.self, forKey: .routine) ?? ""
+        icon = try container.decodeIfPresent(String.self, forKey: .icon)
         at = try container.decodeIfPresent(Double.self, forKey: .at) ?? 0
         answer = try container.decodeIfPresent(String.self, forKey: .answer) ?? ""
     }

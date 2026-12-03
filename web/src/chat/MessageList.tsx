@@ -20,6 +20,7 @@ import { toolIconName } from '../ui/tool-icons.js'
 import { ImageViewer } from '../ui/ImageViewer.js'
 import { WaitLine } from '../ui/WaitLine.js'
 import { extractToolBot } from '../../../src/core/crew-avatars.js'
+import { extractCreatedRoutine } from '../../../src/core/routine-card.js'
 import { BotAvatar, botAvatarOf, botToneOf } from '../crew/BotAvatar.js'
 import { defaultSuggestions, type Suggestion } from './suggestions.js'
 import type { ChatMessage } from './message.js'
@@ -61,6 +62,7 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
   const hasDetail = change !== null || result !== null || preview !== null || !!tool.input
   const canOpen = hasDetail || tool.state === 'running'
   const bot = extractToolBot(tool, crewBots)
+  const routine = bot ? null : extractCreatedRoutine(tool, { sessionId })
   const line = <code>
     {bot
       ? <BotAvatar avatar={bot.avatar} state={tool.state} size={26} className="tool-bot-avatar" />
@@ -70,6 +72,11 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
         <span className="tool-name">{bot.name}</span>
         {(bot.task || value) && <span className="tool-value">{bot.task ?? value}</span>}
         {bot.model && <span className="tool-bot-model">{bot.model}</span>}
+      </>
+    ) : routine ? (
+      <>
+        <span className="tool-name">{routine.name}</span>
+        {routine.summary && <span className="tool-value">{routine.summary}</span>}
       </>
     ) : (
       <>
@@ -83,6 +90,67 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
     </span>}
     {tool.state === 'failed' && <span className="tool-failed">failed</span>}
   </code>
+
+  if (routine) {
+    return (
+      <div className="tool-call">
+        <div className={`tool-routine-card${tool.state ? ` ${tool.state}` : ''}`}>
+          {canOpen ? (
+            <button
+              className="tool-routine-toggle"
+              type="button"
+              aria-expanded={open}
+              aria-label={`${open ? 'Hide' : 'Show'} routine details`}
+              title={open ? 'Hide routine details' : 'Show routine details'}
+              onClick={() => setOpen((current) => !current)}
+            >
+              <span className="tool-routine-badge" aria-hidden="true">
+                <Icon name="repeat" size={14} />
+              </span>
+              <span className="tool-routine-copy">
+                <span className="tool-routine-head">
+                  <span className="tool-routine-name">{routine.name}</span>
+                  {tool.state === 'failed' && <span className="tool-failed">failed</span>}
+                </span>
+                {routine.summary && <span className="tool-routine-summary">{routine.summary}</span>}
+              </span>
+            </button>
+          ) : (
+            <div className="tool-routine-toggle">
+              <span className="tool-routine-badge" aria-hidden="true">
+                <Icon name="repeat" size={14} />
+              </span>
+              <span className="tool-routine-copy">
+                <span className="tool-routine-head">
+                  <span className="tool-routine-name">{routine.name}</span>
+                  {tool.state === 'failed' && <span className="tool-failed">failed</span>}
+                </span>
+                {routine.summary && <span className="tool-routine-summary">{routine.summary}</span>}
+              </span>
+            </div>
+          )}
+        </div>
+        {open && (
+          <div className="tool-result tool-bot-detail">
+            {(routine.schedule || routine.nextRun || routine.destination || routine.allow || routine.silentNote || routine.limitNote || routine.routineId) && (
+              <dl className="tool-routine-fields">
+                {routine.schedule && <div className="tool-routine-field"><dt>Schedule</dt><dd>{routine.schedule}</dd></div>}
+                {routine.nextRun && <div className="tool-routine-field"><dt>Next run</dt><dd>{routine.nextRun}</dd></div>}
+                {routine.destination && <div className="tool-routine-field"><dt>Deliver to</dt><dd>{routine.destination}</dd></div>}
+                {routine.allow && <div className="tool-routine-field"><dt>Allowed tools</dt><dd>{routine.allow}</dd></div>}
+                {routine.silentNote && <div className="tool-routine-field"><dt>Mode</dt><dd>{routine.silentNote}</dd></div>}
+                {routine.limitNote && <div className="tool-routine-field"><dt>Limit</dt><dd>{routine.limitNote}</dd></div>}
+                {routine.routineId && <div className="tool-routine-field"><dt>ID</dt><dd className="tool-routine-id">{routine.routineId}</dd></div>}
+              </dl>
+            )}
+            {routine.prompt && <pre className="tool-result-body">{routine.prompt}</pre>}
+            {!routine.prompt && result && <pre className="tool-result-body">{result}</pre>}
+            {!routine.prompt && !result && tool.input && <pre className="tool-result-body">{tool.input}</pre>}
+          </div>
+        )}
+      </div>
+    )
+  }
 
   return (
     <div className="tool-call">

@@ -341,6 +341,8 @@ export class WebSettings {
       case 'routine-add': return this.routines.addRoutine(body)
       case 'routine-remove': return this.routines.removeRoutine(body)
       case 'routine-enable': return this.routines.enableRoutine(body)
+      case 'routine-icon': return this.routines.setRoutineIcon(body)
+      case 'routine-update': return this.routines.updateRoutine(body)
       case 'routine-run': return this.routines.runRoutine(body)
       case 'routine-runs': return this.routines.routineRuns(body)
       case 'run-transcript': return this.routines.runTranscript(body)

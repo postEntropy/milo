@@ -1627,6 +1627,17 @@ final class AppModel {
         }
     }
 
+    func updateRoutine(_ update: RoutineUpdate) async -> String? {
+        guard let account else { return "Connect to a server first." }
+        do {
+            try await MiloApi.updateRoutine(account, update: update)
+            await refreshRoutines()
+            return nil
+        } catch {
+            return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
     func removeRoutine(_ id: String) async {
         guard let account else { return }
         do {

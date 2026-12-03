@@ -7,6 +7,7 @@ import { writePrivateFile } from '../util/fs.js'
 import { logWarn } from '../util/log.js'
 import { routinesFile } from './config/paths.js'
 import type { OutgoingFile, OutgoingMessage } from './outgoing.js'
+import { isProjectIcon, type ProjectIcon } from './project-icons.js'
 import type { AgentRuntime } from './runtime.js'
 import { generateNickname } from './sessions/nickname.js'
 import { isSilent, SILENT } from './silent.js'
@@ -54,6 +55,8 @@ export interface Routine {
   id: string
   /** What a person calls it, and what leads its message in the chat. */
   name?: string
+  /** A mark from the shared icon catalog, so routines are easy to tell apart. */
+  icon?: ProjectIcon
   /** What is sent as the turn's message when it fires. */
   prompt: string
   when: RoutineWhen
@@ -380,8 +383,14 @@ function readRoutinesStrict(): Routine[] {
   if (valid.length !== parsed.length) {
     throw new Error('routines.json contains an invalid routine entry.')
   }
-  return valid.map((routine) => ({
+  return valid.map(normalizeRoutine)
+}
+
+/** Normalizes optional routine fields on read so hand-edited or legacy entries stay clean. */
+function normalizeRoutine(routine: Routine): Routine {
+  return {
     ...routine,
+    icon: isProjectIcon(routine.icon) ? routine.icon : undefined,
     enabled: routine.enabled !== false,
     allow: Array.isArray(routine.allow)
       ? routine.allow.filter((name) => typeof name === 'string')
@@ -393,7 +402,7 @@ function readRoutinesStrict(): Routine[] {
     runs: countOf(routine.runs),
     // Only a true is a mode: anything else a hand-edited file may hold is not.
     silent: routine.silent === true ? true : undefined,
-  }))
+  }
 }
 
 /** A whole number of runs, or nothing — what a count field reads as either way. */
@@ -415,16 +424,7 @@ export function readRoutines(): Routine[] {
     if (text === '') return []
     const parsed: unknown = JSON.parse(text)
     if (!Array.isArray(parsed)) throw new Error('routines.json does not hold a list.')
-    return parsed.map(readRoutine).filter(isRoutine).map((routine) => ({
-      ...routine,
-      enabled: routine.enabled !== false,
-      allow: Array.isArray(routine.allow)
-        ? routine.allow.filter((name) => typeof name === 'string')
-        : undefined,
-      limit: countOf(routine.limit),
-      runs: countOf(routine.runs),
-      silent: routine.silent === true ? true : undefined,
-    }))
+    return parsed.map(readRoutine).filter(isRoutine).map(normalizeRoutine)
   } catch (error) {
     logWarn(`could not read routines.json: ${errorMessage(error)}`)
     return []
@@ -529,6 +529,7 @@ export async function addRoutine(input: NewRoutine): Promise<Routine> {
       // Named here rather than at the surfaces, so every path — the tool, the CLI,
       // a hand-edited file — ends up with a routine a person can refer to by name.
       name: input.name?.trim() || nameFor(input.prompt),
+      icon: isProjectIcon(input.icon) ? input.icon : undefined,
       // A mode that was not asked for is not written down, so the file says only
       // what the routine is.
       silent: input.silent === true ? true : undefined,
@@ -555,6 +556,7 @@ export async function updateRoutine(
     // A name that was set to nothing falls back to the prompt's first words, the
     // same rule `addRoutine` keeps — so clearing one is a rename, not a lost name.
     if (patch.name !== undefined) target.name = patch.name.trim() || nameFor(patch.prompt ?? target.prompt)
+    if ('icon' in patch) target.icon = isProjectIcon(patch.icon) ? patch.icon : undefined
     if (patch.when !== undefined) target.when = patch.when
     if (patch.target !== undefined) target.target = patch.target
     // A ceiling of none is no ceiling — `0` takes it off, the way an empty `allow` is no

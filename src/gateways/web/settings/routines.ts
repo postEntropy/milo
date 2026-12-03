@@ -2,8 +2,9 @@ import type { AgentRuntime } from '../../../core/runtime.js'
 import {
   addRoutine, describeSchedule, describeTarget, findRoutine, isSpent, parseWhen,
   readRoutines, remainingRuns, removeRoutineWithRuns, ROUTINE_GATEWAY, ROUTINE_GATEWAYS,
-  runRoutineOnce, setEnabled, SILENT_NOTE, type Routine, type RoutineGateway, type RoutineTarget,
+  runRoutineOnce, setEnabled, SILENT_NOTE, updateRoutine, type Routine, type RoutineGateway, type RoutineTarget,
 } from '../../../core/routines.js'
+import { isProjectIcon, projectIconNames, type ProjectIcon } from '../../../core/project-icons.js'
 import { readDisplay } from '../../../core/config/load.js'
 import { transcriptOf, type RegisterFile } from '../transcript.js'
 import { sessionId } from './input.js'
@@ -42,6 +43,7 @@ export class WebRoutineSettings {
       id: entry.routine.id,
       runId: entry.id,
       routine: entry.routine.name ?? entry.routine.prompt,
+      icon: entry.routine.icon,
       at: entry.at,
       answer: await this.runText(entry.id),
     })))
@@ -86,9 +88,14 @@ export class WebRoutineSettings {
         throw new Error(`Not a tool I know: ${unknown.join(', ')}. Valid tools: ${[...GRANTABLE_ROUTINE_TOOLS].sort().join(', ')}.`)
       }
     }
+    const icon = optionalText(body.icon)
+    if (icon && !isProjectIcon(icon)) {
+      throw new Error(`Unknown icon "${icon}". Valid icons: ${projectIconNames()}.`)
+    }
     const routine = await addRoutine({
       prompt,
       name: optionalText(body.name),
+      icon: icon ? (icon as ProjectIcon) : undefined,
       when,
       target: routineTarget(body.target),
       allow: allow && allow.length > 0 ? allow : undefined,
@@ -110,6 +117,67 @@ export class WebRoutineSettings {
     const enabled = body.enabled !== false
     if (!(await setEnabled(id, enabled))) throw new Error('No routine with that id.')
     return { id, enabled }
+  }
+
+  async setRoutineIcon(body: Record<string, unknown>): Promise<unknown> {
+    const id = optionalText(body.id)
+    if (!id) throw new Error('A routine id is required.')
+    const icon = optionalText(body.icon)
+    if (icon && !isProjectIcon(icon)) {
+      throw new Error(`Unknown icon "${icon}". Valid icons: ${projectIconNames()}.`)
+    }
+    const updated = await updateRoutine(id, { icon: icon ? (icon as ProjectIcon) : undefined })
+    if (!updated) throw new Error('No routine with that id.')
+    return { id, icon: updated.icon ?? null }
+  }
+
+  async updateRoutine(body: Record<string, unknown>): Promise<unknown> {
+    const id = optionalText(body.id)
+    if (!id) throw new Error('A routine id is required.')
+
+    const patch: Partial<Omit<Routine, 'id' | 'createdAt'>> = {}
+    if ('prompt' in body) {
+      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+      if (!prompt) throw new Error('A prompt is required.')
+      patch.prompt = prompt
+    }
+    if ('name' in body) {
+      patch.name = typeof body.name === 'string' ? body.name : ''
+    }
+    if ('icon' in body) {
+      const icon = optionalText(body.icon)
+      if (icon && !isProjectIcon(icon)) {
+        throw new Error(`Unknown icon "${icon}". Valid icons: ${projectIconNames()}.`)
+      }
+      patch.icon = icon ? (icon as ProjectIcon) : undefined
+    }
+    if ('every' in body || 'at' in body || 'days' in body || 'dayOfMonth' in body || 'month' in body) {
+      const when = parseWhen({
+        every: optionalText(body.every),
+        at: optionalText(body.at),
+        days: stringList(body.days),
+        dayOfMonth: stringList(body.dayOfMonth),
+        month: stringList(body.month),
+      })
+      if (!when) throw new Error('Set a time: an interval like "2h", or a clock time like "08:00" with optional days, a day of the month, or a month.')
+      patch.when = when
+    }
+    if ('target' in body) {
+      patch.target = routineTarget(body.target)
+    }
+    if ('silent' in body && typeof body.silent === 'boolean') {
+      patch.silent = body.silent
+    }
+    if ('limit' in body) {
+      if (typeof body.limit !== 'number' || !Number.isInteger(body.limit) || body.limit < 0) {
+        throw new Error('Limit must be a whole number (0 removes the limit).')
+      }
+      patch.limit = body.limit
+    }
+
+    const updated = await updateRoutine(id, patch)
+    if (!updated) throw new Error('No routine with that id.')
+    return { routine: this.routineView(updated) }
   }
 
   /**

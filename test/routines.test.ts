@@ -397,6 +397,28 @@ describe('the store', () => {
     expect(findRoutine(added.id)).toBeUndefined()
   })
 
+  it('persists, updates and clears a routine icon, ignoring unknown values on read', async () => {
+    await seedRoutines([])
+    const added = await addRoutine(routine({ icon: 'mail' }))
+    expect(added.icon).toBe('mail')
+    expect(findRoutine(added.id)?.icon).toBe('mail')
+
+    const updated = await updateRoutine(added.id, { icon: 'branch' })
+    expect(updated?.icon).toBe('branch')
+
+    const cleared = await updateRoutine(added.id, { icon: undefined })
+    expect(cleared?.icon).toBeUndefined()
+    expect(findRoutine(added.id)?.icon).toBeUndefined()
+
+    writeFileSync(
+      routinesFile(),
+      JSON.stringify([
+        { id: 'bad-icon-1', prompt: 'x', icon: 'not-an-icon', when: at('08:00'), target: { gateway: 'telegram', chatId: '1' } },
+      ]),
+    )
+    expect(readRoutines()[0]?.icon).toBeUndefined()
+  })
+
   it('keeps a ceiling, counts the runs, and drops a count that is not one', async () => {
     await seedRoutines([])
     const added = await addRoutine(routine({ limit: 3 }))

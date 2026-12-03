@@ -802,10 +802,12 @@ struct ToolRow: View {
 
     var body: some View {
         let bot = taskBotInfo
+        let routine = bot == nil ? routineCreateInfo : nil
+        let opensDrawer = bot != nil || routine != nil
         VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
             if canOpen {
                 Button {
-                    if bot != nil {
+                    if opensDrawer {
                         showingDrawer = true
                     } else {
                         withAnimation(.easeInOut(duration: 0.22)) { showingResult.toggle() }
@@ -816,9 +818,9 @@ struct ToolRow: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(PressableStyle())
-                .accessibilityLabel(bot != nil ? detailLabel : (showingResult ? detailHiddenLabel : detailLabel))
+                .accessibilityLabel(opensDrawer ? detailLabel : (showingResult ? detailHiddenLabel : detailLabel))
 
-                if bot == nil && showingResult {
+                if !opensDrawer && showingResult {
                     Group {
                         if let change = tool.change, !change.isEmpty {
                             changeBody(change)
@@ -849,6 +851,8 @@ struct ToolRow: View {
                     botName: bot.name,
                     subtitle: taskSubtitle(botName: bot.name)
                 )
+            } else if let routine = routineCreateInfo {
+                RoutineCreateDetailSheet(tool: tool, routine: routine)
             }
         }
     }
@@ -857,9 +861,76 @@ struct ToolRow: View {
     private var header: some View {
         if let bot = taskBotInfo {
             taskBotCard(avatar: bot.avatar, name: bot.name)
+        } else if let routine = routineCreateInfo {
+            routineCreateCard(routine)
         } else {
             line
         }
+    }
+
+    private func routineCreateCard(_ routine: RoutineCreateInfo) -> some View {
+        let tone = failed ? MiloTheme.danger : MiloTheme.accent
+        return HStack(alignment: routine.summary.isEmpty ? .center : .top, spacing: MiloTheme.Space.three) {
+            Circle()
+                .fill(tone.opacity(0.16))
+                .frame(width: 28, height: 28)
+                .overlay {
+                    Image(systemName: ToolIcons.symbol("routine"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(tone)
+                }
+                .padding(.top, routine.summary.isEmpty ? 0 : 1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: MiloTheme.Space.two) {
+                    if running && routine.summary.isEmpty {
+                        Glare(text: routine.name, font: MiloTheme.Text.base.weight(.semibold), tone: MiloTheme.foreground)
+                            .lineLimit(1)
+                    } else {
+                        Text(routine.name)
+                            .font(MiloTheme.Text.base.weight(.semibold))
+                            .foregroundStyle(failed ? MiloTheme.danger : MiloTheme.foreground)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Spacer(minLength: MiloTheme.Space.two)
+
+                    if failed {
+                        Text("failed")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.danger)
+                    }
+                    if canOpen {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(MiloTheme.mutedStrong)
+                    }
+                }
+
+                if !routine.summary.isEmpty {
+                    if running {
+                        Glare(text: routine.summary, font: MiloTheme.Text.small, tone: MiloTheme.mutedStrong)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(routine.summary)
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.mutedStrong)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, MiloTheme.Space.four)
+        .padding(.vertical, MiloTheme.Space.three)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .miloGlassCard(radius: MiloTheme.Radius.lg, interactive: canOpen)
+        .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
     }
 
     private func taskBotCard(avatar: CrewAvatarModel, name botName: String) -> some View {
@@ -1117,6 +1188,248 @@ struct ToolRow: View {
         return botName.isEmpty ? nil : resolveTaskBot(id: inputBotId, name: botName)
     }
 
+    private var routineCreateInfo: RoutineCreateInfo? {
+        guard tool.name == "routine" else { return nil }
+        let action = readInputField("action")?.lowercased()
+        let parsedResult = Self.parseCreatedRoutineResult(
+            tool.result,
+            currentSessionId: model.sessionId,
+            sessions: model.sessions
+        )
+        if parsedResult == nil, let action, action != "create" {
+            return nil
+        }
+        let inputName = readInputField("name")
+        let strippedText = tool.text
+            .replacingOccurrences(of: "^Routine\\s+(?:create\\s+)?", with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var name = (parsedResult?.name ?? inputName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty && !strippedText.isEmpty && strippedText.caseInsensitiveCompare("create") != .orderedSame {
+            name = strippedText
+        }
+        if name.isEmpty { name = "New routine" }
+
+        let details = parsedResult?.details ?? Self.buildRoutineInputDetails(
+            readField: readInputField,
+            currentSessionId: model.sessionId,
+            sessions: model.sessions
+        )
+        let summaryParts = [
+            details.schedule,
+            details.nextRun.map { "next \($0)" },
+            details.destination,
+        ].compactMap { $0 }
+
+        return RoutineCreateInfo(
+            name: name,
+            summary: summaryParts.joined(separator: " · "),
+            schedule: details.schedule,
+            nextRun: details.nextRun,
+            destination: details.destination,
+            allow: details.allow,
+            silentNote: details.silentNote,
+            limitNote: details.limitNote,
+            prompt: readMultilineInputField("prompt"),
+            routineId: details.routineId
+        )
+    }
+
+    private func readMultilineInputField(_ key: String) -> String? {
+        guard let input = tool.input, !input.isEmpty else { return nil }
+        let lines = input.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        for index in lines.indices {
+            let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("\(key):") else { continue }
+            let inline = String(trimmed.dropFirst(key.count + 1)).trimmingCharacters(in: .whitespaces)
+            if !inline.isEmpty { return inline }
+            var block: [String] = []
+            for nextIndex in (index + 1)..<lines.count {
+                let next = lines[nextIndex]
+                if next.range(of: #"^[A-Za-z0-9_]+:\s*"#, options: .regularExpression) != nil && !next.hasPrefix("  ") {
+                    break
+                }
+                block.append(next.hasPrefix("  ") ? String(next.dropFirst(2)) : next)
+            }
+            let joined = block.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return joined.isEmpty ? nil : joined
+        }
+        return nil
+    }
+
+    private struct RoutineDetails {
+        var schedule: String?
+        var nextRun: String?
+        var destination: String?
+        var allow: String?
+        var silentNote: String?
+        var limitNote: String?
+        var routineId: String?
+    }
+
+    private static func formatRoutineNextRun(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.dateFormat = "yyyy-MM-dd HH:mm"
+        guard let date = parser.date(from: trimmed) else { return trimmed }
+
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.dateFormat = "HH:mm"
+        let time = clock.string(from: date)
+
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return "Today, \(time)" }
+        if calendar.isDateInTomorrow(date) { return "Tomorrow, \(time)" }
+        if calendar.isDateInYesterday(date) { return "Yesterday, \(time)" }
+
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "en_US_POSIX")
+        day.dateFormat = "dd/MM/yyyy"
+        return "\(day.string(from: date)), \(time)"
+    }
+
+    private static func formatRoutineDestination(
+        _ raw: String,
+        currentSessionId: String,
+        sessions: [SessionSummary]
+    ) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "" }
+        if trimmed.caseInsensitiveCompare("none") == .orderedSame
+            || trimmed.caseInsensitiveCompare("Routines screen only") == .orderedSame {
+            return "Routines screen only"
+        }
+        if let colon = trimmed.firstIndex(of: ":") {
+            let gw = String(trimmed[..<colon]).lowercased()
+            let id = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if gw == "web" {
+                if !id.isEmpty && id == currentSessionId { return "This session" }
+                if !id.isEmpty, let title = sessions.first(where: { $0.id == id })?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                    return "Session · \(title)"
+                }
+                return "Session"
+            }
+            if gw == "telegram" { return id.isEmpty ? "Telegram" : "Telegram (\(id))" }
+            if gw == "discord" { return id.isEmpty ? "Discord" : "Discord (\(id))" }
+        }
+        switch trimmed.lowercased() {
+        case "web": return "This session"
+        case "telegram": return "Telegram"
+        case "discord": return "Discord"
+        default: return trimmed
+        }
+    }
+
+    private static func parseCreatedRoutineResult(
+        _ raw: String?,
+        currentSessionId: String,
+        sessions: [SessionSummary]
+    ) -> (name: String, details: RoutineDetails)? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.hasPrefix("Created routine \"") else {
+            return nil
+        }
+        let afterPrefix = String(trimmed.dropFirst("Created routine \"".count))
+        guard let closeQuote = afterPrefix.range(of: "\" — ") else { return nil }
+        let name = String(afterPrefix[..<closeQuote.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var body = String(afterPrefix[closeQuote.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var details = RoutineDetails()
+
+        if let idRange = body.range(of: #"\s+Id ([a-z0-9-]+);[\s\S]*$"#, options: [.regularExpression, .caseInsensitive]) {
+            let matched = String(body[idRange])
+            if let semi = matched.firstIndex(of: ";") {
+                let idPart = matched[..<semi].trimmingCharacters(in: .whitespacesAndNewlines)
+                if idPart.lowercased().hasPrefix("id ") {
+                    details.routineId = String(idPart.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+            body = String(body[..<idRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if let silentRange = body.range(of: #"\.\s*(Stays silent when there is nothing to report)\.?$"#, options: [.regularExpression, .caseInsensitive]) {
+            let note = String(body[silentRange])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            details.silentNote = note
+            body = String(body[..<silentRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if let limitRange = body.range(of: #"\.\s*(It stops itself after [^.]+)\.?$"#, options: [.regularExpression, .caseInsensitive]) {
+            let note = String(body[limitRange])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            details.limitNote = note
+            body = String(body[..<limitRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if body.hasSuffix(".") { body.removeLast() }
+        body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let allowRange = body.range(of: #",\s*may use ([^.]+)$"#, options: [.regularExpression, .caseInsensitive]) {
+            let allowPart = String(body[allowRange])
+            if let useRange = allowPart.range(of: "may use ", options: .caseInsensitive) {
+                details.allow = String(allowPart[useRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            body = String(body[..<allowRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if let deliveredRange = body.range(of: #",\s*delivered to .+$"#, options: [.regularExpression, .caseInsensitive]) {
+            let deliveredPart = String(body[deliveredRange])
+            if let toRange = deliveredPart.range(of: "delivered to ", options: .caseInsensitive) {
+                details.destination = formatRoutineDestination(
+                    String(deliveredPart[toRange.upperBound...]),
+                    currentSessionId: currentSessionId,
+                    sessions: sessions
+                )
+            }
+            body = String(body[..<deliveredRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if let nextRange = body.range(of: #",\s*next .+$"#, options: [.regularExpression, .caseInsensitive]) {
+            let nextPart = String(body[nextRange])
+            if let prefixRange = nextPart.range(of: "next ", options: .caseInsensitive) {
+                details.nextRun = formatRoutineNextRun(String(nextPart[prefixRange.upperBound...]))
+            }
+            body = String(body[..<nextRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if !body.isEmpty {
+            details.schedule = body
+        }
+        return (name: name, details: details)
+    }
+
+    private static func buildRoutineInputDetails(
+        readField: (String) -> String?,
+        currentSessionId: String,
+        sessions: [SessionSummary]
+    ) -> RoutineDetails {
+        var scheduleParts: [String] = []
+        if let every = readField("every") {
+            scheduleParts.append("Every \(every)")
+        } else if let at = readField("at") {
+            scheduleParts.append("At \(at)")
+        }
+        if let days = readField("days") { scheduleParts.append(days) }
+        if let dayOfMonth = readField("dayOfMonth") { scheduleParts.append("day \(dayOfMonth)") }
+        if let month = readField("month") { scheduleParts.append(month) }
+
+        return RoutineDetails(
+            schedule: scheduleParts.isEmpty ? nil : scheduleParts.joined(separator: ", "),
+            nextRun: nil,
+            destination: readField("gateway").map {
+                formatRoutineDestination($0, currentSessionId: currentSessionId, sessions: sessions)
+            },
+            allow: readField("allow"),
+            silentNote: readField("silent") == "true" ? "Stays silent when there is nothing to report" : nil,
+            limitNote: readField("limit").map { "Stops after \($0) runs" },
+            routineId: nil
+        )
+    }
+
     private func taskSubtitle(botName: String) -> String {
         let stripped = tool.text
             .replacingOccurrences(of: "^Task\\s+", with: "", options: .regularExpression)
@@ -1194,6 +1507,150 @@ struct ToolRow: View {
         case "failed": return MiloTheme.danger
         default: return MiloTheme.muted
         }
+    }
+}
+
+struct RoutineCreateInfo {
+    let name: String
+    let summary: String
+    let schedule: String?
+    let nextRun: String?
+    let destination: String?
+    let allow: String?
+    let silentNote: String?
+    let limitNote: String?
+    let prompt: String?
+    let routineId: String?
+
+    var fields: [(label: String, value: String, mono: Bool)] {
+        var rows: [(label: String, value: String, mono: Bool)] = []
+        if let schedule { rows.append(("Schedule", schedule, false)) }
+        if let nextRun { rows.append(("Next run", nextRun, false)) }
+        if let destination { rows.append(("Deliver to", destination, false)) }
+        if let allow { rows.append(("Allowed tools", allow, false)) }
+        if let silentNote { rows.append(("Mode", silentNote, false)) }
+        if let limitNote { rows.append(("Limit", limitNote, false)) }
+        if let routineId { rows.append(("ID", routineId, true)) }
+        return rows
+    }
+}
+
+/// Detail drawer for a newly created routine opened from a `ToolRow` glass card.
+private struct RoutineCreateDetailSheet: View {
+    let tool: ToolMark
+    let routine: RoutineCreateInfo
+    @Environment(\.dismiss) private var dismiss
+
+    private var running: Bool { tool.state == "running" }
+    private var failed: Bool { tool.state == "failed" }
+
+    var body: some View {
+        DetailSheet {
+            VStack(alignment: .leading, spacing: MiloTheme.Space.five) {
+                HStack(alignment: .center, spacing: MiloTheme.Space.three) {
+                    let tone = failed ? MiloTheme.danger : MiloTheme.accent
+                    Circle()
+                        .fill(tone.opacity(0.16))
+                        .frame(width: 44, height: 44)
+                        .overlay {
+                            Image(systemName: ToolIcons.symbol("routine"))
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundStyle(tone)
+                        }
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.one) {
+                        Text(routine.name)
+                            .font(MiloTheme.Text.title)
+                            .foregroundStyle(MiloTheme.foreground)
+                        statusBadge
+                    }
+                    Spacer(minLength: MiloTheme.Space.two)
+                    MiloIconButton(systemName: "xmark", size: 15, span: 38, glass: true) {
+                        dismiss()
+                    }
+                    .accessibilityLabel("Close")
+                }
+
+                let fields = routine.fields
+                if !fields.isEmpty {
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        Text("Details")
+                            .font(MiloTheme.Text.small.weight(.semibold))
+                            .foregroundStyle(MiloTheme.muted)
+                            .padding(.horizontal, MiloTheme.Space.one)
+
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(fields.enumerated()), id: \.offset) { index, field in
+                                if index > 0 {
+                                    Divider()
+                                        .padding(.vertical, MiloTheme.Space.two)
+                                }
+                                HStack(alignment: .firstTextBaseline, spacing: MiloTheme.Space.three) {
+                                    Text(field.label)
+                                        .font(MiloTheme.Text.small.weight(.medium))
+                                        .foregroundStyle(MiloTheme.muted)
+                                        .frame(minWidth: 88, alignment: .leading)
+                                    Text(field.value)
+                                        .font(field.mono ? MiloTheme.Text.mono : MiloTheme.Text.body)
+                                        .foregroundStyle(field.mono ? MiloTheme.mutedStrong : MiloTheme.foreground)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(MiloTheme.Space.four)
+                        .miloGlassCard(radius: MiloTheme.Radius.xl)
+                    }
+                }
+
+                if let prompt = routine.prompt {
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        Text("Prompt")
+                            .font(MiloTheme.Text.small.weight(.semibold))
+                            .foregroundStyle(MiloTheme.muted)
+                            .padding(.horizontal, MiloTheme.Space.one)
+
+                        Prose(text: prompt)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(MiloTheme.Space.four)
+                            .miloGlassCard(radius: MiloTheme.Radius.xl)
+                    }
+                }
+
+                if failed, let output = tool.result?.trimmingCharacters(in: .whitespacesAndNewlines), !output.isEmpty {
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        Text("Error")
+                            .font(MiloTheme.Text.small.weight(.semibold))
+                            .foregroundStyle(MiloTheme.danger)
+                            .padding(.horizontal, MiloTheme.Space.one)
+
+                        Prose(text: output)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(MiloTheme.Space.four)
+                            .miloGlassCard(radius: MiloTheme.Radius.xl)
+                    }
+                }
+            }
+        }
+    }
+
+    private var statusBadge: some View {
+        let tone = failed ? MiloTheme.danger : (running ? MiloTheme.accent : MiloTheme.success)
+        let label = failed ? "Failed" : (running ? "Creating" : "Scheduled")
+        return HStack(spacing: MiloTheme.Space.one) {
+            Circle()
+                .fill(tone)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .font(MiloTheme.Text.small.weight(.semibold))
+                .foregroundStyle(tone)
+        }
+        .padding(.horizontal, MiloTheme.Space.three)
+        .padding(.vertical, MiloTheme.Space.one)
+        .background(tone.opacity(0.14), in: Capsule())
     }
 }
 

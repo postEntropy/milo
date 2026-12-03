@@ -398,4 +398,26 @@ describe('the routine tool changing and dropping one', () => {
     expect(unknownGrant.isError).toBe(true)
     expect(unknownGrant.content).toContain('nonexistent_tool')
   })
+
+  it('stores a valid icon on create and update, and rejects unknown icons with the valid ones', async () => {
+    const { ctx, added, updated } = harness(
+      { origin: { gateway: 'telegram', chatId: '123' } },
+      undefined,
+      [briefing()],
+    )
+
+    const bad = await routineTool.execute({ prompt: 'check mail', every: '1h', icon: 'unicorn' }, ctx)
+    expect(bad.isError).toBe(true)
+    expect(bad.content).toContain('Unknown icon "unicorn"')
+    expect(bad.content).toContain('mail')
+    expect(added).toEqual([])
+
+    const ok = await routineTool.execute({ prompt: 'check mail', name: 'Inbox check', every: '1h', icon: 'mail' }, ctx)
+    expect(ok.isError).toBeFalsy()
+    expect(added[0]?.icon).toBe('mail')
+
+    const cleared = await routineTool.execute({ action: 'update', id: 'calm-otter-1', icon: '' }, ctx)
+    expect(cleared.isError).toBeFalsy()
+    expect(updated[0]?.patch).toEqual({ icon: undefined })
+  })
 })

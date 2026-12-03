@@ -194,7 +194,10 @@ private struct RoutineList: View {
                                 )
                             } label: {
                                 VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
-                                    HStack {
+                                    HStack(spacing: MiloTheme.Space.two) {
+                                        Image(systemName: routineSymbol(entry.icon))
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(MiloTheme.muted)
                                         Text(entry.routine).font(MiloTheme.Text.base.weight(.semibold))
                                             .foregroundStyle(MiloTheme.foreground)
                                         Spacer()
@@ -421,16 +424,25 @@ private struct RoutineRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: MiloTheme.Space.three) {
+            ZStack(alignment: .bottomTrailing) {
+                Image(systemName: routineSymbol(routine.icon))
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(MiloTheme.foreground2)
+                    .frame(width: 34, height: 34)
+                    .background(MiloTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 9, height: 9)
+                    .overlay(Circle().stroke(MiloTheme.surface, lineWidth: 2))
+                    .offset(x: 2, y: 2)
+            }
+
             VStack(alignment: .leading, spacing: MiloTheme.Space.one) {
-                HStack(spacing: MiloTheme.Space.two) {
-                    Circle()
-                        .fill(statusColor)
-                        .frame(width: 8, height: 8)
-                    Text(routine.label)
-                        .font(MiloTheme.Text.body.weight(.semibold))
-                        .foregroundStyle(MiloTheme.foreground)
-                        .lineLimit(1)
-                }
+                Text(routine.label)
+                    .font(MiloTheme.Text.body.weight(.semibold))
+                    .foregroundStyle(MiloTheme.foreground)
+                    .lineLimit(1)
                 Text("\(routine.whenLabel) · \(routine.targetLabel)")
                     .font(MiloTheme.Text.small)
                     .foregroundStyle(MiloTheme.muted)
@@ -506,6 +518,7 @@ private struct RoutineDetail: View {
     @State private var reading: ReadingRun?
     @State private var working = false
     @State private var confirmRemove = false
+    @State private var editing = false
     /// Whether the whole of what the routine was asked is open on its card, rather than
     /// the first lines of it.
     @State private var promptOpen = false
@@ -550,10 +563,18 @@ private struct RoutineDetail: View {
                             .background(MiloTheme.surfaceRaised, in: Capsule())
                         }
 
-                        Text(routine.label)
-                            .font(MiloTheme.Text.title)
-                            .foregroundStyle(MiloTheme.foreground)
-                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: MiloTheme.Space.three) {
+                            Image(systemName: routineSymbol(routine.icon))
+                                .font(.system(size: 17, weight: .medium))
+                                .foregroundStyle(MiloTheme.foreground2)
+                                .frame(width: 36, height: 36)
+                                .background(MiloTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+
+                            Text(routine.label)
+                                .font(MiloTheme.Text.title)
+                                .foregroundStyle(MiloTheme.foreground)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
                         if !routine.prompt.isEmpty && routine.name != nil {
                             VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
@@ -697,6 +718,9 @@ private struct RoutineDetail: View {
             ToolbarItem(placement: .topBarTrailing) {
                 if let routine {
                     Menu {
+                        menuItem("Edit", "pencil") {
+                            editing = true
+                        }
                         menuItem("Run now", "play.fill") {
                             Task { await runNow(routine) }
                         }
@@ -798,6 +822,11 @@ private struct RoutineDetail: View {
         // file's hunks use (see `DetailSheet`).
         .sheet(item: $reading) { open in
             RunDetail(run: open.run, name: open.name)
+        }
+        .sheet(isPresented: $editing) {
+            if let routine {
+                EditRoutine(routine: routine)
+            }
         }
     }
 
@@ -1354,6 +1383,252 @@ private struct NewRoutine: View {
 // MARK: - Wording
 
 /// How a routine reads on a row and on its page, from the daemon's own labels and times.
+private func routineSymbol(_ icon: String?) -> String {
+    guard let icon, ProjectMark.choices.contains(where: { $0.id == icon }) else { return "repeat" }
+    return ProjectMark.symbol(icon)
+}
+
+private struct EditRoutine: View {
+    let routine: RoutineSummary
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String
+    @State private var icon: String
+    @State private var prompt: String
+    @State private var scheduleKind: String
+    @State private var every: String
+    @State private var at: String
+    @State private var days: Set<Int>
+    @State private var dayOfMonth: String
+    @State private var gateway: String
+    @State private var chatId: String
+    @State private var silent: Bool
+    @State private var saving = false
+    @State private var error: String?
+
+    private static let weekdayCodes = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+    private static let weekdayLabels = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+    init(routine: RoutineSummary) {
+        self.routine = routine
+        _name = State(initialValue: routine.name ?? "")
+        _icon = State(initialValue: routine.icon ?? "")
+        _prompt = State(initialValue: routine.prompt)
+
+        let when = routine.when
+        _scheduleKind = State(initialValue: when?.kind == "at" ? "at" : "every")
+        _every = State(initialValue: Self.formatEvery(when))
+        _at = State(initialValue: when?.time ?? "08:00")
+        _days = State(initialValue: Set(when?.days ?? []))
+        _dayOfMonth = State(initialValue: when?.dayOfMonth?.map(String.init).joined(separator: ", ") ?? "")
+
+        let gw = routine.target?.gateway ?? "none"
+        _gateway = State(initialValue: gw)
+        _chatId = State(initialValue: routine.target?.chatId ?? "")
+        _silent = State(initialValue: (routine.silent ?? false) || routine.silentLabel != nil)
+    }
+
+    private static func formatEvery(_ when: RoutineWhenSpec?) -> String {
+        guard let when, when.kind == "every", let minutes = when.minutes, minutes > 0 else { return "1h" }
+        if minutes < 1 { return "\(max(1, Int((minutes * 60).rounded())))s" }
+        let whole = Int(minutes)
+        if Double(whole) == minutes {
+            if whole % 1440 == 0 { return "\(whole / 1440)d" }
+            if whole % 60 == 0 { return "\(whole / 60)h" }
+            return "\(whole)m"
+        }
+        return "\(minutes)m"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let error {
+                    Section {
+                        Text(error)
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.danger)
+                    }
+                }
+
+                Section("Name") {
+                    TextField("Short title", text: $name)
+                }
+
+                Section("Icon") {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 8) {
+                        ForEach(ProjectMark.choices) { choice in
+                            iconChoiceButton(choice)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    if !icon.isEmpty {
+                        Button("Use default icon") { icon = "" }
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.muted)
+                    }
+                }
+
+                Section("Instruction") {
+                    TextField("What Milo should do", text: $prompt, axis: .vertical)
+                        .lineLimit(3...8)
+                }
+
+                Section("Schedule") {
+                    Picker("Type", selection: $scheduleKind) {
+                        Text("Interval").tag("every")
+                        Text("Clock time").tag("at")
+                    }
+                    .pickerStyle(.segmented)
+
+                    if scheduleKind == "every" {
+                        TextField("e.g. 30m, 2h, 1d", text: $every)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } else {
+                        TextField("Time (HH:MM)", text: $at)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(0..<7, id: \.self) { index in
+                                    let active = days.contains(index)
+                                    Button {
+                                        dayOfMonth = ""
+                                        if active { days.remove(index) } else { days.insert(index) }
+                                    } label: {
+                                        Text(Self.weekdayLabels[index])
+                                            .font(MiloTheme.Text.meta.weight(active ? .semibold : .medium))
+                                            .foregroundStyle(active ? MiloTheme.accent : MiloTheme.foreground2)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                active ? MiloTheme.accent.opacity(0.16) : MiloTheme.surfaceRaised,
+                                                in: Capsule()
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        TextField("Days of month (e.g. 1, 15)", text: $dayOfMonth)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: dayOfMonth) { _, next in
+                                if !next.trimmingCharacters(in: .whitespaces).isEmpty {
+                                    days.removeAll()
+                                }
+                            }
+                    }
+                }
+
+                Section("Delivery") {
+                    Picker("Service", selection: $gateway) {
+                        Text("This chat").tag("web")
+                        Text("Telegram").tag("telegram")
+                        Text("Discord").tag("discord")
+                        Text("Routines screen only").tag("none")
+                    }
+                    if gateway == "telegram" || gateway == "discord" {
+                        TextField("Chat id", text: $chatId)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                }
+
+                Section {
+                    Toggle("Stay silent when there is nothing to report", isOn: $silent)
+                }
+            }
+            .navigationTitle("Edit routine")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "Saving…" : "Save") {
+                        Task { await save() }
+                    }
+                    .disabled(saving || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func iconChoiceButton(_ choice: ProjectMark.Choice) -> some View {
+        let selected = icon == choice.id
+        return Button {
+            icon = selected ? "" : choice.id
+        } label: {
+            Image(systemName: choice.symbol)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(selected ? MiloTheme.accent : MiloTheme.foreground2)
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .background(
+                    selected ? MiloTheme.accent.opacity(0.16) : MiloTheme.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: MiloTheme.Radius.sm)
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(choice.label)
+    }
+
+    private func save() async {
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else {
+            error = "A prompt is required."
+            return
+        }
+        error = nil
+        saving = true
+        defer { saving = false }
+
+        let targetSpec: RoutineTargetSpec
+        if gateway == "none" {
+            targetSpec = RoutineTargetSpec(gateway: "none", chatId: nil)
+        } else if gateway == "web" {
+            let resolvedChat = chatId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackChat = (routine.target?.gateway == "web" ? routine.target?.chatId : nil) ?? ""
+            targetSpec = RoutineTargetSpec(gateway: "web", chatId: resolvedChat.isEmpty ? fallbackChat : resolvedChat)
+        } else {
+            targetSpec = RoutineTargetSpec(gateway: gateway, chatId: chatId.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        let monthDays = dayOfMonth
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let months = routine.when?.month?.map(String.init)
+
+        let update = RoutineUpdate(
+            id: routine.id,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            icon: icon,
+            prompt: trimmedPrompt,
+            every: scheduleKind == "every" ? every.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            at: scheduleKind == "at" ? at.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            days: scheduleKind == "at" && monthDays.isEmpty && !days.isEmpty ? days.sorted().map { Self.weekdayCodes[$0] } : nil,
+            dayOfMonth: scheduleKind == "at" && !monthDays.isEmpty ? monthDays : nil,
+            month: scheduleKind == "at" && !(months?.isEmpty ?? true) ? months : nil,
+            target: targetSpec,
+            silent: silent
+        )
+
+        if let failure = await model.updateRoutine(update) {
+            error = failure
+        } else {
+            dismiss()
+        }
+    }
+}
+
 private enum RoutineWording {
     /// What the state cell is labelled: a word is a status, a time is a run.
     static func stateLabel(_ routine: RoutineSummary) -> String {

@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { PermissionRequest, SendTarget, ThinkingDisplay, TranscriptMessage } from '@protocol'
+import { PROJECT_ICONS, isProjectIcon, type ProjectIcon } from '../../../src/core/project-icons.ts'
+import type { RoutineTarget, RoutineWhen } from '../../../src/core/routines.js'
 import { api } from '../lib/api.js'
 import type { ConnectionState } from '../lib/connection.js'
 import { message } from '../lib/format.js'
@@ -13,6 +15,7 @@ import { PageHeader } from '../ui/PageHeader.js'
 import { Select } from '../ui/Select.js'
 import { SkeletonList } from '../ui/Skeleton.js'
 import { Panel, SplitWorkspace } from '../ui/Workspace.js'
+import { projectMark } from '../work/marks.js'
 import { MessageList } from '../chat/MessageList.js'
 import type { ChatMessage } from '../chat/message.js'
 import { Permissions } from '../chat/Permissions.js'
@@ -20,7 +23,10 @@ import { Permissions } from '../chat/Permissions.js'
 export type RoutineSummary = {
   id: string
   name?: string
+  icon?: ProjectIcon
   prompt: string
+  when: RoutineWhen
+  target: RoutineTarget
   whenLabel: string
   targetLabel: string
   nextRunAt: number | null
@@ -28,10 +34,33 @@ export type RoutineSummary = {
   /** Whether its own ceiling stopped it, which is not the person pausing it. */
   finished: boolean
   allow?: string[]
+  silent?: boolean
+  limit?: number
   /** What a run that had nothing to report does, in the daemon's words; null when every run speaks. */
   silentLabel: string | null
   lastRunAt?: number
   lastResult?: 'ok' | 'error'
+}
+
+function routineMark(icon: string | undefined): IconName {
+  return isProjectIcon(icon) ? projectMark(icon) : 'repeat'
+}
+
+type RoutineStatusFilter = 'all' | 'active' | 'paused'
+
+function filterRoutines(routines: RoutineSummary[], query: string, status: RoutineStatusFilter): RoutineSummary[] {
+  const needle = query.trim().toLowerCase()
+  return routines.filter((routine) => {
+    if (status === 'active' && (!routine.enabled || routine.finished)) return false
+    if (status === 'paused' && routine.enabled && !routine.finished) return false
+    if (!needle) return true
+    return (
+      (routine.name?.toLowerCase().includes(needle) ?? false)
+      || routine.prompt.toLowerCase().includes(needle)
+      || routine.whenLabel.toLowerCase().includes(needle)
+      || routine.targetLabel.toLowerCase().includes(needle)
+    )
+  })
 }
 
 /** What the row's own state cell is labelled: a word is a status, a time is a run. */
@@ -61,7 +90,7 @@ const RUN_PAGE = 20
 const RECENT_OUTPUTS = { phone: 4, web: 8 }
 
 /** One run as the front page's timeline lists it, across every routine. */
-type FeedEntry = { id: string; runId: string; routine: string; at: number; answer: string }
+type FeedEntry = { id: string; runId: string; routine: string; icon?: ProjectIcon; at: number; answer: string }
 
 /**
  * The chat this screen makes routines through. The app owns the socket, so the
@@ -146,6 +175,8 @@ export function Routines({
   )
   const [composing, setComposing] = useState(false)
   const [initialAsk, setInitialAsk] = useState('')
+  const [query, setQuery] = useState('')
+  const [statusFilter, setStatusFilter] = useState<RoutineStatusFilter>('all')
   const [notice, setNotice] = useState<Notice | null>(null)
   useAutoDismiss(notice, setNotice)
   const phone = usePhone()
@@ -219,6 +250,16 @@ export function Routines({
 
   const enabled = routines?.filter((entry) => entry.enabled).length ?? 0
   const selected = routines?.find((entry) => entry.id === routineId)
+  const hasPaused = routines?.some((entry) => !entry.enabled || entry.finished) ?? false
+  const visibleRoutines = useMemo(
+    () => (routines ? filterRoutines(routines, query, hasPaused ? statusFilter : 'all') : null),
+    [routines, query, hasPaused, statusFilter],
+  )
+  const filteredOut = (routines?.length ?? 0) > 0 && (visibleRoutines?.length ?? 0) === 0
+  const clearFilter = useCallback(() => {
+    setQuery('')
+    setStatusFilter('all')
+  }, [])
 
   // On a phone, or before there are routines to split beside a detail pane, the
   // screen is a single column that pushes one level in.
@@ -226,6 +267,7 @@ export function Routines({
     if (selected) return <RoutineDetail
       key={selected.id}
       routine={selected}
+      chatId={chatId}
       chat={chat}
       tick={tick}
       initialRun={openedRun ?? undefined}
@@ -233,7 +275,14 @@ export function Routines({
       onChanged={() => void refresh()}
     />
     return <RoutineList
-      routines={routines}
+      routines={visibleRoutines}
+      totalCount={routines?.length ?? 0}
+      hasPaused={hasPaused}
+      query={query}
+      statusFilter={statusFilter}
+      onQueryChange={setQuery}
+      onStatusFilterChange={setStatusFilter}
+      onClearFilter={clearFilter}
       feed={feed}
       notice={notice}
       onDismiss={() => setNotice(null)}
@@ -264,10 +313,21 @@ export function Routines({
       <div className="panel-count"><strong>{enabled}</strong><span>active</span><span className="panel-count-divider" /><strong>{routines.length}</strong><span>total</span></div>
       {feed.length > 0 && (activeRoutine !== undefined || composing) && <button className="workspace-rail-link" type="button" onClick={close}>Recent outputs</button>}
     </div>}
-    {routines.some((routine) => !routine.finished) && <>
+    {routines.length >= 3 && <RoutineFilterBar
+      query={query}
+      status={statusFilter}
+      hasPaused={hasPaused}
+      onQueryChange={setQuery}
+      onStatusChange={setStatusFilter}
+    />}
+    {filteredOut && <div className="routine-filter-empty">
+      <p>No routines match this filter.</p>
+      <button className="button" type="button" onClick={clearFilter}>Clear filter</button>
+    </div>}
+    {visibleRoutines?.some((routine) => !routine.finished) && <>
       <h3 className="routine-group-title">Your routines</h3>
       <RoutineCards
-        routines={routines.filter((routine) => !routine.finished)}
+        routines={visibleRoutines.filter((routine) => !routine.finished)}
         activeId={activeRoutine?.id ?? null}
         onSelect={(id) => {
           setComposing(false)
@@ -277,9 +337,9 @@ export function Routines({
         onToggle={toggle}
       />
     </>}
-    {routines.some((routine) => routine.finished) && <section className="routine-finished" aria-labelledby="routine-finished-title">
+    {visibleRoutines?.some((routine) => routine.finished) && <section className="routine-finished" aria-labelledby="routine-finished-title">
       <h3 id="routine-finished-title" className="routine-group-title">Finished</h3>
-      <RoutineCards routines={routines.filter((routine) => routine.finished)} activeId={activeRoutine?.id ?? null} onSelect={(id) => { setComposing(false); setRoute({ routineId: id, runId: null }) }} onRun={runNow} onToggle={toggle} />
+      <RoutineCards routines={visibleRoutines.filter((routine) => routine.finished)} activeId={activeRoutine?.id ?? null} onSelect={(id) => { setComposing(false); setRoute({ routineId: id, runId: null }) }} onRun={runNow} onToggle={toggle} />
     </section>}
   </>
 
@@ -289,6 +349,7 @@ export function Routines({
     {activeRoutine ? <RoutineDetail
       key={activeRoutine.id}
       routine={activeRoutine}
+      chatId={chatId}
       chat={chat}
       tick={tick}
       initialRun={openedRun ?? undefined}
@@ -303,6 +364,45 @@ export function Routines({
   </SplitWorkspace>
   {composing && <NewRoutine key={initialAsk} chatId={chatId} chat={chat} initialAsk={initialAsk} onBack={close} inSplit />}
   </>
+}
+
+function RoutineFilterBar({
+  query,
+  status,
+  hasPaused,
+  onQueryChange,
+  onStatusChange,
+}: {
+  query: string
+  status: RoutineStatusFilter
+  hasPaused: boolean
+  onQueryChange(next: string): void
+  onStatusChange(next: RoutineStatusFilter): void
+}) {
+  return <div className="routine-filter-bar">
+    <div className="routine-search">
+      <Icon name="search" size={14} className="routine-search-icon" />
+      <input
+        type="search"
+        value={query}
+        onChange={(event) => onQueryChange(event.target.value)}
+        placeholder="Filter routines…"
+        aria-label="Filter routines"
+      />
+      {query && <button className="routine-search-clear" type="button" aria-label="Clear filter" onClick={() => onQueryChange('')}><Icon name="x" size={13} /></button>}
+    </div>
+    {hasPaused && <fieldset className="routine-filter-pills" aria-label="Filter by status">
+      {(['all', 'active', 'paused'] as const).map((choice) => <button
+        key={choice}
+        type="button"
+        className={`routine-filter-pill${status === choice ? ' active' : ''}`}
+        aria-pressed={status === choice}
+        onClick={() => onStatusChange(choice)}
+      >
+        {choice === 'all' ? 'All' : choice === 'active' ? 'Active' : 'Paused'}
+      </button>)}
+    </fieldset>}
+  </div>
 }
 
 function RoutineCards({
@@ -320,7 +420,10 @@ function RoutineCards({
 }) {
   return <div className="routine-list">
     {routines.map((routine) => <div className={`routine-row${routine.id === activeId ? ' active' : ''}`} key={routine.id}>
-      <span className={`routine-state-mark ${routine.enabled ? 'enabled' : 'paused'}`} aria-hidden="true" />
+      <span className={`routine-row-mark${routine.enabled ? '' : ' paused'}${routine.lastResult === 'error' ? ' failed' : ''}`} aria-hidden="true">
+        <Icon name={routineMark(routine.icon)} size={16} />
+        <span className={`routine-state-mark ${routine.finished ? 'finished' : routine.enabled ? 'enabled' : 'paused'}`} />
+      </span>
       <button type="button" className="routine-row-open" aria-current={routine.id === activeId ? 'true' : undefined} onClick={() => onSelect(routine.id)}>
         <span className="routine-row-main">
           <span className="routine-row-name">{routine.name ?? routine.prompt}</span>
@@ -357,7 +460,7 @@ function RoutineFeedSection({
   const visibleFeed = showAll ? feed : feed.slice(0, limit)
   const list = <div className="routine-feed-list">
     {visibleFeed.map((entry) => <button className="routine-feed-row" key={entry.runId} type="button" onClick={() => onOpen(entry.id, entry.runId)}>
-      <span className="routine-feed-head"><strong>{entry.routine}</strong><span className="routine-feed-when">{formatWhen(entry.at, 'absolute')}</span></span>
+      <span className="routine-feed-head"><span className="routine-feed-title"><Icon name={routineMark(entry.icon)} size={14} /><strong>{entry.routine}</strong></span><span className="routine-feed-when">{formatWhen(entry.at, 'absolute')}</span></span>
       <span className="routine-feed-text">{entry.answer || 'No words — the run sent a file.'}</span>
     </button>)}
     {feed.length > limit && <button className="button routine-feed-more" type="button" onClick={() => setShowAll((value) => !value)}>{showAll ? 'Show fewer' : `Show all ${feed.length}`}</button>}
@@ -383,6 +486,13 @@ function RoutineFeedSection({
 
 function RoutineList({
   routines,
+  totalCount,
+  hasPaused,
+  query,
+  statusFilter,
+  onQueryChange,
+  onStatusFilterChange,
+  onClearFilter,
   feed,
   notice,
   onDismiss,
@@ -397,6 +507,13 @@ function RoutineList({
 }: {
   /** Null until the list has been read once: "none" and "not yet" are not the same. */
   routines: RoutineSummary[] | null
+  totalCount: number
+  hasPaused: boolean
+  query: string
+  statusFilter: RoutineStatusFilter
+  onQueryChange(next: string): void
+  onStatusFilterChange(next: RoutineStatusFilter): void
+  onClearFilter(): void
   feed: FeedEntry[]
   notice: Notice | null
   onDismiss(): void
@@ -418,8 +535,8 @@ function RoutineList({
     head={<PageHeader
       title="Routines"
       description="Scheduled work, with each run kept here to read back."
-      action={routines && routines.length > 0 ? <>
-        <div className="panel-count"><strong>{enabled}</strong><span>active</span><span className="panel-count-divider" /><strong>{routines.length}</strong><span>total</span></div>
+      action={totalCount > 0 ? <>
+        <div className="panel-count"><strong>{enabled}</strong><span>active</span><span className="panel-count-divider" /><strong>{totalCount}</strong><span>total</span></div>
         <button className="button primary" type="button" onClick={() => onCompose()}><Icon name="plus" size={15} /> New routine</button>
       </> : undefined}
     />}
@@ -427,7 +544,7 @@ function RoutineList({
     {routines === null ? notice?.error
       ? <div className="panel-state"><p>Could not read routines.</p><button className="button" type="button" onClick={onRetry}>Try again</button></div>
       : <SkeletonList rows={4} label="Reading routines…" />
-      : routines.length === 0 ? <div className="panel-empty">
+      : totalCount === 0 ? <div className="panel-empty">
         <span className="panel-empty-mark"><Icon name="repeat" size={22} /></span>
         <h3>No routines yet</h3>
         <p className="panel-empty-copy">Describe a recurring task in plain words — Milo sets the schedule and keeps each run here.</p>
@@ -446,14 +563,26 @@ function RoutineList({
         </div>
       </div>
       : <>
-        {routines.some((routine) => !routine.finished) && <>
-          <h3 className="routine-group-title">Your routines</h3>
-          <RoutineCards routines={routines.filter((routine) => !routine.finished)} activeId={null} onSelect={onSelect} onRun={onRun} onToggle={onToggle} />
+        {totalCount >= 3 && <RoutineFilterBar
+          query={query}
+          status={statusFilter}
+          hasPaused={hasPaused}
+          onQueryChange={onQueryChange}
+          onStatusChange={onStatusFilterChange}
+        />}
+        {routines.length === 0 ? <div className="routine-filter-empty">
+          <p>No routines match this filter.</p>
+          <button className="button" type="button" onClick={onClearFilter}>Clear filter</button>
+        </div> : <>
+          {routines.some((routine) => !routine.finished) && <>
+            <h3 className="routine-group-title">Your routines</h3>
+            <RoutineCards routines={routines.filter((routine) => !routine.finished)} activeId={null} onSelect={onSelect} onRun={onRun} onToggle={onToggle} />
+          </>}
+          {routines.some((routine) => routine.finished) && <section className="routine-finished" aria-labelledby="routine-finished-title">
+            <h3 id="routine-finished-title" className="routine-group-title">Finished</h3>
+            <RoutineCards routines={routines.filter((routine) => routine.finished)} activeId={null} onSelect={onSelect} onRun={onRun} onToggle={onToggle} />
+          </section>}
         </>}
-        {routines.some((routine) => routine.finished) && <section className="routine-finished" aria-labelledby="routine-finished-title">
-          <h3 id="routine-finished-title" className="routine-group-title">Finished</h3>
-          <RoutineCards routines={routines.filter((routine) => routine.finished)} activeId={null} onSelect={onSelect} onRun={onRun} onToggle={onToggle} />
-        </section>}
       </>}
     {feed.length > 0 && <RoutineFeedSection feed={feed} onOpen={onOpen} limit={feedLimit} />}
   </Panel>
@@ -463,6 +592,7 @@ function RoutineList({
 
 function RoutineDetail({
   routine,
+  chatId,
   chat,
   tick,
   initialRun,
@@ -471,6 +601,7 @@ function RoutineDetail({
   inSplit,
 }: {
   routine: RoutineSummary
+  chatId: string
   chat: RoutinesChat
   tick: number
   /** A run to open on arrival, when the front page's timeline named one. */
@@ -490,8 +621,37 @@ function RoutineDetail({
   const [runError, setRunError] = useState<string | null>(null)
   const [runsError, setRunsError] = useState<string | null>(null)
   const [working, setWorking] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [iconMenuOpen, setIconMenuOpen] = useState(false)
+  const iconMenuRef = useRef<HTMLDivElement>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
   useAutoDismiss(notice, setNotice)
+
+  useEffect(() => {
+    if (!iconMenuOpen) return
+    const onPointer = (event: MouseEvent): void => {
+      if (!iconMenuRef.current?.contains(event.target as Node)) setIconMenuOpen(false)
+    }
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setIconMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointer)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onPointer)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [iconMenuOpen])
+
+  async function pickIcon(icon: ProjectIcon | ''): Promise<void> {
+    setIconMenuOpen(false)
+    try {
+      await api('routine-icon', { id: routine.id, icon })
+      onChanged()
+    } catch (error) {
+      setNotice({ text: message(error), error: true })
+    }
+  }
 
   const loadRuns = useCallback(async (): Promise<void> => {
     setRunsError(null)
@@ -605,7 +765,37 @@ function RoutineDetail({
     onDismiss={() => setNotice(null)}
     head={<PageHeader
       back={!inSplit && onBack ? <button className="settings-back" type="button" onClick={onBack}><Icon name="arrow-left" /><span>Routines</span></button> : undefined}
-      title={<><span className={`routine-state-mark ${routine.enabled ? 'enabled' : 'paused'}`} aria-hidden="true" />{routine.name ?? routine.prompt}</>}
+      title={<span className="routine-detail-title">
+        <span className="routine-icon-anchor" ref={iconMenuRef}>
+          <button
+            className="routine-detail-mark"
+            type="button"
+            title="Change icon"
+            aria-label="Change routine icon"
+            aria-expanded={iconMenuOpen}
+            onClick={() => setIconMenuOpen((open) => !open)}
+          >
+            <Icon name={routineMark(routine.icon)} size={18} />
+            <span className={`routine-state-mark ${routine.finished ? 'finished' : routine.enabled ? 'enabled' : 'paused'}`} aria-hidden="true" />
+          </button>
+          {iconMenuOpen && <div className="routine-icon-menu" role="dialog" aria-label="Choose routine icon">
+            <div className="routine-icon-grid">
+              {PROJECT_ICONS.map((choice) => <button
+                key={choice.id}
+                type="button"
+                className={`routine-icon-option${routine.icon === choice.id ? ' active' : ''}`}
+                title={choice.label}
+                aria-label={choice.label}
+                onClick={() => void pickIcon(choice.id)}
+              >
+                <Icon name={projectMark(choice.id)} size={16} />
+              </button>)}
+            </div>
+            {routine.icon && <button className="routine-icon-reset" type="button" onClick={() => void pickIcon('')}>Use default icon</button>}
+          </div>}
+        </span>
+        <span>{routine.name ?? routine.prompt}</span>
+      </span>}
       description={routine.name ? routine.prompt : undefined}
     />}
   >
@@ -617,6 +807,7 @@ function RoutineDetail({
       </div>
       <div className="routine-actions">
         <button className="button primary" type="button" disabled={working} onClick={() => void runNow()}><Icon name="play" size={13} /> {working ? 'Running…' : 'Run now'}</button>
+        <button className="button" type="button" onClick={() => setEditing(true)}><Icon name="edit" size={14} /> Edit</button>
         <button className="button" type="button" onClick={() => void toggle()}>{routine.enabled ? 'Pause' : 'Enable'}</button>
         <button className="button danger" type="button" onClick={() => void remove()}>Remove</button>
       </div>
@@ -659,7 +850,227 @@ function RoutineDetail({
           </div>
         </div>}
     </section>
+    {editing && <EditRoutine
+      routine={routine}
+      chatId={chatId}
+      onClose={() => setEditing(false)}
+      onSaved={() => {
+        setEditing(false)
+        onChanged()
+      }}
+    />}
   </Panel>
+}
+
+const WEEKDAY_CODES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const
+const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
+
+function formatEveryInput(when: RoutineWhen): string {
+  if (when.kind !== 'every') return '1h'
+  if (when.minutes < 1) return `${Math.max(1, Math.round(when.minutes * 60))}s`
+  if (when.minutes % 1440 === 0) return `${when.minutes / 1440}d`
+  if (when.minutes % 60 === 0) return `${when.minutes / 60}h`
+  return `${when.minutes}m`
+}
+
+function EditRoutine({
+  routine,
+  chatId,
+  onClose,
+  onSaved,
+}: {
+  routine: RoutineSummary
+  chatId: string
+  onClose(): void
+  onSaved(): void
+}) {
+  const [name, setName] = useState(routine.name ?? '')
+  const [icon, setIcon] = useState<ProjectIcon | ''>(routine.icon ?? '')
+  const [prompt, setPrompt] = useState(routine.prompt)
+  const [scheduleKind, setScheduleKind] = useState<'every' | 'at'>(routine.when.kind)
+  const [every, setEvery] = useState(formatEveryInput(routine.when))
+  const [at, setAt] = useState(routine.when.kind === 'at' ? routine.when.time : '08:00')
+  const [days, setDays] = useState<number[]>(routine.when.kind === 'at' ? (routine.when.days ?? []) : [])
+  const [dayOfMonth, setDayOfMonth] = useState(routine.when.kind === 'at' && routine.when.dayOfMonth ? routine.when.dayOfMonth.join(', ') : '')
+  const [gateway, setGateway] = useState<SendTarget['gateway']>(routine.target.gateway)
+  const [target, setTarget] = useState(
+    routine.target.gateway === 'none'
+      ? ''
+      : routine.target.gateway === 'web'
+        ? (routine.target.chatId || chatId)
+        : routine.target.chatId,
+  )
+  const [silent, setSilent] = useState(routine.silent === true || routine.silentLabel !== null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        onClose()
+      }
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  function toggleDay(day: number): void {
+    setDayOfMonth('')
+    setDays((current) => (current.includes(day) ? current.filter((d) => d !== day) : [...current, day].sort((a, b) => a - b)))
+  }
+
+  async function save(): Promise<void> {
+    const trimmedPrompt = prompt.trim()
+    if (!trimmedPrompt) {
+      setError('A prompt is required.')
+      return
+    }
+    setError(null)
+    setSaving(true)
+    try {
+      const payload: Record<string, unknown> = {
+        id: routine.id,
+        name: name.trim(),
+        icon,
+        prompt: trimmedPrompt,
+        silent,
+        target: gateway === 'none'
+          ? { gateway: 'none' }
+          : { gateway, chatId: gateway === 'web' ? (target.trim() || chatId) : target.trim() },
+      }
+      if (scheduleKind === 'every') {
+        payload.every = every.trim()
+      } else {
+        payload.at = at.trim()
+        const monthDays = dayOfMonth.split(',').map((item) => item.trim()).filter(Boolean)
+        if (monthDays.length > 0) {
+          payload.dayOfMonth = monthDays
+        } else if (days.length > 0) {
+          payload.days = days.map((d) => WEEKDAY_CODES[d]!).filter(Boolean)
+        }
+        if (routine.when.kind === 'at' && routine.when.month?.length) {
+          payload.month = routine.when.month.map(String)
+        }
+      }
+      await api('routine-update', payload)
+      onSaved()
+    } catch (err) {
+      setError(message(err))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <div className="routine-drawer-layer" role="dialog" aria-modal="true" aria-label="Edit routine">
+    <button className="routine-drawer-scrim" type="button" aria-label="Close edit routine" onClick={onClose} />
+    <div className="routine-drawer">
+      <Panel
+        notice={error ? { text: error, error: true } : null}
+        onDismiss={() => setError(null)}
+        head={<PageHeader
+          back={<button className="settings-back" type="button" onClick={onClose}><Icon name="x" /><span>Close</span></button>}
+          title="Edit routine"
+          description="Update the name, icon, instruction, schedule, or delivery."
+        />}
+      >
+        <div className="routine-create-form">
+          <Field className="full" label="Name">
+            <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Short title" />
+          </Field>
+
+          <div className="routine-edit-section">
+            <span className="routine-form-heading">Icon</span>
+            <div className="routine-edit-icons">
+              {PROJECT_ICONS.map((choice) => <button
+                key={choice.id}
+                type="button"
+                className={`routine-icon-option${icon === choice.id ? ' active' : ''}`}
+                title={choice.label}
+                aria-label={choice.label}
+                onClick={() => setIcon((current) => (current === choice.id ? '' : choice.id))}
+              >
+                <Icon name={projectMark(choice.id)} size={16} />
+              </button>)}
+            </div>
+          </div>
+
+          <Field className="full" label="Instruction">
+            <textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} rows={4} />
+          </Field>
+
+          <div className="routine-edit-section">
+            <span className="routine-form-heading"><Icon name="clock" size={15} /><span>Schedule</span></span>
+            <fieldset className="routine-filter-pills" aria-label="Schedule type">
+              <button type="button" className={`routine-filter-pill${scheduleKind === 'every' ? ' active' : ''}`} onClick={() => setScheduleKind('every')}>Interval</button>
+              <button type="button" className={`routine-filter-pill${scheduleKind === 'at' ? ' active' : ''}`} onClick={() => setScheduleKind('at')}>Clock time</button>
+            </fieldset>
+            {scheduleKind === 'every' ? <Field label="Every">
+              <input value={every} onChange={(event) => setEvery(event.target.value)} placeholder="2h, 30m, 1d" />
+              <small>Seconds (30s), minutes (30m), hours (2h), or days (1d).</small>
+            </Field> : <>
+              <div className="form-grid">
+                <Field label="Time">
+                  <input type="time" value={at} onChange={(event) => setAt(event.target.value)} />
+                </Field>
+                <Field label="Days of month">
+                  <input
+                    value={dayOfMonth}
+                    onChange={(event) => {
+                      setDayOfMonth(event.target.value)
+                      if (event.target.value.trim()) setDays([])
+                    }}
+                    placeholder="e.g. 1, 15 (optional)"
+                  />
+                </Field>
+              </div>
+              <fieldset className="routine-edit-days" aria-label="Days of the week">
+                {WEEKDAY_LABELS.map((label, index) => <button
+                  key={label}
+                  type="button"
+                  className={`routine-filter-pill${days.includes(index) ? ' active' : ''}`}
+                  aria-pressed={days.includes(index)}
+                  onClick={() => toggleDay(index)}
+                >
+                  {label}
+                </button>)}
+              </fieldset>
+            </>}
+          </div>
+
+          <div className="routine-destination">
+            <div className="routine-form-heading"><Icon name="globe" size={15} /><span>Delivery destination</span></div>
+            <div className="form-grid">
+              <Field label="Service"><Select
+                label="Service"
+                value={gateway}
+                choices={GATEWAYS.map(([value, label]) => ({ value, label }))}
+                onChange={(next) => {
+                  const picked = next as SendTarget['gateway']
+                  setGateway(picked)
+                  if (picked === 'web') setTarget(routine.target.gateway === 'web' ? routine.target.chatId : chatId)
+                  else if (picked === 'none') setTarget('')
+                  else if (picked === routine.target.gateway) setTarget(routine.target.chatId)
+                  else setTarget('')
+                }}
+              /></Field>
+              <Field label="Chat id"><input value={target} onChange={(event) => setTarget(event.target.value)} placeholder="a chat or channel id" disabled={gateway === 'web' || gateway === 'none'} /><small>{gateway === 'web' ? 'Web chat.' : gateway === 'none' ? 'Kept on the Routines screen — no chat.' : 'The chat to post into.'}</small></Field>
+            </div>
+          </div>
+
+          <label className="routine-edit-toggle">
+            <input type="checkbox" checked={silent} onChange={(event) => setSilent(event.target.checked)} />
+            <span>Stay silent when there is nothing to report</span>
+          </label>
+
+          <div className="ask-actions">
+            <button className="button primary" type="button" disabled={saving || !prompt.trim()} onClick={() => void save()}>{saving ? 'Saving…' : 'Save changes'}</button>
+            <button className="button" type="button" onClick={onClose}>Cancel</button>
+          </div>
+        </div>
+      </Panel>
+    </div>
+  </div>
 }
 
 function NewRoutine({ chatId, chat, initialAsk = '', onBack, inSplit }: { chatId: string; chat: RoutinesChat; initialAsk?: string; onBack(): void; inSplit?: boolean }) {
