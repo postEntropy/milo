@@ -8,6 +8,26 @@ import { errorMessage } from '../util/errors.js'
 import { installShellCompletions } from './completions.js'
 import { restartInstalledServiceIfActive } from './service.js'
 
+function shouldColorize(): boolean {
+  return Boolean(process.stdout.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb'
+}
+
+export function formatUpdateCommitLine(line: string, color = shouldColorize()): string {
+  const trimmed = line.trim()
+  if (!color || !trimmed) return `  ${trimmed}`
+  const space = trimmed.indexOf(' ')
+  if (space === -1) return `  \x1b[33m${trimmed}\x1b[0m`
+  const hash = trimmed.slice(0, space)
+  const rest = trimmed.slice(space + 1)
+  const colon = rest.indexOf(': ')
+  if (colon > 0 && colon <= 24 && !rest.slice(0, colon).includes(' ')) {
+    const area = rest.slice(0, colon + 1)
+    const subject = rest.slice(colon + 1)
+    return `  \x1b[33m${hash}\x1b[0m \x1b[36m${area}\x1b[0m${subject}`
+  }
+  return `  \x1b[33m${hash}\x1b[0m ${rest}`
+}
+
 export interface UpdateIo {
   out(line: string): void
   err(line: string): void
@@ -307,7 +327,7 @@ export async function runUpdate(
         } else {
           out(`Update available: ${behind} new commit(s) on ${remoteRef} (current: ${beforeCommit} on ${currentBranch}).`)
           if (logOut) {
-            for (const line of logOut.split('\n')) out(`  ${line}`)
+            for (const line of logOut.split('\n')) out(formatUpdateCommitLine(line))
           }
         }
         return 0
@@ -392,12 +412,17 @@ export async function runUpdate(
     const afterCommit = await execChecked(run, 'git', ['rev-parse', '--short', 'HEAD'], root, env)
     const refLabel = parsed.to ? ` (${parsed.to})` : ` on ${targetBranch}`
 
+    const color = shouldColorize()
     if (beforeCommit === afterCommit) {
-      out(`Rebuilt ${afterCommit}${refLabel}.`)
+      out(color ? `\x1b[32mRebuilt\x1b[0m \x1b[1m${afterCommit}\x1b[0m${refLabel}.` : `Rebuilt ${afterCommit}${refLabel}.`)
     } else if (!parsed.to && behind > 0) {
-      out(`Updated ${beforeCommit} -> ${afterCommit}${refLabel} (${behind} commit(s)).`)
+      out(
+        color
+          ? `\x1b[32m\x1b[1mUpdated\x1b[0m \x1b[2m${beforeCommit}\x1b[0m -> \x1b[32m\x1b[1m${afterCommit}\x1b[0m${refLabel} \x1b[2m(${behind} commit(s))\x1b[0m.`
+          : `Updated ${beforeCommit} -> ${afterCommit}${refLabel} (${behind} commit(s)).`,
+      )
       if (logOut) {
-        for (const line of logOut.split('\n')) out(`  ${line}`)
+        for (const line of logOut.split('\n')) out(formatUpdateCommitLine(line, color))
       }
     } else {
       out(`Switched ${beforeCommit} -> ${afterCommit}${refLabel}.`)
@@ -405,7 +430,7 @@ export async function runUpdate(
     installShellCompletions()
     const service = restartInstalledServiceIfActive()
     if (service.restarted) {
-      out('Restarted the Milo background service.')
+      out(color ? '\x1b[32mRestarted the Milo background service.\x1b[0m' : 'Restarted the Milo background service.')
     } else if (service.error) {
       err(`Updated build, but failed to restart the background service: ${service.error}`)
     } else if (service.installed) {
