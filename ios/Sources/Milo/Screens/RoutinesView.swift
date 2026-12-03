@@ -71,7 +71,7 @@ private struct RoutineList: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: MiloTheme.Space.six) {
-                VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
+                VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
                     HStack(spacing: MiloTheme.Space.two) {
                         Image(systemName: "clock")
                             .font(.system(size: 13, weight: .semibold))
@@ -87,20 +87,13 @@ private struct RoutineList: View {
                     Text("Tasks Milo handles on a schedule.")
                         .font(MiloTheme.Text.body)
                         .foregroundStyle(MiloTheme.muted)
-
-                    HStack(spacing: MiloTheme.Space.two) {
-                        Label("\(enabled) active", systemImage: "bolt.fill")
-                        Text("·").foregroundStyle(MiloTheme.muted)
-                        Text("\(model.routines.count) total")
-                            .foregroundStyle(MiloTheme.muted)
-                        Spacer()
-                    }
-                    .font(MiloTheme.Text.small.weight(.medium))
-                    .padding(.top, MiloTheme.Space.one)
+                    Text("\(enabled) active · \(model.routines.count) total")
+                        .font(MiloTheme.Text.small.weight(.medium))
+                        .foregroundStyle(MiloTheme.foreground2)
+                        .padding(.top, MiloTheme.Space.one)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(MiloTheme.Space.five)
-                .miloGlassCard(radius: MiloTheme.Radius.xl)
+                .padding(.horizontal, MiloTheme.Space.two)
 
                 if model.notificationsAllowed == false {
                     Label("Reminders are off. Allow notifications in Settings.", systemImage: "bell.slash")
@@ -112,12 +105,6 @@ private struct RoutineList: View {
                 }
 
                 VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
-                    HStack {
-                        Text("Your routines")
-                            .font(MiloTheme.Text.title)
-                            .foregroundStyle(MiloTheme.foreground)
-                    }
-
                     if let error = model.routinesError, model.routines.isEmpty {
                         VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
                             Text(error).font(MiloTheme.Text.small).foregroundStyle(MiloTheme.danger)
@@ -183,45 +170,22 @@ private struct RoutineList: View {
                     .miloGlassCard()
                 } else if !feed.isEmpty {
                     VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
-                        Text("Recent outputs")
-                            .font(MiloTheme.Text.title)
-                            .foregroundStyle(MiloTheme.foreground)
-                        ForEach(showAllOutputs ? feed : Array(feed.prefix(4))) { entry in
-                            Button {
-                                reading = ReadingRun(
-                                    run: RoutineRun(id: entry.runId, at: entry.at),
-                                    name: entry.routine
-                                )
-                            } label: {
-                                VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
-                                    HStack(spacing: MiloTheme.Space.two) {
-                                        Image(systemName: routineSymbol(entry.icon))
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(MiloTheme.muted)
-                                        Text(entry.routine).font(MiloTheme.Text.base.weight(.semibold))
-                                            .foregroundStyle(MiloTheme.foreground)
-                                        Spacer()
-                                        Text(RelativeTime.when(entry.at)).font(MiloTheme.Text.meta)
-                                            .foregroundStyle(MiloTheme.muted)
-                                    }
-                                    Text(entry.answer.isEmpty ? "No words — the run sent a file." : entry.answer)
-                                        .font(MiloTheme.Text.small)
-                                        .foregroundStyle(MiloTheme.foreground2)
-                                        .lineLimit(3)
-                                }
-                                .padding(MiloTheme.Space.four)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .miloGlassCard(interactive: true)
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("Recent outputs")
+                                .font(MiloTheme.Text.title)
+                                .foregroundStyle(MiloTheme.foreground)
+                            Spacer()
+                            if feed.count > 3 {
+                                Button("See all \(feed.count)") { showAllOutputs = true }
+                                    .font(MiloTheme.Text.small.weight(.semibold))
+                                    .foregroundStyle(MiloTheme.foreground2)
+                                    .buttonStyle(.plain)
                             }
-                            .buttonStyle(PressableStyle())
                         }
-                        if feed.count > 4 {
-                            Button(showAllOutputs ? "Show fewer" : "Show all \(feed.count)") {
-                                withAnimation(.easeInOut(duration: 0.2)) { showAllOutputs.toggle() }
+                        ForEach(Array(feed.prefix(3))) { entry in
+                            OutputCard(entry: entry) {
+                                reading = ReadingRun(run: RoutineRun(id: entry.runId, at: entry.at), name: entry.routine)
                             }
-                            .font(MiloTheme.Text.small.weight(.semibold))
-                            .foregroundStyle(MiloTheme.foreground2)
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -279,6 +243,9 @@ private struct RoutineList: View {
         .sheet(item: $reading) { open in
             RunDetail(run: open.run, name: open.name)
         }
+        .sheet(isPresented: $showAllOutputs) {
+            AllOutputsSheet(feed: feed)
+        }
         .sheet(isPresented: $showFinished) {
             FinishedRoutinesSheet(onSelect: { id in
                 showFinished = false
@@ -334,6 +301,70 @@ private struct RoutineList: View {
                 feedErrorIsConnection = AppModel.isConnectionError(error)
                 feedError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
+        }
+    }
+}
+
+/// One routine answer: who gave it, when, and the start of what it said.
+private struct OutputCard: View {
+    let entry: RoutineFeedEntry
+    let onRead: () -> Void
+
+    var body: some View {
+        Button(action: onRead) {
+            VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                HStack(spacing: MiloTheme.Space.two) {
+                    Image(systemName: routineSymbol(entry.icon))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(MiloTheme.muted)
+                    Text(entry.routine).font(MiloTheme.Text.base.weight(.semibold))
+                        .foregroundStyle(MiloTheme.foreground)
+                    Spacer()
+                    Text(RelativeTime.when(entry.at)).font(MiloTheme.Text.meta)
+                        .foregroundStyle(MiloTheme.muted)
+                }
+                Text(entry.answer.isEmpty ? "No words — the run sent a file." : entry.answer)
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.foreground2)
+                    .lineLimit(3)
+            }
+            .padding(MiloTheme.Space.four)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .miloGlassCard(interactive: true)
+        }
+        .buttonStyle(PressableStyle())
+    }
+}
+
+/// Every output the routines have produced, newest first, in the drawer.
+private struct AllOutputsSheet: View {
+    let feed: [RoutineFeedEntry]
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var reading: ReadingRun?
+
+    var body: some View {
+        DetailSheet {
+            VStack(alignment: .leading, spacing: MiloTheme.Space.five) {
+                HStack(alignment: .top, spacing: MiloTheme.Space.three) {
+                    Text("Recent outputs")
+                        .font(MiloTheme.Text.title)
+                        .foregroundStyle(MiloTheme.foreground)
+                    Spacer(minLength: MiloTheme.Space.two)
+                    MiloIconButton(systemName: "xmark", size: 15, span: 36, glass: true, action: { dismiss() })
+                        .accessibilityLabel("Close")
+                }
+                VStack(spacing: MiloTheme.Space.two) {
+                    ForEach(feed) { entry in
+                        OutputCard(entry: entry) {
+                            reading = ReadingRun(run: RoutineRun(id: entry.runId, at: entry.at), name: entry.routine)
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(item: $reading) { open in
+            RunDetail(run: open.run, name: open.name)
         }
     }
 }
@@ -443,7 +474,7 @@ private struct RoutineRow: View {
                     .font(MiloTheme.Text.body.weight(.semibold))
                     .foregroundStyle(MiloTheme.foreground)
                     .lineLimit(1)
-                Text("\(routine.whenLabel) · \(routine.targetLabel)")
+                Text(routine.target?.gateway == "web" ? routine.whenLabel : "\(routine.whenLabel) · \(routine.targetLabel)")
                     .font(MiloTheme.Text.small)
                     .foregroundStyle(MiloTheme.muted)
                     .lineLimit(1)
@@ -458,17 +489,6 @@ private struct RoutineRow: View {
             .accessibilityAddTraits(.isButton)
 
             HStack(spacing: MiloTheme.Space.two) {
-                Button(action: onRun) {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(MiloTheme.success)
-                        .frame(width: 34, height: 34)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(PressableStyle())
-                .background(MiloTheme.success.opacity(0.16), in: Circle())
-                .accessibilityLabel("Run \(routine.label) now")
-
                 if !routine.finished, let onToggle {
                     let pauseTone = routine.enabled ? MiloTheme.warning : MiloTheme.foreground2
                     let iconName = routine.enabled ? "pause.fill" : "play.circle.fill"
@@ -490,9 +510,9 @@ private struct RoutineRow: View {
         .miloGlassCard(interactive: true)
         .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
         .contextMenu {
-            menuItem("Run now", "play.fill", action: onRun)
+            menuItem("Run now", "play", action: onRun)
             if !routine.finished, let onToggle {
-                menuItem(routine.enabled ? "Pause" : "Resume", routine.enabled ? "pause.fill" : "play.circle.fill", action: onToggle)
+                menuItem(routine.enabled ? "Pause" : "Resume", routine.enabled ? "pause" : "play.circle", action: onToggle)
             }
             Button(role: .destructive, action: onRemove) {
                 Label("Remove", systemImage: "trash")
@@ -550,17 +570,19 @@ private struct RoutineDetail: View {
 
                             Spacer()
 
-                            HStack(spacing: MiloTheme.Space.one + 2) {
-                                Image(systemName: "paperplane.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text(routine.targetLabel)
-                                    .font(MiloTheme.Text.meta.weight(.medium))
-                                    .lineLimit(1)
+                            if routine.target?.gateway != "web" {
+                                HStack(spacing: MiloTheme.Space.one + 2) {
+                                    Image(systemName: "paperplane.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(routine.targetLabel)
+                                        .font(MiloTheme.Text.meta.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(MiloTheme.muted)
+                                .padding(.horizontal, MiloTheme.Space.two + 2)
+                                .padding(.vertical, MiloTheme.Space.one)
+                                .background(MiloTheme.surfaceRaised, in: Capsule())
                             }
-                            .foregroundStyle(MiloTheme.muted)
-                            .padding(.horizontal, MiloTheme.Space.two + 2)
-                            .padding(.vertical, MiloTheme.Space.one)
-                            .background(MiloTheme.surfaceRaised, in: Capsule())
                         }
 
                         HStack(spacing: MiloTheme.Space.three) {
@@ -601,24 +623,12 @@ private struct RoutineDetail: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(MiloTheme.Space.five)
-                    .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
+                    .miloGlassCard()
 
-                    // When it runs and what it last did: the two facts, side by side.
-                    HStack(spacing: MiloTheme.Space.two) {
-                        factCard(
-                            "Schedule",
-                            routine.whenLabel,
-                            icon: "calendar",
-                            iconTone: MiloTheme.accent
-                        )
-                        factCard(
-                            routine.finished ? "State" : routine.lastRunAt != nil ? "Last run" : "Next run",
-                            routine.finished ? "Finished" : routine.lastRunAt != nil ? RoutineWording.lastRun(routine) : (routine.enabled ? RoutineWording.nextRun(routine) : "Paused"),
-                            icon: "clock",
-                            iconTone: routine.failed ? MiloTheme.danger : (routine.enabled ? MiloTheme.success : MiloTheme.warning),
-                            failed: routine.failed
-                        )
-                    }
+                    // When it runs and what it last did, in one line.
+                    Text("\(routine.whenLabel) · \(routine.finished ? "Finished" : routine.lastRunAt != nil ? "Last run \(RoutineWording.lastRun(routine))" : (routine.enabled ? "Next run \(RoutineWording.nextRun(routine))" : "Paused"))")
+                        .font(MiloTheme.Text.small.weight(.medium))
+                        .foregroundStyle(routine.failed ? MiloTheme.danger : MiloTheme.muted)
 
                     // What it may do with nobody there to ask — the same note the list draws
                     // for the reminders it cannot send.
@@ -626,9 +636,6 @@ private struct RoutineDetail: View {
                         Label("May use \(routine.allow.joined(separator: ", ")) while unattended", systemImage: "shield")
                             .font(MiloTheme.Text.small)
                             .foregroundStyle(MiloTheme.muted)
-                            .padding(MiloTheme.Space.four)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
                     }
 
                     // Whether a run may answer nothing, in the daemon's words.
@@ -636,9 +643,6 @@ private struct RoutineDetail: View {
                         Label(silent, systemImage: "bell.slash")
                             .font(MiloTheme.Text.small)
                             .foregroundStyle(MiloTheme.muted)
-                            .padding(MiloTheme.Space.four)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
                     }
                 } else {
                     Text("This routine is gone.")
@@ -721,11 +725,11 @@ private struct RoutineDetail: View {
                         menuItem("Edit", "pencil") {
                             editing = true
                         }
-                        menuItem("Run now", "play.fill") {
+                        menuItem("Run now", "play") {
                             Task { await runNow(routine) }
                         }
                         if !routine.finished {
-                            menuItem(routine.enabled ? "Pause" : "Resume", routine.enabled ? "pause.fill" : "play.circle.fill") {
+                            menuItem(routine.enabled ? "Pause" : "Resume", routine.enabled ? "pause" : "play.circle") {
                                 Task { await model.setRoutineEnabled(routine.id, enabled: !routine.enabled) }
                             }
                         }
@@ -759,7 +763,7 @@ private struct RoutineDetail: View {
                                     .controlSize(.small)
                                     .tint(MiloTheme.successOn)
                             } else {
-                                Image(systemName: "play.fill")
+                                Image(systemName: "play")
                                     .font(.system(size: 14, weight: .semibold))
                             }
                             Text(working ? "Running…" : "Run now")
@@ -772,32 +776,11 @@ private struct RoutineDetail: View {
                     }
                     .disabled(working)
                     .buttonStyle(PressableStyle())
-                    .glassEffect(.regular.tint(MiloTheme.success.opacity(0.32)).interactive(), in: Capsule())
-
-                    if !routine.finished {
-                        let pauseTone = routine.enabled ? MiloTheme.warning : MiloTheme.foreground
-                        Button {
-                            Task { await model.setRoutineEnabled(routine.id, enabled: !routine.enabled) }
-                        } label: {
-                            HStack(spacing: MiloTheme.Space.two) {
-                                Image(systemName: routine.enabled ? "pause.fill" : "play.circle.fill")
-                                    .font(.system(size: 15, weight: .semibold))
-                                Text(routine.enabled ? "Pause" : "Resume")
-                                    .font(MiloTheme.Text.base.weight(.semibold))
-                            }
-                            .foregroundStyle(pauseTone)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 50)
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(PressableStyle())
-                        .glassEffect(.regular.tint(pauseTone.opacity(0.24)).interactive(), in: Capsule())
-                    }
+                    .glassEffect(.regular.tint(MiloTheme.successSoft.opacity(0.28)).interactive(), in: Capsule())
                 }
                 .padding(.horizontal, MiloTheme.margin)
                 .padding(.top, MiloTheme.Space.two)
                 .padding(.bottom, MiloTheme.Space.two)
-                .background(.ultraThinMaterial.opacity(0.85))
             }
         }
         .confirmationDialog(
@@ -828,27 +811,6 @@ private struct RoutineDetail: View {
                 EditRoutine(routine: routine)
             }
         }
-    }
-
-    private func factCard(_ label: String, _ value: String, icon: String, iconTone: Color = MiloTheme.muted, failed: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
-            HStack(spacing: MiloTheme.Space.two) {
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(iconTone)
-                Text(label)
-                    .font(MiloTheme.Text.meta.weight(.medium))
-                    .foregroundStyle(MiloTheme.muted)
-            }
-            Text(value)
-                .font(MiloTheme.Text.base.weight(.semibold))
-                .foregroundStyle(failed ? MiloTheme.danger : MiloTheme.foreground)
-                .lineLimit(2)
-                .minimumScaleFactor(0.85)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .padding(MiloTheme.Space.four)
-        .miloGlassCard()
     }
 
     private func loadRuns(reset: Bool) async {
@@ -946,7 +908,7 @@ private struct RunRow: View {
             }
             .padding(MiloTheme.Space.four)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
+            .miloGlassCard(interactive: true)
             .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
         }
         .buttonStyle(PressableStyle())
