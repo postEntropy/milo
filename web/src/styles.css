@@ -503,7 +503,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   .suggestion-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-5); margin-top: var(--space-7); }
   .suggestion { padding: var(--space-6); gap: var(--space-5); }
 }
-.message { display: flex; max-width: 940px; gap: var(--space-7); margin: 0 auto; padding: var(--space-6) 0; content-visibility: auto; contain-intrinsic-size: auto 160px; }
+.message { display: flex; max-width: 940px; gap: var(--space-7); margin: 0 auto; padding: var(--space-6) 0; }
 /* The person's own message is a bubble with its controls beneath it. On a pointer
    they hang out of the flow, in the gap between messages, shown on hover — so the
    bubble keeps no room for them and nothing shifts when they appear. */

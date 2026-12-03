@@ -168,7 +168,7 @@ export default function App() {
   }, [])
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   /** Ideas the model drew for the empty home; null until they arrive. */
-  const [ideas, setIdeas] = useState<{ title: string; prompt: string }[] | null>(null)
+  const [ideas, setIdeas] = useState<{ title: string; prompt: string; symbol?: string }[] | null>(null)
   /** The budget the request is measured against, for the meter; null until read. */
   const [contextBudget, setContextBudget] = useState<number | null>(null)
   const [search, setSearch] = useState('')
@@ -306,27 +306,36 @@ export default function App() {
   const phone = usePhone()
   /** Whether the thread is at its end; when it is not, the way back shows. */
   const [atEnd, setAtEnd] = useState(true)
+  /** Whether the thread is following new output at its end; cleared only when the person scrolls up. */
+  const stickToEnd = useRef(true)
   /** What scrolls the thread: its own box on a wide screen, the page on a phone. */
   const threadScroller = useCallback((): HTMLElement | null => (
     isPhone() ? document.scrollingElement as HTMLElement | null : messagesRef.current
   ), [])
-  const updateMessagesTop = useCallback((): void => {
+  const updateAtEnd = useCallback((): void => {
     const el = threadScroller()
     if (!el) return
     setAtEnd(el.scrollHeight - el.scrollTop - el.clientHeight < 120)
   }, [threadScroller])
+  const handleThreadScroll = useCallback((): void => {
+    const el = threadScroller()
+    if (!el) return
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight
+    stickToEnd.current = dist < 24
+    setAtEnd(dist < 120)
+  }, [threadScroller])
   // biome-ignore lint/correctness/useExhaustiveDependencies: recomputes when messages or view change
-  useEffect(() => { updateMessagesTop() }, [updateMessagesTop, messages, view])
+  useEffect(() => { updateAtEnd() }, [updateAtEnd, messages, view])
   useEffect(() => {
     // The element's own `scroll` covers a wide screen; the window's covers a phone,
     // where the page is the scroller. Each is inert on the other.
-    window.addEventListener('resize', updateMessagesTop)
-    window.addEventListener('scroll', updateMessagesTop)
+    window.addEventListener('resize', updateAtEnd)
+    window.addEventListener('scroll', handleThreadScroll)
     return () => {
-      window.removeEventListener('resize', updateMessagesTop)
-      window.removeEventListener('scroll', updateMessagesTop)
+      window.removeEventListener('resize', updateAtEnd)
+      window.removeEventListener('scroll', handleThreadScroll)
     }
-  }, [updateMessagesTop])
+  }, [updateAtEnd, handleThreadScroll])
 
   /**
    * The sidebar's mail badge: unread that arrived since the inbox was last looked
@@ -384,6 +393,8 @@ export default function App() {
 
   /** The end of the thread, brought back into view rather than jumped to. */
   const jumpToEnd = useCallback((): void => {
+    stickToEnd.current = true
+    setAtEnd(true)
     const el = threadScroller()
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
   }, [threadScroller])
@@ -993,21 +1004,24 @@ export default function App() {
     if (!container) return
     // The empty state is a screen of its own: it stays at the top, so the hero
     // is never half-scrolled out of view when it is only slightly too tall.
-    if (messages.length === 0) { container.scrollTop = 0; return }
+    if (messages.length === 0) { container.scrollTop = 0; stickToEnd.current = true; return }
     // A session that just opened has no scroll position to respect: it lands at
     // its end, in one go, rather than at the top of however long it has grown.
     if (pinToEnd.current) {
       pinToEnd.current = false
+      stickToEnd.current = true
       container.scrollTop = container.scrollHeight
+      setAtEnd(true)
       return
     }
     // Reading back through the thread is respected: a turn that arrives while the
     // person is up there does not yank them down. Sending is the exception, since
     // the message they just wrote is the thing they are looking for.
-    const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 120
-    if (nearBottom || followSend.current) {
+    if (stickToEnd.current || followSend.current) {
       followSend.current = false
+      stickToEnd.current = true
       container.scrollTop = container.scrollHeight
+      setAtEnd(true)
     }
   }, [messages, threadScroller])
 
@@ -1034,8 +1048,10 @@ export default function App() {
     const container = threadScroller()
     if (!container) return
     const observer = new ResizeObserver(() => {
-      const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 120
-      if (nearBottom || followSend.current) container.scrollTop = container.scrollHeight
+      if (stickToEnd.current || followSend.current) {
+        container.scrollTop = container.scrollHeight
+        setAtEnd(true)
+      }
     })
     observer.observe(container)
     return () => observer.disconnect()
@@ -1592,7 +1608,7 @@ export default function App() {
         ? <FolderInspector project={workProject} tick={turnEnds} onClose={() => { setWorkRoute(null); setView('chat') }} onAskRules={(prompt) => { void send(prompt, 'queue'); setWorkRoute(null); setView('chat') }} />
         : view === 'chat'
         ? <section className="chat-view">
-          <div className="messages" id="messages" ref={messagesRef} onScroll={updateMessagesTop}>{thread}</div>
+          <div className="messages" id="messages" ref={messagesRef} onScroll={handleThreadScroll}>{thread}</div>
           <Notice notice={notice} onDismiss={() => setNotice(null)} />
           <div className="composer-dock" ref={composerDockRef}>
             {messages.length > 0 && <button className={`jump-latest ${atEnd ? '' : 'on'}`} type="button" title="Go to the latest" aria-label="Go to the latest" onClick={jumpToEnd}><Icon name="arrow-down" size={17} /></button>}

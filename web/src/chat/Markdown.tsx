@@ -1,6 +1,6 @@
 import DOMPurify from 'dompurify'
 import { marked, type Tokens } from 'marked'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useCopy } from '../lib/clipboard.js'
 import { Icon } from '../ui/Icons.js'
@@ -76,7 +76,7 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
   }, [text])
   const container = useRef<HTMLDivElement>(null)
   const [blocks, setBlocks] = useState<HTMLElement[]>([])
-  useEffect(() => {
+  useLayoutEffect(() => {
     // React has written `html` into the container by the time this runs; skip
     // DOM queries and extra state churn for answers without fenced code blocks.
     if (!html.includes('<pre')) {
