@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { Box, Text, useApp, useInput } from 'ink'
@@ -387,6 +387,7 @@ export function ChatScreen({
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const fileCacheRef = useRef<{ root: string; entries: string[]; loadedAt: number } | null>(null)
   const maxOffsetRef = useRef(0)
+  const prevLineCountRef = useRef<number | null>(null)
 
   const showFlash = useCallback((notice: string) => {
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current)
@@ -503,11 +504,23 @@ export function ChatScreen({
     () => (scrollable ? buildLines(displayItems, width, activeTheme) : initialLines),
     [scrollable, initialLines, displayItems, width, activeTheme],
   )
+  const maxOffset = Math.max(0, allLines.length - chatHeight)
+  const lineDelta = prevLineCountRef.current === null ? 0 : allLines.length - prevLineCountRef.current
+  // While scrolled up (`scrollOffset > 0`), keep the top visible line pinned
+  // instead of letting incoming lines push the viewport downward.
+  const effectiveOffset =
+    scrollOffset > 0 && lineDelta !== 0
+      ? Math.max(0, Math.min(maxOffset, scrollOffset + lineDelta))
+      : scrollOffset
   const window = useMemo(
-    () => visibleWindow(allLines, chatHeight, scrollOffset),
-    [allLines, chatHeight, scrollOffset],
+    () => visibleWindow(allLines, chatHeight, effectiveOffset),
+    [allLines, chatHeight, effectiveOffset],
   )
   maxOffsetRef.current = window.maxOffset
+  useLayoutEffect(() => {
+    prevLineCountRef.current = allLines.length
+    if (effectiveOffset !== scrollOffset) setScrollOffset(effectiveOffset)
+  }, [allLines.length, effectiveOffset, scrollOffset])
   const bodyLines = useMemo<Line[]>(() => {
     if (window.lines.length === 0 && !busy && displayItems.length === 0) {
       // Anchored like any other content: the empty-state hero waits just above

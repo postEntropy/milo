@@ -669,6 +669,34 @@ describe('ChatScreen', () => {
     expect(composerRow(frame)).not.toContain('uma pergunta')
   })
 
+  it('keeps the visible lines pinned when streaming arrives while scrolled up', async () => {
+    let releaseTail!: () => void
+    const waitForTail = new Promise<void>((resolve) => {
+      releaseTail = resolve
+    })
+    async function* stream(): AsyncGenerator<AgentEvent> {
+      const head = Array.from({ length: 40 }, (_, index) => `head-${index}`)
+      yield { type: 'text-delta', delta: `${head.join('\n')}\n` }
+      await waitForTail
+      const tail = Array.from({ length: 15 }, (_, index) => `tail-${index}`)
+      yield { type: 'text-delta', delta: tail.join('\n') }
+      yield { type: 'done', finishReason: 'stop' }
+    }
+
+    const { stdin, lastFrame } = renderChat(makeRuntime(() => stream()))
+    await submit(stdin, 'stream something long')
+    await waitForFrame(lastFrame, 'head-39')
+
+    for (let i = 0; i < 6; i++) stdin.write('\u001b[1;3A')
+    await waitUntil(() => (lastFrame() ?? '').includes('head-39') === false)
+    const beforeTop = stripAnsi(lastFrame() ?? '').split('\n')[0]
+
+    releaseTail()
+    await waitForFrame(lastFrame, '▲ scrolled')
+    const afterTop = stripAnsi(lastFrame() ?? '').split('\n')[0]
+    expect(afterTop).toBe(beforeTop)
+  })
+
   it('opens the model picker via /model and the settings hub via /setup', async () => {
     let openedModel = false
     let openedSettings = false
