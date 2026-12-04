@@ -863,6 +863,7 @@ private struct GenUiMultiSelectView: View {
                             .padding(.horizontal, MiloTheme.Space.four)
                             .frame(maxWidth: .infinity, minHeight: 32)
                             .background(on ? MiloTheme.accent : MiloTheme.surfaceWarm, in: Capsule())
+                            .overlay(Capsule().stroke(on ? Color.clear : MiloTheme.borderSoft, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(on ? .isSelected : [])
@@ -902,6 +903,7 @@ private struct GenUiTabsView: View {
                             .padding(.horizontal, MiloTheme.Space.four)
                             .frame(maxWidth: .infinity, minHeight: 32)
                             .background(on ? MiloTheme.surfaceRaised : MiloTheme.surfaceWarm, in: Capsule())
+                            .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(on ? .isSelected : [])

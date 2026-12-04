@@ -165,6 +165,7 @@ struct PanelBrowser: View {
                 .padding(.horizontal, MiloTheme.Space.four)
                 .frame(height: 40)
                 .background(MiloTheme.surfaceWarm, in: Capsule())
+                .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
             MiloIconButton(systemName: "delete.left", size: 16, span: 40) {
                 model.sendPanelInput(.key("Backspace", modifiers: 0))
             }

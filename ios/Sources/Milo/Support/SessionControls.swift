@@ -36,6 +36,7 @@ struct SessionRow: View, Equatable {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(MiloTheme.surfaceWarm, in: Capsule())
+                            .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
                     }
                     if session.surface == "spotlight" {
                         Text("Spotlight")

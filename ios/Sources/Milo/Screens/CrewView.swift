@@ -1107,6 +1107,7 @@ struct CrewView: View {
                 .padding(.horizontal, MiloTheme.Space.two + 2)
                 .padding(.vertical, MiloTheme.Space.one)
                 .background(MiloTheme.surfaceRaised, in: Capsule())
+                .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
             }
 
             // Compact, collapsible Mission prompt box
@@ -1205,6 +1206,7 @@ struct CrewView: View {
                             .padding(.horizontal, MiloTheme.Space.three)
                             .padding(.vertical, MiloTheme.Space.one)
                             .background(MiloTheme.surfaceRaised, in: Capsule())
+                            .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
                     }
 
                     Text(item.name)

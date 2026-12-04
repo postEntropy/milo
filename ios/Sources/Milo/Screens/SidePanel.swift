@@ -108,6 +108,7 @@ struct SidePanel: View {
         }
         .foregroundStyle(front ? MiloTheme.foreground : MiloTheme.muted)
         .background(front ? MiloTheme.surfaceRaised : MiloTheme.surfaceWarm, in: Capsule())
+        .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
     }
 
     @ViewBuilder

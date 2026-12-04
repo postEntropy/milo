@@ -1360,9 +1360,11 @@ private struct TraceEventRow: View, Equatable {
         Button(action: onOpen) {
             VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
                 HStack(spacing: MiloTheme.Space.two) {
-                    Circle()
-                        .fill(item.ok ? MiloTheme.success : MiloTheme.danger)
-                        .frame(width: 8, height: 8)
+                    if !item.ok {
+                        Circle()
+                            .fill(MiloTheme.danger)
+                            .frame(width: 8, height: 8)
+                    }
                     Text(item.title)
                         .font(MiloTheme.Text.body.weight(.semibold))
                         .foregroundStyle(MiloTheme.foreground)
@@ -1415,8 +1417,8 @@ private extension View {
     func listDivider() -> some View {
         overlay(alignment: .bottom) {
             Rectangle()
-                .fill(Color(.separator))
-                .frame(height: 0.5)
+                .fill(MiloTheme.foreground.opacity(0.2))
+                .frame(height: 1)
                 .padding(.horizontal, MiloTheme.Space.two)
         }
     }
@@ -1626,6 +1628,7 @@ private struct AnalyticsDetailView: View {
                     .padding(.horizontal, MiloTheme.Space.two + 2)
                     .padding(.vertical, MiloTheme.Space.one)
                     .background(MiloTheme.surfaceRaised, in: Capsule())
+                    .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
             }
 
             Text(eventTitle(detail.event))
@@ -1907,6 +1910,7 @@ private struct TracePayloadView: View {
                             .padding(.horizontal, MiloTheme.Space.two + 2)
                             .padding(.vertical, 3)
                             .background(MiloTheme.surfaceRaised, in: Capsule())
+                            .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
                         Text("\(system.count.formatted()) chars")
                             .font(MiloTheme.Text.small.monospacedDigit())
                             .foregroundStyle(MiloTheme.muted)
@@ -2599,9 +2603,11 @@ private struct TurnTimelineCard: View {
             VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
                 Button(action: onToggle) {
                     HStack(spacing: MiloTheme.Space.two) {
-                        Circle()
-                            .fill(turn.ok ? MiloTheme.success : MiloTheme.danger)
-                            .frame(width: 9, height: 9)
+                        if !turn.ok {
+                            Circle()
+                                .fill(MiloTheme.danger)
+                                .frame(width: 9, height: 9)
+                        }
                         Text("Turn \(turn.index)")
                             .font(MiloTheme.Text.body.weight(.semibold))
                             .foregroundStyle(MiloTheme.foreground)
@@ -2627,6 +2633,7 @@ private struct TurnTimelineCard: View {
                             .padding(.horizontal, MiloTheme.Space.three)
                             .padding(.vertical, 3)
                             .background(MiloTheme.surfaceRaised, in: Capsule())
+                            .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
 
                         Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                             .font(.system(size: 12, weight: .semibold))
@@ -2866,6 +2873,7 @@ private struct WaterfallStepRow: View {
                             .padding(.horizontal, MiloTheme.Space.two + 2)
                             .padding(.vertical, 2)
                             .background(MiloTheme.surfaceRaised, in: Capsule())
+                            .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
 
                         if !stepMeta.isEmpty {
                             Text(stepMeta)
