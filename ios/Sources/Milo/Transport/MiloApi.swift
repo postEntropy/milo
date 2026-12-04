@@ -21,6 +21,9 @@ enum ApiError: LocalizedError {
         case .unreachable(let address): return "Could not reach the daemon at \(address)."
         case .refused(let message): return message
         case .httpStatus(let code, let message):
+            if code == 401 {
+                return "The daemon did not accept this device (HTTP 401). Pair again for a new token."
+            }
             return message ?? "The daemon answered \(code)."
         case .badAnswer: return "The daemon answered with something that was not JSON."
         }
@@ -234,6 +237,9 @@ enum MiloApi {
         }
         guard let http = response as? HTTPURLResponse else { throw ApiError.badAnswer }
         guard http.statusCode == 200 else {
+            if http.statusCode == 401 {
+                throw ApiError.refused("The daemon did not accept this device (HTTP 401). Pair again for a new token.")
+            }
             let message = (try? JSONDecoder().decode([String: String].self, from: body))?["error"]
             throw ApiError.refused(message ?? "The daemon answered \(http.statusCode).")
         }
