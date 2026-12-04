@@ -4,7 +4,7 @@ import { useCopy, type CopyState } from '../lib/clipboard.js'
 import { formatSeconds } from '../../../src/core/sessions/format.ts'
 import { formatWhen } from '../../../src/core/time.js'
 import { formatTokens, humanSize } from '../../../src/util/format.ts'
-import type { BotAuthor, FrameAttachment, SessionCardItem, ThinkingDisplay, ToolMark, TranscriptPart } from '@protocol'
+import type { BotAuthor, FrameAttachment, SessionCardItem, ThinkingDisplay, ToolMark, TranscriptPart, TurnSource } from '@protocol'
 import { proseOf, waitIndicator } from '../../../src/gateways/web/protocol.ts'
 import type { RoutineDelivery } from '../../../src/core/outgoing.ts'
 import { toolBrand, toolParts, changeTotals } from '../../../src/gateways/tool-line.ts'
@@ -789,6 +789,7 @@ const MessageRow = memo(function MessageRow({ message, thinking, sessionId, crew
             </button>
           )}
           <MessageMenu at={message.at} tokens={message.tokens} thoughtMs={message.thoughtMs} prose={prose} raw={message.raw} rawNoOutput={message.rawNoOutput} onFork={onFork} turn={turn} busy={busy} onQuote={onQuote} />
+          {message.sources && message.sources.length > 0 && <SourcesButton sources={message.sources} />}
         </div>
       )}
       {waiting && !drawingADraft(parts) && (
@@ -855,6 +856,142 @@ function thoughtLabel(ms?: number): string {
  * a scroll moves it with its button rather than leaving it behind or cutting it
  * at the scroller's edge.
  */
+function SourceFavicon({ domain }: { domain: string }): ReactNode {
+  const [failed, setFailed] = useState(false)
+  const fallback = domain.charAt(0).toUpperCase() || '?'
+  return (
+    <span className="sources-favicon" aria-hidden="true">
+      {failed ? fallback : (
+        <img
+          src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`}
+          alt=""
+          width={14}
+          height={14}
+          loading="lazy"
+          onError={() => setFailed(true)}
+        />
+      )}
+    </span>
+  )
+}
+
+function SourcesButton({ sources }: { sources: TurnSource[] }): ReactNode {
+  const [open, setOpen] = useState(false)
+  const [shown, setShown] = useState(false)
+  const [spot, setSpot] = useState<{ up: boolean; left: number; top: number } | null>(null)
+  const box = useRef<HTMLDivElement | null>(null)
+  const anchor = useRef<HTMLButtonElement | null>(null)
+  const panel = useRef<HTMLDivElement | null>(null)
+
+  const previewDomains: string[] = []
+  for (const source of sources) {
+    if (!previewDomains.includes(source.domain)) {
+      previewDomains.push(source.domain)
+      if (previewDomains.length === 3) break
+    }
+  }
+
+  useEffect(() => {
+    if (!open) return
+    const onDown = (event: MouseEvent): void => {
+      if (!box.current?.contains(event.target as Node) && !panel.current?.contains(event.target as Node)) setOpen(false)
+    }
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) { setShown(false); return }
+    const frame = requestAnimationFrame(() => setShown(true))
+    return () => cancelAnimationFrame(frame)
+  }, [open])
+
+  useLayoutEffect(() => {
+    if (!open) { setSpot(null); return }
+    const place = (): void => {
+      const from = anchor.current?.getBoundingClientRect()
+      const size = panel.current?.getBoundingClientRect()
+      if (!from || !size) return
+      const margin = 10
+      const gap = 8
+      const up = from.bottom + gap + size.height > window.innerHeight - margin
+      const top = up ? from.top - gap - size.height : from.bottom + gap
+      const widest = Math.max(margin, window.innerWidth - size.width - margin)
+      setSpot({ up, left: Math.min(Math.max(margin, from.left), widest), top: Math.max(margin, top) })
+    }
+    let raf: number | null = null
+    const schedulePlace = (): void => {
+      if (raf !== null) return
+      raf = requestAnimationFrame(() => {
+        raf = null
+        place()
+      })
+    }
+    place()
+    window.addEventListener('resize', schedulePlace)
+    document.addEventListener('scroll', schedulePlace, true)
+    return () => {
+      if (raf !== null) cancelAnimationFrame(raf)
+      window.removeEventListener('resize', schedulePlace)
+      document.removeEventListener('scroll', schedulePlace, true)
+    }
+  }, [open])
+
+  return (
+    <div className="sources-anchor" ref={box}>
+      <button
+        ref={anchor}
+        className={`sources-pill${open ? ' open' : ''}`}
+        type="button"
+        aria-expanded={open}
+        aria-haspopup="menu"
+        aria-label={`Sources (${sources.length})`}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span className="sources-favicons">
+          {previewDomains.map((domain) => <SourceFavicon key={domain} domain={domain} />)}
+        </span>
+        <span>Sources</span>
+      </button>
+      {open && createPortal(
+        <div
+          className={`sources-menu${shown && spot ? ' in' : ''}${spot?.up ? ' up' : ''}`}
+          ref={panel}
+          role="menu"
+          aria-label="Sources"
+          style={spot ? { left: spot.left, top: spot.top } : { left: 0, top: 0 }}
+        >
+          {sources.map((source) => (
+            <a
+              key={source.url}
+              className="sources-item"
+              href={source.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              role="menuitem"
+              onClick={() => setOpen(false)}
+            >
+              <SourceFavicon domain={source.domain} />
+              <span className="sources-item-copy">
+                <span className="sources-item-title">{source.title ?? source.domain}</span>
+                <span className="sources-item-domain">{source.domain}</span>
+              </span>
+            </a>
+          ))}
+        </div>,
+        document.body,
+      )}
+    </div>
+  )
+}
+
 function MessageMenu({ at, tokens, thoughtMs, prose, raw, rawNoOutput, onFork, turn, busy, onQuote }: {
   at?: number
   tokens?: { input: number; output: number }

@@ -894,6 +894,7 @@ export default function App() {
             thoughtMs: finalizedThoughtMs(message),
             ...(message.id === targetId && frame.raw ? { raw: frame.raw } : {}),
             ...(message.id === targetId && frame.rawNoOutput ? { rawNoOutput: frame.rawNoOutput } : {}),
+            ...(message.id === targetId && frame.sources ? { sources: frame.sources } : {}),
             ...(message.id === targetId && frame.says ? { status: frame.says } : {}),
           }
         : message))

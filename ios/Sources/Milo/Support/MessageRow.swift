@@ -394,6 +394,7 @@ struct MessageToolbar: View {
     var canQuoteMessage = true
     @Environment(AppModel.self) private var model
     @State private var copied = false
+    @State private var showSources = false
 
     var body: some View {
         // The browser's own rhythm: the controls sit as close as their own boxes allow,
@@ -423,6 +424,17 @@ struct MessageToolbar: View {
             // are a control that promises what it cannot do.
             if !readOnly, message.tokens != nil || message.raw != nil {
                 more
+            }
+            if let sources = message.sources, !sources.isEmpty {
+                SourcesPillButton(sources: sources) {
+                    showSources = true
+                }
+                .padding(.leading, 6)
+            }
+        }
+        .sheet(isPresented: $showSources) {
+            if let sources = message.sources, !sources.isEmpty {
+                SourcesSheet(sources: sources)
             }
         }
     }
@@ -470,6 +482,130 @@ struct MessageToolbar: View {
             .foregroundStyle(MiloTheme.muted)
             .frame(width: 32, height: 28)
             .contentShape(Rectangle())
+    }
+}
+
+private struct SourcesPillButton: View {
+    let sources: [TurnSource]
+    let action: () -> Void
+
+    private var previewDomains: [String] {
+        var seen: [String] = []
+        for source in sources where !seen.contains(source.domain) {
+            seen.append(source.domain)
+            if seen.count == 3 { break }
+        }
+        return seen
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                HStack(spacing: -5) {
+                    ForEach(previewDomains, id: \.self) { domain in
+                        SourceFavicon(domain: domain, size: 18)
+                            .overlay(Circle().stroke(MiloTheme.background, lineWidth: 1.5))
+                    }
+                }
+                Text("Sources")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MiloTheme.muted)
+            }
+            .padding(.leading, 5)
+            .padding(.trailing, 10)
+            .frame(height: 28)
+            .background(MiloTheme.surface, in: Capsule())
+        }
+        .buttonStyle(PressableStyle())
+        .accessibilityLabel("Sources (\(sources.count))")
+    }
+}
+
+private struct SourceFavicon: View {
+    let domain: String
+    let size: CGFloat
+
+    private var iconURL: URL? {
+        var components = URLComponents(string: "https://www.google.com/s2/favicons")
+        components?.queryItems = [
+            URLQueryItem(name: "domain", value: domain),
+            URLQueryItem(name: "sz", value: "32")
+        ]
+        return components?.url
+    }
+
+    private var fallback: some View {
+        Text(String(domain.prefix(1)).uppercased())
+            .font(.system(size: size * 0.5, weight: .semibold))
+            .foregroundStyle(MiloTheme.muted)
+    }
+
+    var body: some View {
+        ZStack {
+            Circle().fill(MiloTheme.surfaceRaised)
+            if let iconURL {
+                AsyncImage(url: iconURL) { phase in
+                    if case .success(let image) = phase {
+                        image
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: size * 0.72, height: size * 0.72)
+                            .clipShape(Circle())
+                    } else {
+                        fallback
+                    }
+                }
+            } else {
+                fallback
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+    }
+}
+
+private struct SourcesSheet: View {
+    let sources: [TurnSource]
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(sources) { source in
+                    Button {
+                        if let url = URL(string: source.url) {
+                            openURL(url)
+                        }
+                    } label: {
+                        HStack(alignment: .center, spacing: 12) {
+                            SourceFavicon(domain: source.domain, size: 22)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(source.title ?? source.domain)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(MiloTheme.foreground)
+                                    .lineLimit(2)
+                                Text(source.domain)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MiloTheme.muted)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Sources")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 

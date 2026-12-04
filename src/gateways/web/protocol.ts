@@ -9,7 +9,8 @@ import type { VerificationResult } from '../../core/verification.js'
 import { CLIENT_KINDS, type ClientKind } from '../../core/client.js'
 import type { ExplicitMentionRef } from '../../core/crew-mentions.js'
 import type { BotAuthor } from '../../core/providers/types.js'
-export type { BotAuthor, ExplicitMentionRef as MessageMentionRef }
+import type { TurnSource } from '../../core/sources.js'
+export type { BotAuthor, ExplicitMentionRef as MessageMentionRef, TurnSource }
 import { SESSION_SURFACES, type SessionSurface } from '../../core/sessions/types.js'
 import {
   finalThoughtMs,
@@ -337,7 +338,7 @@ export type ServerFrame =
   | { type: 'permission'; id: string; request: PermissionRequest; expiresAt: number }
   | { type: 'permission-result'; id: string; allowed: boolean; remember?: boolean }
   /** `says` says a stopped turn the same way an event does; see the `event` frame. */
-  | { type: 'turn-end'; id: string; status: 'done' | 'stopped' | 'error'; raw?: string; rawNoOutput?: string; says?: string }
+  | { type: 'turn-end'; id: string; status: 'done' | 'stopped' | 'error'; raw?: string; rawNoOutput?: string; sources?: TurnSource[]; says?: string }
   | { type: 'command-result'; reply: string; markdown?: string; sessionId?: string; bot?: BotAuthor; attachments?: FrameAttachment[]; actions?: ActionRow[]; messageId?: string; cards?: SessionCardItem[]; routine?: RoutineDelivery }
   | { type: 'state'; busy: boolean; queued: number }
   /** The install-wide accent palette sync state, sent on connect and after any shared write. */
@@ -457,6 +458,8 @@ export interface TranscriptMessage {
    * out), so a second copy that repeats the first is never offered.
    */
   rawNoOutput?: string
+  /** Web sources consulted or cited during this turn. */
+  sources?: TurnSource[]
 }
 
 /** The words of a message, everything that is not prose left out. */

@@ -19,6 +19,7 @@ import type {
 import type { AgentRuntime } from '../../../core/runtime.js'
 import { probeComputerStatus } from '../../../core/computer/index.js'
 import { redactSecrets } from '../../../core/secrets.js'
+import { formatSourcesFooter, sourcesOfTurn } from '../../../core/sources.js'
 import { formatBotAvatarBadge, normalizeBotHandle, resolveBotAvatar } from '../../../core/crew.js'
 import { incomingMime, MAX_INCOMING_BYTES, MAX_INCOMING_TOTAL_BYTES } from '../../../core/media.js'
 import { prepareTurnMedia } from '../../media.js'
@@ -1001,8 +1002,12 @@ export function ChatScreen({
       draftUiActiveRef.current = false
     }
 
+    let activeSession: Awaited<ReturnType<typeof runtime.getSession>> | null = null
+    let runFrom = 0
     try {
       const session = await runtime.getSession(scope)
+      activeSession = session
+      runFrom = Array.isArray(session.messages) ? session.messages.length : 0
       for await (const event of session.send(text, {
         signal: controller.signal,
         ask,
@@ -1219,6 +1224,10 @@ export function ChatScreen({
     } else {
       commitLive()
       draftUiActiveRef.current = false
+    }
+    if (activeSession && Array.isArray(activeSession.messages)) {
+      const footer = formatSourcesFooter(sourcesOfTurn(activeSession.messages.slice(runFrom)))
+      if (footer) push({ kind: 'assistant', text: footer })
     }
     setReasoning('')
     setToolName('')

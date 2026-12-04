@@ -258,6 +258,13 @@ struct BotAuthor: Codable, Identifiable, Hashable, Equatable, Sendable {
     let instructions: String?
 }
 
+struct TurnSource: Decodable, Hashable, Identifiable {
+    let url: String
+    let title: String?
+    let domain: String
+    var id: String { url }
+}
+
 struct WireMessage: Decodable {
     let role: String
     let parts: [WirePart]
@@ -274,6 +281,7 @@ struct WireMessage: Decodable {
     let raw: String?
     /// The same turn with the tool results' own text left out — the path it walked.
     let rawNoOutput: String?
+    let sources: [TurnSource]?
 }
 
 struct PermissionRequest: Decodable, Hashable {
@@ -592,7 +600,7 @@ enum ServerFrame: Decodable {
     case event(turnId: String, event: AgentEvent, says: String?)
     case permission(id: String, request: PermissionRequest, expiresAt: Double)
     case permissionResult(id: String, allowed: Bool)
-    case turnEnd(id: String, status: String, raw: String?, rawNoOutput: String?, says: String?)
+    case turnEnd(id: String, status: String, raw: String?, rawNoOutput: String?, sources: [TurnSource]?, says: String?)
     case commandResult(CommandResult)
     case state(busy: Bool, queued: Int)
     /// The session's planning turn went on or off, for every screen watching it.
@@ -618,7 +626,7 @@ enum ServerFrame: Decodable {
     case unknown
 
     private enum CodingKeys: String, CodingKey {
-        case type, id, text, turnId, event, request, expiresAt, allowed, status, raw, rawNoOutput, says
+        case type, id, text, turnId, event, request, expiresAt, allowed, status, raw, rawNoOutput, sources, says
         case busy, queued, plan, jobs, items, message, panel, messages, retryPendingId, requestId, ok, error, steered
         case sync, palette, project
     }
@@ -664,6 +672,7 @@ enum ServerFrame: Decodable {
                 status: try container.decode(String.self, forKey: .status),
                 raw: try container.decodeIfPresent(String.self, forKey: .raw),
                 rawNoOutput: try container.decodeIfPresent(String.self, forKey: .rawNoOutput),
+                sources: try container.decodeIfPresent([TurnSource].self, forKey: .sources),
                 says: try container.decodeIfPresent(String.self, forKey: .says)
             )
         case "command-result": self = .commandResult(try CommandResult(from: decoder))

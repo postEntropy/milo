@@ -998,7 +998,8 @@ struct RunDetail: View {
                     streaming: false,
                     thought: $0.thoughtMs.map { $0 / 1000 },
                     raw: $0.raw,
-                    rawNoOutput: $0.rawNoOutput
+                    rawNoOutput: $0.rawNoOutput,
+                    sources: $0.sources
                 )
             }
             error = nil

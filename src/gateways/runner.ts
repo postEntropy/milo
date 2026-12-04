@@ -8,6 +8,7 @@ import type { ChatSurface } from './surface.js'
 import type { AudioPart, DocumentPart, ImagePart } from '../core/providers/types.js'
 import type { IncomingFile } from '../core/media.js'
 import { formatBotAvatarBadge, resolveBotAvatar } from '../core/crew.js'
+import { formatSourcesFooter, sourcesOfTurn } from '../core/sources.js'
 import { prepareTurnMedia } from './media.js'
 import { compactReply } from './commands.js'
 import { changeCounts, shellCommand, showsToolCall, toolLabel, toolLine } from './tool-line.js'
@@ -191,6 +192,7 @@ export async function runTurn(options: RunTurnOptions): Promise<void> {
     await appendLine(`💭 ${line}`, 'quote')
   }
 
+  const runFrom = session.messages.length
   try {
     if (options.files?.length) {
       const prepared = await prepareTurnMedia(session, text, options.files, options.signal)
@@ -384,7 +386,9 @@ export async function runTurn(options: RunTurnOptions): Promise<void> {
     if (!answered && reasoningChars > 0 && display.thinking === 'collapsed') {
       output += `${output === '' ? '' : '\n\n'}⚠ no answer came back: this model sends everything it says as reasoning, and /thinking collapsed hides it.`
     }
-    const finalBody = `${activePrefix}${output.trim() || '(no response)'}`
+    const sourcesFooter = formatSourcesFooter(sourcesOfTurn(session.messages.slice(runFrom)))
+    const body = output.trim() || '(no response)'
+    const finalBody = `${activePrefix}${body}${sourcesFooter ? `\n\n${sourcesFooter}` : ''}`
     await surface.edit(chatId, messageId, clamp(finalBody, maxLength))
   }
 

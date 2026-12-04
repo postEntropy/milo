@@ -4,6 +4,7 @@ import { genUiFromArgs } from '../../core/genui.js'
 import { GenUiFence } from '../../core/genui-fence.js'
 import type { PanelRequest } from '../../core/panel.js'
 import type { BotAuthor, Message } from '../../core/providers/types.js'
+import { sourcesOfTurn } from '../../core/sources.js'
 import { todosFromArgs } from '../../core/todos.js'
 import { rawTurn } from '../raw.js'
 import { drawsToolFailure, toolDraw, toolResult, toolText, toolInput, type ToolLevel } from '../tool-line.js'
@@ -90,6 +91,8 @@ export function transcriptOf(
         const noOutput = rawTurn(sources, { output: false })
         if (noOutput && noOutput !== raw) currentAssistant.rawNoOutput = noOutput
       }
+      const turnSources = sourcesOfTurn(sources)
+      if (turnSources.length > 0) currentAssistant.sources = turnSources
     }
     currentAssistant = null
     sources = []
@@ -124,11 +127,13 @@ export function transcriptOf(
       for (const part of message.content) {
         if (part.type === 'text' && part.text) parts.push(...textParts(part.text))
       }
+      const routineSources = sourcesOfTurn([message])
       transcript.push({
         role: 'assistant',
         parts,
         routine: message.routine,
         ...(routineFiles.length > 0 ? { attachments: routineFiles } : {}),
+        ...(routineSources.length > 0 ? { sources: routineSources } : {}),
         ...(message.at !== undefined ? { at: message.at } : {}),
       })
       continue

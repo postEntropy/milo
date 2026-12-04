@@ -699,6 +699,22 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
    chevron pointing at what comes next, and lights up while they are out. */
 .message-menu-action.has-more .menu-more { margin-inline-start: auto; color: var(--muted); }
 .message-menu-action.open { background: var(--surface-warm); color: var(--fg); }
+.sources-anchor { display: inline-flex; align-items: center; }
+.sources-pill { display: inline-flex; align-items: center; gap: var(--space-3); min-height: var(--control-sm); margin-inline-start: var(--space-3); border: 0; border-radius: var(--radius-pill); background: var(--surface); padding: 0 var(--space-5) 0 var(--space-3); color: var(--muted); font-size: var(--text-xs); font-weight: 500; transition: background var(--motion-fast), color var(--motion-fast); }
+.sources-pill:hover, .sources-pill:focus-visible, .sources-pill.open { background: var(--surface-warm); color: var(--fg); }
+.sources-favicons { display: inline-flex; align-items: center; }
+.sources-favicon { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%; background: var(--surface-raised); box-shadow: 0 0 0 2px var(--bg); overflow: hidden; font-size: var(--text-2xs); font-weight: 600; color: var(--muted); }
+.sources-favicon + .sources-favicon { margin-inline-start: -5px; }
+.sources-favicon img { width: 14px; height: 14px; border-radius: 50%; object-fit: contain; }
+.sources-menu { position: fixed; z-index: 60; display: flex; width: min(340px, calc(100vw - 20px)); max-height: min(360px, 60vh); overflow-y: auto; flex-direction: column; gap: var(--space-1); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-raised); box-shadow: var(--shadow-menu); padding: var(--space-3); }
+.sources-menu:not(.in) { visibility: hidden; }
+.sources-menu.in { --menu-from: 6px; animation: menu-in var(--motion-base) var(--ease-standard); transform-origin: top left; }
+.sources-menu.in.up { --menu-from: -6px; transform-origin: bottom left; }
+.sources-item { display: flex; align-items: center; gap: var(--space-4); border-radius: var(--radius-sm); padding: var(--space-3) var(--space-4); text-decoration: none; color: var(--fg); transition: background var(--motion-fast); }
+.sources-item:hover { background: var(--surface-warm); }
+.sources-item-copy { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.sources-item-title { font-size: var(--text-sm); font-weight: 500; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sources-item-domain { font-size: var(--text-xs); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The choices come out beside the row rather than below it, so the menu's own height
    never changes with what a turn holds. */
 .message-submenu { position: fixed; z-index: 61; display: flex; min-width: 190px; max-width: min(300px, calc(100vw - 20px)); flex-direction: column; gap: var(--space-1); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-raised); box-shadow: var(--shadow-menu); padding: var(--space-3); }

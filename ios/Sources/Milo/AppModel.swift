@@ -55,6 +55,7 @@ final class AppModel {
         /// every call still named and a failed one still said. Absent when it would read
         /// as `raw`, so the copy control offers it only where it differs.
         var rawNoOutput: String? = nil
+        var sources: [TurnSource]? = nil
         /// What the turn cost the model, shown in the message's own menu.
         var tokens: (input: Int, output: Int)? = nil
         /// The button rows a command drew, under its reply.
@@ -79,6 +80,7 @@ final class AppModel {
                 && lhs.deliveryId == rhs.deliveryId
                 && lhs.raw == rhs.raw
                 && lhs.rawNoOutput == rhs.rawNoOutput
+                && lhs.sources == rhs.sources
                 && lhs.tokens?.input == rhs.tokens?.input
                 && lhs.tokens?.output == rhs.tokens?.output
                 && lhs.routine == rhs.routine
@@ -2890,6 +2892,7 @@ final class AppModel {
             thought: wire.thoughtMs.map { $0 / 1000 },
             raw: wire.raw,
             rawNoOutput: wire.rawNoOutput,
+            sources: wire.sources,
             // A routine's delivery reads back as the card it arrived as.
             routine: wire.routine,
             bot: wire.bot,
@@ -3052,7 +3055,7 @@ final class AppModel {
             pending = (id, request, expiresAt)
         case .permissionResult(let id, _):
             if pending?.id == id { pending = nil }
-        case .turnEnd(_, let status, let raw, let rawNoOutput, let says):
+        case .turnEnd(_, let status, let raw, let rawNoOutput, let sources, let says):
             busy = false
             // A plan turn has something to approve only when it actually put words on
             // the screen: a turn that ended in tool calls alone proposed nothing.
@@ -3090,6 +3093,7 @@ final class AppModel {
                 messages[index].parts = AppModel.settled(messages[index].parts)
                 if let raw { messages[index].raw = raw }
                 if let rawNoOutput { messages[index].rawNoOutput = rawNoOutput }
+                if let sources { messages[index].sources = sources }
                 if let says { messages[index].status = says }
                 saidWhy = messages[index].status != nil
                 answered = messages[index].prose

@@ -5,6 +5,7 @@ import { GenUiFence } from '../../core/genui-fence.js'
 import type { PanelRequest } from '../../core/panel.js'
 import type { ContentPart, Message } from '../../core/providers/types.js'
 import { formatSeconds } from '../../core/sessions/format.js'
+import { formatSourcesFooter, sourcesOfTurn } from '../../core/sources.js'
 import { todosFromArgs } from '../../core/todos.js'
 import {
   changeCounts,
@@ -30,30 +31,52 @@ export function itemsFromMessages(messages: Message[], display: DisplayConfig = 
   const items: Item[] = []
   const outcomes = collectOutcomes(messages)
   let lastBotId: string | undefined
+  let turnMessages: Message[] = []
+
+  const flushSources = (): void => {
+    if (turnMessages.length === 0) return
+    const footer = formatSourcesFooter(sourcesOfTurn(turnMessages))
+    if (footer) items.push({ kind: 'assistant', text: footer })
+    turnMessages = []
+  }
 
   for (const message of messages) {
     if (message.internal) continue
 
     if (message.role === 'user') {
+      flushSources()
       lastBotId = undefined
       pushUserMessage(message, items)
       continue
     }
 
     if (message.role === 'assistant' && message.routine) {
+      flushSources()
       lastBotId = undefined
       pushRoutineMessage(message, items)
+      const footer = formatSourcesFooter(sourcesOfTurn([message]))
+      if (footer) items.push({ kind: 'assistant', text: footer })
+      continue
+    }
+
+    if (message.role === 'tool') {
+      turnMessages.push(message)
       continue
     }
 
     if (message.role === 'assistant') {
       const botId = message.bot?.id
+      if (turnMessages.length > 0 && botId !== lastBotId) {
+        flushSources()
+      }
       const includeBotHeader = Boolean(message.bot && botId !== lastBotId)
       lastBotId = botId
+      turnMessages.push(message)
       pushAssistantMessage(message, outcomes, display, items, includeBotHeader)
     }
   }
 
+  flushSources()
   return items
 }
 

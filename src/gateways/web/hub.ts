@@ -23,6 +23,7 @@ import {
 import { PendingDecisions } from '../pending.js'
 import { TurnQueue } from '../turns.js'
 import { rawTurn } from '../raw.js'
+import { sourcesOfTurn } from '../../core/sources.js'
 import { COMMAND_CATALOG } from '../command-catalog.js'
 import type { ClientFrame, FrameAttachment, JobView, PaletteState, PanelInput, PanelKind, PanelState, PanelTab, PanelView, PermissionRequest, SendTarget, ServerFrame, TranscriptMessage } from './protocol.js'
 import { PERMISSION_TIMEOUT_MS, PLAN_APPROVAL, PROTOCOL_VERSION, transcriptChunks } from './protocol.js'
@@ -1412,8 +1413,16 @@ export class WebHub {
           : null
         const raw = messages ? rawTurn(messages) : null
         const noOutput = messages ? rawTurn(messages, { output: false }) : null
+        const sources = messages ? sourcesOfTurn(messages) : []
         if (sessionId && turnStarted) {
-          this.emitTurn(sessionId, { type: 'turn-end', id, status, ...(raw ? { raw } : {}), ...(noOutput && noOutput !== raw ? { rawNoOutput: noOutput } : {}) })
+          this.emitTurn(sessionId, {
+            type: 'turn-end',
+            id,
+            status,
+            ...(raw ? { raw } : {}),
+            ...(noOutput && noOutput !== raw ? { rawNoOutput: noOutput } : {}),
+            ...(sources.length > 0 ? { sources } : {}),
+          })
         }
         // The refusal the turn reported is taken down with the turn, so it is written
         // after the turn-end: the live screens have the message's own status, and this
