@@ -34,6 +34,7 @@ import {
   type PermissionPolicy,
 } from '../tools/permission.js'
 import type { AgentEvent } from './events.js'
+import { CitationFilter, stripModelCitations } from './citations.js'
 import { GenUiFence, type GenUiFencePart } from '../genui-fence.js'
 
 export interface ToolPermission {
@@ -263,13 +264,14 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
 
     for (let attempt = 0; ; attempt += 1) {
       const reasoningTracker = createReasoningTracker()
+      const citations = new CitationFilter()
+      const fence = options.genui ? new GenUiFence({ drafts: true }) : null
       try {
         yield { type: 'response-waiting' }
         // A block is written where the prose is, so it is split out of the stream
         // here, at the one place every surface listens. Fresh per request, not per
         // turn: a block left open when a request ends belongs to that request, and
         // must not swallow the next one's answer.
-        const fence = options.genui ? new GenUiFence({ drafts: true }) : null
         for await (const event of provider.stream({
           model: options.model,
           messages,
@@ -308,14 +310,17 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
           } else if (event.type === 'text') {
             const closed = reasoningTracker.end()
             if (closed) yield closed
-            // The transcript keeps the answer as the model wrote it, block and all:
-            // its own words are what the next request should see. Only what the
-            // surface is handed is split.
-            text += event.delta
-            if (fence) {
-              for (const part of fenceEvents(fence.push(event.delta))) yield part
-            } else {
-              yield { type: 'text-delta', delta: event.delta }
+            const clean = citations.push(event.delta)
+            if (clean) {
+              // The transcript keeps the answer as the model wrote it, block and all:
+              // its own words are what the next request should see. Only what the
+              // surface is handed is split.
+              text += clean
+              if (fence) {
+                for (const part of fenceEvents(fence.push(clean))) yield part
+              } else {
+                yield { type: 'text-delta', delta: clean }
+              }
             }
           } else if (event.type === 'tool-call') {
             const closed = reasoningTracker.end()
@@ -331,6 +336,15 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
         }
         const closed = reasoningTracker.end()
         if (closed) yield closed
+        const tail = citations.finish()
+        if (tail) {
+          text += tail
+          if (fence) {
+            for (const part of fenceEvents(fence.push(tail))) yield part
+          } else {
+            yield { type: 'text-delta', delta: tail }
+          }
+        }
         if (fence) {
           for (const part of fenceEvents(fence.finish())) yield part
         }
@@ -354,6 +368,18 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
           toolCalls.length === 0 &&
           attempt < STREAM_RETRY_LIMIT
         if (!retry) {
+          const tail = citations.finish()
+          if (tail) {
+            text += tail
+            if (fence) {
+              for (const part of fenceEvents(fence.push(tail))) yield part
+            } else {
+              yield { type: 'text-delta', delta: tail }
+            }
+          }
+          if (fence) {
+            for (const part of fenceEvents(fence.finish())) yield part
+          }
           // What was shown goes into the transcript before the failure is
           // reported: the next request must not be missing words the person has
           // just read. A tool call that half-arrived is left out — a call without
@@ -628,7 +654,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
     if (closed) yield closed
     throw error
   }
-  const closing = readableClosing(rawClosing)
+  const closing = stripModelCitations(readableClosing(rawClosing))
   if (closing) {
     if (closingFence) {
       for (const part of fenceEvents(closingFence.push(closing))) yield part
