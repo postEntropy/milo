@@ -1,38 +1,19 @@
 import SwiftUI
 
-enum MiloWallpaperKind: String, CaseIterable, Identifiable {
-    case plain
-    case mesh
-
-    static let storageKey = "milo-wallpaper"
-    static let defaultKind: Self = .mesh
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .plain: "Plain"
-        case .mesh: "Mesh"
-        }
-    }
-}
-
 /// Atmospheric background built from the active palette's hues over `MiloTheme.background`.
 /// Tinted corners give floating Liquid Glass controls something to refract while keeping the
 /// reading column nearly plain for prose contrast.
 struct MiloWallpaper: View {
-    @AppStorage(MiloWallpaperKind.storageKey) private var rawKind = MiloWallpaperKind.defaultKind.rawValue
+    static let gradientStorageKey = "milo-wallpaper-gradient"
+
+    @AppStorage(Self.gradientStorageKey) private var gradientEnabled = true
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
-
-    private var kind: MiloWallpaperKind {
-        MiloWallpaperKind(rawValue: rawKind) ?? .defaultKind
-    }
 
     var body: some View {
         ZStack {
             MiloTheme.background
-            if kind == .mesh {
+            if gradientEnabled {
                 mesh
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
