@@ -372,7 +372,7 @@ export function Crew({
     ? <PageHeader title={job.name} description={job.scheduleLabel} back={<button className="settings-back" type="button" onClick={() => setRoute(null)}><Icon name="arrow-left" /><span>Crew</span></button>} />
     : bot
       ? <PageHeader title={bot.name} description="Bot assignments and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
-      : <PageHeader title="Crew" description="The work and bots Milo is looking after." />
+      : <PageHeader title="Crew" description="Bots you can chat with, and tasks Milo delegated." />
 
   return <div className="crew-page"><Panel head={head}>
     {((!creating && error) || (refreshError && bots !== null)) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}

@@ -445,11 +445,12 @@ private struct CrewAvatarStack: View {
     let bots: [CrewBot]
     var limit: Int = 5
     var size: CGFloat = 32
+    var animated: Bool = false
 
     var body: some View {
         HStack(spacing: -2) {
             ForEach(bots.prefix(limit)) { bot in
-                CrewBotAvatar(avatar: bot.resolvedAvatar, size: size)
+                CrewBotAvatar(avatar: bot.resolvedAvatar, size: size, animated: animated)
             }
         }
     }
@@ -2283,14 +2284,14 @@ private struct CrewHome<BotCardView: View, WorkRowView: View>: View {
                         Spacer()
 
                         if !activeBots.isEmpty {
-                            CrewAvatarStack(bots: activeBots)
+                            CrewAvatarStack(bots: activeBots, animated: true)
                         }
                     }
 
                     Text("Crew")
                         .font(.largeTitle.weight(.bold))
                         .foregroundStyle(MiloTheme.foreground)
-                    Text("The work and bots Milo is looking after.")
+                    Text("Bots you can chat with, and tasks Milo delegated.")
                         .font(MiloTheme.Text.body)
                         .foregroundStyle(MiloTheme.muted)
 
