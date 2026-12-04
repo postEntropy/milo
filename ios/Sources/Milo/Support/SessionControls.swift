@@ -508,7 +508,7 @@ struct MiloNoteToast: View {
             if let note = model.note {
                 HStack(spacing: 0) {
                     Spacer(minLength: MiloTheme.margin)
-                    HStack(alignment: .top, spacing: MiloTheme.Space.three) {
+                    HStack(alignment: .center, spacing: MiloTheme.Space.three) {
                         Image(systemName: note.failed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
                             .font(MiloTheme.Text.body)
                             .foregroundStyle(note.failed ? MiloTheme.danger : MiloTheme.success)
