@@ -552,7 +552,7 @@ async function handleHttp(request: IncomingMessage, response: ServerResponse, to
     // cached copy left an installed home screen opening on the old rules.
     'cache-control': page ? 'no-cache' : 'public, max-age=3600',
     'x-content-type-options': 'nosniff',
-    'content-security-policy': "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'",
+    'content-security-policy': "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob: https://www.google.com https://*.gstatic.com; style-src 'self' 'unsafe-inline'; script-src 'self'",
   })
   if (request.method === 'HEAD') {
     response.end()
