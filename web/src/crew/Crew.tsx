@@ -13,6 +13,7 @@ import { confirm } from '../ui/Confirm.js'
 import { Select } from '../ui/Select.js'
 import './crew.css'
 import { MessageList } from '../chat/MessageList.js'
+import { Markdown } from '../chat/Markdown.js'
 import type { ChatMessage } from '../chat/message.js'
 import type { TranscriptMessage } from '@protocol'
 import {
@@ -432,7 +433,7 @@ export function Crew({
             </div>
             {run.sessionId && <button className="button" type="button" onClick={() => setOpenRun(openRun === run.sessionId ? null : run.sessionId!)}>{openRun === run.sessionId ? 'Hide run' : 'Open run'}</button>}
           </div>
-          {run.report && (!showTranscript || (transcript !== null && transcript.length === 0)) && <p>{run.report}</p>}
+          {run.report && (!showTranscript || (transcript !== null && transcript.length === 0)) && <Markdown text={run.report} />}
           {run.failure && <p role="alert">{run.failure}</p>}
           {run.deliveryError && <p role="alert">Could not deliver: {run.deliveryError}</p>}
           {showTranscript && (runError
@@ -562,7 +563,7 @@ export function Crew({
             </div>
             <span className="routine-row-meta">{assignment.provider ? `${assignment.provider} · ` : ''}{assignment.model}{timing ? ` · ${timing}` : ''}</span>
             {assignment.guidance?.map((item) => <p className="crew-guidance-pill" key={item.id}>{item.text} · {item.appliedAt ? 'Applied' : assignment.state === 'running' ? 'Queued' : 'Not applied'}</p>)}
-            {assignment.report && <p>{assignment.report}</p>}
+            {assignment.report && <Markdown text={assignment.report} />}
           </div>
         </section>
       })}
