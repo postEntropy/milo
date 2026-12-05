@@ -45,11 +45,10 @@ struct SettingsView: View {
                     }
                     category("Memory", icon: "cylinder") {
                         MemorySettingsView(onOpenSession: { id in
+                            dismiss()
+                            onOpenSession?()
                             Task {
-                                if await model.resume(id) {
-                                    dismiss()
-                                    onOpenSession?()
-                                }
+                                await model.resume(id)
                             }
                         })
                     }

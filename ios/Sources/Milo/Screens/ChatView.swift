@@ -871,7 +871,33 @@ struct ChatView: View {
                     // begins at the top of the thread from frame zero instead of sitting below
                     // the disappearing welcome for 380ms and snapping up at the end.
                     ZStack(alignment: .topLeading) {
-                        if model.messages.isEmpty {
+                        if model.switchingSession {
+                            let liveHeight = boxHeight > 0 ? boxHeight : book.viewportHeight
+                            let loadingHeight = max(0, liveHeight - MiloTheme.Space.four - MiloTheme.Space.three - 1)
+                            let avatars: [CrewAvatarModel] = {
+                                let fromCrew = model.crewBots.prefix(3).map {
+                                    CrewAvatarModel.resolved(wire: $0.avatar, id: $0.id, name: $0.name)
+                                }
+                                if fromCrew.count == 3 { return Array(fromCrew) }
+                                let fallbacks = (fromCrew.count..<3).map {
+                                    CrewAvatarModel.fromSeed(id: "loading-\($0)", name: "Milo \($0)")
+                                }
+                                return fromCrew + fallbacks
+                            }()
+                            VStack(spacing: MiloTheme.Space.three) {
+                                HStack(spacing: MiloTheme.Space.three) {
+                                    ForEach(Array(avatars.enumerated()), id: \.offset) { _, avatar in
+                                        CrewBotAvatar(avatar: avatar, size: 36, animated: true)
+                                    }
+                                }
+                                Text("Loading session…")
+                                    .font(MiloTheme.Text.meta)
+                                    .foregroundStyle(MiloTheme.muted)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: loadingHeight, alignment: .center)
+                            .transition(.opacity)
+                            .id(Self.threadTop)
+                        } else if model.messages.isEmpty {
                             let liveHeight = boxHeight > 0 ? boxHeight : book.viewportHeight
                             let welcomeHeight = max(0, liveHeight - MiloTheme.Space.four - MiloTheme.Space.three - 1)
                             WelcomeView(
@@ -1113,6 +1139,25 @@ struct ChatView: View {
                 Task { @MainActor in
                     await Task.yield()
                     guard model.sessionId == id else { return }
+                    if model.messages.isEmpty {
+                        proxy.scrollTo(Self.threadTop, anchor: .top)
+                    } else {
+                        proxy.scrollTo(Self.threadEnd, anchor: .bottom)
+                    }
+                }
+            }
+            .onChange(of: model.switchingSession) { wasSwitching, switching in
+                guard wasSwitching, !switching else { return }
+                book.bare = 0
+                book.sentTop = nil
+                sent = nil
+                placed = true
+                if room != 1 { room = 1 }
+                following = false
+                model.openedFromNotice = false
+                Task { @MainActor in
+                    await Task.yield()
+                    guard !model.switchingSession else { return }
                     if model.messages.isEmpty {
                         proxy.scrollTo(Self.threadTop, anchor: .top)
                     } else {
@@ -1610,8 +1655,10 @@ struct WelcomeView: View {
             }
             .padding(.horizontal, compact ? MiloTheme.Space.three : MiloTheme.Space.three + 2)
             .frame(height: compact ? 32 : 36)
-            .background(
-                isResume ? MiloTheme.accent.opacity(0.11) : MiloTheme.surface.opacity(0.72),
+            .glassEffect(
+                isResume
+                    ? .regular.tint(MiloTheme.accent.opacity(0.16)).interactive()
+                    : .regular.interactive(),
                 in: Capsule()
             )
             .contentShape(Capsule())
@@ -1652,9 +1699,10 @@ struct WelcomeView: View {
             .padding(.horizontal, MiloTheme.Space.three)
             .padding(.vertical, MiloTheme.Space.two + 2)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                MiloTheme.accent.opacity(0.09),
-                in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg)
+            .miloGlassCard(
+                radius: MiloTheme.Radius.lg,
+                tint: MiloTheme.accent.opacity(0.12),
+                interactive: true
             )
             .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
         }

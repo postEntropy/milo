@@ -235,11 +235,10 @@ struct HubView: View {
             }
         case .memory:
             MemoryView(embeddedInHub: true) { id in
+                path = NavigationPath()
+                onOpenChat()
                 Task {
-                    if await model.resume(id) {
-                        path = NavigationPath()
-                        onOpenChat()
-                    }
+                    await model.resume(id)
                 }
             }
         case .skills:

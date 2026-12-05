@@ -279,7 +279,7 @@ struct MessageRow: View, Equatable {
                     // which is why the browser leaves its own line off while one is.
                     if foot, !drawingADraft {
                         if message.waitPhase == .thinking {
-                            WaitLine(label: "Thinking", icon: "lightbulb.max.fill", dots: false)
+                            WaitLine(label: "Thinking", icon: "brain", dots: false)
                         } else if message.waitPhase == .waitingResponse {
                             WaitLine(label: "Waiting for response", dots: true)
                         }
@@ -503,18 +503,17 @@ private struct SourcesPillButton: View {
             HStack(spacing: 6) {
                 HStack(spacing: -5) {
                     ForEach(previewDomains, id: \.self) { domain in
-                        SourceFavicon(domain: domain, size: 18)
+                        SourceFavicon(domain: domain, size: 20)
                             .overlay(Circle().stroke(MiloTheme.background, lineWidth: 1.5))
                     }
                 }
                 Text("Sources")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(MiloTheme.muted)
             }
-            .padding(.leading, 5)
-            .padding(.trailing, 10)
+            .padding(.trailing, 4)
             .frame(height: 28)
-            .background(MiloTheme.surface, in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(PressableStyle())
         .accessibilityLabel("Sources (\(sources.count))")
@@ -570,42 +569,83 @@ private struct SourcesSheet: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        NavigationStack {
-            List {
-                ForEach(sources) { source in
-                    Button {
-                        if let url = URL(string: source.url) {
-                            openURL(url)
-                        }
-                    } label: {
-                        HStack(alignment: .center, spacing: 12) {
-                            SourceFavicon(domain: source.domain, size: 22)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(source.title ?? source.domain)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(MiloTheme.foreground)
-                                    .lineLimit(2)
-                                Text(source.domain)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(MiloTheme.muted)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .padding(.vertical, 2)
+        ScrollView {
+            VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Sources")
+                            .font(MiloTheme.Text.title)
+                            .foregroundStyle(MiloTheme.foreground)
+                        Text(sources.count == 1 ? "1 source" : "\(sources.count) sources")
+                            .font(MiloTheme.Text.meta)
+                            .foregroundStyle(MiloTheme.muted)
                     }
-                    .buttonStyle(.plain)
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(MiloTheme.foreground)
+                            .frame(width: 32, height: 32)
+                            .background(MiloTheme.surface, in: Circle())
+                            .overlay(Circle().stroke(MiloTheme.borderSoft, lineWidth: 1))
+                    }
+                    .buttonStyle(PressableStyle())
+                    .accessibilityLabel("Close")
+                }
+
+                VStack(spacing: MiloTheme.Space.two) {
+                    ForEach(sources) { source in
+                        Button {
+                            if let url = URL(string: source.url) {
+                                openURL(url)
+                            }
+                        } label: {
+                            HStack(alignment: .center, spacing: MiloTheme.Space.three) {
+                                SourceFavicon(domain: source.domain, size: 22)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(source.title ?? source.domain)
+                                        .font(MiloTheme.Text.body.weight(.medium))
+                                        .foregroundStyle(MiloTheme.foreground)
+                                        .multilineTextAlignment(.leading)
+                                        .lineLimit(2)
+                                    Text(source.domain)
+                                        .font(MiloTheme.Text.meta)
+                                        .foregroundStyle(MiloTheme.muted)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: MiloTheme.Space.two)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(MiloTheme.muted)
+                            }
+                            .padding(.horizontal, MiloTheme.Space.four)
+                            .padding(.vertical, MiloTheme.Space.three)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: MiloTheme.Radius.md, style: .continuous)
+                                    .fill(MiloTheme.surface)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: MiloTheme.Radius.md, style: .continuous)
+                                    .stroke(MiloTheme.borderSoft, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(PressableStyle())
+                    }
                 }
             }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Sources")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
+            .padding(.horizontal, MiloTheme.margin)
+            .padding(.top, MiloTheme.Space.six)
+            .padding(.bottom, MiloTheme.Space.six)
+            .frame(maxWidth: 620)
+            .frame(maxWidth: .infinity)
         }
+        .miloWallpaperBackground()
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(MiloTheme.background)
     }
 }
 

@@ -172,6 +172,8 @@ final class AppModel {
     /// handshake brought. The screen cross-fades the two on this, rather than swapping
     /// the old words for the new under the card.
     private(set) var threadHandover = 0
+    /// True while switching to another session, from the tap until the new thread arrives or fails.
+    private(set) var switchingSession = false
     private(set) var busy = false
     /// Whether this session's turns are proposing rather than working. Kept on the
     /// session, so a screen that reconnects mid-plan opens with the switch already on.
@@ -539,6 +541,7 @@ final class AppModel {
             clearHold()
             if reopening {
                 reopening = false
+                switchingSession = false
                 if owed != nil {
                     clearOwed()
                     busy = false
@@ -1238,6 +1241,7 @@ final class AppModel {
         // Clear the screen in the same frame the person pressed New session, so the old
         // thread does not linger while the drawer closes and the keyboard rises.
         reopening = true
+        switchingSession = false
         clearOwed()
         owed = prompt
         resetSessionState()
@@ -1268,7 +1272,24 @@ final class AppModel {
         // whole transcript under the person's finger.
         if id == sessionId { return true }
         guard let account else { return false }
-        return await openFresh(account) { try await MiloApi.resumeSession($0, id: id) }
+        reopening = true
+        switchingSession = true
+        resetSessionState()
+        let outcome = await openFreshOutcome(account, bind: {
+            try await MiloApi.resumeSession($0, id: id)
+        }, afterBind: { _ in })
+        switch outcome {
+        case .opened:
+            return true
+        case .failed:
+            reopening = false
+            switchingSession = false
+            preservedNoteOnNextReady = note
+            client.connect(to: account)
+            return false
+        case .superseded:
+            return false
+        }
     }
 
     /**
@@ -2921,6 +2942,7 @@ final class AppModel {
             let waitingForFirstSend = reopening && !keptThread && owed != nil && ready.messages.isEmpty && !messages.isEmpty
             threadKept = false
             reopening = false
+            switchingSession = false
             sessionProject = ready.project
             sessionBot = ready.bot
             turnSawBotStart = false

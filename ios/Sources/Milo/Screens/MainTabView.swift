@@ -135,10 +135,9 @@ struct MainTabView: View {
             }
         case .memory:
             MemoryView(embeddedInHub: false) { id in
+                selectedTab = .chat
                 Task {
-                    if await model.resume(id) {
-                        selectedTab = .chat
-                    }
+                    await model.resume(id)
                 }
             }
         case .skills:

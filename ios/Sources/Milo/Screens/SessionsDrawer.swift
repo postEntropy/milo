@@ -348,9 +348,9 @@ struct SessionsDrawer: View, Equatable {
                 .padding(.bottom, MiloTheme.Space.one)
             ForEach(group.sessions) { session in
                 row(session, projectName: session.project.flatMap { snapshot.projectNames[$0] }) {
+                    onClose()
                     Task {
                         await model.resume(session.id)
-                        onClose()
                     }
                 }
             }
