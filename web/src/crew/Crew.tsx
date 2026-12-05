@@ -123,6 +123,7 @@ export function Crew({
   const [refreshError, setRefreshError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [showArchived, setShowArchived] = useState(false)
+  const [query, setQuery] = useState('')
   const generation = useRef(0)
 
   const openBot = (entry: CrewBot) => {
@@ -208,8 +209,10 @@ export function Crew({
   const botAvatar = bot ? botAvatarOf(bot) : null
   const botState = bot?.assignments.at(-1)?.state
   const botRunning = bot?.assignments.some((entry) => entry.state === 'running') ?? false
-  const activeBots = bots?.filter((entry) => entry.archivedAt === undefined) ?? []
-  const archivedBots = bots?.filter((entry) => entry.archivedAt !== undefined) ?? []
+  const needle = query.trim().toLowerCase()
+  const matching = (bots ?? []).filter((entry) => !needle || [entry.name, entry.handle, entry.instructions, entry.assignments.at(-1)?.mission].some((text) => text?.toLowerCase().includes(needle)))
+  const activeBots = matching.filter((entry) => entry.archivedAt === undefined)
+  const archivedBots = matching.filter((entry) => entry.archivedAt !== undefined)
   const job = work?.find((entry) => entry.id === selectedWork)
 
   const renderBotCard = (entry: CrewBot) => {
@@ -223,16 +226,16 @@ export function Crew({
         <div className="crew-bot-card-identity">
           <div className="crew-card-head">
             <span className="routine-row-name">{entry.name}</span>
-            {last?.state && <span className={`crew-badge ${last.state}`}>{last.state}</span>}
+            {last?.state && last.state !== 'completed' && <span className={`crew-badge ${last.state}`}>{last.state}</span>}
           </div>
           <span className="crew-bot-card-model">
-            {entry.handle && entry.archivedAt === undefined ? `@${entry.handle} · ` : ''}
-            {last?.provider ? `${last.provider} · ` : ''}{last?.model ?? SHAPE_LABELS[avatar.shape]}
+            {entry.handle && entry.archivedAt === undefined ? `@${entry.handle}` : SHAPE_LABELS[avatar.shape]}
           </span>
         </div>
       </div>
       {entry.instructions && !last?.mission && <p className="crew-instructions-preview">{stripMarkdown(entry.instructions)}</p>}
       {last?.mission && <p className="crew-bot-card-mission">{stripMarkdown(last.mission)}</p>}
+      {last && <span className="crew-bot-card-foot">{formatTiming(last.startedAt, last.finishedAt)}</span>}
     </button>
   }
 
@@ -386,7 +389,7 @@ export function Crew({
       ? <PageHeader title={bot.name} description="Bot assignments and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
       : <PageHeader title="Crew" description="Bots you can chat with, and tasks Milo delegated." />
 
-  return <div className="crew-page"><Panel head={head}>
+  return <div className={`crew-page ${bot || job ? '' : 'is-list'}`}><Panel head={head}>
     {((!creating && error) || (refreshError && bots !== null)) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}
     {bots === null
       ? (refreshError
@@ -576,10 +579,16 @@ export function Crew({
         <button className="button primary" type="button" onClick={openCreate}><Icon name="plus" size={15} /> New bot</button>
       </div>
     </div> : <div className="crew-toolbar">
+      <div className="routine-search crew-search">
+        <Icon name="search" size={14} className="routine-search-icon" />
+        <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Filter bots…" aria-label="Filter bots" />
+        {query && <button className="routine-search-clear" type="button" aria-label="Clear filter" onClick={() => setQuery('')}><Icon name="x" size={13} /></button>}
+      </div>
       <button className="button primary" type="button" onClick={openCreate}><Icon name="plus" size={15} /> New bot</button>
     </div>}
+    {needle && activeBots.length === 0 && archivedBots.length === 0 && <p className="crew-no-match">No bots match “{query.trim()}”.</p>}
     {activeBots.length > 0 && <>
-      <h3 className="crew-section-title">Bots</h3>
+      <h3 className="crew-section-title">Bots <span className="crew-count">{activeBots.length}</span></h3>
       <div className="crew-grid">{activeBots.map(renderBotCard)}</div>
     </>}
     {archivedBots.length > 0 && <div className="crew-archived-section">
