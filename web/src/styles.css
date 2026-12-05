@@ -1427,6 +1427,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .run-output .thread-inner { padding: 0; }
 .run-output .message { padding-inline: 0; }
 .run-output .message.user .message-content { max-width: 100%; }
+.routine-run-waiting { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); padding: var(--space-8) 0; color: var(--muted); font-size: var(--text-sm); }
 .routine-runs-empty { display: flex; align-items: center; gap: var(--space-5); border-radius: var(--radius-lg); background: var(--surface); padding: var(--space-8); color: var(--muted); font-size: var(--text-xs); }
 .routine-runs-empty svg.icon { flex: none; color: var(--fg-2); }
 .routine-create-form { display: grid; max-width: 760px; gap: var(--space-9); }

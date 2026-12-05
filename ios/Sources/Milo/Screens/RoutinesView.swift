@@ -962,10 +962,10 @@ struct RunDetail: View {
                     Text(name)
                         .font(MiloTheme.Text.body.weight(.semibold))
                         .foregroundStyle(MiloTheme.foreground)
-                    if running {
+                    Spacer(minLength: MiloTheme.Space.two)
+                    if running, let thread, !thread.isEmpty {
                         ProgressView().controlSize(.small)
                     }
-                    Spacer(minLength: MiloTheme.Space.two)
                     Text(running ? "Running…" : RelativeTime.when(run.at))
                         .font(MiloTheme.Text.small)
                         .foregroundStyle(running ? MiloTheme.success : MiloTheme.muted)
@@ -978,12 +978,16 @@ struct RunDetail: View {
                 } else if let thread {
                     if thread.isEmpty {
                         if running {
-                            HStack(spacing: MiloTheme.Space.two) {
-                                ProgressView().controlSize(.small)
-                                Text("Running…")
-                                    .font(MiloTheme.Text.small)
-                                    .foregroundStyle(MiloTheme.muted)
+                            VStack(spacing: MiloTheme.Space.three) {
+                                CrewBotAvatar(
+                                    avatar: CrewAvatarModel.fromSeed(id: run.id, name: name),
+                                    size: 56,
+                                    animated: true
+                                )
+                                Glare(text: "Running…", font: MiloTheme.Text.base)
                             }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, MiloTheme.Space.six)
                         } else {
                             Text("No run transcript is stored for this run.")
                                 .font(MiloTheme.Text.small)

@@ -20,6 +20,7 @@ import { projectMark } from '../work/marks.js'
 import { MessageList } from '../chat/MessageList.js'
 import type { ChatMessage } from '../chat/message.js'
 import { Permissions } from '../chat/Permissions.js'
+import { BotAvatar, botAvatarOf } from '../crew/BotAvatar.js'
 
 export type RoutineSummary = {
   id: string
@@ -894,7 +895,10 @@ function RoutineDetail({
               : run.length > 0
                 ? <div className="routines-thread"><MessageList messages={run} thinking={chat.thinking} busy={runRunning} /></div>
                 : runRunning
-                  ? <p className="list-empty">Running…</p>
+                  ? <div className="routine-run-waiting" role="status">
+                      <BotAvatar avatar={botAvatarOf({ id: openRun ?? routine.id, name: routine.name ?? routine.prompt })} size={54} animated state="running" />
+                      <span className="glare">Running…</span>
+                    </div>
                   : <p className="list-empty">This run has no transcript.</p>}
           </div>
         </div>}
