@@ -105,6 +105,7 @@ export function Crew({
     [route, setRoute],
   )
   const [customizing, setCustomizing] = useState(false)
+  const [editing, setEditing] = useState(false)
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
   const [newHandle, setNewHandle] = useState('')
@@ -134,10 +135,12 @@ export function Crew({
     setInstructions(entry.instructions ?? '')
     setGuidance('')
     setCustomizing(false)
+    setEditing(false)
   }
 
   const openWorkItem = (entry: WorkView) => {
     setCustomizing(false)
+    setEditing(false)
     setRoute({ kind: 'work', id: entry.id, runId: null })
     setObjective(entry.objective)
     const restricted = entry.schedule?.kind === 'at' && Boolean(entry.schedule.days || entry.schedule.dayOfMonth || entry.schedule.month)
@@ -276,6 +279,7 @@ export function Crew({
       setName(updated.name)
       setHandle(updated.handle ?? '')
       setInstructions(updated.instructions ?? '')
+      setEditing(false)
       setError(null)
     }
     catch (cause) { setError(message(cause)) }
@@ -334,6 +338,7 @@ export function Crew({
       setBots((current) => current?.filter((item) => item.id !== bot.id) ?? current)
       setRoute(null)
       setCustomizing(false)
+      setEditing(false)
       setError(null)
     }
     catch (cause) { setError(message(cause)) }
@@ -386,7 +391,7 @@ export function Crew({
   const head = job
     ? <PageHeader title={job.name} description={job.scheduleLabel} back={<button className="settings-back" type="button" onClick={() => setRoute(null)}><Icon name="arrow-left" /><span>Crew</span></button>} />
     : bot
-      ? <PageHeader title={bot.name} description="Bot assignments and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
+      ? <PageHeader title={bot.name} description="Bot assignments and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false); setEditing(false) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
       : <PageHeader title="Crew" description="Bots you can chat with, and tasks Milo delegated." />
 
   return <div className={`crew-page ${bot ? 'is-bot' : job ? '' : 'is-list'}`}><Panel head={head}>
@@ -468,30 +473,20 @@ export function Crew({
               {botState && <span className={`crew-badge ${botState}`}>{botState}</span>}
             </div>
           </div>
-          <span className="routine-row-meta">
-            {bot.handle ? <><span className="crew-handle">@{bot.handle}</span> · </> : null}
-            {SHAPE_LABELS[botAvatar.shape]} · {EYES_LABELS[botAvatar.eyes]} eyes{botAvatar.accessory !== 'none' ? ` · ${ACCESSORY_LABELS[botAvatar.accessory]}` : ''}
-          </span>
+          {bot.handle && <span className="crew-handle">@{bot.handle}</span>}
           <div className="crew-hero-actions">
             {bot.archivedAt !== undefined
               ? <button className="button primary" type="button" disabled={saving} onClick={() => void keepBot()}><Icon name="plus" size={14} /><span>Keep in Crew</span></button>
               : onChatWithBot && <button className="button primary" type="button" disabled={saving} onClick={() => onChatWithBot(bot.id)}><Icon name="send" size={14} /><span>Chat with bot</span></button>}
-            <button className="button" type="button" disabled={saving} onClick={() => void updateAvatar({ shuffle: true })}><Icon name="shuffle" size={14} /><span>Shuffle avatar</span></button>
-            <button className="button" type="button" onClick={() => setCustomizing((current) => !current)}><Icon name={customizing ? 'check' : 'palette'} size={14} /><span>{customizing ? 'Done' : 'Customize'}</span></button>
-            <button
-              className="button danger"
-              type="button"
-              disabled={saving || botRunning}
-              title={botRunning ? 'Stop the bot before removing it.' : 'Remove this bot and its assignment history'}
-              onClick={() => void removeBot()}
-            >
-              <Icon name="trash" size={14} />
-              <span>Remove bot</span>
-            </button>
+            <div className="crew-hero-secondary">
+              <button className="button" type="button" onClick={() => setEditing((current) => !current)}><Icon name={editing ? 'check' : 'edit'} size={14} /><span>{editing ? 'Close editor' : 'Edit profile'}</span></button>
+              <button className="button" type="button" onClick={() => setCustomizing((current) => !current)}><Icon name={customizing ? 'check' : 'palette'} size={14} /><span>{customizing ? 'Done' : 'Customize'}</span></button>
+            </div>
           </div>
         </div>
       </div>
-      <form className="crew-profile-card" onSubmit={(event) => { event.preventDefault(); void saveProfile() }}>
+      {!editing && bot.instructions && <section className="crew-profile-card"><span className="crew-avatar-label">Instructions</span><p className="crew-instructions-full">{bot.instructions}</p></section>}
+      {editing && <form className="crew-profile-card" onSubmit={(event) => { event.preventDefault(); void saveProfile() }}>
         <div className="crew-profile-grid">
           <Field label="Display name"><input value={name} onChange={(event) => setName(event.target.value)} placeholder="Bot display name" /></Field>
           <Field label="Mention handle (@name)"><input value={handle} onChange={(event) => setHandle(event.target.value)} placeholder="e.g. researcher" /></Field>
@@ -514,8 +509,9 @@ export function Crew({
             Save profile
           </button>
         </div>
-      </form>
+      </form>}
       {customizing && <section className="crew-avatar-studio" aria-label="Bot appearance">
+        <button className="button crew-shuffle-button" type="button" disabled={saving} onClick={() => void updateAvatar({ shuffle: true })}><Icon name="shuffle" size={14} /><span>Shuffle avatar</span></button>
         <div className="crew-avatar-group">
           <span className="crew-avatar-label">Shape</span>
           <div className="crew-avatar-choices">
@@ -544,6 +540,16 @@ export function Crew({
           </div>
         </div>
       </section>}
+      <button
+        className="button danger crew-remove-button"
+        type="button"
+        disabled={saving || botRunning}
+        title={botRunning ? 'Stop the bot before removing it.' : 'Remove this bot and its assignment history'}
+        onClick={() => void removeBot()}
+      >
+        <Icon name="trash" size={14} />
+        <span>Remove bot</span>
+      </button>
       </div><div className="crew-bot-main">
       {bot.assignments.some((entry) => entry.state === 'running') && <div className="crew-live-bar">
         {bot.assignments.some((entry) => entry.state === 'running' && !entry.stopRequestedAt) && <form className="crew-inline-form crew-guide-form" onSubmit={(event) => { event.preventDefault(); void guide() }}>
