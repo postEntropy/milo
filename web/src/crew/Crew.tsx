@@ -389,7 +389,7 @@ export function Crew({
       ? <PageHeader title={bot.name} description="Bot assignments and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
       : <PageHeader title="Crew" description="Bots you can chat with, and tasks Milo delegated." />
 
-  return <div className={`crew-page ${bot || job ? '' : 'is-list'}`}><Panel head={head}>
+  return <div className={`crew-page ${bot ? 'is-bot' : job ? '' : 'is-list'}`}><Panel head={head}>
     {((!creating && error) || (refreshError && bots !== null)) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}
     {bots === null
       ? (refreshError
@@ -455,7 +455,7 @@ export function Crew({
       <h3>No bots yet</h3>
       <p className="panel-empty-copy">Create a bot with permanent instructions to chat with it or mention it with @, or ask Milo to delegate a task.</p>
       <button className="button primary" type="button" onClick={() => setCreating(true)}>New bot</button>
-    </div> : bot && botAvatar ? <>
+    </div> : bot && botAvatar ? <div className="crew-bot-layout"><div className="crew-bot-side">
       <div className="crew-bot-hero">
         <span className="crew-bot-stage is-hero" style={{ '--bot-tone': botToneOf(botAvatar) } as CSSProperties}>
           <BotAvatar avatar={botAvatar} state={botState} size={92} animated />
@@ -544,6 +544,7 @@ export function Crew({
           </div>
         </div>
       </section>}
+      </div><div className="crew-bot-main">
       {bot.assignments.some((entry) => entry.state === 'running') && <div className="crew-live-bar">
         {bot.assignments.some((entry) => entry.state === 'running' && !entry.stopRequestedAt) && <form className="crew-inline-form crew-guide-form" onSubmit={(event) => { event.preventDefault(); void guide() }}>
           <label htmlFor="crew-guidance">Guide bot</label>
@@ -571,7 +572,7 @@ export function Crew({
           </div>
         </section>
       })}
-    </> : <>
+    </div></div> : <>
     {bots.length === 0 && (work ?? []).length === 0 ? <div className="crew-empty-card">
       <h3>No bots yet</h3>
       <p>Create a bot with permanent instructions to chat with it or mention it with @, or ask Milo to delegate a task.</p>
