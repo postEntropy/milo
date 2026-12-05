@@ -468,22 +468,22 @@ export function Crew({
             {bot.handle ? <><span className="crew-handle">@{bot.handle}</span> · </> : null}
             {SHAPE_LABELS[botAvatar.shape]} · {EYES_LABELS[botAvatar.eyes]} eyes{botAvatar.accessory !== 'none' ? ` · ${ACCESSORY_LABELS[botAvatar.accessory]}` : ''}
           </span>
-        </div>
-        <div className="crew-hero-actions">
-          {bot.archivedAt !== undefined
-            ? <button className="button primary" type="button" disabled={saving} onClick={() => void keepBot()}>Keep in Crew</button>
-            : onChatWithBot && <button className="button primary" type="button" disabled={saving} onClick={() => onChatWithBot(bot.id)}>Chat with bot</button>}
-          <button className="button" type="button" disabled={saving} onClick={() => void updateAvatar({ shuffle: true })}>Shuffle avatar</button>
-          <button className="button" type="button" onClick={() => setCustomizing((current) => !current)}>{customizing ? 'Done' : 'Customize'}</button>
-          <button
-            className="button danger"
-            type="button"
-            disabled={saving || botRunning}
-            title={botRunning ? 'Stop the bot before removing it.' : 'Remove this bot and its assignment history'}
-            onClick={() => void removeBot()}
-          >
-            Remove bot
-          </button>
+          <div className="crew-hero-actions">
+            {bot.archivedAt !== undefined
+              ? <button className="button primary" type="button" disabled={saving} onClick={() => void keepBot()}>Keep in Crew</button>
+              : onChatWithBot && <button className="button primary" type="button" disabled={saving} onClick={() => onChatWithBot(bot.id)}>Chat with bot</button>}
+            <button className="button" type="button" disabled={saving} onClick={() => void updateAvatar({ shuffle: true })}>Shuffle avatar</button>
+            <button className="button" type="button" onClick={() => setCustomizing((current) => !current)}>{customizing ? 'Done' : 'Customize'}</button>
+            <button
+              className="button danger"
+              type="button"
+              disabled={saving || botRunning}
+              title={botRunning ? 'Stop the bot before removing it.' : 'Remove this bot and its assignment history'}
+              onClick={() => void removeBot()}
+            >
+              Remove bot
+            </button>
+          </div>
         </div>
       </div>
       <form className="crew-profile-card" onSubmit={(event) => { event.preventDefault(); void saveProfile() }}>
