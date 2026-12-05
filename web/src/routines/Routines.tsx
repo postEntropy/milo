@@ -9,6 +9,7 @@ import { formatIn, formatWhen } from '../../../src/core/time.js'
 import { usePhone } from '../lib/phone.js'
 import { Field } from '../ui/Form.js'
 import { ConnectionChip } from '../ui/ConnectionChip.js'
+import { confirm } from '../ui/Confirm.js'
 import { Icon, type IconName } from '../ui/Icons.js'
 import { Notice, useAutoDismiss } from '../ui/Notice.js'
 import { PageHeader } from '../ui/PageHeader.js'
@@ -744,7 +745,12 @@ function RoutineDetail({
   }
 
   async function remove(): Promise<void> {
-    if (!window.confirm(`Remove the routine “${routine.name ?? routine.prompt}”?`)) return
+    if (!(await confirm({
+      title: 'Remove routine?',
+      message: `Remove the routine “${routine.name ?? routine.prompt}”?`,
+      confirmLabel: 'Remove',
+      tone: 'danger',
+    }))) return
     try {
       await api('routine-remove', { id: routine.id })
       onBack?.()

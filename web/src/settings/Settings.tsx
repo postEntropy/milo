@@ -7,6 +7,7 @@ import { CLASSIFIER_LABELS, PERMISSION_LABELS, SEARCH_LABELS, skillOriginLabel }
 import type { ModelInfo } from '../../../src/core/providers/models.js'
 import { humanSize } from '../../../src/util/format.ts'
 import { Icon } from '../ui/Icons.js'
+import { confirm } from '../ui/Confirm.js'
 import { Notice, useAutoDismiss } from '../ui/Notice.js'
 import { Select } from '../ui/Select.js'
 import { ReasoningSlider } from '../ui/ReasoningSlider.js'
@@ -536,7 +537,12 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   }
 
   async function removeCustomProviderEntry(id: string, label: string): Promise<void> {
-    if (!window.confirm(`Remove custom provider “${label}”?`)) return
+    if (!(await confirm({
+      title: 'Remove provider?',
+      message: `Remove custom provider “${label}”?`,
+      confirmLabel: 'Remove',
+      tone: 'danger',
+    }))) return
     setProviderSaving(true)
     try {
       await api('remove-provider', { id })
@@ -623,7 +629,11 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   }
 
   async function install(source: string, skill?: string): Promise<void> {
-    if (!skill && !window.confirm(`Install skill instructions from this source?\n\n${source}\n\nRead the skill before trusting it.`)) return
+    if (!skill && !(await confirm({
+      title: 'Install skill?',
+      message: `Install skill instructions from this source?\n\n${source}\n\nRead the skill before trusting it.`,
+      confirmLabel: 'Install',
+    }))) return
     try {
       const result = await api<{ needChoice?: string[] }>('install-skill', { source, skill })
       if (result.needChoice) {
@@ -639,7 +649,12 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   }
 
   async function remove(name: string): Promise<void> {
-    if (!window.confirm(`Remove the skill “${name}”?`)) return
+    if (!(await confirm({
+      title: 'Remove skill?',
+      message: `Remove the skill “${name}”?`,
+      confirmLabel: 'Remove',
+      tone: 'danger',
+    }))) return
     try { await api('remove-skill', { name }); await load(); setNotice({ text: 'Skill removed.', error: false }) }
     catch (error) { setNotice({ text: message(error), error: true }) }
   }
@@ -668,7 +683,12 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   }
 
   async function deleteSession(id: string): Promise<void> {
-    if (!window.confirm('Delete this session permanently? The history log keeps its record, but it disappears from the session list.')) return
+    if (!(await confirm({
+      title: 'Delete session?',
+      message: 'Delete this session permanently? The history log keeps its record, but it disappears from the session list.',
+      confirmLabel: 'Delete',
+      tone: 'danger',
+    }))) return
     try { await api('session-delete', { id, current: sessionId }); await load(); setNotice({ text: 'Session deleted.', error: false }) }
     catch (error) { setNotice({ text: message(error), error: true }) }
   }

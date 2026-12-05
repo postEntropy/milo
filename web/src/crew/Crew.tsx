@@ -9,6 +9,7 @@ import { PageHeader } from '../ui/PageHeader.js'
 import { SkeletonList } from '../ui/Skeleton.js'
 import { Panel } from '../ui/Workspace.js'
 import { Field } from '../ui/Form.js'
+import { confirm } from '../ui/Confirm.js'
 import { Select } from '../ui/Select.js'
 import './crew.css'
 import { MessageList } from '../chat/MessageList.js'
@@ -317,7 +318,12 @@ export function Crew({
   }
   async function removeBot() {
     if (!bot || botRunning) return
-    if (!window.confirm(`Remove bot “${bot.name}” and its assignment history?`)) return
+    if (!(await confirm({
+      title: 'Remove bot?',
+      message: `Remove bot “${bot.name}” and its assignment history?`,
+      confirmLabel: 'Remove',
+      tone: 'danger',
+    }))) return
     setSaving(true)
     try {
       await api('crew-remove', { id: bot.id })
@@ -332,7 +338,13 @@ export function Crew({
   }
   async function control(action: 'pause' | 'resume' | 'cancel') {
     if (!job) return
-    if (action === 'cancel' && !window.confirm(`Cancel "${job.name}"? Cancelled work cannot be resumed.`)) return
+    if (action === 'cancel' && !(await confirm({
+      title: 'Cancel work?',
+      message: `Cancel "${job.name}"? Cancelled work cannot be resumed.`,
+      confirmLabel: 'Cancel work',
+      cancelLabel: 'Keep running',
+      tone: 'danger',
+    }))) return
     setSaving(true)
     try {
       const updated = await api<WorkView>('delegated-work-control', { id: job.id, action })

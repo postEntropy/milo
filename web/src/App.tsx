@@ -25,6 +25,7 @@ import { chatSessions } from './sessions/scopes.js'
 import type { ProjectView } from '../../src/core/projects.ts'
 import { Icon } from './ui/Icons.js'
 import { ConnectionChip } from './ui/ConnectionChip.js'
+import { ConfirmHost, confirm } from './ui/Confirm.js'
 import { Notice, useAutoDismiss, type Report } from './ui/Notice.js'
 import { MiloMark } from './ui/MiloMark.js'
 import type { RoutinesRoute } from './routines/Routines.js'
@@ -217,11 +218,21 @@ export default function App() {
   const [settingsSection, setSettingsSection] = useState<string | null>(() => settingsSectionFromPath(location.pathname))
   /** Whether the settings hold edits that were never saved. */
   const [settingsDirty, setSettingsDirty] = useState(false)
+  const discardSettings = useCallback((): Promise<boolean> => confirm({
+    title: 'Discard changes?',
+    message: 'You have unsaved settings changes.',
+    confirmLabel: 'Discard',
+    tone: 'danger',
+  }), [])
+
   /** Changes screen, asking first when leaving Settings would throw away edits. */
   const setView = useCallback((next: View): void => {
-    if (view === 'settings' && next !== 'settings' && settingsDirty && !window.confirm('Discard unsaved settings changes?')) return
+    if (view === 'settings' && next !== 'settings' && settingsDirty) {
+      void discardSettings().then((ok) => { if (ok) setViewRaw(next) })
+      return
+    }
     setViewRaw(next)
-  }, [view, settingsDirty])
+  }, [view, settingsDirty, discardSettings])
   const [sidebarOpen, setSidebarOpen] = useState(false)
   /** The phone's session search, folded behind its own icon until it is asked for. */
   const [searchOpen, setSearchOpen] = useState(false)
@@ -1414,17 +1425,24 @@ export default function App() {
 
   /** Leaving the settings, which asks first when edits would be thrown away. */
   const leaveSettings = useCallback((): void => {
-    if (settingsDirty && !window.confirm('Discard unsaved settings changes?')) return
+    if (settingsDirty) {
+      void discardSettings().then((ok) => {
+        if (!ok) return
+        setViewRaw('chat')
+        setSidebarOpen(false)
+      })
+      return
+    }
     setViewRaw('chat')
     setSidebarOpen(false)
-  }, [settingsDirty])
+  }, [settingsDirty, discardSettings])
 
   const noteDirty = useCallback((dirty: boolean): void => { setSettingsDirty(dirty) }, [])
 
   const startSessionFromSettings = useCallback(async (
     firstMessage: string,
   ): Promise<{ ok: true } | { ok: false; error?: string }> => {
-    if (view === 'settings' && settingsDirty && !window.confirm('Discard unsaved settings changes?')) {
+    if (view === 'settings' && settingsDirty && !(await discardSettings())) {
       return { ok: false }
     }
     let failure: string | undefined
@@ -1448,7 +1466,12 @@ export default function App() {
 
   async function deleteSession(id: string, report: Report = setNotice): Promise<void> {
     const label = sessions.find((s) => s.id === id)?.label ?? 'this Session'
-    if (!window.confirm(`Delete "${label}" permanently? The history log keeps its record, but it disappears from the Session list.`)) return
+    if (!(await confirm({
+      title: 'Delete session?',
+      message: `Delete "${label}" permanently? The history log keeps its record, but it disappears from the Session list.`,
+      confirmLabel: 'Delete',
+      tone: 'danger',
+    }))) return
     try {
       if (id === sessionId) {
         // Move off the session first — and only delete it if that worked. Ending
@@ -1652,6 +1675,7 @@ export default function App() {
       <Email active={view === 'email'} route={emailRoute} onRoute={setEmailRoute} onSeen={clearMailBadge} onStatus={setMailConnected} />
     </main>
     {view === 'chat' && panelOpen && panel && panel.tabs.length > 0 && <Panel view={panel} onClose={() => setPanelVisible(false)} onInput={panelInput} onActivateTab={activateTab} onCloseTab={closeTab} />}
+    <ConfirmHost />
   </div>
 }
 

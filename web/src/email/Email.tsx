@@ -6,6 +6,7 @@ import { useCopy } from '../lib/clipboard.js'
 import { message } from '../lib/format.js'
 import { formatWhen } from '../../../src/core/time.js'
 import { Field } from '../ui/Form.js'
+import { confirm } from '../ui/Confirm.js'
 import { Icon } from '../ui/Icons.js'
 import { Notice, useAutoDismiss } from '../ui/Notice.js'
 import { PageHeader } from '../ui/PageHeader.js'
@@ -307,7 +308,12 @@ export function Email({ active, route, onRoute, onSeen, onStatus }: { active: bo
   /** Drops a label and everything it was on. Milo's own, so no grant is needed. */
   async function removeLabel(id: string): Promise<void> {
     const label = labels.find((entry) => entry.id === id)
-    if (!window.confirm(`Delete the label ${label?.name ?? id}? It comes off every message.`)) return
+    if (!(await confirm({
+      title: 'Delete label?',
+      message: `Delete the label ${label?.name ?? id}? It comes off every message.`,
+      confirmLabel: 'Delete',
+      tone: 'danger',
+    }))) return
     try {
       const result = await api<{ labels: MailLabel[]; colors: string[] }>('email-label-delete', { id })
       setLabels(result.labels)

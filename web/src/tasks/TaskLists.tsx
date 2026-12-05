@@ -4,6 +4,7 @@ import { message } from '../lib/format.js'
 import { formatWhen } from '../../../src/core/time.js'
 import { usePhone } from '../lib/phone.js'
 import { Field } from '../ui/Form.js'
+import { confirm } from '../ui/Confirm.js'
 import { Icon, type IconName } from '../ui/Icons.js'
 import { Notice, useAutoDismiss } from '../ui/Notice.js'
 import { PageHeader } from '../ui/PageHeader.js'
@@ -302,8 +303,13 @@ function TaskListDetail({
     void onAct({ action: 'rename', name: list.name, newName: next }).then((ok) => { if (ok) setRenaming(false) })
   }
 
-  function removeList(): void {
-    if (window.confirm(`Delete “${list.name}” and its tasks?`)) void onAct({ action: 'delete', name: list.name })
+  async function removeList(): Promise<void> {
+    if (await confirm({
+      title: 'Delete task list?',
+      message: `Delete “${list.name}” and its tasks?`,
+      confirmLabel: 'Delete',
+      tone: 'danger',
+    })) void onAct({ action: 'delete', name: list.name })
   }
 
   return <Panel
