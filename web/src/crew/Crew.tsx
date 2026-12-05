@@ -482,6 +482,16 @@ export function Crew({
               <button className="button" type="button" onClick={() => setEditing((current) => !current)}><Icon name={editing ? 'check' : 'edit'} size={14} /><span>{editing ? 'Close editor' : 'Edit profile'}</span></button>
               <button className="button" type="button" onClick={() => setCustomizing((current) => !current)}><Icon name={customizing ? 'check' : 'palette'} size={14} /><span>{customizing ? 'Done' : 'Customize'}</span></button>
             </div>
+            <button
+              className="button danger crew-remove-button"
+              type="button"
+              disabled={saving || botRunning}
+              title={botRunning ? 'Stop the bot before removing it.' : 'Remove this bot and its assignment history'}
+              onClick={() => void removeBot()}
+            >
+              <Icon name="trash" size={14} />
+              <span>Remove bot</span>
+            </button>
           </div>
         </div>
       </div>
@@ -540,16 +550,6 @@ export function Crew({
           </div>
         </div>
       </section>}
-      <button
-        className="button danger crew-remove-button"
-        type="button"
-        disabled={saving || botRunning}
-        title={botRunning ? 'Stop the bot before removing it.' : 'Remove this bot and its assignment history'}
-        onClick={() => void removeBot()}
-      >
-        <Icon name="trash" size={14} />
-        <span>Remove bot</span>
-      </button>
       </div><div className="crew-bot-main">
       {bot.assignments.some((entry) => entry.state === 'running') && <div className="crew-live-bar">
         {bot.assignments.some((entry) => entry.state === 'running' && !entry.stopRequestedAt) && <form className="crew-inline-form crew-guide-form" onSubmit={(event) => { event.preventDefault(); void guide() }}>
