@@ -29,7 +29,7 @@ export interface TurnWaitState {
 export interface WaitIndicator {
   kind: 'dots' | 'text'
   label: string
-  icon?: 'spark' | 'light'
+  icon?: 'spark' | 'light' | 'brain'
 }
 
 export function initialTurnWaitState(): TurnWaitState {
@@ -121,7 +121,7 @@ export function finalThoughtMs(state: Pick<TurnWaitState, 'thoughtMs' | 'hasUnob
  * the model rather than drawing prose, a tool row, or a session status.
  */
 export function waitIndicator(phase: TurnWaitPhase | undefined): WaitIndicator | null {
-  if (phase === 'thinking') return { kind: 'text', label: 'Thinking', icon: 'light' }
+  if (phase === 'thinking') return { kind: 'text', label: 'Thinking', icon: 'brain' }
   if (phase === 'waiting-response') return { kind: 'dots', label: 'Waiting for response' }
   return null
 }

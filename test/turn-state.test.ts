@@ -28,7 +28,7 @@ describe('shared turn wait state machine', () => {
   it('transitions to thinking only on reasoning-start or reasoning-delta, and returns on reasoning-end', () => {
     const start = reduceTurnWaitState(initialTurnWaitState(), { type: 'reasoning-start' })
     expect(start.phase).toBe('thinking')
-    expect(waitIndicator(start.phase)).toEqual({ kind: 'text', label: 'Thinking', icon: 'light' })
+    expect(waitIndicator(start.phase)).toEqual({ kind: 'text', label: 'Thinking', icon: 'brain' })
     expect(cliStatusLabel(start.phase)).toBe('thinking…')
 
     const end = reduceTurnWaitState(start, { type: 'reasoning-end', ms: 1250 })
