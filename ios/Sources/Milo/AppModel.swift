@@ -1641,7 +1641,7 @@ final class AppModel {
     }
 
     func routineRunStatus(_ id: String) async throws -> RoutineRunStatus {
-        guard let account else { throw MiloApiError.server("Connect to a server first.") }
+        guard let account else { throw ApiError.refused("Connect to a server first.") }
         return try await MiloApi.routineRunStatus(account, id: id)
     }
 
