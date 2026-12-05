@@ -1452,7 +1452,7 @@ export default function App() {
       onError: (err) => { failure = message(err) },
     })
     return ok ? { ok: true } : { ok: false, error: failure }
-  }, [view, settingsDirty, newChat])
+  }, [view, settingsDirty, newChat, discardSettings])
 
   async function exportSession(id = sessionId, report: Report = setNotice): Promise<void> {
     if (!id) return

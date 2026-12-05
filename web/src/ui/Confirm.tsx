@@ -83,6 +83,12 @@ function ConfirmDialog({ options, onChoice }: { options: ConfirmOptions; onChoic
         event.preventDefault()
         onChoice(false)
       }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          onChoice(false)
+        }
+      }}
       onClick={(event) => {
         if (event.target === dialog.current) onChoice(false)
       }}
