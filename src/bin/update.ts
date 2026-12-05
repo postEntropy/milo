@@ -339,6 +339,10 @@ export async function runUpdate(
         out(`Already up to date (${formatInstallVersion(info)}).`)
         return 0
       }
+
+      if (behind > 0) {
+        out(`Found ${behind} new commit${behind === 1 ? '' : 's'} on ${remoteRef}.`)
+      }
     }
 
     rollbackRoot = mkdtempSync(path.join(os.tmpdir(), 'milo-update-rollback-'))

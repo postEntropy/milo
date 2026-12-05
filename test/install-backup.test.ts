@@ -151,6 +151,7 @@ describe('milo update', () => {
 
     expect(code).toBe(0)
     expect(err).toEqual([])
+    expect(out.join('\n')).toContain('Found 1 new commit on origin/main.')
     expect(out.join('\n')).toContain('Updated abc1234 -> def5678 on main (1 commit(s))')
     const npmCalls = calls.filter((c) => c.cmd.startsWith('npm'))
     expect(npmCalls.map((c) => [path.relative(root, c.cwd) || '.', ...c.args])).toEqual([
