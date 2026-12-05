@@ -215,45 +215,25 @@ export function Crew({
   const renderBotCard = (entry: CrewBot) => {
     const last = entry.assignments.at(-1)
     const avatar = botAvatarOf(entry)
-    return <article
-      className={`crew-bot-card ${last?.state === 'running' ? 'is-running' : ''} ${entry.archivedAt !== undefined ? 'is-archived' : ''}`}
-      role="button"
-      tabIndex={0}
-      key={entry.id}
-      onClick={() => openBot(entry)}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault()
-          openBot(entry)
-        }
-      }}
-    >
+    return <button className={`crew-bot-card ${last?.state === 'running' ? 'is-running' : ''} ${entry.archivedAt !== undefined ? 'is-archived' : ''}`} type="button" key={entry.id} onClick={() => openBot(entry)}>
       <div className="crew-bot-card-top">
         <span className="crew-bot-stage" style={{ '--bot-tone': botToneOf(avatar) } as CSSProperties}>
-          <BotAvatar avatar={avatar} state={last?.state} size={56} />
+          <BotAvatar avatar={avatar} state={last?.state} size={62} />
         </span>
-        <div className="crew-bot-card-actions">
-          {last?.state && <span className={`crew-badge ${last.state}`}>{last.state}</span>}
-          {onChatWithBot && entry.archivedAt === undefined && <button
-            className="crew-chat-pill"
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation()
-              onChatWithBot(entry.id)
-            }}
-          >Chat</button>}
+        <div className="crew-bot-card-identity">
+          <div className="crew-card-head">
+            <span className="routine-row-name">{entry.name}</span>
+            {last?.state && <span className={`crew-badge ${last.state}`}>{last.state}</span>}
+          </div>
+          <span className="crew-bot-card-model">
+            {entry.handle && entry.archivedAt === undefined ? `@${entry.handle} · ` : ''}
+            {last?.provider ? `${last.provider} · ` : ''}{last?.model ?? SHAPE_LABELS[avatar.shape]}
+          </span>
         </div>
-      </div>
-      <div className="crew-bot-card-identity">
-        <span className="routine-row-name">{entry.name}</span>
-        <span className="crew-bot-card-model">
-          {entry.handle && entry.archivedAt === undefined ? `@${entry.handle} · ` : ''}
-          {last?.provider ? `${last.provider} · ` : ''}{last?.model ?? SHAPE_LABELS[avatar.shape]}
-        </span>
       </div>
       {entry.instructions && !last?.mission && <p className="crew-instructions-preview">{stripMarkdown(entry.instructions)}</p>}
       {last?.mission && <p className="crew-bot-card-mission">{stripMarkdown(last.mission)}</p>}
-    </article>
+    </button>
   }
 
   async function createBot() {
@@ -400,17 +380,11 @@ export function Crew({
     setCreating(true)
   }
 
-  const hasCrewContent = bots !== null && (bots.length > 0 || (work ?? []).length > 0)
-
   const head = job
     ? <PageHeader title={job.name} description={job.scheduleLabel} back={<button className="settings-back" type="button" onClick={() => setRoute(null)}><Icon name="arrow-left" /><span>Crew</span></button>} />
     : bot
       ? <PageHeader title={bot.name} description="Bot assignments and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
-      : <PageHeader
-          title="Crew"
-          description="Bots you can chat with, and tasks Milo delegated."
-          action={hasCrewContent ? <button className="button primary" type="button" onClick={openCreate}><Icon name="plus" size={15} /> New bot</button> : undefined}
-        />
+      : <PageHeader title="Crew" description="Bots you can chat with, and tasks Milo delegated." />
 
   return <div className="crew-page"><Panel head={head}>
     {((!creating && error) || (refreshError && bots !== null)) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}
@@ -601,7 +575,9 @@ export function Crew({
       <div className="crew-actions-row">
         <button className="button primary" type="button" onClick={openCreate}><Icon name="plus" size={15} /> New bot</button>
       </div>
-    </div> : null}
+    </div> : <div className="crew-toolbar">
+      <button className="button primary" type="button" onClick={openCreate}><Icon name="plus" size={15} /> New bot</button>
+    </div>}
     {activeBots.length > 0 && <>
       <h3 className="crew-section-title">Bots</h3>
       <div className="crew-grid">{activeBots.map(renderBotCard)}</div>
@@ -620,20 +596,20 @@ export function Crew({
     </div>}
     {(work ?? []).length > 0 && <>
       <h3 className="crew-section-title">Delegated work</h3>
-      <div className="crew-work-list">{(work ?? []).map((entry) => {
+      <div className="crew-work-grid">{(work ?? []).map((entry) => {
         const runIds = new Set(entry.runs.map((r) => r.sessionId).filter(Boolean))
         const assignedBots = bots.filter((b) => b.assignments.some((a) => runIds.has(a.sessionId)))
-        return <button className="crew-work-row" type="button" key={entry.id} onClick={() => openWorkItem(entry)}>
-          <div className="crew-work-row-main">
+        return <button className="crew-work-card" type="button" key={entry.id} onClick={() => openWorkItem(entry)}>
+          <div className="crew-card-head">
             <span className="routine-row-name">{entry.name}</span>
-            <p className="crew-work-row-objective">{stripMarkdown(entry.objective)}</p>
+            <span className={`crew-badge ${entry.state}`}>{entry.state}</span>
           </div>
-          <div className="crew-work-row-meta">
+          <p className="crew-bot-card-mission">{stripMarkdown(entry.objective)}</p>
+          <div className="crew-work-card-foot">
             <span className="routine-row-meta">{entry.scheduleLabel}</span>
             {assignedBots.length > 0 && <span className="crew-avatar-stack">
               {assignedBots.slice(0, 4).map((b) => <BotAvatar key={b.id} avatar={botAvatarOf(b)} size={28} />)}
             </span>}
-            <span className={`crew-badge ${entry.state}`}>{entry.state}</span>
           </div>
         </button>
       })}</div>
