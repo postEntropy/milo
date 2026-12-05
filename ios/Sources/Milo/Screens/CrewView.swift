@@ -771,6 +771,7 @@ struct CrewView: View {
                 } label: {
                     Label("Stop bot", systemImage: "stop.fill")
                 }
+                .tint(Color(.systemRed))
             }
             Button(role: .destructive) {
                 removingBot = bot
@@ -778,6 +779,7 @@ struct CrewView: View {
                 Label("Remove", systemImage: "trash")
             }
             .disabled(busy || isRunning)
+            .tint(Color(.systemRed))
         }
     }
 
