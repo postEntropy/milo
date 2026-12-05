@@ -31,9 +31,9 @@
 /* Bot Avatar & Animations */
 .bot-avatar { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: none; user-select: none; }
 .bot-avatar svg { display: block; overflow: visible; }
-.bot-avatar-eyes { transform-origin: 20px 20px; animation: bot-blink 5.4s infinite ease-in-out; }
+.bot-avatar-eyes { transform-origin: 20px 20px; animation: bot-blink var(--bot-blink-duration, 5.4s) var(--bot-blink-delay, 0s) infinite ease-in-out; }
 .bot-avatar-running .bot-avatar-figure { transform-origin: 20px 21px; animation: bot-bob 1.5s infinite ease-in-out; }
-.bot-avatar-idle .bot-avatar-figure { transform-origin: 20px 21px; animation: bot-float 3.2s infinite ease-in-out; }
+.bot-avatar-idle .bot-avatar-figure { transform-origin: 20px 21px; animation: bot-float 3.2s var(--bot-float-delay, 0s) infinite ease-in-out; }
 .bot-avatar-live { position: absolute; right: 0; bottom: 0; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--surface); }
 
 .crew-bot-stage { display: inline-flex; align-items: center; justify-content: center; width: 74px; height: 74px; flex: none; border-radius: var(--radius-md); background: color-mix(in oklab, var(--bot-tone, var(--accent)) 14%, var(--surface-warm)); }

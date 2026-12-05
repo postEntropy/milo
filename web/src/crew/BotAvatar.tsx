@@ -1,4 +1,4 @@
-import { useId } from 'react'
+import { useId, type CSSProperties } from 'react'
 import {
   CREW_AVATAR_ACCESSORIES,
   CREW_AVATAR_EYES,
@@ -191,6 +191,15 @@ function renderAccessory(accessory: CrewAvatarAccessory, primary: string, second
   }
 }
 
+function hashSeed(seed: string): number {
+  let h = 2166136261
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return h >>> 0
+}
+
 export function BotAvatar({
   avatar,
   state,
@@ -212,11 +221,19 @@ export function BotAvatar({
   const [topColor, bottomColor] = preset.logoColors
   const running = state === 'running'
   const liveDot = Math.max(7, Math.round(size * 0.22))
+  const seed = hashSeed(`${uid}:${avatar.shape}:${avatar.eyes}:${avatar.palette}`)
+  const avatarStyle = {
+    width: size,
+    height: size,
+    '--bot-blink-duration': `${(4.4 + (seed % 26) * 0.1).toFixed(1)}s`,
+    '--bot-blink-delay': `-${(((seed >>> 8) % 60) * 0.1).toFixed(1)}s`,
+    '--bot-float-delay': `-${(((seed >>> 16) % 32) * 0.1).toFixed(1)}s`,
+  } as CSSProperties
 
   return (
     <span
       className={`bot-avatar ${running ? 'bot-avatar-running' : animated ? 'bot-avatar-idle' : ''} ${className}`.trim()}
-      style={{ width: size, height: size }}
+      style={avatarStyle}
       aria-hidden="true"
     >
       <svg width={size} height={size} viewBox="2.5 1.5 35 35" fill="none" aria-hidden="true">
