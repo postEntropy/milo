@@ -1,3 +1,6 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { DEFAULT_WORKING_DIRECTORY, scratchDir } from '../config/paths.js'
 import type { ProjectPlacement } from '../projects.js'
 import type { ProjectInstructions } from './instructions.js'
@@ -319,7 +322,22 @@ export interface SystemPromptInput {
   sandbox?: 'off' | 'workspace'
   /** Crew bot profile speaking on this turn, if any. */
   bot?: SystemPromptBot
+  /** Host machine facts; detected from the running process when omitted. */
+  host?: HostEnvironment
   now?: Date
+}
+
+export interface HostEnvironment {
+  platform: NodeJS.Platform
+  arch: string
+  release?: string
+  distro?: string
+  distroBase?: string
+  desktop?: string
+  sessionType?: string
+  shell?: string
+  terminal?: string
+  timeZone?: string
 }
 
 export interface SystemPromptBot {
@@ -701,6 +719,7 @@ export function buildSystemPrompt(input: SystemPromptInput): string {
     }
   }
   environment.push(`- Today: ${localDate(input.now ?? new Date())}`)
+  environment.push(...formatHostLines(input.host ?? detectHostEnvironment()))
   environment.push(`- Model: ${input.provider}/${input.model}`)
   if (input.sessionId) environment.push(`- You are in session \`${input.sessionId}\``)
   // Where the work is. A session pointed at a project says which one, by name —
@@ -861,4 +880,100 @@ function localDate(date: Date): string {
   const month = String(date.getMonth() + 1).padStart(2, '0')
   const day = String(date.getDate()).padStart(2, '0')
   return `${year}-${month}-${day}`
+}
+
+let cachedLinuxDistro: { distro?: string; distroBase?: string } | null = null
+
+function readLinuxDistro(): { distro?: string; distroBase?: string } {
+  if (cachedLinuxDistro) return cachedLinuxDistro
+  try {
+    const raw = fs.readFileSync('/etc/os-release', 'utf8')
+    const fields: Record<string, string> = {}
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith('#')) continue
+      const eq = trimmed.indexOf('=')
+      if (eq <= 0) continue
+      const key = trimmed.slice(0, eq)
+      const val = trimmed.slice(eq + 1).replace(/^(['"])(.*)\1$/, '$2')
+      if (val) fields[key] = val
+    }
+    const name = fields.PRETTY_NAME || fields.NAME
+    const version = fields.VERSION_ID
+    const distro = name ? (version && !name.includes(version) ? `${name} ${version}` : name) : undefined
+    const idLike = fields.ID_LIKE?.split(/\s+/).filter(Boolean).join(', ')
+    const distroBase = idLike && idLike !== fields.ID ? idLike : undefined
+    cachedLinuxDistro = { distro, distroBase }
+  } catch {
+    cachedLinuxDistro = {}
+  }
+  return cachedLinuxDistro
+}
+
+function nonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  return trimmed ? trimmed : undefined
+}
+
+function detectHostEnvironment(): HostEnvironment {
+  const platform = process.platform
+  const env = process.env
+  const linux = platform === 'linux' ? readLinuxDistro() : {}
+  const desktop =
+    nonEmpty(env.XDG_CURRENT_DESKTOP) ?? nonEmpty(env.XDG_SESSION_DESKTOP) ?? nonEmpty(env.DESKTOP_SESSION)
+  const sessionType =
+    nonEmpty(env.XDG_SESSION_TYPE) ??
+    (platform === 'linux' ? (env.WAYLAND_DISPLAY ? 'wayland' : env.DISPLAY ? 'x11' : undefined) : undefined)
+  const shellPath = nonEmpty(env.SHELL) ?? (platform === 'win32' ? nonEmpty(env.ComSpec) : undefined)
+  const termProgram = nonEmpty(env.TERM_PROGRAM)
+  const terminal = termProgram ? (env.TMUX ? `${termProgram} (tmux)` : termProgram) : env.TMUX ? 'tmux' : undefined
+
+  let timeZone: string | undefined
+  try {
+    timeZone = nonEmpty(Intl.DateTimeFormat().resolvedOptions().timeZone)
+  } catch {
+    timeZone = undefined
+  }
+
+  return {
+    platform,
+    arch: process.arch,
+    release: nonEmpty(os.release()),
+    ...linux,
+    desktop,
+    sessionType,
+    shell: shellPath ? path.basename(shellPath) : undefined,
+    terminal,
+    timeZone,
+  }
+}
+
+function formatHostLines(host: HostEnvironment): string[] {
+  const hostParts = [`${host.platform}/${host.arch}`]
+  if (host.distro) {
+    hostParts.push(host.distroBase ? `${host.distro} (${host.distroBase}-based)` : host.distro)
+  }
+  if (host.release) hostParts.push(`kernel ${host.release}`)
+  if (host.timeZone) hostParts.push(`tz ${host.timeZone}`)
+
+  const lines = [`- Host: ${hostParts.join(' · ')}`]
+
+  if (host.desktop || host.sessionType) {
+    const desktopParts: string[] = []
+    if (host.desktop) {
+      desktopParts.push(host.sessionType ? `${host.desktop} (${host.sessionType})` : host.desktop)
+    } else if (host.sessionType) {
+      desktopParts.push(`display: ${host.sessionType}`)
+    }
+    if (host.shell) desktopParts.push(`shell: ${host.shell}`)
+    if (host.terminal) desktopParts.push(`terminal: ${host.terminal}`)
+    lines.push(`- Desktop: ${desktopParts.join(' · ')}`)
+  } else if (host.shell) {
+    const shellParts = [host.shell, host.terminal ? `terminal: ${host.terminal}` : undefined].filter(Boolean)
+    lines.push(`- Shell: ${shellParts.join(' · ')}`)
+  } else if (host.terminal) {
+    lines.push(`- Terminal: ${host.terminal}`)
+  }
+
+  return lines
 }

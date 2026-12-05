@@ -429,6 +429,40 @@ describe('buildSystemPrompt', () => {
       '## Your own instructions',
     )
   })
+
+  it('includes host OS, distro, desktop, shell and timezone in Environment', () => {
+    const base = { base: 'BASE', cwd: '/a', provider: 'p', model: 'm', tools: [], memories: [] }
+    const linux = buildSystemPrompt({
+      ...base,
+      host: {
+        platform: 'linux',
+        arch: 'x64',
+        distro: 'Omarchy 4.6.0rc3',
+        distroBase: 'arch',
+        release: '6.14.0-arch1-1',
+        desktop: 'Hyprland',
+        sessionType: 'wayland',
+        shell: 'bash',
+        terminal: 'herdr',
+        timeZone: 'America/Sao_Paulo',
+      },
+    })
+    expect(linux).toContain(
+      '- Host: linux/x64 · Omarchy 4.6.0rc3 (arch-based) · kernel 6.14.0-arch1-1 · tz America/Sao_Paulo',
+    )
+    expect(linux).toContain('- Desktop: Hyprland (wayland) · shell: bash · terminal: herdr')
+
+    const headless = buildSystemPrompt({
+      ...base,
+      host: { platform: 'darwin', arch: 'arm64', shell: 'zsh', terminal: 'Ghostty' },
+    })
+    expect(headless).toContain('- Host: darwin/arm64')
+    expect(headless).toContain('- Shell: zsh · terminal: Ghostty')
+    expect(headless).not.toContain('- Desktop:')
+
+    const detected = buildSystemPrompt(base)
+    expect(detected).toContain(`- Host: ${process.platform}/${process.arch}`)
+  })
 })
 
 describe('what Milo knows about its own setup', () => {

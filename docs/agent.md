@@ -38,8 +38,9 @@ apply, because they carry live state and behaviour the persona cannot know.
   the initial preview and after compaction. The vision helper describes images for the
   answering model without carrying the attachment's instructions into the helper's system.
 - **Live state** — the surface, the environment, the tool catalog, the setup, the skills,
-  the remembered notes and the compaction summary. The environment names the session's
-  project; the code manual is what turns that fact into how to work. Spotlight turns
+  the remembered notes and the compaction summary. The environment names the host (OS, arch,
+  distro, desktop, shell and timezone) and the session's project; the code manual is what
+  turns that fact into how to work. Spotlight turns
   carry their own surface so the agent keeps answers and updates brief for the popup;
   continuing the Session on another surface uses that surface's instructions.
 - **The verification gate** — not a prompt section: an event after the turn. When
