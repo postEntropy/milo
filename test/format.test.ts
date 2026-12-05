@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatTokens, humanSize, shortenPath } from '../src/util/format.js'
+import { formatTokens, humanSize, shortenPath, stripMarkdown } from '../src/util/format.js'
 import { formatSessionList, quotedLead, sessionLabel, sessionRowLabel, statusText, summarizeRecap } from '../src/core/sessions/index.js'
 
 describe('humanSize', () => {
@@ -38,6 +38,13 @@ describe('shortenPath', () => {
 
   it('copes with no home to shorten against', () => {
     expect(shortenPath('/somewhere', '')).toBe('/somewhere')
+  })
+})
+
+describe('stripMarkdown', () => {
+  it('removes headings, emphasis, backticks, links and list markers while keeping paths intact', () => {
+    const input = '## Resultado da investigação\nExaminei **somente código** de `/home/leonardo/.indexer_data/mr_Cryptomator/`:\n- *item* com [link](https://example.com)'
+    expect(stripMarkdown(input)).toBe('Resultado da investigação Examinei somente código de /home/leonardo/.indexer_data/mr_Cryptomator/: item com link')
   })
 })
 

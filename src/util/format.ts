@@ -76,3 +76,26 @@ export function formatDuration(ms: number): string {
   const rest = minutes % 60
   return rest > 0 ? `${hours}h ${rest}m` : `${hours}h`
 }
+
+/**
+ * Plain text from a Markdown snippet, for single- or two-line card previews
+ * where headings, bold markers, backticks and list bullets read as raw noise.
+ */
+export function stripMarkdown(text: string): string {
+  return text
+    .replace(/```[^\n]*\n([\s\S]*?)```/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/^[\t ]*[-*+]\s+/gm, '')
+    .replace(/^[\t ]*\d+\.\s+/gm, '')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/\*([^*\n]+)\*/g, '$1')
+    .replace(/(^|\s)_([^_\n]+)_(?=\s|$|[.,!?;:])/g, '$1$2')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}

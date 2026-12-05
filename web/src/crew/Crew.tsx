@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from 're
 import type { CrewAvatar, CrewBot } from '../../../src/core/crew.js'
 import type { DelegatedWork } from '../../../src/core/delegated-work.js'
 import { api } from '../lib/api.js'
-import { formatDuration } from '../../../src/util/format.ts'
+import { formatDuration, stripMarkdown } from '../../../src/util/format.ts'
 import { message } from '../lib/format.js'
 import { Icon } from '../ui/Icons.js'
 import { PageHeader } from '../ui/PageHeader.js'
@@ -230,9 +230,9 @@ export function Crew({
           </span>
         </div>
       </div>
-      {entry.instructions && !last?.mission && <p className="crew-instructions-preview">{entry.instructions}</p>}
-      {last?.mission && <p className="crew-bot-card-mission">{last.mission}</p>}
-      {last?.report && last.state !== 'running' && <p className="crew-bot-card-report">{last.report}</p>}
+      {entry.instructions && !last?.mission && <p className="crew-instructions-preview">{stripMarkdown(entry.instructions)}</p>}
+      {last?.mission && <p className="crew-bot-card-mission">{stripMarkdown(last.mission)}</p>}
+      {last?.report && last.state !== 'running' && <p className="crew-bot-card-report">{stripMarkdown(last.report)}</p>}
     </button>
   }
 
@@ -603,7 +603,7 @@ export function Crew({
             <span className="routine-row-name">{entry.name}</span>
             <span className={`crew-badge ${entry.state}`}>{entry.state}</span>
           </div>
-          <p className="crew-bot-card-mission">{entry.objective}</p>
+          <p className="crew-bot-card-mission">{stripMarkdown(entry.objective)}</p>
           <div className="crew-work-card-foot">
             <span className="routine-row-meta">{entry.scheduleLabel}</span>
             {assignedBots.length > 0 && <span className="crew-avatar-stack">
