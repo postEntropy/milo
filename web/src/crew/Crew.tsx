@@ -404,9 +404,9 @@ export function Crew({
         <p className="crew-work-objective">{job.objective}</p>
         <span className="routine-row-meta">{job.scheduleLabel} · Allowed tools: {job.allow.length ? job.allow.join(', ') : 'none'}</span>
         <div className="crew-actions-row">
-          {(job.state === 'queued' || job.state === 'running' || job.state === 'waiting') && <button className="button" type="button" disabled={saving || job.pauseAfterRun} onClick={() => void control('pause')}>Pause</button>}
-          {(['paused', 'failed', 'interrupted'] as string[]).includes(job.state) && <button className="button primary" type="button" disabled={saving} onClick={() => void control('resume')}>Resume</button>}
-          {!['completed', 'cancelled'].includes(job.state) && <button className="button danger" type="button" disabled={saving} onClick={() => void control('cancel')}>Cancel work</button>}
+          {(job.state === 'queued' || job.state === 'running' || job.state === 'waiting') && <button className="button" type="button" disabled={saving || job.pauseAfterRun} onClick={() => void control('pause')}><Icon name="pause" size={14} /><span>Pause</span></button>}
+          {(['paused', 'failed', 'interrupted'] as string[]).includes(job.state) && <button className="button primary" type="button" disabled={saving} onClick={() => void control('resume')}><Icon name="play" size={14} /><span>Resume</span></button>}
+          {!['completed', 'cancelled'].includes(job.state) && <button className="button danger" type="button" disabled={saving} onClick={() => void control('cancel')}><Icon name="x" size={14} /><span>Cancel work</span></button>}
         </div>
       </div>
       {!['running', 'completed', 'cancelled'].includes(job.state) && <div className="crew-edit-grid">
@@ -471,10 +471,10 @@ export function Crew({
           </span>
           <div className="crew-hero-actions">
             {bot.archivedAt !== undefined
-              ? <button className="button primary" type="button" disabled={saving} onClick={() => void keepBot()}>Keep in Crew</button>
-              : onChatWithBot && <button className="button primary" type="button" disabled={saving} onClick={() => onChatWithBot(bot.id)}>Chat with bot</button>}
-            <button className="button" type="button" disabled={saving} onClick={() => void updateAvatar({ shuffle: true })}>Shuffle avatar</button>
-            <button className="button" type="button" onClick={() => setCustomizing((current) => !current)}>{customizing ? 'Done' : 'Customize'}</button>
+              ? <button className="button primary" type="button" disabled={saving} onClick={() => void keepBot()}><Icon name="plus" size={14} /><span>Keep in Crew</span></button>
+              : onChatWithBot && <button className="button primary" type="button" disabled={saving} onClick={() => onChatWithBot(bot.id)}><Icon name="send" size={14} /><span>Chat with bot</span></button>}
+            <button className="button" type="button" disabled={saving} onClick={() => void updateAvatar({ shuffle: true })}><Icon name="shuffle" size={14} /><span>Shuffle avatar</span></button>
+            <button className="button" type="button" onClick={() => setCustomizing((current) => !current)}><Icon name={customizing ? 'check' : 'palette'} size={14} /><span>{customizing ? 'Done' : 'Customize'}</span></button>
             <button
               className="button danger"
               type="button"
@@ -482,7 +482,8 @@ export function Crew({
               title={botRunning ? 'Stop the bot before removing it.' : 'Remove this bot and its assignment history'}
               onClick={() => void removeBot()}
             >
-              Remove bot
+              <Icon name="trash" size={14} />
+              <span>Remove bot</span>
             </button>
           </div>
         </div>
