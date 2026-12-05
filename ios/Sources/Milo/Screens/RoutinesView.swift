@@ -144,7 +144,7 @@ private struct RoutineList: View {
                                     RoutineRow(
                                         routine: routine,
                                         onOpen: { onSelect(routine.id) },
-                                        onRun: { Task { await model.runRoutine(routine.id) } },
+                                        onRun: { Task { await runNow(routine) } },
                                         onToggle: { Task { await model.setRoutineEnabled(routine.id, enabled: !routine.enabled) } },
                                         onRemove: { removing = routine }
                                     )
@@ -286,6 +286,15 @@ private struct RoutineList: View {
         .accessibilityLabel("Routine actions")
     }
 
+    private func runNow(_ routine: RoutineSummary) async {
+        guard let result = await model.runRoutine(routine.id, async: true),
+              let runId = result.runId else { return }
+        reading = ReadingRun(
+            run: RoutineRun(id: runId, at: Date().timeIntervalSince1970 * 1000),
+            name: routine.label
+        )
+    }
+
     private func loadFeed() async {
         do {
             feed = try await model.routineFeed()
@@ -417,7 +426,14 @@ private struct FinishedRoutinesSheet: View {
                             RoutineRow(
                                 routine: routine,
                                 onOpen: { onSelect(routine.id) },
-                                onRun: { Task { await model.runRoutine(routine.id) } },
+                                onRun: {
+                                    Task {
+                                        guard let result = await model.runRoutine(routine.id, async: true),
+                                              let runId = result.runId else { return }
+                                        onSelect(routine.id)
+                                        _ = runId
+                                    }
+                                },
                                 onToggle: nil,
                                 onRemove: { removing = routine }
                             )
@@ -772,11 +788,12 @@ private struct RoutineDetail: View {
                         .foregroundStyle(MiloTheme.successOn)
                         .frame(maxWidth: .infinity)
                         .frame(height: 50)
+                        .background(MiloTheme.successSoft, in: Capsule())
                         .contentShape(Capsule())
                     }
                     .disabled(working)
                     .buttonStyle(PressableStyle())
-                    .glassEffect(.regular.tint(MiloTheme.successSoft.opacity(0.28)).interactive(), in: Capsule())
+                    .glassEffect(.regular.tint(MiloTheme.successSoft).interactive(), in: Capsule())
                 }
                 .padding(.horizontal, MiloTheme.margin)
                 .padding(.top, MiloTheme.Space.two)
@@ -850,13 +867,17 @@ private struct RoutineDetail: View {
         reading = ReadingRun(run: runs[index], name: runName(index: index))
     }
 
-    /// Fires it now and reads the run it made — one way to see what a run said.
+    /// Fires it now and opens the run right away so the person can follow along.
     private func runNow(_ routine: RoutineSummary) async {
         working = true
         defer { working = false }
-        guard let result = await model.runRoutine(routine.id) else { return }
+        guard let result = await model.runRoutine(routine.id, async: true),
+              let runId = result.runId else { return }
+        reading = ReadingRun(
+            run: RoutineRun(id: runId, at: Date().timeIntervalSince1970 * 1000),
+            name: "Latest run"
+        )
         await loadRuns(reset: true)
-        read(result.runId)
     }
 }
 
@@ -930,6 +951,7 @@ struct RunDetail: View {
 
     @Environment(AppModel.self) private var model
     @State private var thread: [AppModel.Message]?
+    @State private var running = false
     @State private var error: String?
     @State private var errorIsConnection = false
 
@@ -940,10 +962,13 @@ struct RunDetail: View {
                     Text(name)
                         .font(MiloTheme.Text.body.weight(.semibold))
                         .foregroundStyle(MiloTheme.foreground)
+                    if running {
+                        ProgressView().controlSize(.small)
+                    }
                     Spacer(minLength: MiloTheme.Space.two)
-                    Text(RelativeTime.when(run.at))
+                    Text(running ? "Running…" : RelativeTime.when(run.at))
                         .font(MiloTheme.Text.small)
-                        .foregroundStyle(MiloTheme.muted)
+                        .foregroundStyle(running ? MiloTheme.success : MiloTheme.muted)
                 }
 
                 if let error, !(errorIsConnection && model.connectionLine != nil) {
@@ -952,9 +977,18 @@ struct RunDetail: View {
                         .foregroundStyle(MiloTheme.danger)
                 } else if let thread {
                     if thread.isEmpty {
-                        Text("No run transcript is stored for this run.")
-                            .font(MiloTheme.Text.small)
-                            .foregroundStyle(MiloTheme.muted)
+                        if running {
+                            HStack(spacing: MiloTheme.Space.two) {
+                                ProgressView().controlSize(.small)
+                                Text("Running…")
+                                    .font(MiloTheme.Text.small)
+                                    .foregroundStyle(MiloTheme.muted)
+                            }
+                        } else {
+                            Text("No run transcript is stored for this run.")
+                                .font(MiloTheme.Text.small)
+                                .foregroundStyle(MiloTheme.muted)
+                        }
                     } else {
                         VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
                             ForEach(Array(thread.enumerated()), id: \.element.id) { index, message in
@@ -988,31 +1022,42 @@ struct RunDetail: View {
     }
 
     private func read() async {
-        do {
-            let transcript = try await model.routineTranscript(run.id)
-            thread = transcript.map {
-                AppModel.Message(
-                    isUser: $0.role == "user",
-                    parts: $0.parts,
-                    attachments: $0.attachments ?? [],
-                    streaming: false,
-                    thought: $0.thoughtMs.map { $0 / 1000 },
-                    raw: $0.raw,
-                    rawNoOutput: $0.rawNoOutput,
-                    sources: $0.sources
-                )
-            }
-            error = nil
-            errorIsConnection = false
-        } catch is CancellationError {
-            return
-        } catch {
-            if model.consumeConnectionError(error) {
-                self.error = nil
-                self.errorIsConnection = false
-            } else {
-                self.errorIsConnection = AppModel.isConnectionError(error)
-                self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        while !Task.isCancelled {
+            do {
+                let status = try await model.routineRunStatus(run.id)
+                running = status.running
+                thread = status.messages.map {
+                    AppModel.Message(
+                        isUser: $0.role == "user",
+                        parts: $0.parts,
+                        attachments: $0.attachments ?? [],
+                        streaming: status.running,
+                        thought: $0.thoughtMs.map { $0 / 1000 },
+                        raw: $0.raw,
+                        rawNoOutput: $0.rawNoOutput,
+                        sources: $0.sources
+                    )
+                }
+                if !status.running, let failure = status.failure, status.messages.isEmpty {
+                    error = failure
+                } else {
+                    error = nil
+                }
+                errorIsConnection = false
+                if !status.running { return }
+                try await Task.sleep(for: .milliseconds(700))
+            } catch is CancellationError {
+                return
+            } catch {
+                running = false
+                if model.consumeConnectionError(error) {
+                    self.error = nil
+                    self.errorIsConnection = false
+                } else {
+                    self.errorIsConnection = AppModel.isConnectionError(error)
+                    self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                }
+                return
             }
         }
     }

@@ -1,3 +1,4 @@
+import type { AgentEvent } from '../../../core/agent/events.js'
 import type { AgentRuntime } from '../../../core/runtime.js'
 import {
   addRoutine, describeSchedule, describeTarget, findRoutine, isSpent, parseWhen,
@@ -6,7 +7,9 @@ import {
 } from '../../../core/routines.js'
 import { isProjectIcon, projectIconNames, type ProjectIcon } from '../../../core/project-icons.js'
 import { readDisplay } from '../../../core/config/load.js'
+import type { ToolMark, TranscriptMessage, TranscriptPart } from '../protocol.js'
 import { transcriptOf, type RegisterFile } from '../transcript.js'
+import { drawsToolFailure, toolDraw, toolInput, toolResult, type ToolLevel } from '../../tool-line.js'
 import { sessionId } from './input.js'
 import { optionalText } from './input.js'
 import { GRANTABLE_ROUTINE_TOOLS, unknownGrantableTools } from '../../../core/tools/index.js'
@@ -16,8 +19,88 @@ import { SILENT } from '../../../core/silent.js'
 const FEED_LIMIT = 20
 const QUIET_RUN = 'Nothing to report.'
 const UPCOMING_RUNS = 5
+const ACTIVE_RUN_RETENTION_MS = 60_000
+
+interface ActiveRunState {
+  startedAt: number
+  parts: TranscriptPart[]
+  toolsById: Map<string, ToolMark>
+  running: boolean
+  failure: string | null
+  thoughtMs?: number
+}
+
+function appendDelta(parts: TranscriptPart[], kind: 'text' | 'reasoning', delta: string): void {
+  if (!delta) return
+  const last = parts[parts.length - 1]
+  if (last && last.kind === kind) {
+    last.text += delta
+  } else {
+    parts.push({ kind, text: delta })
+  }
+}
+
+function applyRunEvent(state: ActiveRunState, event: AgentEvent, level: ToolLevel): void {
+  switch (event.type) {
+    case 'reasoning-delta':
+      appendDelta(state.parts, 'reasoning', event.delta)
+      return
+    case 'reasoning-end':
+      if (event.ms !== undefined) state.thoughtMs = event.ms
+      return
+    case 'text-delta':
+      appendDelta(state.parts, 'text', event.delta)
+      return
+    case 'tool-start': {
+      const drawn = toolDraw(event.name, event.args, level)
+      if (!drawn) return
+      const input = level === 'full' ? toolInput(event.name, event.args) : ''
+      const mark: ToolMark = {
+        name: drawn.name,
+        text: drawn.text,
+        state: 'running',
+        ...(input ? { input } : {}),
+      }
+      state.toolsById.set(event.id, mark)
+      state.parts.push({ kind: 'tool', tool: mark })
+      return
+    }
+    case 'tool-end': {
+      const existing = state.toolsById.get(event.id)
+      const outcome = level === 'full' ? toolResult(event.result) : ''
+      if (existing) {
+        existing.state = event.isError ? 'failed' : 'done'
+        if (outcome) existing.result = outcome
+        if (level === 'full' && event.change && event.change.length > 0) existing.change = event.change
+      } else if (event.isError && drawsToolFailure(event.name)) {
+        const mark: ToolMark = {
+          name: event.name,
+          text: event.name,
+          state: 'failed',
+          ...(outcome ? { result: outcome } : {}),
+        }
+        state.toolsById.set(event.id, mark)
+        state.parts.push({ kind: 'tool', tool: mark })
+      }
+      return
+    }
+    case 'todo': {
+      const existing = state.parts.find((part): part is Extract<TranscriptPart, { kind: 'todo' }> => part.kind === 'todo')
+      if (existing) existing.items = event.items
+      else state.parts.push({ kind: 'todo', items: event.items })
+      return
+    }
+    case 'error':
+      state.failure = event.message
+      return
+    default:
+      return
+  }
+}
 
 export class WebRoutineSettings {
+  private readonly activeRuns = new Map<string, ActiveRunState>()
+
   constructor(
     private readonly runtime: AgentRuntime,
     private readonly files?: { register: RegisterFile },
@@ -190,8 +273,51 @@ export class WebRoutineSettings {
     if (!id) throw new Error('A routine id is required.')
     const routine = findRoutine(id)
     if (!routine) throw new Error('No routine with that id.')
-    const { id: runId, answer, failure } = await runRoutineOnce(this.runtime, routine)
-    return { ...(runId ? { runId } : {}), answer, failure }
+    if (body.async !== true) {
+      const { id: runId, answer, failure } = await runRoutineOnce(this.runtime, routine)
+      return { ...(runId ? { runId } : {}), answer, failure }
+    }
+    const level = readDisplay().tools
+    let active: ActiveRunState | null = null
+    let startedId = ''
+    let resolveStarted!: (runId: string) => void
+    let rejectStarted!: (error: unknown) => void
+    const started = new Promise<string>((resolve, reject) => {
+      resolveStarted = resolve
+      rejectStarted = reject
+    })
+    const execution = runRoutineOnce(this.runtime, routine, {
+      onStarted: (runId) => {
+        startedId = runId
+        active = { startedAt: Date.now(), parts: [], toolsById: new Map(), running: true, failure: null }
+        this.activeRuns.set(runId, active)
+        resolveStarted(runId)
+      },
+      onEvent: (event) => {
+        if (active) applyRunEvent(active, event, level)
+      },
+    }).then(
+      (result) => {
+        if (active) {
+          active.running = false
+          if (result.failure) active.failure = result.failure
+        }
+      },
+      (error) => {
+        if (!startedId) rejectStarted(error)
+        if (active) {
+          active.running = false
+          active.failure = error instanceof Error ? error.message : String(error)
+        }
+      },
+    ).finally(() => {
+      if (startedId) {
+        setTimeout(() => { this.activeRuns.delete(startedId) }, ACTIVE_RUN_RETENTION_MS).unref()
+      }
+    })
+    void execution
+    const runId = await started
+    return { runId, running: true }
   }
 
   /**
@@ -222,8 +348,11 @@ export class WebRoutineSettings {
    * what it answered, not the ask said a second time. Only the opening message
    * goes; a later word in a run would be something that happened in it.
    */
-  async runTranscript(body: Record<string, unknown>): Promise<unknown> {
-    const record = await this.runtime.loadSession(sessionId(body.id))
+  async runTranscript(body: Record<string, unknown>): Promise<TranscriptMessage[]> {
+    const id = sessionId(body.id)
+    const active = this.activeRuns.get(id)
+    if (active?.running) return this.liveTranscript(active)
+    const record = await this.runtime.loadSession(id)
     if (!record) throw new Error('No such run.')
     // A run that delivered a file is only drawable where the files can be
     // served; said rather than dropped, so a picture never vanishes from a run.
@@ -236,6 +365,31 @@ export class WebRoutineSettings {
     // because the marker is not a word anyone reads.
     const shown = this.quietRun(record) ? quieted(messages) : messages
     return transcriptOf(shown, register, readDisplay().tools)
+  }
+
+  /**
+   * Live or finished status of one run: returns `running: true` with the
+   * accumulated transcript while the turn is still in flight, then switches to
+   * the persisted transcript once done.
+   */
+  async runStatus(body: Record<string, unknown>): Promise<{ running: boolean; failure: string | null; messages: TranscriptMessage[] }> {
+    const id = sessionId(body.id)
+    const active = this.activeRuns.get(id)
+    if (active?.running) {
+      return { running: true, failure: active.failure, messages: this.liveTranscript(active) }
+    }
+    const messages = await this.runTranscript(body)
+    return { running: false, failure: active?.failure ?? null, messages }
+  }
+
+  private liveTranscript(active: ActiveRunState): TranscriptMessage[] {
+    if (active.parts.length === 0) return []
+    return [{
+      role: 'assistant',
+      parts: active.parts.map((part) => (part.kind === 'tool' ? { kind: 'tool', tool: { ...part.tool } } : { ...part })),
+      at: active.startedAt,
+      ...(active.thoughtMs !== undefined ? { thoughtMs: active.thoughtMs } : {}),
+    }]
   }
 
   /**

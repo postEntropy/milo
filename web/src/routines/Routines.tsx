@@ -209,14 +209,15 @@ export function Routines({
     return () => { live = false }
   }, [tick, routines])
 
-  /** Run one now, straight from the list, without opening it. */
+  /** Fire one now and open its run so the person can follow it live. */
   const runNow = useCallback(async (id: string): Promise<void> => {
     try {
-      await api('routine-run', { id })
-      setNotice({ text: 'Ran it now — open it to read what it said.', error: false })
+      const result = await api<{ runId?: string }>('routine-run', { id, async: true })
+      setComposing(false)
+      setRoute({ routineId: id, runId: result.runId ?? null })
       await refresh()
     } catch (error) { setNotice({ text: message(error), error: true }) }
-  }, [refresh])
+  }, [refresh, setRoute])
 
   /** Pause or resume one, straight from the list. */
   const toggle = useCallback(async (id: string, enabled: boolean): Promise<void> => {
@@ -619,6 +620,7 @@ function RoutineDetail({
   const loadingMore = useRef(false)
   const [openRun, setOpenRun] = useState<string | null>(initialRun ?? null)
   const [run, setRun] = useState<ChatMessage[] | null>(null)
+  const [runRunning, setRunRunning] = useState(false)
   const [runError, setRunError] = useState<string | null>(null)
   const [runsError, setRunsError] = useState<string | null>(null)
   const [working, setWorking] = useState(false)
@@ -701,29 +703,68 @@ function RoutineDetail({
     catch (error) { setRunsError(message(error)) }
   }
 
-  // The run's own turn, read back whole. A run is a session of its own, so this
-  // is the same transcript a conversation draws, not a second rendering of it.
+  useEffect(() => {
+    if (initialRun) setOpenRun(initialRun)
+  }, [initialRun])
+
+  const onRunFinishedRef = useRef<() => void>(() => {})
+  onRunFinishedRef.current = () => {
+    void loadRuns()
+    onChanged()
+  }
+
+  // The run's own turn, polled while active so a live run streams in, then read
+  // back whole from the persisted session once it finishes.
   useEffect(() => {
     if (!openRun) {
       setRun(null)
+      setRunRunning(false)
       setRunError(null)
       return
     }
     let live = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let wasRunning = false
     setRun(null)
+    setRunRunning(false)
     setRunError(null)
-    void api<TranscriptMessage[]>('run-transcript', { id: openRun })
-      .then((messages) => { if (live) setRun(messages.map((entry, index) => ({ ...entry, id: `run-${index}` }))) })
-      .catch((error) => { if (live) setRunError(message(error)) })
-    return () => { live = false }
+    const poll = (): void => {
+      void api<{ running: boolean; failure: string | null; messages: TranscriptMessage[] }>('run-status', { id: openRun })
+        .then((res) => {
+          if (!live) return
+          setRun(res.messages.map((entry, index) => ({ ...entry, id: `run-${index}` })))
+          setRunRunning(res.running)
+          if (!res.running && res.failure && res.messages.length === 0) {
+            setRunError(res.failure)
+          }
+          if (res.running) {
+            wasRunning = true
+            timer = setTimeout(poll, 700)
+          } else if (wasRunning) {
+            wasRunning = false
+            onRunFinishedRef.current()
+          }
+        })
+        .catch((error) => {
+          if (live) {
+            setRunRunning(false)
+            setRunError(message(error))
+          }
+        })
+    }
+    poll()
+    return () => {
+      live = false
+      if (timer) clearTimeout(timer)
+    }
   }, [openRun])
 
-  /** Fires it now and opens the run it made — one way to see what a run said. */
+  /** Fires it now and opens the run it made right away so the person can follow along. */
   async function runNow(): Promise<void> {
     setNotice(null)
     setWorking(true)
     try {
-      const result = await api<{ runId?: string; answer: string; failure: string | null }>('routine-run', { id: routine.id })
+      const result = await api<{ runId?: string; running?: boolean; failure?: string | null }>('routine-run', { id: routine.id, async: true })
       if (result.runId) setOpenRun(result.runId)
       await loadRuns()
       if (!result.runId && result.failure) setNotice({ text: result.failure, error: true })
@@ -847,12 +888,14 @@ function RoutineDetail({
             {runs.length < total && <span ref={sentinelRef} className="run-list-sentinel" aria-hidden="true" />}
           </div>
           <div className="run-output" aria-live="polite">
-            <div className="run-output-head"><span>{selectedRun ? formatWhen(selectedRun.at, 'absolute') : 'Select a run'}</span>{selectedRun && <span>Run output</span>}</div>
+            <div className="run-output-head"><span>{selectedRun ? formatWhen(selectedRun.at, 'absolute') : (runRunning ? 'Just now' : 'Select a run')}</span>{(selectedRun || runRunning) && <span>{runRunning ? 'Running…' : 'Run output'}</span>}</div>
             {runError ? <div className="panel-state"><p>Could not read this run: {runError}</p></div>
               : run === null ? <p className="list-empty">Reading run…</p>
               : run.length > 0
-                ? <div className="routines-thread"><MessageList messages={run} thinking={chat.thinking} /></div>
-                : <p className="list-empty">This run has no transcript.</p>}
+                ? <div className="routines-thread"><MessageList messages={run} thinking={chat.thinking} busy={runRunning} /></div>
+                : runRunning
+                  ? <p className="list-empty">Running…</p>
+                  : <p className="list-empty">This run has no transcript.</p>}
           </div>
         </div>}
     </section>

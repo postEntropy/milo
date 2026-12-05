@@ -1628,16 +1628,21 @@ final class AppModel {
     }
 
     /// Fires one now and re-reads the list, so the caller can open the run it made.
-    func runRoutine(_ id: String) async -> RoutineRunResult? {
+    func runRoutine(_ id: String, async: Bool = false) async -> RoutineRunResult? {
         guard let account else { return nil }
         do {
-            let result = try await MiloApi.runRoutine(account, id: id)
+            let result = try await MiloApi.runRoutine(account, id: id, async: async)
             await refreshRoutines()
             return result
         } catch {
             routinesError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             return nil
         }
+    }
+
+    func routineRunStatus(_ id: String) async throws -> RoutineRunStatus {
+        guard let account else { throw MiloApiError.server("Connect to a server first.") }
+        return try await MiloApi.routineRunStatus(account, id: id)
     }
 
     func setRoutineEnabled(_ id: String, enabled: Bool) async {

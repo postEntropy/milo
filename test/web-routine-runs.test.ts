@@ -240,4 +240,27 @@ describe('web Settings reads a routine’s runs', () => {
     expect(paused?.nextRuns).toEqual([])
     expect(paused?.nextRunAt).toBeNull()
   })
+
+  it('returns the run id immediately when asked asynchronously and reports its status until finished', async () => {
+    writeConfig()
+    const settings = new WebSettings(build(), home, registry())
+    const created = await settings.handle('routine-add', {
+      prompt: 'look at the repo',
+      every: '6h',
+      target: { gateway: 'web', chatId: CHAT },
+    }) as { routine: { id: string } }
+
+    const started = await settings.handle('routine-run', { id: created.routine.id, async: true }) as { runId: string; running: boolean }
+    expect(started.runId).toBeTruthy()
+    expect(started.running).toBe(true)
+
+    let status = await settings.handle('run-status', { id: started.runId }) as { running: boolean; failure: string | null; messages: unknown[] }
+    for (let i = 0; i < 40 && status.running; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      status = await settings.handle('run-status', { id: started.runId }) as { running: boolean; failure: string | null; messages: unknown[] }
+    }
+    expect(status.running).toBe(false)
+    expect(status.failure).toBeNull()
+    expect(status.messages.length).toBeGreaterThan(0)
+  })
 })

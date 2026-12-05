@@ -8,6 +8,7 @@ import { logWarn } from '../util/log.js'
 import { routinesFile } from './config/paths.js'
 import type { OutgoingFile, OutgoingMessage } from './outgoing.js'
 import { isProjectIcon, type ProjectIcon } from './project-icons.js'
+import type { AgentEvent } from './agent/events.js'
 import type { AgentRuntime } from './runtime.js'
 import { generateNickname } from './sessions/nickname.js'
 import { isSilent, SILENT } from './silent.js'
@@ -690,7 +691,14 @@ const SILENT_RUN =
 export async function runRoutineOnce(
   runtime: AgentRuntime,
   routine: Routine,
-  options?: { signal?: AbortSignal; project?: string; strictGrants?: boolean; strictProject?: boolean },
+  options?: {
+    signal?: AbortSignal
+    project?: string
+    strictGrants?: boolean
+    strictProject?: boolean
+    onStarted?: (id: string) => void
+    onEvent?: (event: AgentEvent) => void
+  },
 ): Promise<RoutineRunResult> {
   const session = await runtime.newSession(
     { gateway: ROUTINE_GATEWAY, chatId: routine.id },
@@ -709,10 +717,12 @@ export async function runRoutineOnce(
         : routine.target,
     },
   )
+  options?.onStarted?.(session.id)
   let answer = ''
   let failure: string | null = null
   const silent = routine.silent === true
   for await (const event of session.send(routine.prompt, { signal: options?.signal, ...(silent ? { aside: SILENT_RUN } : {}) })) {
+    options?.onEvent?.(event)
     if (event.type === 'text-delta') answer += event.delta
     else if (event.type === 'tool-start') {
       answer = closeParagraph(answer)

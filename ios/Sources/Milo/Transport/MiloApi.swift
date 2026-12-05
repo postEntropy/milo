@@ -475,10 +475,12 @@ enum MiloApi {
         try await call("routines", account: account, as: [RoutineSummary].self)
     }
 
-    /// Fires one now and answers with what it said. It does not deliver — the chat it
-    /// is bound to would get it twice — so the run is opened to read.
-    static func runRoutine(_ account: Account, id: String) async throws -> RoutineRunResult {
-        try await call("routine-run", ["id": id], account: account, as: RoutineRunResult.self)
+    /// Fires one now and answers with what it said (or immediately with `runId` when
+    /// `async` is true, so the caller can follow the run live).
+    static func runRoutine(_ account: Account, id: String, async: Bool = false) async throws -> RoutineRunResult {
+        var body: [String: Any] = ["id": id]
+        if async { body["async"] = true }
+        return try await call("routine-run", body, account: account, as: RoutineRunResult.self)
     }
 
     static func setRoutineEnabled(_ account: Account, id: String, enabled: Bool) async throws {
@@ -515,6 +517,12 @@ enum MiloApi {
     /// so opening a past run never takes the conversation over.
     static func routineTranscript(_ account: Account, id: String) async throws -> [WireMessage] {
         try await call("run-transcript", ["id": id], account: account, as: [WireMessage].self)
+    }
+
+    /// Live or finished status of one run: `running: true` with partial messages while
+    /// in flight, then the persisted transcript once done.
+    static func routineRunStatus(_ account: Account, id: String) async throws -> RoutineRunStatus {
+        try await call("run-status", ["id": id], account: account, as: RoutineRunStatus.self)
     }
 
     /// The most recent runs across every routine, newest first.
@@ -1192,17 +1200,26 @@ struct RoutineRuns: Decodable {
 /// What firing a routine now answered, and the id of the run it made.
 struct RoutineRunResult: Decodable {
     let runId: String?
+    let running: Bool?
     let answer: String
     let failure: String?
 
-    private enum CodingKeys: String, CodingKey { case runId, answer, failure }
+    private enum CodingKeys: String, CodingKey { case runId, running, answer, failure }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         runId = try container.decodeIfPresent(String.self, forKey: .runId)
+        running = try container.decodeIfPresent(Bool.self, forKey: .running)
         answer = try container.decodeIfPresent(String.self, forKey: .answer) ?? ""
         failure = try container.decodeIfPresent(String.self, forKey: .failure)
     }
+}
+
+/// Live or finished status of one routine run.
+struct RoutineRunStatus: Decodable {
+    let running: Bool
+    let failure: String?
+    let messages: [WireMessage]
 }
 
 /// One run as the front page's timeline lists it, across every routine.

@@ -346,6 +346,7 @@ export class WebSettings {
       case 'routine-run': return this.routines.runRoutine(body)
       case 'routine-runs': return this.routines.routineRuns(body)
       case 'run-transcript': return this.routines.runTranscript(body)
+      case 'run-status': return this.routines.runStatus(body)
       case 'browsers': return this.browsers()
       case 'computer-status': return this.probeComputer(true)
       case 'profiles': return this.profiles()
