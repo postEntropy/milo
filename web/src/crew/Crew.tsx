@@ -232,7 +232,6 @@ export function Crew({
       </div>
       {entry.instructions && !last?.mission && <p className="crew-instructions-preview">{stripMarkdown(entry.instructions)}</p>}
       {last?.mission && <p className="crew-bot-card-mission">{stripMarkdown(last.mission)}</p>}
-      {last?.report && last.state !== 'running' && <p className="crew-bot-card-report">{stripMarkdown(last.report)}</p>}
     </button>
   }
 
