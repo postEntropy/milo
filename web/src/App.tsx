@@ -156,6 +156,8 @@ export default function App() {
   /** The session the socket is speaking to, for callbacks that outlive this render. */
   const sessionIdRef = useRef('')
   const [messages, setMessages] = useState<ChatMessage[]>([])
+  const [switchingSession, setSwitchingSession] = useState(false)
+  const sessionSwitchEpoch = useRef(0)
   const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>(readPendingMessages)
   const pendingMessagesRef = useRef(pendingMessages)
   const sendTails = useRef(new Map<string, Promise<void>>())
@@ -709,6 +711,7 @@ export default function App() {
       activeBotMessageIds.current.clear()
       setBusy(false)
       setQueued(0)
+      setSwitchingSession(false)
       setConnection({ state: 'online' })
       setSessionId(frame.sessionId)
       setPendingPermission(null)
@@ -974,6 +977,8 @@ export default function App() {
       const targetBot = context.botId ? crewBots.find((entry) => entry.id === context.botId) : undefined
       socket.close()
       activeBotMessageIds.current.clear()
+      sessionSwitchEpoch.current += 1
+      setSwitchingSession(false)
       setMessages([])
       setPanel(null)
       setPlan(false)
@@ -1237,19 +1242,39 @@ export default function App() {
   }
 
   const openSession = useCallback(async (id: string): Promise<void> => {
-    editingTurn.current = null
-    const nextChatId = randomUUID()
-    try {
-      await api('resume-session', { chatId: nextChatId, id })
-      socket.close()
-      setMessages([])
-      setPanel(null)
-      setSessionId(id)
-      setChatId(nextChatId)
+    if (id === sessionId && !switchingSession) {
       setView('chat')
       setSidebarOpen(false)
-    } catch (error) { fail(error) }
-  }, [socket, fail, setView])
+      return
+    }
+    const epoch = ++sessionSwitchEpoch.current
+    editingTurn.current = null
+    const nextChatId = randomUUID()
+    socket.close()
+    activeBotMessageIds.current.clear()
+    setSwitchingSession(true)
+    setMessages([])
+    setPanel(null)
+    setSessionBot(null)
+    setSessionProject(null)
+    setPlan(false)
+    setBusy(false)
+    setQueued(0)
+    setJobs([])
+    setIdeas(null)
+    setSessionId(id)
+    setView('chat')
+    setSidebarOpen(false)
+    try {
+      await api('resume-session', { chatId: nextChatId, id })
+      if (epoch !== sessionSwitchEpoch.current) return
+      setChatId(nextChatId)
+    } catch (error) {
+      if (epoch !== sessionSwitchEpoch.current) return
+      setSwitchingSession(false)
+      fail(error)
+    }
+  }, [sessionId, switchingSession, socket, fail, setView])
 
   /**
    * A link that names a session — `<url>/?open=<id>` — opens it. The spotlight's
@@ -1526,7 +1551,7 @@ export default function App() {
       const item = pendingMessagesRef.current.find((entry) => entry.id === id)
       if (!item || !composerRef.current?.restore(item.text, pendingFiles.current.get(id) ?? [])) return
       try { changePending((items) => items.filter((entry) => entry.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) }
-    }} onDismissPending={(id) => { try { changePending((items) => items.filter((item) => item.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) } }} suggestions={suggestions} hasIdeas={Boolean(ideas?.length)} sessionBot={sessionBot} crewBots={crewBots} sessionId={sessionId || undefined} />
+    }} onDismissPending={(id) => { try { changePending((items) => items.filter((item) => item.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) } }} suggestions={suggestions} hasIdeas={Boolean(ideas?.length)} sessionBot={sessionBot} crewBots={crewBots} sessionId={sessionId || undefined} switchingSession={switchingSession} />
   </>
 
   const workProject = (workRoute ? projects?.find((p) => p.id === workRoute) : null) ?? sessionProject ?? projects?.[0] ?? null

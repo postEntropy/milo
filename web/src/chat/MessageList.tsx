@@ -21,7 +21,7 @@ import { ImageViewer } from '../ui/ImageViewer.js'
 import { WaitLine } from '../ui/WaitLine.js'
 import { extractToolBot } from '../../../src/core/crew-avatars.js'
 import { extractCreatedRoutine } from '../../../src/core/routine-card.js'
-import { BotAvatar, botAvatarOf, botToneOf } from '../crew/BotAvatar.js'
+import { BotAvatar, botAvatarOf, botToneOf, type CrewAvatar } from '../crew/BotAvatar.js'
 import { defaultSuggestions, type Suggestion } from './suggestions.js'
 import type { ChatMessage } from './message.js'
 
@@ -464,6 +464,7 @@ export const MessageList = memo(function MessageList({
   crewBots,
   sessionId,
   busy,
+  switchingSession,
 }: {
   messages: ChatMessage[]
   thinking: ThinkingDisplay
@@ -488,8 +489,28 @@ export const MessageList = memo(function MessageList({
   crewBots?: BotAuthor[]
   sessionId?: string
   busy?: boolean
+  switchingSession?: boolean
 }) {
   if (messages.length === 0) {
+    if (switchingSession) {
+      const fromCrew = (crewBots ?? []).slice(0, 3).map((bot) => ({ id: bot.id, avatar: botAvatarOf(bot) }))
+      const fallbackAvatars: { id: string; avatar: CrewAvatar }[] = [
+        { id: 'fallback-0', avatar: { shape: 'orb', eyes: 'happy', accessory: 'sprout', palette: 'peach' } },
+        { id: 'fallback-1', avatar: { shape: 'puff', eyes: 'curious', accessory: 'antenna', palette: 'mint' } },
+        { id: 'fallback-2', avatar: { shape: 'star', eyes: 'spark', accessory: 'headphones', palette: 'ocean' } },
+      ]
+      const loadingAvatars = [...fromCrew, ...fallbackAvatars].slice(0, 3)
+      return (
+        <section className="empty-state" role="status" aria-live="polite">
+          <div className="session-loading-bots" aria-hidden="true">
+            {loadingAvatars.map((entry) => (
+              <BotAvatar key={entry.id} avatar={entry.avatar} size={36} animated />
+            ))}
+          </div>
+          <p className="welcome-description">Loading session…</p>
+        </section>
+      )
+    }
     if (sessionBot) {
       const avatar = botAvatarOf(sessionBot)
       return (

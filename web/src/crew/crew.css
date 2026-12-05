@@ -58,8 +58,14 @@
 @media (prefers-reduced-motion: reduce) {
   .bot-avatar-eyes,
   .bot-avatar-running .bot-avatar-figure,
-  .bot-avatar-idle .bot-avatar-figure { animation: none; }
+  .bot-avatar-idle .bot-avatar-figure,
+  .session-loading-bots .bot-avatar-figure { animation: none; }
 }
+
+.session-loading-bots { display: inline-flex; align-items: center; gap: var(--space-3); margin-bottom: var(--space-3); }
+.session-loading-bots .bot-avatar-figure { transform-origin: 20px 21px; animation: bot-bob 1.3s infinite ease-in-out; }
+.session-loading-bots .bot-avatar:nth-child(2) .bot-avatar-figure { animation-delay: .18s; }
+.session-loading-bots .bot-avatar:nth-child(3) .bot-avatar-figure { animation-delay: .36s; }
 
 /* Tool line inline bot avatar in Chat */
 .tool-bot-avatar { vertical-align: middle; margin-inline-end: var(--space-1); }
