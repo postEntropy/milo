@@ -187,3 +187,5 @@
 .crew-instructions-full { margin: 0; font-size: var(--text-sm); color: var(--fg-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .crew-avatar-studio .crew-shuffle-button { align-self: flex-start; }
 .crew-remove-button { background: color-mix(in oklab, var(--danger) 11%, var(--surface)); color: var(--danger); }
+.crew-bot-side .crew-hero-actions .button:not(.primary):not(.danger) { background: var(--surface-warm); }
+.crew-bot-side .crew-hero-actions .button:not(.primary):not(.danger):hover:not(:disabled) { background: var(--border-soft); }
