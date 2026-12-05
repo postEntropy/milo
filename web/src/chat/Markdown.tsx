@@ -72,7 +72,10 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
     }
     // A fence the model closes with nothing inside it would draw as an empty box, since
     // the block carries its own padding — drop it instead of painting the gap.
-    return clean.replace(/<pre[^>]*><code[^>]*>\s*<\/code><\/pre>/g, '')
+    return clean
+      .replace(/<pre[^>]*><code[^>]*>\s*<\/code><\/pre>/g, '')
+      .replace(/<table>/g, '<div class="prose-table"><table>')
+      .replace(/<\/table>/g, '</table></div>')
   }, [text])
   const container = useRef<HTMLDivElement>(null)
   const [blocks, setBlocks] = useState<HTMLElement[]>([])

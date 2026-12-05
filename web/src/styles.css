@@ -541,9 +541,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-prose blockquote { margin: var(--space-6) 0; border-inline-start: 2px solid var(--secondary); padding-inline-start: var(--space-7); color: var(--muted); }
 .message-prose ul, .message-prose ol { padding-inline-start: var(--space-9); }
 .message-prose li + li { margin-top: var(--space-2); }
-.message-prose table { display: block; width: max-content; max-width: 100%; overflow: auto; margin: var(--space-6) 0; border-collapse: collapse; background: var(--surface-warm); font-size: var(--text-sm); }
-.message-prose th, .message-prose td { border: 1px solid var(--border-soft); padding: var(--space-4) var(--space-6); text-align: start; }
-.message-prose th { background: var(--surface); color: var(--fg); font-weight: 600; }
+.prose-table { width: fit-content; max-width: 100%; overflow-x: auto; margin: var(--space-6) 0; border-radius: var(--radius-lg); background: var(--surface-warm); }
+.message-prose table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); line-height: 1.5; font-variant-numeric: tabular-nums; }
+.message-prose th, .message-prose td { padding: var(--space-5) var(--space-7); text-align: start; vertical-align: top; }
+.message-prose th { background: var(--surface); border-bottom: 1px solid var(--border-soft); color: var(--fg); font-size: var(--text-xs); font-weight: 600; letter-spacing: .02em; }
+.message-prose tbody tr + tr td { border-top: 1px solid var(--border-soft); }
+.message-prose tbody tr { transition: background var(--motion-fast); }
+.message-prose tbody tr:hover td { background: color-mix(in oklab, var(--fg) 3%, transparent); }
+.message-prose td code { background: var(--surface); }
 /* A thought is a line, not a card: its name in the quiet tone, and the thought under
    it once opened — the phone's treatment. The whole line is the control, so it wears
    no box, no mark and no chevron. */
