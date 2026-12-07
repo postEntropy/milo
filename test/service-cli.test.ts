@@ -4,7 +4,10 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   renderLaunchdPlist,
+  renderScheduledTaskXml,
   renderSystemdUnit,
+  renderWindowsLauncherVbs,
+  renderWindowsRunCmd,
   restartInstalledServiceIfActive,
   runService,
 } from '../src/bin/service.js'
@@ -79,6 +82,47 @@ describe('milo service', () => {
     expect(plist).toContain('<string>/Users/leo/.milo/logs/service.stdout.log</string>')
   })
 
+  it('renders Windows batch runner, hidden VBS launcher, and Task Scheduler XML', () => {
+    const cmd = renderWindowsRunCmd({
+      nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+      serveScript: 'C:\\Users\\leo\\AppData\\Local\\milo\\dist\\bin\\serve.js',
+      serveArgs: ['--no-web', '--web-port', '8080'],
+      workingDirectory: 'C:\\Users\\leo',
+      homeDir: 'C:\\Users\\leo',
+      envPath: 'C:\\Program Files\\nodejs;C:\\Windows\\System32',
+      miloHome: 'C:\\Users\\leo\\.milo',
+      pidFile: 'C:\\Users\\leo\\.milo\\logs\\service.pid',
+      stdoutLog: 'C:\\Users\\leo\\.milo\\logs\\service.stdout.log',
+      stderrLog: 'C:\\Users\\leo\\.milo\\logs\\service.stderr.log',
+    })
+    expect(cmd).toContain('set "MILO_PID_FILE=C:\\Users\\leo\\.milo\\logs\\service.pid"')
+    expect(cmd).toContain('"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\leo\\AppData\\Local\\milo\\dist\\bin\\serve.js" "--no-web" "--web-port" "8080"')
+
+    const vbs = renderWindowsLauncherVbs('C:\\Users\\leo\\.milo\\logs\\service-run.cmd')
+    expect(vbs).toContain('CreateObject("WScript.Shell")')
+    expect(vbs).toContain('0, True')
+
+    const userXml = renderScheduledTaskXml({
+      launcherVbs: 'C:\\Users\\leo\\.milo\\logs\\service-launch.vbs',
+      workingDirectory: 'C:\\Users\\leo',
+      userId: 'DESKTOP\\leo',
+      system: false,
+    })
+    expect(userXml).toContain('<LogonTrigger>')
+    expect(userXml).toContain('<UserId>DESKTOP\\leo</UserId>')
+    expect(userXml).toContain('<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>')
+    expect(userXml).toContain('<Hidden>true</Hidden>')
+    expect(userXml).toContain('<Command>wscript.exe</Command>')
+
+    const sysXml = renderScheduledTaskXml({
+      launcherVbs: 'C:\\ProgramData\\milo\\logs\\service-launch.vbs',
+      workingDirectory: 'C:\\Users\\leo',
+      system: true,
+    })
+    expect(sysXml).toContain('<BootTrigger>')
+    expect(sysXml).toContain('<UserId>S-1-5-18</UserId>')
+  })
+
   it('installs and uninstalls a user systemd service on Linux', async () => {
     const root = makeTempDir('milo-svc-install-')
     const home = makeTempDir('milo-svc-home-')
@@ -141,6 +185,120 @@ describe('milo service', () => {
     ])
   })
 
+  it('installs, checks status, stops, reads logs, and uninstalls on Windows', async () => {
+    const root = makeTempDir('milo-win-svc-root-')
+    const home = makeTempDir('milo-win-svc-home-')
+    const miloHome = path.join(home, '.milo')
+    mkdirSync(path.join(root, 'dist', 'bin'), { recursive: true })
+    writeFileSync(path.join(root, 'dist', 'bin', 'serve.js'), '// serve\n', 'utf8')
+
+    const calls: Array<{ command: string; args: string[] }> = []
+    const out: string[] = []
+    const err: string[] = []
+
+    const installCode = await runService(
+      ['service', 'install', '--web-port', '8080'],
+      { out: (l) => out.push(l), err: (l) => err.push(l) },
+      {
+        platform: 'win32',
+        isRoot: false,
+        homeDir: home,
+        miloHome,
+        userId: 'PC\\leo',
+        installRoot: root,
+        nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+        run: (command, args) => {
+          calls.push({ command, args })
+          return { code: 0, stdout: '', stderr: '' }
+        },
+      },
+    )
+
+    expect(installCode).toBe(0)
+    expect(err).toEqual([])
+    const logDir = path.join(miloHome, 'logs')
+    expect(existsSync(path.join(logDir, 'service-run.cmd'))).toBe(true)
+    expect(existsSync(path.join(logDir, 'service-launch.vbs'))).toBe(true)
+    expect(existsSync(path.join(logDir, 'service-task.xml'))).toBe(true)
+    expect(calls).toEqual([
+      { command: 'schtasks', args: ['/End', '/TN', 'Milo'] },
+      { command: 'schtasks', args: ['/Create', '/TN', 'Milo', '/XML', path.join(logDir, 'service-task.xml'), '/F'] },
+      { command: 'schtasks', args: ['/Run', '/TN', 'Milo'] },
+    ])
+
+    writeFileSync(path.join(logDir, 'service.pid'), '4242\n', 'utf8')
+    out.length = 0
+    const statusCode = await runService(
+      ['service', 'status'],
+      { out: (l) => out.push(l), err: (l) => err.push(l) },
+      {
+        platform: 'win32',
+        isRoot: false,
+        homeDir: home,
+        miloHome,
+        isPidRunning: (pid) => pid === 4242,
+        run: () => ({ code: 0, stdout: 'Status: Executando\n', stderr: '' }),
+      },
+    )
+    expect(statusCode).toBe(0)
+    expect(out.join('\n')).toContain('Milo (running)')
+    expect(out.join('\n')).toContain('PID:    4242')
+
+    calls.length = 0
+    const stopCode = await runService(
+      ['service', 'stop'],
+      { out: (l) => out.push(l), err: (l) => err.push(l) },
+      {
+        platform: 'win32',
+        isRoot: false,
+        homeDir: home,
+        miloHome,
+        isPidRunning: (pid) => pid === 4242,
+        run: (command, args) => {
+          calls.push({ command, args })
+          return { code: 0, stdout: '', stderr: '' }
+        },
+      },
+    )
+    expect(stopCode).toBe(0)
+    expect(calls).toEqual([
+      { command: 'schtasks', args: ['/Query', '/TN', 'Milo'] },
+      { command: 'schtasks', args: ['/End', '/TN', 'Milo'] },
+      { command: 'taskkill', args: ['/PID', '4242', '/T', '/F'] },
+    ])
+    expect(existsSync(path.join(logDir, 'service.pid'))).toBe(false)
+
+    writeFileSync(path.join(logDir, 'service.stderr.log'), 'line 1\nline 2\nline 3\n', 'utf8')
+    out.length = 0
+    const logsCode = await runService(
+      ['service', 'logs', '-n', '2'],
+      { out: (l) => out.push(l), err: (l) => err.push(l) },
+      { platform: 'win32', isRoot: false, homeDir: home, miloHome },
+    )
+    expect(logsCode).toBe(0)
+    expect(out.join('\n')).toContain('line 2')
+    expect(out.join('\n')).toContain('line 3')
+
+    calls.length = 0
+    const uninstallCode = await runService(
+      ['service', 'uninstall'],
+      { out: (l) => out.push(l), err: (l) => err.push(l) },
+      {
+        platform: 'win32',
+        isRoot: false,
+        homeDir: home,
+        miloHome,
+        run: (command, args) => {
+          calls.push({ command, args })
+          return { code: 0, stdout: '', stderr: '' }
+        },
+      },
+    )
+    expect(uninstallCode).toBe(0)
+    expect(existsSync(path.join(logDir, 'service-task.xml'))).toBe(false)
+    expect(calls).toContainEqual({ command: 'schtasks', args: ['/Delete', '/TN', 'Milo', '/F'] })
+  })
+
   it('restarts an active systemd service during updates and skips inactive ones', () => {
     const home = makeTempDir('milo-svc-restart-')
     const xdgConfig = path.join(home, '.config')
@@ -169,6 +327,43 @@ describe('milo service', () => {
       homeDir: home,
       xdgConfigHome: xdgConfig,
       run: () => ({ code: 3, stdout: '', stderr: '' }),
+    })
+    expect(inactiveOutcome).toEqual({ installed: true, restarted: false })
+  })
+
+  it('restarts an active Windows scheduled task during updates and skips inactive ones', () => {
+    const home = makeTempDir('milo-win-svc-restart-')
+    const miloHome = path.join(home, '.milo')
+    const logDir = path.join(miloHome, 'logs')
+    mkdirSync(logDir, { recursive: true })
+    writeFileSync(path.join(logDir, 'service-task.xml'), '<Task/>\n', 'utf8')
+    writeFileSync(path.join(logDir, 'service.pid'), '9191\n', 'utf8')
+
+    const calls: Array<{ cmd: string; args: string[] }> = []
+    const activeOutcome = restartInstalledServiceIfActive({
+      platform: 'win32',
+      homeDir: home,
+      miloHome,
+      isPidRunning: (pid) => pid === 9191,
+      run: (cmd, args) => {
+        calls.push({ cmd, args })
+        return { code: 0, stdout: 'Status: Ready\n', stderr: '' }
+      },
+    })
+    expect(activeOutcome).toEqual({ installed: true, restarted: true })
+    expect(calls).toEqual([
+      { cmd: 'schtasks', args: ['/Query', '/TN', 'Milo', '/FO', 'LIST'] },
+      { cmd: 'schtasks', args: ['/End', '/TN', 'Milo'] },
+      { cmd: 'taskkill', args: ['/PID', '9191', '/T', '/F'] },
+      { cmd: 'schtasks', args: ['/Run', '/TN', 'Milo'] },
+    ])
+
+    const inactiveOutcome = restartInstalledServiceIfActive({
+      platform: 'win32',
+      homeDir: home,
+      miloHome,
+      isPidRunning: () => false,
+      run: () => ({ code: 0, stdout: 'Status: Ready\n', stderr: '' }),
     })
     expect(inactiveOutcome).toEqual({ installed: true, restarted: false })
   })

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -23,10 +23,13 @@ export interface ServiceDeps {
   uid?: number
   homeDir?: string
   xdgConfigHome?: string
+  programData?: string
+  userId?: string
   installRoot?: string
   nodePath?: string
   envPath?: string
   miloHome?: string
+  isPidRunning?: (pid: number) => boolean
   run?: (command: string, args: string[], inheritStdio?: boolean) => ServiceCommandResult
 }
 
@@ -55,6 +58,7 @@ const VALID_ACTIONS: readonly ServiceAction[] = [
 
 const SYSTEMD_UNIT_NAME = 'milo.service'
 const LAUNCHD_LABEL = 'com.milo.serve'
+const WINDOWS_TASK_NAME = 'Milo'
 
 const USAGE = [
   'Usage:',
@@ -140,6 +144,7 @@ function defaultRun(command: string, args: string[], inheritStdio = false): Serv
   const result = spawnSync(command, args, {
     encoding: 'utf8',
     stdio: inheritStdio ? 'inherit' : ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
   })
   return {
     code: result.status ?? (result.error ? 1 : 0),
@@ -277,12 +282,130 @@ export function renderLaunchdPlist(options: {
   ].join('\n')
 }
 
+function cmdBatchEscape(value: string): string {
+  return value.replaceAll('%', '%%').replaceAll('"', '')
+}
+
+export function renderWindowsRunCmd(options: {
+  nodePath: string
+  serveScript: string
+  serveArgs: string[]
+  workingDirectory: string
+  homeDir: string
+  envPath: string
+  miloHome?: string
+  pidFile: string
+  stdoutLog: string
+  stderrLog: string
+}): string {
+  const args = options.serveArgs.map((arg) => `"${cmdBatchEscape(arg)}"`).join(' ')
+  const argSuffix = args ? ` ${args}` : ''
+  const lines = [
+    '@echo off',
+    `set "HOME=${cmdBatchEscape(options.homeDir)}"`,
+    `set "PATH=${cmdBatchEscape(options.envPath)}"`,
+    ...(options.miloHome ? [`set "MILO_HOME=${cmdBatchEscape(options.miloHome)}"`] : []),
+    `set "MILO_PID_FILE=${cmdBatchEscape(options.pidFile)}"`,
+    `cd /d "${cmdBatchEscape(options.workingDirectory)}"`,
+    `"${cmdBatchEscape(options.nodePath)}" "${cmdBatchEscape(options.serveScript)}"${argSuffix} >> "${cmdBatchEscape(options.stdoutLog)}" 2>> "${cmdBatchEscape(options.stderrLog)}"`,
+  ]
+  return `${lines.join('\r\n')}\r\n`
+}
+
+export function renderWindowsLauncherVbs(runCmdPath: string): string {
+  const vbsEscaped = runCmdPath.replaceAll('"', '""')
+  return `Set shell = CreateObject("WScript.Shell")\r\nshell.Run """${vbsEscaped}""", 0, True\r\n`
+}
+
+export function renderScheduledTaskXml(options: {
+  launcherVbs: string
+  workingDirectory: string
+  userId?: string
+  system: boolean
+}): string {
+  const principalXml = options.system
+    ? [
+        '    <Principal id="Author">',
+        '      <UserId>S-1-5-18</UserId>',
+        '      <RunLevel>HighestAvailable</RunLevel>',
+        '    </Principal>',
+      ]
+    : [
+        '    <Principal id="Author">',
+        ...(options.userId ? [`      <UserId>${escapeXml(options.userId)}</UserId>`] : []),
+        '      <LogonType>InteractiveToken</LogonType>',
+        '      <RunLevel>LeastPrivilege</RunLevel>',
+        '    </Principal>',
+      ]
+
+  const triggerXml = options.system
+    ? [
+        '    <BootTrigger>',
+        '      <Enabled>true</Enabled>',
+        '    </BootTrigger>',
+      ]
+    : [
+        '    <LogonTrigger>',
+        '      <Enabled>true</Enabled>',
+        ...(options.userId ? [`      <UserId>${escapeXml(options.userId)}</UserId>`] : []),
+        '    </LogonTrigger>',
+      ]
+
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+    '  <RegistrationInfo>',
+    '    <Description>Milo agent server</Description>',
+    '  </RegistrationInfo>',
+    '  <Triggers>',
+    ...triggerXml,
+    '  </Triggers>',
+    '  <Principals>',
+    ...principalXml,
+    '  </Principals>',
+    '  <Settings>',
+    '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>',
+    '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>',
+    '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>',
+    '    <AllowHardTerminate>true</AllowHardTerminate>',
+    '    <StartWhenAvailable>true</StartWhenAvailable>',
+    '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>',
+    '    <IdleSettings>',
+    '      <StopOnIdleEnd>false</StopOnIdleEnd>',
+    '      <RestartOnIdle>false</RestartOnIdle>',
+    '    </IdleSettings>',
+    '    <AllowStartOnDemand>true</AllowStartOnDemand>',
+    '    <Enabled>true</Enabled>',
+    '    <Hidden>true</Hidden>',
+    '    <RunOnlyIfIdle>false</RunOnlyIfIdle>',
+    '    <WakeToRun>false</WakeToRun>',
+    '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>',
+    '    <Priority>7</Priority>',
+    '    <RestartOnFailure>',
+    '      <Interval>PT1M</Interval>',
+    '      <Count>999</Count>',
+    '    </RestartOnFailure>',
+    '  </Settings>',
+    '  <Actions Context="Author">',
+    '    <Exec>',
+    '      <Command>wscript.exe</Command>',
+    `      <Arguments>//B //NoLogo "${escapeXml(options.launcherVbs)}"</Arguments>`,
+    `      <WorkingDirectory>${escapeXml(options.workingDirectory)}</WorkingDirectory>`,
+    '    </Exec>',
+    '  </Actions>',
+    '</Task>',
+    '',
+  ].join('\r\n')
+}
+
 function resolveServicePaths(deps: ServiceDeps, systemFlag: boolean) {
   const platform = deps.platform ?? process.platform
   const isRoot = deps.isRoot ?? (typeof process.getuid === 'function' ? process.getuid() === 0 : false)
   const system = systemFlag || isRoot
   const homeDir = deps.homeDir ?? os.homedir()
   const xdgConfigHome = deps.xdgConfigHome ?? process.env.XDG_CONFIG_HOME ?? path.join(homeDir, '.config')
+  const programData = deps.programData ?? process.env.PROGRAMDATA ?? 'C:\\ProgramData'
+  const miloHome = deps.miloHome ?? (process.env.MILO_HOME?.trim() || path.join(homeDir, '.milo'))
 
   const systemdFile = system
     ? path.join('/etc/systemd/system', SYSTEMD_UNIT_NAME)
@@ -292,7 +415,11 @@ function resolveServicePaths(deps: ServiceDeps, systemFlag: boolean) {
     ? path.join('/Library/LaunchDaemons', `${LAUNCHD_LABEL}.plist`)
     : path.join(homeDir, 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`)
 
-  const logDir = system ? '/var/log/milo' : path.join(deps.miloHome ?? path.join(homeDir, '.milo'), 'logs')
+  const logDir = system
+    ? platform === 'win32'
+      ? path.join(programData, 'milo', 'logs')
+      : '/var/log/milo'
+    : path.join(miloHome, 'logs')
 
   return {
     platform,
@@ -303,6 +430,11 @@ function resolveServicePaths(deps: ServiceDeps, systemFlag: boolean) {
     launchdFile,
     stdoutLog: path.join(logDir, 'service.stdout.log'),
     stderrLog: path.join(logDir, 'service.stderr.log'),
+    windowsTaskName: WINDOWS_TASK_NAME,
+    windowsRunCmd: path.join(logDir, 'service-run.cmd'),
+    windowsLauncherVbs: path.join(logDir, 'service-launch.vbs'),
+    windowsTaskXml: path.join(logDir, 'service-task.xml'),
+    windowsPidFile: path.join(logDir, 'service.pid'),
   }
 }
 
@@ -318,15 +450,62 @@ function launchdTarget(system: boolean, uid: number): string {
   return `${launchdDomain(system, uid)}/${LAUNCHD_LABEL}`
 }
 
-function buildEnvPath(nodePath: string, currentPath?: string): string {
-  const nodeDir = path.dirname(nodePath)
-  const parts = (currentPath ?? '/usr/local/bin:/usr/bin:/bin').split(path.delimiter).filter(Boolean)
+function buildEnvPath(nodePath: string, currentPath?: string, platform: NodeJS.Platform = process.platform): string {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix
+  const delimiter = platform === 'win32' ? ';' : ':'
+  const fallback = platform === 'win32' ? 'C:\\Windows\\System32' : '/usr/local/bin:/usr/bin:/bin'
+  const nodeDir = pathImpl.dirname(nodePath)
+  const parts = (currentPath ?? fallback).split(delimiter).filter(Boolean)
   if (!parts.includes(nodeDir)) parts.unshift(nodeDir)
-  return parts.join(path.delimiter)
+  return parts.join(delimiter)
+}
+
+function defaultIsPidRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code
+    return code === 'EPERM'
+  }
+}
+
+function readServicePid(pidFile: string): number | null {
+  try {
+    const raw = readFileSync(pidFile, 'utf8').trim()
+    const pid = Number(raw)
+    return Number.isInteger(pid) && pid > 0 ? pid : null
+  } catch {
+    return null
+  }
+}
+
+function isWindowsTaskRunningOutput(stdout: string): boolean {
+  return /Status:\s*(Running|Executando|En cours|Wird ausgeführt|En ejecución)/i.test(stdout)
+}
+
+function stopWindowsService(
+  paths: ReturnType<typeof resolveServicePaths>,
+  run: NonNullable<ServiceDeps['run']>,
+  isPidRunning: (pid: number) => boolean,
+): void {
+  run('schtasks', ['/End', '/TN', paths.windowsTaskName])
+  const pid = readServicePid(paths.windowsPidFile)
+  if (pid !== null && isPidRunning(pid)) {
+    const killed = run('taskkill', ['/PID', String(pid), '/T', '/F'])
+    if (killed.code !== 0) {
+      try {
+        process.kill(pid)
+      } catch {
+        // Process already exited.
+      }
+    }
+  }
+  rmSync(paths.windowsPidFile, { force: true })
 }
 
 /**
- * Checks whether a Milo background service unit/plist is installed, and if so,
+ * Checks whether a Milo background service unit/plist/task is installed, and if so,
  * restarts it when it is currently active. Used by `milo update`.
  */
 export function restartInstalledServiceIfActive(deps: ServiceDeps = {}): {
@@ -335,6 +514,7 @@ export function restartInstalledServiceIfActive(deps: ServiceDeps = {}): {
   error?: string
 } {
   const run = deps.run ?? defaultRun
+  const isPidRunning = deps.isPidRunning ?? defaultIsPidRunning
   const paths = resolveServicePaths(deps, false)
   const systemPaths = resolveServicePaths(deps, true)
 
@@ -383,12 +563,35 @@ export function restartInstalledServiceIfActive(deps: ServiceDeps = {}): {
     return { installed: false, restarted: false }
   }
 
+  if (paths.platform === 'win32') {
+    const candidates = [paths, systemPaths]
+    for (const candidate of candidates) {
+      if (!existsSync(candidate.windowsTaskXml)) continue
+      const query = run('schtasks', ['/Query', '/TN', candidate.windowsTaskName, '/FO', 'LIST'])
+      if (query.code !== 0) return { installed: false, restarted: false }
+      const pid = readServicePid(candidate.windowsPidFile)
+      const active = (pid !== null && isPidRunning(pid)) || isWindowsTaskRunningOutput(query.stdout)
+      if (!active) return { installed: true, restarted: false }
+      stopWindowsService(candidate, run, isPidRunning)
+      const start = run('schtasks', ['/Run', '/TN', candidate.windowsTaskName])
+      if (start.code !== 0) {
+        return {
+          installed: true,
+          restarted: false,
+          error: start.stderr.trim() || `schtasks /Run exited with code ${start.code}`,
+        }
+      }
+      return { installed: true, restarted: true }
+    }
+    return { installed: false, restarted: false }
+  }
+
   return { installed: false, restarted: false }
 }
 
 /**
  * `milo service`: manages the Milo background service (`systemd` on Linux,
- * `launchd` on macOS).
+ * `launchd` on macOS, Task Scheduler on Windows).
  */
 export async function runService(
   argv: string[],
@@ -415,15 +618,20 @@ export async function runService(
   const run = deps.run ?? defaultRun
   const paths = resolveServicePaths(deps, parsed.system)
 
-  if (paths.platform !== 'linux' && paths.platform !== 'darwin') {
-    io.err(`Unsupported platform "${paths.platform}". Background service management supports Linux (systemd) and macOS (launchd).`)
+  if (paths.platform !== 'linux' && paths.platform !== 'darwin' && paths.platform !== 'win32') {
+    io.err(
+      `Unsupported platform "${paths.platform}". Background service management supports Linux (systemd), macOS (launchd), and Windows (Task Scheduler).`,
+    )
     return 1
   }
 
   if (paths.platform === 'linux') {
     return runSystemdAction(parsed, paths, deps, run, io)
   }
-  return runLaunchdAction(parsed, paths, deps, run, io)
+  if (paths.platform === 'darwin') {
+    return runLaunchdAction(parsed, paths, deps, run, io)
+  }
+  return runWindowsAction(parsed, paths, deps, run, io)
 }
 
 function runSystemdAction(
@@ -622,7 +830,235 @@ function runLaunchdAction(
         return res.code
       }
       const content = readFileSync(logFile, 'utf8')
-      const lines = content.split(/\r?\n/)
+      const lines = content.replace(/\r?\n$/, '').split(/\r?\n/)
+      io.out(lines.slice(-parsed.lines).join('\n'))
+      return 0
+    }
+  }
+}
+
+function resolveWindowsUserId(deps: ServiceDeps): string | undefined {
+  if (deps.userId) return deps.userId
+  const username = process.env.USERNAME?.trim() || os.userInfo().username
+  if (!username) return undefined
+  const domain = process.env.USERDOMAIN?.trim()
+  return domain ? `${domain}\\${username}` : username
+}
+
+async function followLogFiles(files: string[], initialLines: number, io: ServiceIo): Promise<number> {
+  const existing = files.filter((file) => existsSync(file))
+  const initialTarget = existing.find((file) => file.endsWith('stderr.log')) ?? existing[0]
+  const offsets = new Map<string, number>()
+
+  for (const file of files) {
+    try {
+      offsets.set(file, existsSync(file) ? statSync(file).size : 0)
+    } catch {
+      offsets.set(file, 0)
+    }
+  }
+
+  if (initialTarget) {
+    try {
+      const content = readFileSync(initialTarget, 'utf8')
+      const lines = content.replace(/\r?\n$/, '').split(/\r?\n/)
+      const slice = lines.slice(-initialLines).join('\n')
+      if (slice) io.out(slice)
+    } catch {
+      // Ignore read errors on initial backlog.
+    }
+  }
+
+  await new Promise<void>((resolve) => {
+    let timer: NodeJS.Timeout | undefined
+    const stop = () => {
+      if (timer) clearInterval(timer)
+      process.removeListener('SIGINT', stop)
+      process.removeListener('SIGTERM', stop)
+      resolve()
+    }
+    process.on('SIGINT', stop)
+    process.on('SIGTERM', stop)
+
+    timer = setInterval(() => {
+      for (const file of files) {
+        if (!existsSync(file)) continue
+        try {
+          const size = statSync(file).size
+          const prev = offsets.get(file) ?? 0
+          if (size < prev) {
+            offsets.set(file, 0)
+          }
+          const start = offsets.get(file) ?? 0
+          if (size <= start) continue
+          const fd = openSync(file, 'r')
+          try {
+            const length = size - start
+            const buf = Buffer.alloc(length)
+            readSync(fd, buf, 0, length, start)
+            offsets.set(file, size)
+            const text = buf.toString('utf8').replace(/\r?\n$/, '')
+            if (text) io.out(text)
+          } finally {
+            closeSync(fd)
+          }
+        } catch {
+          // Ignore transient file read errors while logs rotate.
+        }
+      }
+    }, 250)
+  })
+
+  return 0
+}
+
+async function runWindowsAction(
+  parsed: ParsedServiceArgs,
+  paths: ReturnType<typeof resolveServicePaths>,
+  deps: ServiceDeps,
+  run: NonNullable<ServiceDeps['run']>,
+  io: ServiceIo,
+): Promise<number> {
+  const isPidRunning = deps.isPidRunning ?? defaultIsPidRunning
+
+  switch (parsed.action!) {
+    case 'install': {
+      const installRoot = deps.installRoot ?? findInstallRoot()
+      const serveScript = path.join(installRoot, 'dist', 'bin', 'serve.js')
+      if (!existsSync(serveScript)) {
+        io.err(`Cannot find ${serveScript}. Run "npm run build" first.`)
+        return 1
+      }
+      const nodePath = deps.nodePath ?? process.execPath
+      const miloHome = deps.miloHome ?? process.env.MILO_HOME
+
+      stopWindowsService(paths, run, isPidRunning)
+
+      mkdirSync(path.dirname(paths.stdoutLog), { recursive: true })
+      const runCmd = renderWindowsRunCmd({
+        nodePath,
+        serveScript,
+        serveArgs: buildServeArgs(parsed),
+        workingDirectory: paths.homeDir,
+        homeDir: paths.homeDir,
+        envPath: buildEnvPath(nodePath, deps.envPath ?? process.env.PATH, 'win32'),
+        miloHome,
+        pidFile: paths.windowsPidFile,
+        stdoutLog: paths.stdoutLog,
+        stderrLog: paths.stderrLog,
+      })
+      const vbs = renderWindowsLauncherVbs(paths.windowsRunCmd)
+      const xml = renderScheduledTaskXml({
+        launcherVbs: paths.windowsLauncherVbs,
+        workingDirectory: paths.homeDir,
+        userId: parsed.system ? undefined : resolveWindowsUserId(deps),
+        system: paths.system,
+      })
+
+      writeFileSync(paths.windowsRunCmd, runCmd, 'utf8')
+      writeFileSync(paths.windowsLauncherVbs, vbs, 'utf8')
+      writeFileSync(paths.windowsTaskXml, xml, 'utf8')
+
+      const create = run('schtasks', ['/Create', '/TN', paths.windowsTaskName, '/XML', paths.windowsTaskXml, '/F'])
+      if (create.code !== 0) {
+        io.err(create.stderr.trim() || create.stdout.trim() || `schtasks /Create failed (exit ${create.code}).`)
+        return 1
+      }
+
+      const start = run('schtasks', ['/Run', '/TN', paths.windowsTaskName])
+      if (start.code !== 0) {
+        io.err(start.stderr.trim() || start.stdout.trim() || `schtasks /Run failed (exit ${start.code}).`)
+        return 1
+      }
+
+      io.out(`Installed and started scheduled task "${paths.windowsTaskName}" (${paths.windowsTaskXml}).`)
+      return 0
+    }
+    case 'uninstall': {
+      stopWindowsService(paths, run, isPidRunning)
+      const query = run('schtasks', ['/Query', '/TN', paths.windowsTaskName])
+      const hadTask = query.code === 0
+      if (hadTask) {
+        const del = run('schtasks', ['/Delete', '/TN', paths.windowsTaskName, '/F'])
+        if (del.code !== 0) {
+          io.err(del.stderr.trim() || del.stdout.trim() || `schtasks /Delete failed (exit ${del.code}).`)
+          return 1
+        }
+      }
+      const hadFiles =
+        existsSync(paths.windowsTaskXml) ||
+        existsSync(paths.windowsLauncherVbs) ||
+        existsSync(paths.windowsRunCmd)
+      rmSync(paths.windowsTaskXml, { force: true })
+      rmSync(paths.windowsLauncherVbs, { force: true })
+      rmSync(paths.windowsRunCmd, { force: true })
+      if (hadTask || hadFiles) {
+        io.out(`Removed scheduled task "${paths.windowsTaskName}".`)
+      } else {
+        io.out(`Scheduled task "${paths.windowsTaskName}" is not installed.`)
+      }
+      return 0
+    }
+    case 'start': {
+      const res = run('schtasks', ['/Run', '/TN', paths.windowsTaskName])
+      if (res.code !== 0) {
+        io.err(res.stderr.trim() || res.stdout.trim() || `schtasks /Run failed (exit ${res.code}).`)
+        return 1
+      }
+      io.out(`Service ${paths.windowsTaskName}: start ok.`)
+      return 0
+    }
+    case 'stop': {
+      const query = run('schtasks', ['/Query', '/TN', paths.windowsTaskName])
+      if (query.code !== 0 && !existsSync(paths.windowsPidFile)) {
+        io.err(`Scheduled task "${paths.windowsTaskName}" is not installed.`)
+        return 1
+      }
+      stopWindowsService(paths, run, isPidRunning)
+      io.out(`Service ${paths.windowsTaskName}: stop ok.`)
+      return 0
+    }
+    case 'restart': {
+      const query = run('schtasks', ['/Query', '/TN', paths.windowsTaskName])
+      if (query.code !== 0) {
+        io.err(query.stderr.trim() || `Scheduled task "${paths.windowsTaskName}" is not installed.`)
+        return 1
+      }
+      stopWindowsService(paths, run, isPidRunning)
+      const start = run('schtasks', ['/Run', '/TN', paths.windowsTaskName])
+      if (start.code !== 0) {
+        io.err(start.stderr.trim() || start.stdout.trim() || `schtasks /Run failed (exit ${start.code}).`)
+        return 1
+      }
+      io.out(`Service ${paths.windowsTaskName}: restart ok.`)
+      return 0
+    }
+    case 'status': {
+      const query = run('schtasks', ['/Query', '/TN', paths.windowsTaskName, '/FO', 'LIST', '/V'])
+      if (query.code !== 0) {
+        io.out(`Not installed (scheduled task "${paths.windowsTaskName}" not found).`)
+        return 1
+      }
+      const pid = readServicePid(paths.windowsPidFile)
+      const running = (pid !== null && isPidRunning(pid)) || isWindowsTaskRunningOutput(query.stdout)
+      io.out(`Task:   ${paths.windowsTaskName} (${running ? 'running' : 'stopped'})`)
+      if (pid !== null && isPidRunning(pid)) {
+        io.out(`PID:    ${pid}`)
+      }
+      io.out(`Logs:   ${path.dirname(paths.stdoutLog)}`)
+      return running ? 0 : 3
+    }
+    case 'logs': {
+      const logFile = existsSync(paths.stderrLog) ? paths.stderrLog : paths.stdoutLog
+      if (!existsSync(logFile) && !existsSync(paths.stdoutLog)) {
+        io.out(`No service logs yet at ${path.dirname(paths.stdoutLog)}.`)
+        return 0
+      }
+      if (parsed.follow) {
+        return followLogFiles([paths.stdoutLog, paths.stderrLog], parsed.lines, io)
+      }
+      const content = readFileSync(logFile, 'utf8')
+      const lines = content.replace(/\r?\n$/, '').split(/\r?\n/)
       io.out(lines.slice(-parsed.lines).join('\n'))
       return 0
     }
