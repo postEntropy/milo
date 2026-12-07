@@ -142,7 +142,7 @@ async function main(): Promise<void> {
   if (isResourceCommand(command)) {
     switch (command) {
       case 'web': {
-        const { runWeb } = await import('./web.js')
+        const { runWeb } = await import('../gateways/web/command.js')
         await runWeb(argv)
         return
       }

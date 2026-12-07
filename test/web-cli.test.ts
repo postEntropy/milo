@@ -3,7 +3,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { runWeb } from '../src/bin/web.js'
+import { runWeb } from '../src/gateways/web/command.js'
 import {
   clearLiveWebState,
   isPortReachable,
