@@ -7,6 +7,8 @@
  * addresses the daemon answers on. The app redeems the code at `/pair/claim` and
  * is handed a token of its own.
  */
+import { spawnSync } from 'node:child_process'
+import process from 'node:process'
 import { readConfig } from '../core/config/load.js'
 import { MILO_HOME } from '../core/config/paths.js'
 import { qrMatrix, qrText } from '../core/qr.js'
@@ -19,6 +21,11 @@ export interface PairIo {
   err(line: string): void
 }
 
+export interface PairDeps {
+  platform?: NodeJS.Platform
+  hasFirewallRule?: (port: number) => boolean
+}
+
 const USAGE = [
   'Usage:',
   '  milo pair        Open a one-time code and print it as a QR to scan',
@@ -29,12 +36,21 @@ const USAGE = [
   '`milo serve` must be running to redeem the code.',
 ].join('\n')
 
+function defaultHasWindowsFirewallRule(port: number): boolean {
+  const ruleName = `Milo (TCP-In ${port})`
+  const res = spawnSync('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${ruleName}`], {
+    stdio: 'ignore',
+    windowsHide: true,
+  })
+  return res.status === 0
+}
+
 /** What the app scans: the address, the port and the code in one link. */
 export function pairingUrl(host: string, port: number, code: string): string {
   return `milo://pair?v=1&host=${encodeURIComponent(host)}&port=${port}&code=${code}`
 }
 
-export async function runPair(argv: string[] = [], io: Partial<PairIo> = {}): Promise<number> {
+export async function runPair(argv: string[] = [], io: Partial<PairIo> = {}, deps: PairDeps = {}): Promise<number> {
   const out = io.out ?? ((line: string) => console.log(line))
   const err = io.err ?? ((line: string) => console.error(line))
 
@@ -60,6 +76,7 @@ export async function runPair(argv: string[] = [], io: Partial<PairIo> = {}): Pr
     const open = openPairing()
     // The QR is worth drawing only for an address another device can open.
     const address = hosts.find((host) => !isLoopback(host))
+    const platform = deps.platform ?? process.platform
 
     out('Pair a device with Milo')
     out('')
@@ -83,6 +100,15 @@ export async function runPair(argv: string[] = [], io: Partial<PairIo> = {}): Pr
     out(`  Expires   in ${Math.round(PAIRING_TTL_MS / 60_000)} minutes, once`)
     out('')
     out(`The daemon must be running to redeem the code. (Codes live in ${MILO_HOME}.)`)
+    if (address && platform === 'win32') {
+      const hasRule = deps.hasFirewallRule ?? defaultHasWindowsFirewallRule
+      if (!hasRule(config.web.port)) {
+        const ruleName = `Milo (TCP-In ${config.web.port})`
+        out('')
+        out(`If the phone cannot connect, open port ${config.web.port} in Windows Firewall (Administrator PowerShell):`)
+        out(`  netsh advfirewall firewall add rule name="${ruleName}" dir=in action=allow protocol=TCP localport=${config.web.port} profile=any`)
+      }
+    }
     return 0
   } catch (error) {
     err(errorMessage(error))

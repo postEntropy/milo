@@ -71,6 +71,14 @@ describe('milo pair', () => {
     // Outside the CGNAT block it is not a tailnet address, and is not promoted.
     expect(preferTailnet(['100.200.0.1', '10.0.0.5'])).toEqual(['100.200.0.1', '10.0.0.5'])
   })
+
+  it('prints the Windows Firewall command when no rule exists on Windows', async () => {
+    writeFileSync(path.join(home, 'config.yml'), configWith({ host: '100.90.143.67', port: 7717 }))
+    const { io, lines } = collect()
+
+    expect(await runPair([], io, { platform: 'win32', hasFirewallRule: () => false })).toBe(0)
+    expect(lines.join('\n')).toContain('netsh advfirewall firewall add rule name="Milo (TCP-In 7717)"')
+  })
 })
 
 describe('milo devices', () => {
