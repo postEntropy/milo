@@ -3,6 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmS
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+import { readConfig } from '../core/config/load.js'
 import { findInstallRoot } from '../core/version.js'
 import { errorMessage } from '../util/errors.js'
 
@@ -29,6 +30,7 @@ export interface ServiceDeps {
   nodePath?: string
   envPath?: string
   miloHome?: string
+  webConfig?: { enabled: boolean; host: string; port: number } | null
   isPidRunning?: (pid: number) => boolean
   run?: (command: string, args: string[], inheritStdio?: boolean) => ServiceCommandResult
 }
@@ -303,6 +305,7 @@ export function renderWindowsRunCmd(options: {
   const lines = [
     '@echo off',
     `set "HOME=${cmdBatchEscape(options.homeDir)}"`,
+    `set "USERPROFILE=${cmdBatchEscape(options.homeDir)}"`,
     `set "PATH=${cmdBatchEscape(options.envPath)}"`,
     ...(options.miloHome ? [`set "MILO_HOME=${cmdBatchEscape(options.miloHome)}"`] : []),
     `set "MILO_PID_FILE=${cmdBatchEscape(options.pidFile)}"`,
@@ -912,6 +915,60 @@ async function followLogFiles(files: string[], initialLines: number, io: Service
   return 0
 }
 
+function windowsFirewallRuleName(port: number): string {
+  return `Milo (TCP-In ${port})`
+}
+
+function isLoopbackHost(host: string): boolean {
+  return ['127.0.0.1', '::1', 'localhost'].includes(host.trim().toLowerCase())
+}
+
+function resolveServiceWebConfig(deps: ServiceDeps): { enabled: boolean; host: string; port: number } | null {
+  if (deps.webConfig !== undefined) return deps.webConfig
+  try {
+    return readConfig()?.web ?? null
+  } catch {
+    return null
+  }
+}
+
+function maybeEnsureWindowsFirewall(
+  parsed: ParsedServiceArgs,
+  deps: ServiceDeps,
+  run: NonNullable<ServiceDeps['run']>,
+  io: ServiceIo,
+): void {
+  if (parsed.noWeb) return
+  const web = resolveServiceWebConfig(deps)
+  if (!web?.enabled || isLoopbackHost(web.host)) return
+  const port = parsed.webPort ?? web.port
+  const ruleName = windowsFirewallRuleName(port)
+
+  const existing = run('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${ruleName}`])
+  if (existing.code === 0) return
+
+  const added = run('netsh', [
+    'advfirewall',
+    'firewall',
+    'add',
+    'rule',
+    `name=${ruleName}`,
+    'dir=in',
+    'action=allow',
+    'protocol=TCP',
+    `localport=${port}`,
+    'profile=any',
+  ])
+  if (added.code === 0) {
+    io.out(`Opened Windows Firewall port ${port}/tcp (${ruleName}).`)
+    return
+  }
+
+  io.out(`Note: Windows Firewall may block incoming connections on port ${port}.`)
+  io.out('To allow phone/LAN access, run in an Administrator PowerShell:')
+  io.out(`  netsh advfirewall firewall add rule name="${ruleName}" dir=in action=allow protocol=TCP localport=${port} profile=any`)
+}
+
 async function runWindowsAction(
   parsed: ParsedServiceArgs,
   paths: ReturnType<typeof resolveServicePaths>,
@@ -930,7 +987,7 @@ async function runWindowsAction(
         return 1
       }
       const nodePath = deps.nodePath ?? process.execPath
-      const miloHome = deps.miloHome ?? process.env.MILO_HOME
+      const miloHome = deps.miloHome ?? (process.env.MILO_HOME?.trim() || path.join(paths.homeDir, '.milo'))
 
       stopWindowsService(paths, run, isPidRunning)
 
@@ -965,6 +1022,8 @@ async function runWindowsAction(
         io.err(create.stderr.trim() || create.stdout.trim() || `schtasks /Create failed (exit ${create.code}).`)
         return 1
       }
+
+      maybeEnsureWindowsFirewall(parsed, deps, run, io)
 
       const start = run('schtasks', ['/Run', '/TN', paths.windowsTaskName])
       if (start.code !== 0) {
@@ -1001,6 +1060,7 @@ async function runWindowsAction(
       return 0
     }
     case 'start': {
+      maybeEnsureWindowsFirewall(parsed, deps, run, io)
       const res = run('schtasks', ['/Run', '/TN', paths.windowsTaskName])
       if (res.code !== 0) {
         io.err(res.stderr.trim() || res.stdout.trim() || `schtasks /Run failed (exit ${res.code}).`)
@@ -1026,6 +1086,7 @@ async function runWindowsAction(
         return 1
       }
       stopWindowsService(paths, run, isPidRunning)
+      maybeEnsureWindowsFirewall(parsed, deps, run, io)
       const start = run('schtasks', ['/Run', '/TN', paths.windowsTaskName])
       if (start.code !== 0) {
         io.err(start.stderr.trim() || start.stdout.trim() || `schtasks /Run failed (exit ${start.code}).`)

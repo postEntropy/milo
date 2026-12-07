@@ -95,6 +95,7 @@ describe('milo service', () => {
       stdoutLog: 'C:\\Users\\leo\\.milo\\logs\\service.stdout.log',
       stderrLog: 'C:\\Users\\leo\\.milo\\logs\\service.stderr.log',
     })
+    expect(cmd).toContain('set "USERPROFILE=C:\\Users\\leo"')
     expect(cmd).toContain('set "MILO_PID_FILE=C:\\Users\\leo\\.milo\\logs\\service.pid"')
     expect(cmd).toContain('"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\leo\\AppData\\Local\\milo\\dist\\bin\\serve.js" "--no-web" "--web-port" "8080"')
 
@@ -207,8 +208,10 @@ describe('milo service', () => {
         userId: 'PC\\leo',
         installRoot: root,
         nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+        webConfig: { enabled: true, host: '0.0.0.0', port: 7717 },
         run: (command, args) => {
           calls.push({ command, args })
+          if (command === 'netsh' && args[2] === 'show') return { code: 1, stdout: '', stderr: '' }
           return { code: 0, stdout: '', stderr: '' }
         },
       },
@@ -227,6 +230,22 @@ describe('milo service', () => {
     expect(calls).toEqual([
       { command: 'schtasks', args: ['/End', '/TN', 'Milo'] },
       { command: 'schtasks', args: ['/Create', '/TN', 'Milo', '/XML', path.join(logDir, 'service-task.xml'), '/F'] },
+      { command: 'netsh', args: ['advfirewall', 'firewall', 'show', 'rule', 'name=Milo (TCP-In 8080)'] },
+      {
+        command: 'netsh',
+        args: [
+          'advfirewall',
+          'firewall',
+          'add',
+          'rule',
+          'name=Milo (TCP-In 8080)',
+          'dir=in',
+          'action=allow',
+          'protocol=TCP',
+          'localport=8080',
+          'profile=any',
+        ],
+      },
       { command: 'schtasks', args: ['/Run', '/TN', 'Milo'] },
     ])
 
