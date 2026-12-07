@@ -287,9 +287,15 @@ try {
   # Best-effort completion install.
 }
 
-$VersionStr = (& $MiloCmd --version | Out-String).Trim()
-if ($LASTEXITCODE -ne 0) {
-  throw 'Error: failed to verify installed milo binary.'
+$prevOutEnc = [Console]::OutputEncoding
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+try {
+  $VersionStr = (& $MiloCmd --version | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0) {
+    throw 'Error: failed to verify installed milo binary.'
+  }
+} finally {
+  [Console]::OutputEncoding = $prevOutEnc
 }
 
 $AddedToPath = Add-ToUserPath -Dir $TargetBinDir
