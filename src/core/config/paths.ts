@@ -28,6 +28,11 @@ export const devicesFile = (): string => path.join(MILO_HOME, 'devices.json')
  * then spent.
  */
 export const pairingFile = (): string => path.join(MILO_HOME, 'pairing.json')
+/**
+ * Live state of the active web server (`pid`, `url`, `urls`), written 0600 while
+ * `milo serve` or `milo web` is running so `milo web` can open or print the active link.
+ */
+export const webStateFile = (): string => path.join(MILO_HOME, 'web.json')
 export const memoryDir = (): string => path.join(MILO_HOME, 'memory')
 export const sessionsDir = (): string => path.join(MILO_HOME, 'sessions')
 /** One JSON per session: what that conversation was about, kept out of it. */

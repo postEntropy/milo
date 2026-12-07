@@ -1,3 +1,4 @@
+import process from 'node:process'
 import type { AgentRuntime } from '../../core/runtime.js'
 import type { OutgoingMessage } from '../../core/outgoing.js'
 import { hyperlink } from '../../util/terminal.js'
@@ -9,6 +10,7 @@ import {
   webUiBuilt,
   type RunningWebServer,
 } from './http.js'
+import { clearLiveWebState, writeLiveWebState } from './live.js'
 
 export interface WebGatewayOptions {
   runtime: AgentRuntime
@@ -28,6 +30,7 @@ export interface WebGatewayOptions {
 export class WebGateway implements Gateway {
   readonly id = 'web' as const
   private running: RunningWebServer | null = null
+  private exitHook: (() => void) | null = null
 
   constructor(private readonly options: WebGatewayOptions) {}
 
@@ -50,6 +53,16 @@ export class WebGateway implements Gateway {
       this.running = null
       return
     }
+    const boundPort = Number(new URL(this.running.url).port) || this.options.port
+    writeLiveWebState({
+      pid: process.pid,
+      host: this.options.host,
+      port: boundPort,
+      url: this.running.url,
+      urls: this.running.urls,
+    })
+    this.exitHook = () => clearLiveWebState(process.pid)
+    process.once('exit', this.exitHook)
     if (!webUiBuilt()) {
       console.error('! the web UI is not built — run `npm run build:web`, then reload the page')
     }
@@ -58,6 +71,11 @@ export class WebGateway implements Gateway {
   }
 
   async stop(): Promise<void> {
+    if (this.exitHook) {
+      process.removeListener('exit', this.exitHook)
+      this.exitHook = null
+    }
+    clearLiveWebState(process.pid)
     await this.running?.stop()
     this.running = null
   }

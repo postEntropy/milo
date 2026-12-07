@@ -82,7 +82,7 @@ export interface ImportInstallResult {
 
 export type Outcome<T> = { ok: true; result: T } | { ok: false; error: string }
 
-const EPHEMERAL_TOP_LEVEL = new Set(['pairing.json'])
+const EPHEMERAL_TOP_LEVEL = new Set(['pairing.json', 'web.json'])
 const SECRET_TOP_LEVEL = new Set(['auth.json', 'devices.json'])
 const CACHE_TOP_LEVEL = new Set(['models.json', 'mcp-cache.json'])
 const PRIVATE_TOP_LEVEL_FILES = new Set(['auth.json', 'devices.json', 'config.yml', 'rules.yml', 'traces.jsonl'])

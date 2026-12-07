@@ -46,7 +46,7 @@ Usage:
   milo completions           Shell tab completion (bash | zsh | powershell | install)
   milo serve                 Run the enabled bot gateways and the web UI
   milo service               Manage the background service (install | uninstall | start | stop | restart | status | logs)
-  milo web                   Run only the web UI (opens the browser)
+  milo web                   Open the web UI (connects to running milo serve, or starts standalone)
   milo spotlight             Milo in a desktop popup, a keystroke away
   milo serve --no-web        Run the bot gateways without the web UI
   milo run "prompt"          One turn, no UI: the answer on stdout, JSON with --json

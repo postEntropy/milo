@@ -225,11 +225,10 @@ address; the token is set like the other secrets.
 milo serve                 # the bots and the web UI
 milo serve --no-web        # the bots alone
 milo serve --web-port 8080 # one run on another port
-milo web                   # the web UI alone, no bots, opening the browser
+milo web                   # open the running web UI (or start it standalone)
 ```
 
-`milo web` starts nothing else and opens the browser at the URL; it takes `--host`, `--port` and
-`--no-open`.
+`milo web` opens the active `milo serve` URL in your browser when the daemon is already running (use `--no-open` to just print the link); otherwise it starts the web UI standalone. It takes `--host`, `--port` and `--no-open`.
 
 ```yaml
 web:
