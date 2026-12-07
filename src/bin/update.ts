@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -61,11 +61,13 @@ const USAGE = [
   '  milo update --branch <ref>  Switch to and pull a specific branch',
   '  milo update --to <ref>      Check out and build a specific commit SHA or tag',
   '  milo update --force         Rebuild even when already at the target commit',
+  '  milo update --no-web        Skip building the web UI',
 ].join('\n')
 
 interface ParsedUpdateArgs {
   check: boolean
   force: boolean
+  noWeb: boolean
   help: boolean
   branch?: string
   to?: string
@@ -74,7 +76,7 @@ interface ParsedUpdateArgs {
 
 function parseUpdateArgs(argv: string[]): ParsedUpdateArgs {
   const args = argv[0] === 'update' ? argv.slice(1) : argv
-  const parsed: ParsedUpdateArgs = { check: false, force: false, help: false }
+  const parsed: ParsedUpdateArgs = { check: false, force: false, noWeb: false, help: false }
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!
@@ -82,6 +84,8 @@ function parseUpdateArgs(argv: string[]): ParsedUpdateArgs {
       parsed.check = true
     } else if (arg === '--force') {
       parsed.force = true
+    } else if (arg === '--no-web') {
+      parsed.noWeb = true
     } else if (arg === '--help' || arg === '-h' || arg === 'help') {
       parsed.help = true
     } else if (arg === '--branch') {
@@ -101,7 +105,7 @@ function parseUpdateArgs(argv: string[]): ParsedUpdateArgs {
     } else {
       return {
         ...parsed,
-        error: `Unknown option "${arg}". Valid options: --check, --branch <ref>, --to <ref>, --force, --help (-h).`,
+        error: `Unknown option "${arg}". Valid options: --check, --branch <ref>, --to <ref>, --force, --no-web, --help (-h).`,
       }
     }
   }
@@ -223,6 +227,209 @@ function restoreBuildArtifacts(root: string, rollbackRoot: string, saved: { hasR
     rmSync(webDist, { recursive: true, force: true })
     cpSync(path.join(rollbackRoot, 'web-dist'), webDist, { recursive: true })
   }
+}
+
+const SOURCE_FILE_EXT = /\.(ts|tsx|js|jsx|mts|cts)$/
+
+function toPosixRelative(root: string, filePath: string): string {
+  return path.relative(root, filePath).replace(/\\/g, '/')
+}
+
+function stripCommentsPreservingStrings(source: string): string {
+  return source.replace(
+    /(["'`])(?:\\[\s\S]|(?!\1)[^\\])*\1|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+    (match, quote: string | undefined) => (quote ? match : ' '),
+  )
+}
+
+function isTypeOnlyClause(clause: string): boolean {
+  const trimmed = clause.trim()
+  if (/^type(?:\s+|\s*\{)/.test(trimmed)) return true
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const inner = trimmed.slice(1, -1).trim()
+    if (!inner) return true
+    return inner
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .every((part) => /^type\s+/.test(part))
+  }
+  return false
+}
+
+interface ExtractedImport {
+  specifier: string
+  typeOnly: boolean
+}
+
+function extractModuleImports(source: string): ExtractedImport[] {
+  const cleaned = stripCommentsPreservingStrings(source)
+  const found: ExtractedImport[] = []
+
+  const fromRe = /(?:^|[;\n])\s*(?:import|export)\s+((?:[^\n;{}]|,\s*\n)*?(?:\{[^}]*\}(?:[^\n;{}]|,\s*\n)*)?)\bfrom\s*(['"])([^'"]+)\2/g
+  for (const match of cleaned.matchAll(fromRe)) {
+    const clause = match[1] ?? ''
+    const specifier = match[3]
+    if (specifier) found.push({ specifier, typeOnly: isTypeOnlyClause(clause) })
+  }
+
+  const sideEffectRe = /(?:^|[;\n])\s*import\s+(['"])([^'"]+)\1/g
+  for (const match of cleaned.matchAll(sideEffectRe)) {
+    const specifier = match[2]
+    if (specifier) found.push({ specifier, typeOnly: false })
+  }
+
+  const dynamicRe = /\bimport\s*\(\s*(['"])([^'"]+)\1\s*\)/g
+  for (const match of cleaned.matchAll(dynamicRe)) {
+    const specifier = match[2]
+    if (specifier) found.push({ specifier, typeOnly: false })
+  }
+
+  return found
+}
+
+type ResolvedImport =
+  | { kind: 'external' }
+  | { kind: 'file'; filePath: string }
+  | { kind: 'missing' }
+
+function resolveWebImport(root: string, fromFile: string, specifier: string): ResolvedImport {
+  const aliases: Record<string, string> = {
+    '@protocol': path.join(root, 'src', 'gateways', 'web', 'protocol.ts'),
+    '@theme': path.join(root, 'src', 'gateways', 'cli', 'theme.ts'),
+  }
+  let target: string
+  if (aliases[specifier]) {
+    target = aliases[specifier]
+  } else if (specifier.startsWith('.')) {
+    target = path.resolve(path.dirname(fromFile), specifier)
+  } else {
+    return { kind: 'external' }
+  }
+
+  const candidates = target.endsWith('.js') || target.endsWith('.jsx')
+    ? [
+        target,
+        target.replace(/\.jsx?$/, '.ts'),
+        target.replace(/\.jsx?$/, '.tsx'),
+        target.replace(/\.jsx?$/, '.mts'),
+        target.replace(/\.jsx?$/, '.cts'),
+      ]
+    : [
+        target,
+        `${target}.ts`,
+        `${target}.tsx`,
+        `${target}.js`,
+        `${target}.jsx`,
+        `${target}.mts`,
+        `${target}.cts`,
+        path.join(target, 'index.ts'),
+        path.join(target, 'index.tsx'),
+        path.join(target, 'index.js'),
+      ]
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
+      return { kind: 'file', filePath: candidate }
+    }
+  }
+  return { kind: 'missing' }
+}
+
+/**
+ * Collects repo-relative paths of `src/` files that the web UI depends on:
+ * transitive runtime imports plus 1-hop `import type` targets checked by `tsc -b`.
+ * Returns `null` if an import cannot be resolved so the caller rebuilds safely.
+ */
+function collectWebSrcDependencies(root: string): Set<string> | null {
+  const queue: string[] = []
+  const viteConfig = path.join(root, 'web', 'vite.config.ts')
+  if (existsSync(viteConfig)) queue.push(viteConfig)
+
+  const webSrc = path.join(root, 'web', 'src')
+  if (existsSync(webSrc)) {
+    const dirs = [webSrc]
+    while (dirs.length > 0) {
+      const dir = dirs.pop()!
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === 'dist') continue
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          dirs.push(full)
+        } else if (SOURCE_FILE_EXT.test(entry.name)) {
+          queue.push(full)
+        }
+      }
+    }
+  }
+
+  const visited = new Set<string>()
+  const typeTargets = new Set<string>()
+
+  while (queue.length > 0) {
+    const filePath = queue.pop()!
+    if (visited.has(filePath)) continue
+    visited.add(filePath)
+
+    let text: string
+    try {
+      text = readFileSync(filePath, 'utf8')
+    } catch {
+      return null
+    }
+
+    for (const imp of extractModuleImports(text)) {
+      const resolved = resolveWebImport(root, filePath, imp.specifier)
+      if (resolved.kind === 'external') continue
+      if (resolved.kind === 'missing') return null
+      if (imp.typeOnly) {
+        typeTargets.add(resolved.filePath)
+      } else if (!visited.has(resolved.filePath)) {
+        queue.push(resolved.filePath)
+      }
+    }
+  }
+
+  const deps = new Set<string>()
+  for (const filePath of [...visited, ...typeTargets]) {
+    const rel = toPosixRelative(root, filePath)
+    if (rel.startsWith('src/')) deps.add(rel)
+  }
+  return deps
+}
+
+async function listChangedFiles(
+  run: NonNullable<UpdateDeps['run']>,
+  root: string,
+  env: NodeJS.ProcessEnv,
+  beforeFull: string,
+): Promise<Set<string> | null> {
+  if (!beforeFull) return null
+  const afterRes = await run('git', ['rev-parse', 'HEAD'], { cwd: root, env })
+  if (afterRes.code !== 0) return null
+  const afterFull = afterRes.stdout.trim()
+  if (!afterFull) return null
+  if (beforeFull === afterFull) return new Set()
+
+  const diffRes = await run('git', ['diff', '--name-only', beforeFull, afterFull], { cwd: root, env })
+  if (diffRes.code !== 0) return null
+  const files = diffRes.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  return new Set(files)
+}
+
+function hasWebRelevantChanges(root: string, changedFiles: Set<string>): boolean {
+  for (const file of changedFiles) {
+    if (file.startsWith('web/')) return true
+  }
+  const srcDeps = collectWebSrcDependencies(root)
+  if (!srcDeps) return true
+  for (const dep of srcDeps) {
+    if (changedFiles.has(dep)) return true
+  }
+  return false
 }
 
 /**
@@ -380,15 +587,52 @@ export async function runUpdate(
         }
       }
 
-      out('Installing dependencies and building Milo…')
-      rootDepsTouched = true
-      await execChecked(run, npmCmd, [hasRootLock ? 'ci' : 'install', '--include=dev'], root, env, streamBuild)
+      const changedFiles = await listChangedFiles(run, root, env, beforeFull)
+      const rootDepsPresent = existsSync(path.join(root, 'node_modules'))
+      const needRootDeps = parsed.force
+        || !rootDepsPresent
+        || changedFiles === null
+        || changedFiles.has('package-lock.json')
+        || changedFiles.has('package.json')
+
+      if (needRootDeps) {
+        out('Installing dependencies and building Milo…')
+        rootDepsTouched = true
+        await execChecked(run, npmCmd, [hasRootLock ? 'ci' : 'install', '--include=dev'], root, env, streamBuild)
+      } else {
+        out('Building Milo (dependencies unchanged)…')
+      }
       await execChecked(run, npmCmd, ['run', 'build'], root, env, streamBuild)
 
-      out('Building web UI…')
-      webDepsTouched = true
-      await execChecked(run, npmCmd, [hasWebLock ? 'ci' : 'install', '--include=dev'], webDir, env, streamBuild)
-      await execChecked(run, npmCmd, ['run', 'build'], webDir, env, streamBuild)
+      const webChanged = changedFiles === null || hasWebRelevantChanges(root, changedFiles)
+      if (parsed.noWeb) {
+        out(
+          webChanged
+            ? 'Skipped web UI build (--no-web; web files changed — run `milo update --force` to rebuild later).'
+            : 'Skipped web UI build (--no-web).',
+        )
+      } else {
+        const webDistBuilt = existsSync(path.join(webDir, 'dist', 'index.html'))
+        const needWebBuild = parsed.force || !webDistBuilt || webChanged
+        if (!needWebBuild) {
+          out('Skipped web UI build (no web or shared UI changes).')
+        } else {
+          const webDepsPresent = existsSync(path.join(webDir, 'node_modules'))
+          const needWebDeps = parsed.force
+            || !webDepsPresent
+            || changedFiles === null
+            || changedFiles.has('web/package-lock.json')
+            || changedFiles.has('web/package.json')
+          if (needWebDeps) {
+            out('Installing web UI dependencies and building web UI…')
+            webDepsTouched = true
+            await execChecked(run, npmCmd, [hasWebLock ? 'ci' : 'install', '--include=dev'], webDir, env, streamBuild)
+          } else {
+            out('Building web UI (dependencies unchanged)…')
+          }
+          await execChecked(run, npmCmd, ['run', 'build'], webDir, env, streamBuild)
+        }
+      }
     } catch (buildError) {
       let depsRestored = true
       try {

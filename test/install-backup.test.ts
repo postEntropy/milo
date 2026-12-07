@@ -288,6 +288,242 @@ describe('milo update', () => {
     expect(readFileSync(path.join(root, 'dist', 'bin', 'cli.js'), 'utf8')).toBe('previous-cli-build')
     expect(readFileSync(path.join(root, 'web', 'dist', 'index.html'), 'utf8')).toBe('previous-web-build')
   })
+
+  function seedBuiltCheckout(root: string): void {
+    mkdirSync(path.join(root, '.git'))
+    mkdirSync(path.join(root, 'node_modules'))
+    mkdirSync(path.join(root, 'web', 'node_modules'), { recursive: true })
+    mkdirSync(path.join(root, 'web', 'dist'), { recursive: true })
+    mkdirSync(path.join(root, 'web', 'src'), { recursive: true })
+    mkdirSync(path.join(root, 'src', 'gateways', 'web'), { recursive: true })
+    mkdirSync(path.join(root, 'src', 'core', 'agent'), { recursive: true })
+    mkdirSync(path.join(root, 'src', 'core', 'tools'), { recursive: true })
+    writeFileSync(path.join(root, 'package.json'), '{}')
+    writeFileSync(path.join(root, 'package-lock.json'), '{}')
+    writeFileSync(path.join(root, 'web', 'package.json'), '{}')
+    writeFileSync(path.join(root, 'web', 'package-lock.json'), '{}')
+    writeFileSync(path.join(root, 'web', 'dist', 'index.html'), '<html></html>')
+    writeFileSync(path.join(root, 'web', 'src', 'App.tsx'), "import { PROTOCOL_VERSION } from '@protocol'\nexport const v = PROTOCOL_VERSION\n")
+    writeFileSync(
+      path.join(root, 'src', 'gateways', 'web', 'protocol.ts'),
+      "import type { AgentEvent } from '../../core/agent/events.js'\nimport { formatValue } from '../../core/shared.js'\nexport const PROTOCOL_VERSION = 1\nexport type E = AgentEvent\nexport { formatValue }\n",
+    )
+    writeFileSync(path.join(root, 'src', 'core', 'shared.ts'), 'export const formatValue = () => "ok"\n')
+    writeFileSync(
+      path.join(root, 'src', 'core', 'agent', 'events.ts'),
+      "import type { ToolSpec } from '../tools/spec.js'\nexport type AgentEvent = ToolSpec\n",
+    )
+    writeFileSync(path.join(root, 'src', 'core', 'tools', 'spec.ts'), 'export type ToolSpec = string\n')
+  }
+
+  it('skips npm ci and the web build when only server files outside web dependencies changed', async () => {
+    const root = makeTempDir('milo-update-skip-web-')
+    seedBuiltCheckout(root)
+
+    const npmCalls: Array<[string, string[]]> = []
+    const out: string[] = []
+    const err: string[] = []
+    let headReads = 0
+
+    const code = await runUpdate(
+      ['update'],
+      { out: (l) => out.push(l), err: (l) => err.push(l) },
+      {
+        installRoot: root,
+        run: async (cmd, args, opts): Promise<CommandOutcome> => {
+          if (cmd.startsWith('npm')) {
+            npmCalls.push([path.relative(root, opts.cwd) || '.', args])
+            return { code: 0, stdout: '', stderr: '' }
+          }
+          if (args[0] === 'rev-parse' && args[1] === '--is-inside-work-tree') return { code: 0, stdout: 'true\n', stderr: '' }
+          if (args[0] === 'status') return { code: 0, stdout: '', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { code: 0, stdout: 'main\n', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === '--short') return { code: 0, stdout: 'abc1234\n', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+            headReads += 1
+            return { code: 0, stdout: headReads === 1 ? '1111111\n' : '2222222\n', stderr: '' }
+          }
+          if (args[0] === 'rev-list') return { code: 0, stdout: '1\n', stderr: '' }
+          if (args[0] === 'log') return { code: 0, stdout: '2222222 telegram: fix retry\n', stderr: '' }
+          if (args[0] === 'diff' && args[1] === '--name-only') {
+            return { code: 0, stdout: 'src/gateways/telegram/bot.ts\nsrc/core/tools/spec.ts\n', stderr: '' }
+          }
+          return { code: 0, stdout: '', stderr: '' }
+        },
+      },
+    )
+
+    expect(code).toBe(0)
+    expect(err).toEqual([])
+    expect(npmCalls).toEqual([['.', ['run', 'build']]])
+    expect(out.join('\n')).toContain('Skipped web UI build (no web or shared UI changes).')
+  })
+
+  it('rebuilds the web UI without reinstalling deps when a shared runtime src file changed', async () => {
+    const root = makeTempDir('milo-update-shared-src-')
+    seedBuiltCheckout(root)
+
+    const npmCalls: Array<[string, string[]]> = []
+    const out: string[] = []
+    const err: string[] = []
+    let headReads = 0
+
+    const code = await runUpdate(
+      ['update'],
+      { out: (l) => out.push(l), err: (l) => err.push(l) },
+      {
+        installRoot: root,
+        run: async (cmd, args, opts): Promise<CommandOutcome> => {
+          if (cmd.startsWith('npm')) {
+            npmCalls.push([path.relative(root, opts.cwd) || '.', args])
+            return { code: 0, stdout: '', stderr: '' }
+          }
+          if (args[0] === 'rev-parse' && args[1] === '--is-inside-work-tree') return { code: 0, stdout: 'true\n', stderr: '' }
+          if (args[0] === 'status') return { code: 0, stdout: '', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { code: 0, stdout: 'main\n', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === '--short') return { code: 0, stdout: 'abc1234\n', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+            headReads += 1
+            return { code: 0, stdout: headReads === 1 ? '1111111\n' : '2222222\n', stderr: '' }
+          }
+          if (args[0] === 'rev-list') return { code: 0, stdout: '1\n', stderr: '' }
+          if (args[0] === 'log') return { code: 0, stdout: '2222222 core: tweak shared helper\n', stderr: '' }
+          if (args[0] === 'diff' && args[1] === '--name-only') {
+            return { code: 0, stdout: 'src/core/shared.ts\n', stderr: '' }
+          }
+          return { code: 0, stdout: '', stderr: '' }
+        },
+      },
+    )
+
+    expect(code).toBe(0)
+    expect(err).toEqual([])
+    expect(npmCalls).toEqual([
+      ['.', ['run', 'build']],
+      ['web', ['run', 'build']],
+    ])
+    expect(out.join('\n')).toContain('Building web UI (dependencies unchanged)')
+  })
+
+  it('reinstalls web dependencies when web/package-lock.json changes', async () => {
+    const root = makeTempDir('milo-update-web-lock-')
+    seedBuiltCheckout(root)
+
+    const npmCalls: Array<[string, string[]]> = []
+    let headReads = 0
+
+    const code = await runUpdate(
+      ['update'],
+      { out: () => {}, err: () => {} },
+      {
+        installRoot: root,
+        run: async (cmd, args, opts): Promise<CommandOutcome> => {
+          if (cmd.startsWith('npm')) {
+            npmCalls.push([path.relative(root, opts.cwd) || '.', args])
+            return { code: 0, stdout: '', stderr: '' }
+          }
+          if (args[0] === 'rev-parse' && args[1] === '--is-inside-work-tree') return { code: 0, stdout: 'true\n', stderr: '' }
+          if (args[0] === 'status') return { code: 0, stdout: '', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { code: 0, stdout: 'main\n', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === '--short') return { code: 0, stdout: 'abc1234\n', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+            headReads += 1
+            return { code: 0, stdout: headReads === 1 ? '1111111\n' : '2222222\n', stderr: '' }
+          }
+          if (args[0] === 'rev-list') return { code: 0, stdout: '1\n', stderr: '' }
+          if (args[0] === 'diff' && args[1] === '--name-only') {
+            return { code: 0, stdout: 'web/package-lock.json\n', stderr: '' }
+          }
+          return { code: 0, stdout: '', stderr: '' }
+        },
+      },
+    )
+
+    expect(code).toBe(0)
+    expect(npmCalls).toEqual([
+      ['.', ['run', 'build']],
+      ['web', ['ci', '--include=dev']],
+      ['web', ['run', 'build']],
+    ])
+  })
+
+  it('skips the web UI build when --no-web is passed even if web files changed', async () => {
+    const root = makeTempDir('milo-update-no-web-')
+    seedBuiltCheckout(root)
+
+    const npmCalls: Array<[string, string[]]> = []
+    const out: string[] = []
+    const err: string[] = []
+    let headReads = 0
+
+    const code = await runUpdate(
+      ['update', '--no-web'],
+      { out: (l) => out.push(l), err: (l) => err.push(l) },
+      {
+        installRoot: root,
+        run: async (cmd, args, opts): Promise<CommandOutcome> => {
+          if (cmd.startsWith('npm')) {
+            npmCalls.push([path.relative(root, opts.cwd) || '.', args])
+            return { code: 0, stdout: '', stderr: '' }
+          }
+          if (args[0] === 'rev-parse' && args[1] === '--is-inside-work-tree') return { code: 0, stdout: 'true\n', stderr: '' }
+          if (args[0] === 'status') return { code: 0, stdout: '', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { code: 0, stdout: 'main\n', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === '--short') return { code: 0, stdout: 'abc1234\n', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+            headReads += 1
+            return { code: 0, stdout: headReads === 1 ? '1111111\n' : '2222222\n', stderr: '' }
+          }
+          if (args[0] === 'rev-list') return { code: 0, stdout: '1\n', stderr: '' }
+          if (args[0] === 'diff' && args[1] === '--name-only') {
+            return { code: 0, stdout: 'web/src/App.tsx\n', stderr: '' }
+          }
+          return { code: 0, stdout: '', stderr: '' }
+        },
+      },
+    )
+
+    expect(code).toBe(0)
+    expect(err).toEqual([])
+    expect(npmCalls).toEqual([['.', ['run', 'build']]])
+    expect(out.join('\n')).toContain('Skipped web UI build (--no-web; web files changed')
+  })
+
+  it('reinstalls dependencies and rebuilds both targets when --force is passed', async () => {
+    const root = makeTempDir('milo-update-force-')
+    seedBuiltCheckout(root)
+
+    const npmCalls: Array<[string, string[]]> = []
+
+    const code = await runUpdate(
+      ['update', '--force'],
+      { out: () => {}, err: () => {} },
+      {
+        installRoot: root,
+        run: async (cmd, args, opts): Promise<CommandOutcome> => {
+          if (cmd.startsWith('npm')) {
+            npmCalls.push([path.relative(root, opts.cwd) || '.', args])
+            return { code: 0, stdout: '', stderr: '' }
+          }
+          if (args[0] === 'rev-parse' && args[1] === '--is-inside-work-tree') return { code: 0, stdout: 'true\n', stderr: '' }
+          if (args[0] === 'status') return { code: 0, stdout: '', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { code: 0, stdout: 'main\n', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === '--short') return { code: 0, stdout: 'abc1234\n', stderr: '' }
+          if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { code: 0, stdout: '1111111\n', stderr: '' }
+          if (args[0] === 'rev-list') return { code: 0, stdout: '0\n', stderr: '' }
+          return { code: 0, stdout: '', stderr: '' }
+        },
+      },
+    )
+
+    expect(code).toBe(0)
+    expect(npmCalls).toEqual([
+      ['.', ['ci', '--include=dev']],
+      ['.', ['run', 'build']],
+      ['web', ['ci', '--include=dev']],
+      ['web', ['run', 'build']],
+    ])
+  })
 })
 
 describe('installation export and import', () => {

@@ -75,7 +75,7 @@ const RESOURCE_FLAGS: Record<string, readonly string[]> = {
   routines: ['--every', '--at', '--days', '--day-of-month', '--month', '--gateway', '--to', '--chat', '--limit', '--silent', '--name', '--yes'],
   service: ['--system', '--no-web', '--web-port', '-f', '--follow', '-n', '--lines'],
   skills: ['--skill', '-s', '--yes', '-y'],
-  update: ['--check', '--branch', '--to', '--force'],
+  update: ['--check', '--branch', '--to', '--force', '--no-web'],
   web: ['--no-open', '--host', '--port'],
 }
 

@@ -40,7 +40,7 @@ Usage:
   milo devices               The devices paired with this Milo (list | revoke)
   milo mcp                   The external tool servers (list | check | enable | disable)
   milo version               Print the installed version and git commit
-  milo update                Pull commits from GitHub and rebuild (--check | --branch | --to | --force)
+  milo update                Pull commits from GitHub and rebuild (--check | --branch | --to | --force | --no-web)
   milo export [path]         Export this Milo installation (~/.milo) to a .tar.gz archive
   milo import <archive>      Restore a Milo installation from an exported archive (--dry-run | --yes)
   milo completions           Shell tab completion (bash | zsh | powershell | install)

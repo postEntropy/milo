@@ -66,7 +66,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   serve: ['--no-web', '--web-port'],
   service: ['--system', '--no-web', '--web-port', '-f', '--follow', '-n', '--lines'],
   skills: ['--skill', '-s', '--yes', '-y'],
-  update: ['--check', '--branch', '--to', '--force'],
+  update: ['--check', '--branch', '--to', '--force', '--no-web'],
   web: ['--no-open', '--host', '--port'],
   run: ['--project', '--cwd', '--model', '-m', '--provider', '--mode', '--yolo', '--json', '--allow'],
 }
