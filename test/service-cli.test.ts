@@ -220,6 +220,10 @@ describe('milo service', () => {
     expect(existsSync(path.join(logDir, 'service-run.cmd'))).toBe(true)
     expect(existsSync(path.join(logDir, 'service-launch.vbs'))).toBe(true)
     expect(existsSync(path.join(logDir, 'service-task.xml'))).toBe(true)
+    const rawXml = readFileSync(path.join(logDir, 'service-task.xml'))
+    expect(rawXml[0]).toBe(0xff)
+    expect(rawXml[1]).toBe(0xfe)
+    expect(rawXml.subarray(2).toString('utf16le')).toContain('encoding="UTF-16"')
     expect(calls).toEqual([
       { command: 'schtasks', args: ['/End', '/TN', 'Milo'] },
       { command: 'schtasks', args: ['/Create', '/TN', 'Milo', '/XML', path.join(logDir, 'service-task.xml'), '/F'] },

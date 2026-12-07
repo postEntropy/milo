@@ -352,7 +352,7 @@ export function renderScheduledTaskXml(options: {
       ]
 
   return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<?xml version="1.0" encoding="UTF-16"?>',
     '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
     '  <RegistrationInfo>',
     '    <Description>Milo agent server</Description>',
@@ -957,7 +957,8 @@ async function runWindowsAction(
 
       writeFileSync(paths.windowsRunCmd, runCmd, 'utf8')
       writeFileSync(paths.windowsLauncherVbs, vbs, 'utf8')
-      writeFileSync(paths.windowsTaskXml, xml, 'utf8')
+      const xmlBytes = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml, 'utf16le')])
+      writeFileSync(paths.windowsTaskXml, xmlBytes)
 
       const create = run('schtasks', ['/Create', '/TN', paths.windowsTaskName, '/XML', paths.windowsTaskXml, '/F'])
       if (create.code !== 0) {
