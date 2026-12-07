@@ -119,10 +119,14 @@ function defaultRun(
   options: RunCommandOptions,
 ): Promise<CommandOutcome> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
+    const useCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(command)
+    const spawnCmd = useCmd ? (process.env.ComSpec || 'cmd.exe') : command
+    const spawnArgs = useCmd ? ['/d', '/c', command, ...args] : args
+    const child = spawn(spawnCmd, spawnArgs, {
       cwd: options.cwd,
       env: options.env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
     })
     const stdout: Buffer[] = []
     const stderr: Buffer[] = []
@@ -256,7 +260,7 @@ export async function runUpdate(
 
   try {
     if (!existsSync(path.join(root, '.git'))) {
-      err(`This Milo install (${root}) is not a git checkout. Install via install.sh to update from GitHub.`)
+      err(`This Milo install (${root}) is not a git checkout. Install via install.sh (Linux/macOS) or install.ps1 (Windows) to update from GitHub.`)
       return 1
     }
 

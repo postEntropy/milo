@@ -137,6 +137,7 @@ export function resolveCommand(command: string): Command | null {
     case 'import':
     case 'run':
     case 'chat':
+    case 'completions':
       return command
     default:
       return null

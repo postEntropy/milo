@@ -1,3 +1,4 @@
+import os from 'node:os'
 import path from 'node:path'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Box, Text, useInput } from 'ink'
@@ -685,7 +686,7 @@ export function SettingsScreen({
     return true
   }
 
-  const home = process.env.HOME ?? ''
+  const home = process.env.HOME?.trim() || os.homedir()
 
   /**
    * What is in the store, with the effective number spelled out rather than the
@@ -955,7 +956,7 @@ export function SettingsScreen({
             }
           : { text: 'no cookie store — nothing to be signed in with', color: theme.warning },
         { text: ` · copies ${Math.round(profile.bytes / 1_048_576)} MB`, color: theme.secondary },
-        { text: ` · ${shortenPath(profile.dir, process.env.HOME ?? '')}`, color: theme.muted },
+        { text: ` · ${shortenPath(profile.dir, home)}`, color: theme.muted },
       ],
     })),
     { label: 'Name a directory…', hint: 'a profile somewhere else on this machine', hintColor: theme.accent },

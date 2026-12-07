@@ -1,3 +1,4 @@
+import os from 'node:os'
 import process from 'node:process'
 import { historyDir } from '../core/config/paths.js'
 import { dayOf, historyDays, historyStatus, trimHistory } from '../core/history.js'
@@ -63,7 +64,7 @@ function status(out: HistoryIo['out']): number {
   const report = historyStatus()
   out(`${report.files} day-file(s), ${humanSize(report.bytes)}`)
   if (report.oldest && report.newest) out(`${report.oldest} → ${report.newest}`)
-  out(shortenPath(report.dir, process.env.HOME ?? ''))
+  out(shortenPath(report.dir, process.env.HOME?.trim() || os.homedir()))
   if (report.files === 0) out('Nothing written yet.')
   return 0
 }

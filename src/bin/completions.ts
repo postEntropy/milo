@@ -38,7 +38,7 @@ const SUBCOMMANDS: Record<string, readonly string[]> = {
   devices: ['list', 'revoke'],
   mcp: ['list', 'check', 'enable', 'disable'],
   service: ['install', 'uninstall', 'start', 'stop', 'restart', 'status', 'logs'],
-  completions: ['bash', 'zsh', 'install'],
+  completions: ['bash', 'zsh', 'powershell', 'install'],
 }
 
 const COMMAND_FLAGS: Record<string, readonly string[]> = {
@@ -222,23 +222,102 @@ compdef _milo milo
 `
 }
 
+/** Render a PowerShell completion script for `milo`. */
+export function renderPowerShellCompletion(): string {
+  const subEntries = new Map<string, string[]>()
+  for (const cmd of TOP_COMMANDS) {
+    const words = [...(SUBCOMMANDS[cmd] ?? []), ...(COMMAND_FLAGS[cmd] ?? [])]
+    if (words.length > 0) subEntries.set(cmd, words)
+  }
+  const mapLines = [...subEntries.entries()]
+    .map(([cmd, words]) => `    '${cmd}' = @(${words.map((w) => `'${w}'`).join(', ')})`)
+    .join('\n')
+
+  return `# PowerShell completion for milo
+Register-ArgumentCompleter -Native -CommandName @('milo', 'milo.cmd') -ScriptBlock {
+  param($wordToComplete, $commandAst, $cursorPosition)
+
+  $topCommands = @(${TOP_COMMANDS.map((c) => `'${c}'`).join(', ')})
+  $globalFlags = @(${GLOBAL_FLAGS.map((f) => `'${f}'`).join(', ')})
+  $subMap = @{
+${mapLines}
+  }
+  $valueFlags = @('--mode', '--provider', '--model', '-m', '--resume', '--project', '--cwd', '--session', '--web-port', '--allow')
+
+  $tokens = @()
+  $elements = $commandAst.CommandElements
+  for ($i = 1; $i -lt $elements.Count; $i++) {
+    $text = $elements[$i].Extent.Text
+    if ($i -eq ($elements.Count - 1) -and $wordToComplete) { continue }
+    $tokens += $text
+  }
+
+  $prev = if ($tokens.Count -gt 0) { $tokens[$tokens.Count - 1] } else { '' }
+  if ($prev -eq '--mode') {
+    @('ask', 'auto', 'yolo') | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+      [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+    return
+  }
+
+  $cmd = $null
+  for ($i = 0; $i -lt $tokens.Count; $i++) {
+    $t = $tokens[$i]
+    if ($valueFlags -contains $t) { $i++; continue }
+    if ($t -like '-*') { continue }
+    $cmd = $t
+    break
+  }
+
+  $candidates = if (-not $cmd) {
+    if ($wordToComplete -like '-*') { $globalFlags } else { $topCommands }
+  } elseif ($subMap.ContainsKey($cmd)) {
+    $subMap[$cmd]
+  } else {
+    @()
+  }
+
+  $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+    [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+  }
+}
+`
+}
+
 /**
- * Install bash completion for the current user (or system-wide when running as root).
+ * Install shell completion for the current user (bash on Linux/macOS, PowerShell on Windows).
  * Best-effort: returns the paths written.
  */
 export function installShellCompletions(options: {
+  platform?: NodeJS.Platform
   homeDir?: string
   xdgDataHome?: string
+  miloHome?: string
   root?: boolean
 } = {}): string[] {
-  const isRoot = options.root ?? (typeof process.getuid === 'function' && process.getuid() === 0)
+  const platform = options.platform ?? process.platform
   const homeDir = options.homeDir ?? os.homedir()
+  const written: string[] = []
+
+  if (platform === 'win32') {
+    const miloHome = options.miloHome ?? (process.env.MILO_HOME?.trim() || path.join(homeDir, '.milo'))
+    const psTarget = path.join(miloHome, 'completions', 'milo.ps1')
+    try {
+      mkdirSync(path.dirname(psTarget), { recursive: true })
+      writeFileSync(psTarget, renderPowerShellCompletion(), 'utf8')
+      written.push(psTarget)
+    } catch {
+      // Best-effort: do not fail `milo update` if the completion directory is read-only.
+    }
+    return written
+  }
+
+  const isRoot = options.root ?? (typeof process.getuid === 'function' && process.getuid() === 0)
   const xdgDataHome = options.xdgDataHome ?? process.env.XDG_DATA_HOME ?? path.join(homeDir, '.local', 'share')
   const bashTarget = isRoot
     ? '/usr/share/bash-completion/completions/milo'
     : path.join(xdgDataHome, 'bash-completion', 'completions', 'milo')
 
-  const written: string[] = []
   try {
     if (!isRoot || existsSync(path.dirname(bashTarget))) {
       mkdirSync(path.dirname(bashTarget), { recursive: true })
@@ -265,9 +344,10 @@ export function runCompletions(
     io.out(
       [
         'Usage:',
-        '  milo completions bash      Print bash completion script',
-        '  milo completions zsh       Print zsh completion script',
-        '  milo completions install   Install bash completion for the current user',
+        '  milo completions bash        Print bash completion script',
+        '  milo completions zsh         Print zsh completion script',
+        '  milo completions powershell  Print PowerShell completion script',
+        '  milo completions install     Install completion script for the current platform',
       ].join('\n'),
     )
     return 0
@@ -281,18 +361,25 @@ export function runCompletions(
     process.stdout.write(renderZshCompletion())
     return 0
   }
+  if (sub === 'powershell') {
+    process.stdout.write(renderPowerShellCompletion())
+    return 0
+  }
   if (sub === 'install') {
     const written = installShellCompletions()
     if (written.length === 0) {
-      io.err('Could not write bash completion file.')
+      io.err('Could not write shell completion file.')
       return 1
     }
     for (const file of written) {
-      io.out(`Installed bash completion: ${file}`)
+      io.out(`Installed shell completion: ${file}`)
+      if (file.endsWith('.ps1')) {
+        io.out(`Add to your PowerShell $PROFILE: . "${file}"`)
+      }
     }
     return 0
   }
 
-  io.err(`Unknown completions target "${sub}". Valid targets: bash, zsh, install.`)
+  io.err(`Unknown completions target "${sub}". Valid targets: bash, zsh, powershell, install.`)
   return 1
 }

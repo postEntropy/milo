@@ -1,3 +1,4 @@
+import os from 'node:os'
 import process from 'node:process'
 import { tracesFile } from '../core/config/paths.js'
 import { dayOf } from '../core/history.js'
@@ -79,7 +80,7 @@ export async function runLog(argv: string[], io: Partial<LogIo> = {}): Promise<n
 /** `milo log -f`: the backlog, then each new event, until Ctrl+C stops it. */
 async function follow(backlog: number, out: LogIo['out'], err: LogIo['err']): Promise<number> {
   // The notice goes to stderr, so `milo log -f | jq` sees nothing but events.
-  err(`Following ${shortenPath(tracesFile(), process.env.HOME ?? '')} — Ctrl+C to stop.`)
+  err(`Following ${shortenPath(tracesFile(), process.env.HOME?.trim() || os.homedir())} — Ctrl+C to stop.`)
   const controller = new AbortController()
   const stop = (): void => controller.abort()
   process.once('SIGINT', stop)
@@ -101,7 +102,7 @@ function status(out: LogIo['out']): number {
       : ''
   out(`${report.events} event(s), ${humanSize(report.bytes)}${detail}`)
   if (report.oldest && report.newest) out(`${report.oldest} → ${report.newest}`)
-  out(shortenPath(report.file, process.env.HOME ?? ''))
+  out(shortenPath(report.file, process.env.HOME?.trim() || os.homedir()))
   if (report.events === 0) {
     out('Nothing written yet.')
     return 0
@@ -149,7 +150,7 @@ async function compact(out: LogIo['out']): Promise<number> {
   out(
     `Compacted ${result.events} event(s): ${humanSize(result.beforeBytes)} → ${humanSize(result.afterBytes)} (${humanSize(result.jsonlBytes)} log + ${humanSize(result.blobsBytes)} blobs)`,
   )
-  out(shortenPath(tracesFile(), process.env.HOME ?? ''))
+  out(shortenPath(tracesFile(), process.env.HOME?.trim() || os.homedir()))
   return 0
 }
 
@@ -181,7 +182,7 @@ async function trim(argv: string[], context: Required<LogIo>): Promise<number> {
 
   const removed = trimTraces(before)
   context.out(`Dropped ${removed} event(s) — ${report.events - removed} kept.`)
-  context.out(shortenPath(tracesFile(), process.env.HOME ?? ''))
+  context.out(shortenPath(tracesFile(), process.env.HOME?.trim() || os.homedir()))
   return 0
 }
 

@@ -342,7 +342,8 @@ export function exportInstallation(options: ExportInstallOptions = {}): Outcome<
     })
 
     const tmpArchive = path.join(stagingRoot, 'archive.tar.gz')
-    execFileSync('tar', ['-czf', tmpArchive, '-C', stagingRoot, 'manifest.json', 'data'], {
+    execFileSync('tar', ['-czf', 'archive.tar.gz', 'manifest.json', 'data'], {
+      cwd: stagingRoot,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     chmodSync(tmpArchive, PRIVATE_FILE_MODE)
@@ -386,8 +387,12 @@ export function inspectInstallationArchive(archivePath: string): Outcome<Inspect
     return { ok: false, error: `Backup archive not found: ${resolved}` }
   }
 
+  const archiveDir = path.dirname(resolved)
+  const archiveName = path.basename(resolved)
+
   try {
-    const verboseList = execFileSync('tar', ['-tvzf', resolved], {
+    const verboseList = execFileSync('tar', ['-tvzf', archiveName], {
+      cwd: archiveDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: 16 * 1024 * 1024,
@@ -401,7 +406,8 @@ export function inspectInstallationArchive(archivePath: string): Outcome<Inspect
       }
     }
 
-    const rawEntries = execFileSync('tar', ['-tzf', resolved], {
+    const rawEntries = execFileSync('tar', ['-tzf', archiveName], {
+      cwd: archiveDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: 16 * 1024 * 1024,
@@ -430,7 +436,8 @@ export function inspectInstallationArchive(archivePath: string): Outcome<Inspect
       return { ok: false, error: 'Not a valid Milo installation backup (missing manifest.json or data/).' }
     }
 
-    const manifestRaw = execFileSync('tar', ['-xOzf', resolved, 'manifest.json'], {
+    const manifestRaw = execFileSync('tar', ['-xOzf', archiveName, 'manifest.json'], {
+      cwd: archiveDir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: 1024 * 1024,
@@ -547,7 +554,8 @@ export function importInstallation(options: ImportInstallOptions): Outcome<Impor
 
   try {
     const archive = path.resolve(options.archivePath)
-    execFileSync('tar', ['-xzf', archive, '-C', stagingRoot], {
+    execFileSync('tar', ['-xzf', path.basename(archive), '-C', stagingRoot], {
+      cwd: path.dirname(archive),
       stdio: ['ignore', 'pipe', 'pipe'],
     })
 

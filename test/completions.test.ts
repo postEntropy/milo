@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   installShellCompletions,
   renderBashCompletion,
+  renderPowerShellCompletion,
   renderZshCompletion,
   runCompletions,
 } from '../src/bin/completions.js'
@@ -41,13 +42,29 @@ describe('milo completions', () => {
     expect(script).toContain('compdef _milo milo')
   })
 
+  it('renders a PowerShell completion script with commands and subcommands', () => {
+    const script = renderPowerShellCompletion()
+    expect(script).toContain("Register-ArgumentCompleter -Native -CommandName @('milo', 'milo.cmd')")
+    expect(script).toContain("'update'")
+    expect(script).toContain("'powershell'")
+  })
+
   it('installs bash completion under XDG_DATA_HOME/bash-completion/completions/milo', () => {
     const dataHome = makeTempDir('milo-xdg-data-')
-    const written = installShellCompletions({ xdgDataHome: dataHome, root: false })
+    const written = installShellCompletions({ platform: 'linux', xdgDataHome: dataHome, root: false })
     const expectedPath = path.join(dataHome, 'bash-completion', 'completions', 'milo')
     expect(written).toEqual([expectedPath])
     expect(existsSync(expectedPath)).toBe(true)
     expect(readFileSync(expectedPath, 'utf8')).toContain('complete -F _milo_completions milo')
+  })
+
+  it('installs PowerShell completion under MILO_HOME/completions/milo.ps1 on Windows', () => {
+    const miloHome = makeTempDir('milo-win-comp-')
+    const written = installShellCompletions({ platform: 'win32', miloHome })
+    const expectedPath = path.join(miloHome, 'completions', 'milo.ps1')
+    expect(written).toEqual([expectedPath])
+    expect(existsSync(expectedPath)).toBe(true)
+    expect(readFileSync(expectedPath, 'utf8')).toContain('Register-ArgumentCompleter')
   })
 
   it('rejects an unknown completions target with the valid ones', () => {
@@ -58,6 +75,6 @@ describe('milo completions', () => {
       err: (line) => err.push(line),
     })
     expect(code).toBe(1)
-    expect(err.join('\n')).toContain('bash, zsh, install')
+    expect(err.join('\n')).toContain('bash, zsh, powershell, install')
   })
 })

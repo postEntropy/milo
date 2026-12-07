@@ -1,3 +1,4 @@
+import os from 'node:os'
 import process from 'node:process'
 import { exportInstallation } from '../core/backup.js'
 import { MILO_HOME } from '../core/config/paths.js'
@@ -116,7 +117,7 @@ export async function runExport(
     }
 
     const { path: archivePath, bytes, manifest } = outcome.result
-    const home = process.env.HOME ?? ''
+    const home = process.env.HOME?.trim() || os.homedir()
     out(`Exported ${plural(manifest.fileCount, 'file')} (${humanSize(bytes)} compressed)`)
     out(`  Archive: ${shortenPath(archivePath, home)}`)
     out(`  Version: ${manifest.appVersion}${manifest.commit ? ` (${manifest.commit})` : ''}`)

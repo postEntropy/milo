@@ -91,7 +91,7 @@ export async function installChromeForTesting(options: {
   const bytes = await download(url, archive, report, options.signal)
 
   report(`extracting ${Math.round(bytes / 1_048_576)} MB`)
-  await extract(archive, options.destDir)
+  await extract(archive, options.destDir, platform)
 
   const binary = path.join(options.destDir, binaryInside(key))
   if (!existsSync(binary)) {
@@ -177,22 +177,54 @@ async function download(
   return total
 }
 
-/** `unzip` is on every macOS and nearly every Linux; there is no Node builtin. */
-function extract(archive: string, destDir: string): Promise<void> {
+/** `unzip` is on macOS/Linux; Windows 10/11 has built-in `tar` (bsdtar) and PowerShell Expand-Archive. */
+function runExtract(command: string, args: string[], cwd?: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn('unzip', ['-q', '-o', archive, '-d', destDir], { stdio: ['ignore', 'ignore', 'pipe'] })
+    const child = spawn(command, args, {
+      cwd,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+    })
     let stderr = ''
     child.stderr?.on('data', (chunk: Buffer) => {
       stderr += chunk.toString()
     })
-    child.once('error', () =>
-      reject(new Error('could not run `unzip` — install it, or download Chrome yourself and set browser.chromePath')),
-    )
+    child.once('error', (err) => reject(err))
     child.once('close', (code) => {
       if (code === 0) resolve()
-      else reject(new Error(`unzip failed: ${stderr.trim() || `exit ${code}`}`))
+      else reject(new Error(`${command} failed: ${stderr.trim() || `exit ${code}`}`))
     })
   })
+}
+
+async function extract(archive: string, destDir: string, platform = process.platform): Promise<void> {
+  if (platform === 'win32') {
+    const archiveDir = path.dirname(archive)
+    const archiveName = path.basename(archive)
+    try {
+      await runExtract('tar', ['-xf', archiveName, '-C', destDir], archiveDir)
+      return
+    } catch {
+      const escapedArchive = archive.replaceAll("'", "''")
+      const escapedDest = destDir.replaceAll("'", "''")
+      await runExtract('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Expand-Archive -LiteralPath '${escapedArchive}' -DestinationPath '${escapedDest}' -Force`,
+      ])
+      return
+    }
+  }
+
+  try {
+    await runExtract('unzip', ['-q', '-o', archive, '-d', destDir])
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+      throw new Error('could not run `unzip` — install it, or download Chrome yourself and set browser.chromePath')
+    }
+    throw error
+  }
 }
 
 /** Best effort, for a settings screen that would rather say why than nothing. */

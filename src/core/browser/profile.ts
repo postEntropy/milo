@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { chmod, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { ensurePrivateDir, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from '../../util/fs.js'
 import { listBrowsers, type FoundBrowser } from './chrome.js'
@@ -82,7 +83,7 @@ function defaultProfileDir(browser: FoundBrowser): string | null {
 }
 
 function profileRootsFor(browser: FoundBrowser): string[] {
-  const home = process.env.HOME ?? ''
+  const home = process.env.HOME?.trim() || os.homedir()
   const config = path.join(home, '.config')
   const support = path.join(home, 'Library', 'Application Support')
   const local = process.env.LOCALAPPDATA ?? path.join(home, 'AppData', 'Local')

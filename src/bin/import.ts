@@ -1,3 +1,4 @@
+import os from 'node:os'
 import process from 'node:process'
 import { hasExistingInstallation, importInstallation, inspectInstallationArchive } from '../core/backup.js'
 import { MILO_HOME } from '../core/config/paths.js'
@@ -101,7 +102,7 @@ export async function runImport(
   }
 
   const miloHome = deps.miloHome ?? MILO_HOME
-  const home = process.env.HOME ?? ''
+  const home = process.env.HOME?.trim() || os.homedir()
 
   try {
     const inspected = inspectInstallationArchive(parsed.archivePath)

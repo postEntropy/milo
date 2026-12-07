@@ -49,6 +49,7 @@ describe('resolveCommand', () => {
     expect(resolveCommand('service')).toBe('service')
     expect(resolveCommand('export')).toBe('export')
     expect(resolveCommand('import')).toBe('import')
+    expect(resolveCommand('completions')).toBe('completions')
   })
 
   it('rejects anything else', () => {
