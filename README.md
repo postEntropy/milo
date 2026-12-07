@@ -31,16 +31,25 @@ of normalized `AgentEvent`s, and the gateway translates input in and events out.
 
 ## Install & run
 
-### Quick install (Linux & macOS)
+### Quick install
 
-Clones Milo from GitHub into `~/.local/share/milo` (or `/opt/milo` when run as root), builds both
-the CLI and Web UI, and installs `milo` and `milo-web` on `PATH`:
+Clones Milo from GitHub, builds both the CLI and Web UI, and installs `milo` and `milo-web` on `PATH`.
+
+**Linux & macOS** (`~/.local/share/milo`, or `/opt/milo` as root):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash
 ```
 
-During installation, it offers to run `milo setup` (if no config exists yet) and install `milo serve` as a background service (`systemd` on Linux, `launchd` on macOS). For unattended installs, pass `--service` or `--no-service`.
+**Windows (PowerShell)** (`%LOCALAPPDATA%\milo`, shims in `%USERPROFILE%\.local\bin`):
+
+```powershell
+irm https://raw.githubusercontent.com/postEntropy/milo/main/install.ps1 | iex
+```
+
+`install.sh` also works in Git Bash on Windows.
+
+During installation, the installer offers to run `milo setup` (if no config exists yet) and install `milo serve` as a background service (`systemd` on Linux, `launchd` on macOS, Task Scheduler on Windows). For unattended installs, pass `--service` / `--no-service` (`-Service` / `-NoService` in PowerShell) or set `MILO_SERVICE=1`.
 
 Requirements: `git`, `npm`, and Node.js >= 22.13 (`node:sqlite`).
 

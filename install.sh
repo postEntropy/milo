@@ -10,7 +10,41 @@ REPO_URL="${MILO_REPO_URL:-$DEFAULT_REPO}"
 BRANCH="${MILO_BRANCH:-$DEFAULT_BRANCH}"
 INSTALL_SERVICE="${MILO_SERVICE:-}"
 
-if [[ "$(id -u)" -eq 0 ]]; then
+IS_WINDOWS=0
+case "$(uname -s 2>/dev/null || echo "")" in
+  MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+esac
+
+to_posix_path() {
+  if [[ "$IS_WINDOWS" -eq 1 ]] && command -v cygpath >/dev/null 2>&1; then
+    cygpath -u "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+to_native_path() {
+  if [[ "$IS_WINDOWS" -eq 1 ]] && command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+if [[ "$IS_WINDOWS" -eq 1 ]]; then
+  if [[ -n "${MILO_INSTALL_DIR:-}" ]]; then
+    INSTALL_DIR="$(to_posix_path "$MILO_INSTALL_DIR")"
+  elif [[ -n "${LOCALAPPDATA:-}" ]]; then
+    INSTALL_DIR="$(to_posix_path "$LOCALAPPDATA")/milo"
+  else
+    INSTALL_DIR="${HOME}/.local/share/milo"
+  fi
+  if [[ -n "${MILO_BIN_DIR:-}" ]]; then
+    BIN_DIR="$(to_posix_path "$MILO_BIN_DIR")"
+  else
+    BIN_DIR="${HOME}/.local/bin"
+  fi
+elif [[ "$(id -u)" -eq 0 ]]; then
   INSTALL_DIR="${MILO_INSTALL_DIR:-/opt/milo}"
   BIN_DIR="${MILO_BIN_DIR:-/usr/local/bin}"
 else
@@ -27,7 +61,7 @@ Usage:
   curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash -s -- [options]
 
 Options:
-  --dir <path>      Install directory (default: ~/.local/share/milo, or /opt/milo as root)
+  --dir <path>      Install directory (default: ~/.local/share/milo, /opt/milo as root, or %LOCALAPPDATA%\milo on Windows)
   --bin-dir <path>  Executable directory (default: ~/.local/bin, or /usr/local/bin as root)
   --branch <ref>    Git branch to install/update (default: main)
   --repo <url>      Git repository URL (default: https://github.com/postEntropy/milo.git)
@@ -44,12 +78,12 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dir)
       [[ $# -ge 2 ]] || { echo "Error: --dir requires a value." >&2; exit 1; }
-      INSTALL_DIR="$2"
+      INSTALL_DIR="$(to_posix_path "$2")"
       shift 2
       ;;
     --bin-dir)
       [[ $# -ge 2 ]] || { echo "Error: --bin-dir requires a value." >&2; exit 1; }
-      BIN_DIR="$2"
+      BIN_DIR="$(to_posix_path "$2")"
       shift 2
       ;;
     --branch)
@@ -91,7 +125,7 @@ require_cmd() {
 
 check_node_version() {
   local raw major minor
-  raw="$(node -p "process.versions.node")"
+  raw="$(node -p "process.versions.node" | tr -d '\r')"
   major="${raw%%.*}"
   minor="${raw#*.}"
   minor="${minor%%.*}"
@@ -116,6 +150,18 @@ fi
 exec node "${target}" "\$@"
 EOF
   chmod 0755 "$dest"
+
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    local node_win target_win cmd_dest
+    node_win="$(to_native_path "$node_bin")"
+    if [[ ! "$node_win" =~ \.exe$ && -f "${node_bin}.exe" ]]; then
+      node_win="${node_win}.exe"
+    fi
+    target_win="$(to_native_path "$target")"
+    cmd_dest="${BIN_DIR}/${name}.cmd"
+    printf '@echo off\r\nif exist "%s" (\r\n  "%s" "%s" %%*\r\n) else (\r\n  node "%s" %%*\r\n)\r\n' \
+      "$node_win" "$node_win" "$target_win" "$target_win" >"$cmd_dest"
+  fi
 }
 
 require_cmd git
@@ -150,53 +196,79 @@ fi
 # Keep devDependencies even if NODE_ENV=production is set in the shell.
 export NODE_ENV=development
 
+NATIVE_INSTALL_DIR="$(to_native_path "$INSTALL_DIR")"
+NATIVE_WEB_DIR="$(to_native_path "${INSTALL_DIR}/web")"
+
 echo "[2/5] Installing CLI dependencies..."
 if [[ -f "${INSTALL_DIR}/package-lock.json" ]]; then
-  npm --prefix "$INSTALL_DIR" ci --include=dev --no-audit --no-fund --loglevel=info
+  npm --prefix "$NATIVE_INSTALL_DIR" ci --include=dev --no-audit --no-fund --loglevel=info
 else
-  npm --prefix "$INSTALL_DIR" install --include=dev --no-audit --no-fund --loglevel=info
+  npm --prefix "$NATIVE_INSTALL_DIR" install --include=dev --no-audit --no-fund --loglevel=info
 fi
 
 echo "[3/5] Building CLI..."
-npm --prefix "$INSTALL_DIR" run build
+npm --prefix "$NATIVE_INSTALL_DIR" run build
 
 echo "[4/5] Installing Web UI dependencies..."
 if [[ -f "${INSTALL_DIR}/web/package-lock.json" ]]; then
-  npm --prefix "${INSTALL_DIR}/web" ci --include=dev --no-audit --no-fund --loglevel=info
+  npm --prefix "$NATIVE_WEB_DIR" ci --include=dev --no-audit --no-fund --loglevel=info
 else
-  npm --prefix "${INSTALL_DIR}/web" install --include=dev --no-audit --no-fund --loglevel=info
+  npm --prefix "$NATIVE_WEB_DIR" install --include=dev --no-audit --no-fund --loglevel=info
 fi
 
 echo "[5/5] Building Web UI..."
-npm --prefix "${INSTALL_DIR}/web" run build
+npm --prefix "$NATIVE_WEB_DIR" run build
 
 write_wrapper "milo" "${INSTALL_DIR}/dist/bin/cli.js" "$NODE_BIN"
 write_wrapper "milo-web" "${INSTALL_DIR}/dist/bin/web.js" "$NODE_BIN"
 "${BIN_DIR}/milo" completions install >/dev/null 2>&1 || true
 
-VERSION_STR="$("${BIN_DIR}/milo" --version)"
+VERSION_STR="$("${BIN_DIR}/milo" --version | tr -d '\r')"
 echo ""
 echo "Installed Milo ${VERSION_STR}"
-echo "  Source:  ${INSTALL_DIR}"
-echo "  Command: ${BIN_DIR}/milo"
-echo "  Web UI:  ${BIN_DIR}/milo-web"
+echo "  Source:  ${NATIVE_INSTALL_DIR}"
+if [[ "$IS_WINDOWS" -eq 1 ]]; then
+  echo "  Command: $(to_native_path "${BIN_DIR}/milo.cmd")"
+  echo "  Web UI:  $(to_native_path "${BIN_DIR}/milo-web.cmd")"
+else
+  echo "  Command: ${BIN_DIR}/milo"
+  echo "  Web UI:  ${BIN_DIR}/milo-web"
+fi
 
 HAS_TTY=0
 if [[ -r /dev/tty ]] && (exec </dev/tty) 2>/dev/null; then
   HAS_TTY=1
 fi
 
-CONFIG_FILE="${MILO_HOME:-$HOME/.milo}/config.yml"
-if [[ "$HAS_TTY" -eq 1 && ! -f "$CONFIG_FILE" ]]; then
-  echo ""
-  printf "No Milo config found at %s. Run 'milo setup' now? [Y/n] " "$CONFIG_FILE"
-  read -r setup_reply </dev/tty || setup_reply=""
-  case "$setup_reply" in
-    [nN]|[nN][oO]) ;;
-    *)
-      "${BIN_DIR}/milo" setup </dev/tty
-      ;;
-  esac
+HAS_NODE_TTY=0
+if [[ "$HAS_TTY" -eq 1 ]]; then
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    if "$NODE_BIN" -e "process.exit(process.stdin.isTTY ? 0 : 1)" </dev/tty 2>/dev/null; then
+      HAS_NODE_TTY=1
+    fi
+  else
+    HAS_NODE_TTY=1
+  fi
+fi
+
+MILO_HOME_DIR="$(to_posix_path "${MILO_HOME:-$HOME/.milo}")"
+CONFIG_FILE="${MILO_HOME_DIR}/config.yml"
+if [[ ! -f "$CONFIG_FILE" ]]; then
+  if [[ "$HAS_NODE_TTY" -eq 1 ]]; then
+    echo ""
+    printf "No Milo config found at %s. Run 'milo setup' now? [Y/n] " "$CONFIG_FILE"
+    read -r setup_reply </dev/tty || setup_reply=""
+    case "$setup_reply" in
+      [nN]|[nN][oO]) ;;
+      *)
+        "${BIN_DIR}/milo" setup </dev/tty
+        ;;
+    esac
+  elif [[ "$HAS_TTY" -eq 1 && "$IS_WINDOWS" -eq 1 ]]; then
+    echo ""
+    echo "No Milo config found at $(to_native_path "$CONFIG_FILE")."
+    echo "Run 'milo setup' in Windows Terminal, PowerShell, or Command Prompt to complete interactive setup."
+  fi
 fi
 
 if [[ -z "$INSTALL_SERVICE" ]]; then
@@ -216,7 +288,7 @@ fi
 if [[ "$INSTALL_SERVICE" == "1" || "$INSTALL_SERVICE" == "true" ]]; then
   echo ""
   echo "Installing background service..."
-  if [[ "$(id -u)" -eq 0 ]]; then
+  if [[ "$IS_WINDOWS" -eq 0 && "$(id -u)" -eq 0 ]]; then
     "${BIN_DIR}/milo" service install --system
   else
     "${BIN_DIR}/milo" service install
@@ -228,7 +300,13 @@ case ":${PATH}:" in
   *)
     echo ""
     echo "Add ${BIN_DIR} to your PATH:"
-    echo "  export PATH=\"${BIN_DIR}:\$PATH\""
+    if [[ "$IS_WINDOWS" -eq 1 ]]; then
+      NATIVE_BIN_DIR="$(to_native_path "$BIN_DIR")"
+      echo "  Git Bash:   export PATH=\"${BIN_DIR}:\$PATH\""
+      echo "  PowerShell: \$p=[Environment]::GetEnvironmentVariable('Path','User'); [Environment]::SetEnvironmentVariable('Path',\"${NATIVE_BIN_DIR};\$p\",'User')"
+    else
+      echo "  export PATH=\"${BIN_DIR}:\$PATH\""
+    fi
     ;;
 esac
 

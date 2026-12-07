@@ -1,0 +1,353 @@
+[CmdletBinding()]
+param(
+  [string]$Dir = '',
+  [string]$BinDir = '',
+  [string]$Branch = '',
+  [string]$Repo = '',
+  [switch]$Service,
+  [switch]$NoService,
+  [switch]$Help
+)
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+
+$DefaultRepo = 'https://github.com/postEntropy/milo.git'
+$DefaultBranch = 'main'
+$MinNodeMajor = 22
+$MinNodeMinor = 13
+
+function Show-Usage {
+  @'
+Milo installer for Windows (clones or updates from GitHub and builds CLI + Web UI)
+
+Usage:
+  irm https://raw.githubusercontent.com/postEntropy/milo/main/install.ps1 | iex
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/postEntropy/milo/main/install.ps1))) [options]
+
+Options:
+  -Dir <path>       Install directory (default: %LOCALAPPDATA%\milo)
+  -BinDir <path>    Executable directory (default: %USERPROFILE%\.local\bin)
+  -Branch <ref>     Git branch to install/update (default: main)
+  -Repo <url>       Git repository URL (default: https://github.com/postEntropy/milo.git)
+  -Service          Install and start milo serve as a background service without prompting
+  -NoService        Skip the background service prompt
+  -Help             Show this help
+
+Environment variables:
+  MILO_INSTALL_DIR, MILO_BIN_DIR, MILO_BRANCH, MILO_REPO_URL, MILO_SERVICE
+'@
+}
+
+if ($Help) {
+  Show-Usage
+  return
+}
+
+if ($Service -and $NoService) {
+  throw 'Use either -Service or -NoService, not both.'
+}
+
+$RepoUrl = if ($Repo) { $Repo } elseif ($env:MILO_REPO_URL) { $env:MILO_REPO_URL } else { $DefaultRepo }
+$TargetBranch = if ($Branch) { $Branch } elseif ($env:MILO_BRANCH) { $env:MILO_BRANCH } else { $DefaultBranch }
+
+$DefaultInstallDir = if ($env:LOCALAPPDATA) {
+  Join-Path $env:LOCALAPPDATA 'milo'
+} else {
+  Join-Path $HOME '.local\share\milo'
+}
+$InstallDir = if ($Dir) { $Dir } elseif ($env:MILO_INSTALL_DIR) { $env:MILO_INSTALL_DIR } else { $DefaultInstallDir }
+$TargetBinDir = if ($BinDir) { $BinDir } elseif ($env:MILO_BIN_DIR) { $env:MILO_BIN_DIR } else { Join-Path $HOME '.local\bin' }
+
+$InstallService = ''
+if ($Service) {
+  $InstallService = '1'
+} elseif ($NoService) {
+  $InstallService = '0'
+} elseif ($env:MILO_SERVICE) {
+  $InstallService = $env:MILO_SERVICE
+}
+
+function Require-Command {
+  param(
+    [string]$Name,
+    [string]$Hint = ''
+  )
+  $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+  if (-not $cmd) {
+    $msg = "Error: '$Name' is required but was not found on PATH."
+    if ($Hint) { $msg = "$msg $Hint" }
+    throw $msg
+  }
+  return $cmd
+}
+
+function Invoke-Checked {
+  param(
+    [string]$Exe,
+    [string[]]$CmdArgs
+  )
+  & $Exe @CmdArgs
+  if ($LASTEXITCODE -ne 0) {
+    throw "Command failed ($LASTEXITCODE): $Exe $($CmdArgs -join ' ')"
+  }
+}
+
+function Check-NodeVersion {
+  $raw = (& node -p "process.versions.node" | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0 -or -not $raw) {
+    throw 'Error: failed to determine Node.js version.'
+  }
+  $parts = $raw.Split('.')
+  $major = [int]$parts[0]
+  $minor = [int]$parts[1]
+  if ($major -lt $MinNodeMajor -or ($major -eq $MinNodeMajor -and $minor -lt $MinNodeMinor)) {
+    throw "Error: Node.js >= $MinNodeMajor.$MinNodeMinor.0 is required (found $raw).`nMilo requires node:sqlite, which is built into Node.js 22.13+ and 24+."
+  }
+}
+
+function Resolve-NpmExe {
+  $npmCmd = Get-Command 'npm.cmd' -ErrorAction SilentlyContinue
+  if ($npmCmd) { return $npmCmd.Source }
+  $npm = Require-Command 'npm' 'Install Node.js >= 22.13 (which includes npm): winget install OpenJS.NodeJS.LTS'
+  return $npm.Source
+}
+
+function Write-Utf8NoBom {
+  param(
+    [string]$Path,
+    [string]$Content
+  )
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
+}
+
+function Write-Wrappers {
+  param(
+    [string]$Name,
+    [string]$TargetJs,
+    [string]$NodeExe,
+    [string]$DestDir
+  )
+  $cmdPath = Join-Path $DestDir "$Name.cmd"
+  $cmdLines = @(
+    '@echo off',
+    "if exist `"$NodeExe`" (",
+    "  `"$NodeExe`" `"$TargetJs`" %*",
+    ') else (',
+    "  node `"$TargetJs`" %*",
+    ')'
+  ) -join "`r`n"
+  Write-Utf8NoBom -Path $cmdPath -Content ($cmdLines + "`r`n")
+
+  # Also emit an extensionless POSIX sh wrapper so Git Bash / MSYS users can run `milo`.
+  $shPath = Join-Path $DestDir $Name
+  $posixNode = $NodeExe -replace '\\', '/'
+  $posixTarget = $TargetJs -replace '\\', '/'
+  $shLines = @(
+    '#!/usr/bin/env sh',
+    'set -eu',
+    "if [ -x `"$posixNode`" ]; then",
+    "  exec `"$posixNode`" `"$posixTarget`" `"`$@`"",
+    'fi',
+    "exec node `"$posixTarget`" `"`$@`""
+  ) -join "`n"
+  Write-Utf8NoBom -Path $shPath -Content ($shLines + "`n")
+}
+
+function Add-ToUserPath {
+  param([string]$Dir)
+  $normalized = [System.IO.Path]::GetFullPath($Dir).TrimEnd('\')
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  $entries = @()
+  if ($userPath) {
+    $entries = @($userPath -split ';' | Where-Object { $_ -and $_.Trim() })
+  }
+  $inUser = $false
+  foreach ($entry in $entries) {
+    if ($entry.Trim().TrimEnd('\') -ieq $normalized) {
+      $inUser = $true
+      break
+    }
+  }
+  if (-not $inUser) {
+    $newUserPath = if ($entries.Count -gt 0) { ($entries + $normalized) -join ';' } else { $normalized }
+    [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+  }
+
+  $sessionEntries = @()
+  if ($env:Path) {
+    $sessionEntries = @($env:Path -split ';' | Where-Object { $_ -and $_.Trim() })
+  }
+  $inSession = $false
+  foreach ($entry in $sessionEntries) {
+    if ($entry.Trim().TrimEnd('\') -ieq $normalized) {
+      $inSession = $true
+      break
+    }
+  }
+  if (-not $inSession) {
+    $env:Path = if ($env:Path) { "$normalized;$env:Path" } else { $normalized }
+  }
+  return (-not $inUser)
+}
+
+function Test-IsAdmin {
+  try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  } catch {
+    return $false
+  }
+}
+
+$null = Require-Command 'git' 'Install Git for Windows: winget install Git.Git'
+$nodeCmd = Require-Command 'node' 'Install Node.js >= 22.13: winget install OpenJS.NodeJS.LTS'
+$NpmExe = Resolve-NpmExe
+Check-NodeVersion
+
+$NodeExe = $nodeCmd.Source
+$InstallParent = Split-Path -Parent $InstallDir
+if ($InstallParent -and -not (Test-Path $InstallParent)) {
+  New-Item -ItemType Directory -Force -Path $InstallParent | Out-Null
+}
+if (-not (Test-Path $TargetBinDir)) {
+  New-Item -ItemType Directory -Force -Path $TargetBinDir | Out-Null
+}
+
+$GitDir = Join-Path $InstallDir '.git'
+if (Test-Path $GitDir) {
+  Write-Host "[1/5] Updating Milo in $InstallDir (branch: $TargetBranch)..."
+  $dirty = (& git -C $InstallDir status --porcelain | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to inspect git status in $InstallDir."
+  }
+  if ($dirty) {
+    throw "Error: $InstallDir has uncommitted local changes. Commit or stash them first."
+  }
+  Invoke-Checked 'git' @('-C', $InstallDir, 'fetch', 'origin', $TargetBranch, '--tags')
+  & git -C $InstallDir show-ref --verify --quiet "refs/heads/$TargetBranch"
+  if ($LASTEXITCODE -eq 0) {
+    Invoke-Checked 'git' @('-C', $InstallDir, 'checkout', $TargetBranch)
+  } else {
+    Invoke-Checked 'git' @('-C', $InstallDir, 'checkout', '-B', $TargetBranch, "origin/$TargetBranch")
+  }
+  Invoke-Checked 'git' @('-C', $InstallDir, 'pull', '--ff-only', 'origin', $TargetBranch)
+} elseif ((Test-Path $InstallDir) -and ((Get-ChildItem -Force -Path $InstallDir | Measure-Object).Count -gt 0)) {
+  throw "Error: $InstallDir exists and is not a git repository."
+} else {
+  Write-Host "[1/5] Cloning Milo ($TargetBranch) into $InstallDir..."
+  Invoke-Checked 'git' @('clone', '--branch', $TargetBranch, $RepoUrl, $InstallDir)
+}
+
+$prevNodeEnv = $env:NODE_ENV
+$hadNodeEnv = Test-Path Env:NODE_ENV
+try {
+  # Keep devDependencies even if NODE_ENV=production is set in the shell.
+  $env:NODE_ENV = 'development'
+
+  Write-Host '[2/5] Installing CLI dependencies...'
+  if (Test-Path (Join-Path $InstallDir 'package-lock.json')) {
+    Invoke-Checked $NpmExe @('--prefix', $InstallDir, 'ci', '--include=dev', '--no-audit', '--no-fund', '--loglevel=info')
+  } else {
+    Invoke-Checked $NpmExe @('--prefix', $InstallDir, 'install', '--include=dev', '--no-audit', '--no-fund', '--loglevel=info')
+  }
+
+  Write-Host '[3/5] Building CLI...'
+  Invoke-Checked $NpmExe @('--prefix', $InstallDir, 'run', 'build')
+
+  $WebDir = Join-Path $InstallDir 'web'
+  Write-Host '[4/5] Installing Web UI dependencies...'
+  if (Test-Path (Join-Path $WebDir 'package-lock.json')) {
+    Invoke-Checked $NpmExe @('--prefix', $WebDir, 'ci', '--include=dev', '--no-audit', '--no-fund', '--loglevel=info')
+  } else {
+    Invoke-Checked $NpmExe @('--prefix', $WebDir, 'install', '--include=dev', '--no-audit', '--no-fund', '--loglevel=info')
+  }
+
+  Write-Host '[5/5] Building Web UI...'
+  Invoke-Checked $NpmExe @('--prefix', $WebDir, 'run', 'build')
+} finally {
+  if ($hadNodeEnv) {
+    $env:NODE_ENV = $prevNodeEnv
+  } else {
+    Remove-Item Env:NODE_ENV -ErrorAction SilentlyContinue
+  }
+}
+
+Write-Wrappers -Name 'milo' -TargetJs (Join-Path $InstallDir 'dist\bin\cli.js') -NodeExe $NodeExe -DestDir $TargetBinDir
+Write-Wrappers -Name 'milo-web' -TargetJs (Join-Path $InstallDir 'dist\bin\web.js') -NodeExe $NodeExe -DestDir $TargetBinDir
+
+$MiloCmd = Join-Path $TargetBinDir 'milo.cmd'
+$MiloWebCmd = Join-Path $TargetBinDir 'milo-web.cmd'
+
+try {
+  & $MiloCmd completions install *> $null
+} catch {
+  # Best-effort completion install.
+}
+
+$VersionStr = (& $MiloCmd --version | Out-String).Trim()
+if ($LASTEXITCODE -ne 0) {
+  throw 'Error: failed to verify installed milo binary.'
+}
+
+$AddedToPath = Add-ToUserPath -Dir $TargetBinDir
+
+Write-Host ''
+Write-Host "Installed Milo $VersionStr"
+Write-Host "  Source:  $InstallDir"
+Write-Host "  Command: $MiloCmd"
+Write-Host "  Web UI:  $MiloWebCmd"
+if ($AddedToPath) {
+  Write-Host "  PATH:    Added $TargetBinDir to your user PATH (open a new terminal if another window cannot find 'milo')"
+}
+
+$IsInteractive = [Environment]::UserInteractive -and (-not [Console]::IsInputRedirected)
+$MiloHome = if ($env:MILO_HOME -and $env:MILO_HOME.Trim()) { $env:MILO_HOME.Trim() } else { Join-Path $HOME '.milo' }
+$ConfigFile = Join-Path $MiloHome 'config.yml'
+
+if ($IsInteractive -and (-not (Test-Path $ConfigFile))) {
+  Write-Host ''
+  $setupReply = Read-Host "No Milo config found at $ConfigFile. Run 'milo setup' now? [Y/n]"
+  if ($setupReply -notmatch '^(n|no)$') {
+    & $MiloCmd setup
+  }
+}
+
+if (-not $InstallService) {
+  if ($IsInteractive) {
+    Write-Host ''
+    $serviceReply = Read-Host "Install and start 'milo serve' as a background service? [y/N]"
+    if ($serviceReply -match '^(y|yes)$') {
+      $InstallService = '1'
+    } else {
+      $InstallService = '0'
+    }
+  } else {
+    $InstallService = '0'
+  }
+}
+
+if ($InstallService -eq '1' -or $InstallService -ieq 'true') {
+  Write-Host ''
+  Write-Host 'Installing background service...'
+  if (Test-IsAdmin) {
+    Invoke-Checked $MiloCmd @('service', 'install', '--system')
+  } else {
+    Invoke-Checked $MiloCmd @('service', 'install')
+  }
+}
+
+Write-Host ''
+Write-Host 'Next steps:'
+Write-Host '  milo setup                 # configure provider, API key, and gateways'
+if ($InstallService -eq '1' -or $InstallService -ieq 'true') {
+  Write-Host '  milo service status        # check the background service'
+  Write-Host '  milo service logs -f       # follow service logs'
+} else {
+  Write-Host '  milo serve                 # run bot gateways and web UI'
+  Write-Host '  milo service install       # or install milo serve as a background service'
+}
+Write-Host '  milo update                # pull new commits from GitHub and rebuild'
+Write-Host '  milo export / milo import  # back up or migrate ~/.milo'
