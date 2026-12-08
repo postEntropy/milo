@@ -515,6 +515,7 @@ describe('an always answer', () => {
 
   it('gives a chain no key at all', () => {
     expect(approvalKey('shell_command', { command: 'cd app && npm test' }, '/p')).toBeNull()
+    expect(approvalKey('shell_command', { command: 'Get-Service sshd', elevate: true }, '/p')).toBeNull()
     expect(approvalScope(approvalKey('shell_command', { command: 'cd app && npm test' }, '/p'))).toBeNull()
   })
 

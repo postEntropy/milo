@@ -2,7 +2,13 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { encodePowerShell, shellTool, windowsShellSpec } from '../src/core/tools/shell.js'
+import {
+  encodePowerShell,
+  shellTool,
+  windowsElevateLauncherCommand,
+  windowsElevateWrapperScript,
+  windowsShellSpec,
+} from '../src/core/tools/shell.js'
 
 const ctx = { cwd: process.cwd(), signal: new AbortController().signal }
 
@@ -73,5 +79,28 @@ describe('windowsShellSpec', () => {
       file: 'cmd.exe',
       args: ['/d', '/s', '/c', 'chcp 65001 >nul && dir /b'],
     })
+  })
+
+  it('builds a UTF-8 wrapper script and RunAs launcher for elevated Windows runs', () => {
+    const script = windowsElevateWrapperScript({
+      command: "Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'",
+      cwd: "C:\\Users\\leo's",
+      logFile: 'C:\\Temp\\out.log',
+      exitFile: 'C:\\Temp\\exit.code',
+    })
+    expect(script).toContain("Set-Location -LiteralPath 'C:\\Users\\leo''s'")
+    expect(script).toContain('UTF8Encoding')
+    expect(script).toContain("Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'")
+
+    const launcher = windowsElevateLauncherCommand("C:\\Temp\\leo's\\run.ps1")
+    expect(launcher).toContain('-Verb RunAs -Wait')
+    expect(launcher).toContain("'C:\\Temp\\leo''s\\run.ps1'")
+  })
+
+  it('rejects elevate on non-Windows platforms', async () => {
+    if (process.platform === 'win32') return
+    const result = await shellTool.execute({ command: 'id', elevate: true }, ctx)
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain('Windows')
   })
 })

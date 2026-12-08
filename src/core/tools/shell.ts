@@ -1,7 +1,7 @@
 import { exec, execFile } from 'node:child_process'
-import { homedir } from 'node:os'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
-import { existsSync } from 'node:fs'
 import { z } from 'zod'
 import type { Tool, ToolResult } from './types.js'
 import { clipMiddle } from './output.js'
@@ -21,6 +21,12 @@ const schema = z.object({
     .enum(['powershell', 'cmd'])
     .optional()
     .describe('Windows only: choose "powershell" (default) or "cmd". Ignored on Linux/macOS.'),
+  elevate: z
+    .boolean()
+    .optional()
+    .describe(
+      'Windows only: run the command elevated via a UAC Administrator prompt and wait for it to finish.',
+    ),
   cwd: z.string().optional().describe('Working directory, relative to the working directory.'),
   timeoutMs: z
     .number()
@@ -200,6 +206,50 @@ export function windowsShellSpec(
   }
 }
 
+function psSingleQuote(value: string): string {
+  return value.replace(/'/g, "''")
+}
+
+export function windowsElevateWrapperScript(options: {
+  command: string
+  shell?: WindowsShell
+  cwd: string
+  logFile: string
+  exitFile: string
+}): string {
+  const inner =
+    options.shell === 'cmd'
+      ? `$spec = @('/d', '/s', '/c', 'chcp 65001 >nul && ${psSingleQuote(options.command)}'); & cmd.exe @spec`
+      : options.command
+  return [
+    "$ErrorActionPreference = 'Continue'",
+    '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    '$OutputEncoding = [System.Text.Encoding]::UTF8',
+    `$__miloLog = '${psSingleQuote(options.logFile)}'`,
+    `$__miloExit = '${psSingleQuote(options.exitFile)}'`,
+    '$__miloCode = 0',
+    'try {',
+    `  Set-Location -LiteralPath '${psSingleQuote(options.cwd)}'`,
+    '  $global:LASTEXITCODE = 0',
+    `  $__miloOut = & { ${inner} } *>&1 | Out-String`,
+    '  if ($null -ne $__miloOut) { [System.IO.File]::WriteAllText($__miloLog, $__miloOut, [System.Text.UTF8Encoding]::new($false)) }',
+    '  if (-not $?) { $__miloCode = if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 } }',
+    '  elseif ($LASTEXITCODE) { $__miloCode = $LASTEXITCODE }',
+    '} catch {',
+    '  [System.IO.File]::WriteAllText($__miloLog, ($_ | Out-String), [System.Text.UTF8Encoding]::new($false))',
+    '  $__miloCode = 1',
+    '}',
+    '[System.IO.File]::WriteAllText($__miloExit, [string]$__miloCode, [System.Text.UTF8Encoding]::new($false))',
+    'exit $__miloCode',
+    '',
+  ].join('\n')
+}
+
+export function windowsElevateLauncherCommand(scriptPath: string): string {
+  return `Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', '${psSingleQuote(scriptPath)}')`
+}
+
 export const shellTool: Tool<ShellArgs> = {
   name: 'shell_command',
   description:
@@ -219,6 +269,27 @@ export const shellTool: Tool<ShellArgs> = {
 
     const canBackground = Boolean(ctx.jobs) && ctx.origin?.gateway !== ROUTINE_GATEWAY
     const sandboxed = ctx.sandbox === 'workspace'
+    if (args.elevate) {
+      if (process.platform !== 'win32') {
+        return {
+          content: '`elevate` is only supported on Windows. Use `sudo` on Linux/macOS if needed.',
+          isError: true,
+        }
+      }
+      if (sandboxed) {
+        return {
+          content: 'Cannot run an elevated command while the shell sandbox is on.',
+          isError: true,
+        }
+      }
+      if (args.background) {
+        return {
+          content: 'Elevated commands cannot run as background jobs; omit `background`.',
+          isError: true,
+        }
+      }
+      return runElevatedWindows(args, cwd, ctx.signal)
+    }
     // A job is started by the manager from a command string, so there is no place
     // to put the box around it. Saying so is better than starting something the
     // person believed was contained.
@@ -342,4 +413,65 @@ export const shellTool: Tool<ShellArgs> = {
       )
     })
   },
+}
+
+async function runElevatedWindows(
+  args: ShellArgs,
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<ToolResult> {
+  const dir = mkdtempSync(path.join(tmpdir(), 'milo-uac-'))
+  const scriptPath = path.join(dir, 'run.ps1')
+  const logFile = path.join(dir, 'output.log')
+  const exitFile = path.join(dir, 'exit.code')
+  const timeout = Math.min(args.timeoutMs ?? MAX_TIMEOUT, MAX_TIMEOUT)
+
+  try {
+    writeFileSync(
+      scriptPath,
+      windowsElevateWrapperScript({
+        command: args.command,
+        shell: args.shell,
+        cwd,
+        logFile,
+        exitFile,
+      }),
+      'utf8',
+    )
+
+    const spec = windowsShellSpec(windowsElevateLauncherCommand(scriptPath), 'powershell')
+    return await new Promise<ToolResult>((resolve) => {
+      execFile(
+        spec.file,
+        spec.args,
+        { cwd, timeout, maxBuffer: MAX_BUFFER, signal, windowsHide: true },
+        (error, stdout, stderr) => {
+          if (error?.killed) {
+            resolve({
+              content: `Elevated command timed out after ${timeout}ms (the Windows UAC prompt may still be waiting for approval).`,
+              isError: true,
+            })
+            return
+          }
+          if (error || !existsSync(exitFile)) {
+            const detail = `${stdout}${stderr ? `${stdout ? '\n' : ''}${stderr}` : ''}`.trim()
+            resolve({
+              content:
+                'The Windows UAC elevation prompt was canceled or failed to run.' +
+                (detail ? `\n${clipMiddle(detail, MAX_OUTPUT)}` : ''),
+              isError: true,
+            })
+            return
+          }
+          const rawCode = readFileSync(exitFile, 'utf8').trim()
+          const exitCode = Number.parseInt(rawCode, 10)
+          const code = Number.isNaN(exitCode) ? 1 : exitCode
+          const output = existsSync(logFile) ? readFileSync(logFile, 'utf8').trim() : ''
+          resolve({ content: `exit ${code}\n${clipMiddle(output || '(no output)', MAX_OUTPUT)}` })
+        },
+      )
+    })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }

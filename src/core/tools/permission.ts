@@ -275,6 +275,7 @@ export function approvalKey(tool: string, args: unknown, cwd: string): string | 
   ) return null
 
   if (tool === 'shell_command') {
+    if (record.elevate === true) return null
     const command = typeof record.command === 'string' ? record.command : ''
     const parsed = parseShell(command)
     // A chain is not one act: `cd app && rm -rf build` and `cd app && npm test`
