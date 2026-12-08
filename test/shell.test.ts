@@ -2,7 +2,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { shellTool } from '../src/core/tools/shell.js'
+import { encodePowerShell, shellTool, windowsShellSpec } from '../src/core/tools/shell.js'
 
 const ctx = { cwd: process.cwd(), signal: new AbortController().signal }
 
@@ -52,5 +52,26 @@ describe('shell_command', () => {
     )
     expect(result.isError).toBe(true)
     expect(result.content).toContain('outside')
+  })
+})
+
+describe('windowsShellSpec', () => {
+  it('defaults to PowerShell with UTF-8 encoding via -EncodedCommand', () => {
+    const spec = windowsShellSpec('Get-Service "ssh-agent"')
+    expect(spec.file).toBe('powershell.exe')
+    expect(spec.args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-EncodedCommand'])
+    expect(spec.args[3]).toBe(encodePowerShell('Get-Service "ssh-agent"'))
+
+    const decoded = Buffer.from(spec.args[3]!, 'base64').toString('utf16le')
+    expect(decoded).toContain('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8')
+    expect(decoded).toContain('Get-Service "ssh-agent"')
+  })
+
+  it('runs cmd with UTF-8 codepage when requested', () => {
+    const spec = windowsShellSpec('dir /b', 'cmd')
+    expect(spec).toEqual({
+      file: 'cmd.exe',
+      args: ['/d', '/s', '/c', 'chcp 65001 >nul && dir /b'],
+    })
   })
 })

@@ -7,8 +7,20 @@ import type { Tool, ToolResult } from './types.js'
 import { clipMiddle } from './output.js'
 import { resolveScopedPath } from './walk.js'
 
+export type WindowsShell = 'powershell' | 'cmd'
+
 const schema = z.object({
-  command: z.string().describe('Shell command to run (executed with /bin/sh).'),
+  command: z
+    .string()
+    .describe(
+      process.platform === 'win32'
+        ? 'Shell command to run (executed with PowerShell by default).'
+        : 'Shell command to run (executed with /bin/sh).',
+    ),
+  shell: z
+    .enum(['powershell', 'cmd'])
+    .optional()
+    .describe('Windows only: choose "powershell" (default) or "cmd". Ignored on Linux/macOS.'),
   cwd: z.string().optional().describe('Working directory, relative to the working directory.'),
   timeoutMs: z
     .number()
@@ -162,6 +174,32 @@ function sandboxPath(workspace: string): string {
   ].filter((entry) => existsSync(entry)).join(path.delimiter)
 }
 
+/**
+ * Encodes a PowerShell command with UTF-8 console output so Windows codepages
+ * (e.g. CP850/CP1252) do not garble localized errors or output, and `-EncodedCommand`
+ * avoids `cmd.exe` quote-escaping bugs.
+ */
+export function encodePowerShell(command: string): string {
+  const script = `[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`
+  return Buffer.from(script, 'utf16le').toString('base64')
+}
+
+export function windowsShellSpec(
+  command: string,
+  shell: WindowsShell = 'powershell',
+): { file: string; args: string[] } {
+  if (shell === 'cmd') {
+    return {
+      file: 'cmd.exe',
+      args: ['/d', '/s', '/c', `chcp 65001 >nul && ${command}`],
+    }
+  }
+  return {
+    file: 'powershell.exe',
+    args: ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodePowerShell(command)],
+  }
+}
+
 export const shellTool: Tool<ShellArgs> = {
   name: 'shell_command',
   description:
@@ -255,6 +293,15 @@ export const shellTool: Tool<ShellArgs> = {
 
     return new Promise<ToolResult>((resolve) => {
       if (sandboxed) {
+        if (process.platform === 'win32') {
+          resolve({
+            content:
+              'The shell sandbox (sandbox: workspace) relies on bubblewrap (bwrap) and is only supported on Linux. ' +
+              'Set `sandbox: off` in the config on Windows.',
+            isError: true,
+          })
+          return
+        }
         // The workspace is the project's folder; a turn with no project works in
         // its own cwd, so that is the only thing it may write to.
         const workspace = ctx.confineTo ?? ctx.cwd
@@ -274,6 +321,16 @@ export const shellTool: Tool<ShellArgs> = {
               TERM: process.env.TERM ?? 'dumb',
             },
           },
+          (error, stdout, stderr) => done(resolve, error, stdout, stderr),
+        )
+        return
+      }
+      if (process.platform === 'win32') {
+        const spec = windowsShellSpec(args.command, args.shell)
+        execFile(
+          spec.file,
+          spec.args,
+          { cwd, timeout, maxBuffer: MAX_BUFFER, signal: ctx.signal, windowsHide: true },
           (error, stdout, stderr) => done(resolve, error, stdout, stderr),
         )
         return
