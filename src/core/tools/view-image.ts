@@ -11,10 +11,17 @@ const schema = z.object({
 
 export type ViewImageArgs = z.infer<typeof schema>
 
+const screenshotHint =
+  process.platform === 'win32'
+    ? 'PowerShell `System.Drawing` / `CopyFromScreen`'
+    : process.platform === 'darwin'
+      ? '`screencapture`'
+      : '`grim` on Wayland, `scrot` on X11'
+
 export const viewImageTool: Tool<ViewImageArgs> = {
   name: 'view_image',
   description:
-    "Look at a picture on this machine yourself — a screenshot, a photo, a diagram — and answer about what is in it. The picture comes back to you, not to the person: `send_file` is what puts one in the chat. A png or a jpeg; take a screenshot with `shell_command` (`grim` on Wayland, `scrot` on X11) and look at the file it wrote, rather than serving it over HTTP for the browser.",
+    `Look at a picture on this machine yourself — a screenshot, a photo, a diagram — and answer about what is in it. The picture comes back to you, not to the person: \`send_file\` is what puts one in the chat. A png or a jpeg; take a screenshot with \`shell_command\` (${screenshotHint}) and look at the file it wrote, rather than serving it over HTTP for the browser.`,
   schema,
   readOnly: true,
   concurrent: true,

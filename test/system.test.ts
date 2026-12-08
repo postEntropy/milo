@@ -1,6 +1,12 @@
 import os from 'node:os'
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_SYSTEM_PROMPT, buildSystemPrompt, formatToolSignature, type PanelFacts } from '../src/core/agent/system.js'
+import {
+  DEFAULT_SYSTEM_PROMPT,
+  buildSystemPrompt,
+  formatHostLines,
+  formatToolSignature,
+  type PanelFacts,
+} from '../src/core/agent/system.js'
 import { scratchDir } from '../src/core/config/paths.js'
 import type { ToolSpec } from '../src/core/providers/types.js'
 import type { McpFacts } from '../src/core/mcp/servers.js'
@@ -648,5 +654,22 @@ describe('what Milo knows about its own setup', () => {
     // A routine's answer is not only text.
     expect(prompt).toContain('deliver files')
     expect(prompt).toContain('`shell_command` and `send_file` in `allow`')
+  })
+
+  it('adds Windows shell and UAC guidance only on win32 hosts', () => {
+    const winLines = formatHostLines({
+      platform: 'win32',
+      arch: 'x64',
+      shell: 'powershell.exe',
+    }).join('\n')
+    expect(winLines).toContain('PowerShell with UTF-8 output')
+    expect(winLines).toContain('elevate: true')
+
+    const linuxLines = formatHostLines({
+      platform: 'linux',
+      arch: 'x64',
+      shell: 'bash',
+    }).join('\n')
+    expect(linuxLines).not.toContain('elevate: true')
   })
 })

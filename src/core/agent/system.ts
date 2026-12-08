@@ -924,7 +924,7 @@ function detectHostEnvironment(): HostEnvironment {
   const sessionType =
     nonEmpty(env.XDG_SESSION_TYPE) ??
     (platform === 'linux' ? (env.WAYLAND_DISPLAY ? 'wayland' : env.DISPLAY ? 'x11' : undefined) : undefined)
-  const shellPath = nonEmpty(env.SHELL) ?? (platform === 'win32' ? nonEmpty(env.ComSpec) : undefined)
+  const shellPath = nonEmpty(env.SHELL) ?? (platform === 'win32' ? 'powershell.exe' : undefined)
   const termProgram = nonEmpty(env.TERM_PROGRAM)
   const terminal = termProgram ? (env.TMUX ? `${termProgram} (tmux)` : termProgram) : env.TMUX ? 'tmux' : undefined
 
@@ -948,7 +948,7 @@ function detectHostEnvironment(): HostEnvironment {
   }
 }
 
-function formatHostLines(host: HostEnvironment): string[] {
+export function formatHostLines(host: HostEnvironment): string[] {
   const hostParts = [`${host.platform}/${host.arch}`]
   if (host.distro) {
     hostParts.push(host.distroBase ? `${host.distro} (${host.distroBase}-based)` : host.distro)
@@ -973,6 +973,12 @@ function formatHostLines(host: HostEnvironment): string[] {
     lines.push(`- Shell: ${shellParts.join(' · ')}`)
   } else if (host.terminal) {
     lines.push(`- Terminal: ${host.terminal}`)
+  }
+
+  if (host.platform === 'win32') {
+    lines.push(
+      '- Windows: shell_command runs PowerShell with UTF-8 output; use PowerShell/Windows commands rather than POSIX tools (head, find, sudo), and pass elevate: true for Administrator actions (triggers a Windows UAC prompt; chat or yolo permission does not grant Admin).',
+    )
   }
 
   return lines

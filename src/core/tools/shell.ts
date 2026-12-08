@@ -254,7 +254,9 @@ export const shellTool: Tool<ShellArgs> = {
   name: 'shell_command',
   description:
     'Run a shell command and return its combined stdout/stderr and exit code. Requires user confirmation. ' +
-    'A command that walks a large tree (`du`, `find` over a whole disk) can outlast the default and be killed at the timeout — bound it with `timeout`, raise `timeoutMs`, or set `background: true` for a long command (no timeout). ' +
+    (process.platform === 'win32'
+      ? 'A command that walks a large tree can outlast the default and be killed at the timeout — bound it, raise `timeoutMs`, or set `background: true` for a long command (no timeout). '
+      : 'A command that walks a large tree (`du`, `find` over a whole disk) can outlast the default and be killed at the timeout — bound it with `timeout`, raise `timeoutMs`, or set `background: true` for a long command (no timeout). ') +
     'By default (`detach` false/omitted), a background job belongs to this turn: Milo waits for its result with `job_wait` (or before finishing the turn) and continues in the same turn without a separate duplicate notice. ' +
     'Set `detach: true` only for an independent server or background job the person asked to leave running after the turn; `notify` (`auto`, `always`, `never`) applies only to that separate post-turn notice (use `detach: true` with `notify: "never"` for a silent independent job; failures are still reported).',
   schema,
