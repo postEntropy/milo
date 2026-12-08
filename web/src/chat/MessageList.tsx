@@ -172,7 +172,7 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
           aria-label={label}
           onClick={copy}
         >
-          <Icon name={copied === 'copied' ? 'check' : 'copy'} size={13} />
+          <Icon name={copied === 'copied' ? 'check' : 'copy'} size={14} />
           {copied === 'failed' && <span className="message-tool-label">Copy failed</span>}
         </button>
       </div>
