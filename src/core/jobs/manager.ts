@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import {
   appendFileSync,
   closeSync,
@@ -13,6 +13,7 @@ import { logWarn } from '../../util/log.js'
 import { ensurePrivateDir, writePrivateFile } from '../../util/fs.js'
 import { jobDir, jobLogFile, jobMetaFile, jobsDir } from '../config/paths.js'
 import { readScope } from '../memory/types.js'
+import { windowsShellSpec } from '../tools/shell.js'
 import type {
   JobFacts,
   JobInfo,
@@ -126,14 +127,16 @@ export class JobManager {
     }
     this.jobs.set(id, job)
 
+    const spec = jobSpawnSpec(input.command)
     let child: ChildProcess
     try {
-      child = spawn('/bin/sh', ['-c', input.command], {
+      child = spawn(spec.file, spec.args, {
         cwd: input.cwd,
         stdio: ['ignore', 'pipe', 'pipe'],
         // A job is a command, not just its shell. Give it a process group so
         // stopping the job also stops the tools it started (npm, servers, etc.).
-        detached: true,
+        detached: spec.detached,
+        windowsHide: true,
       })
     } catch (error) {
       this.jobs.delete(id)
@@ -425,6 +428,18 @@ export class JobManager {
 
   private signalGroup(child: ChildProcess, signal: NodeJS.Signals): void {
     if (child.pid === undefined) return
+    if (process.platform === 'win32') {
+      // Windows has no Unix process groups; `taskkill /T` stops the whole tree.
+      execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, (error) => {
+        if (!error) return
+        try {
+          child.kill()
+        } catch {
+          // Process already exited.
+        }
+      })
+      return
+    }
     try {
       // `detached` makes the child's pid its process group id on the supported
       // Unix hosts. A negative pid signals the whole group, not only /bin/sh.
@@ -597,4 +612,14 @@ export class JobManager {
       return []
     }
   }
+}
+
+export function jobSpawnSpec(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+): { file: string; args: string[]; detached: boolean } {
+  if (platform === 'win32') {
+    return { ...windowsShellSpec(command), detached: false }
+  }
+  return { file: '/bin/sh', args: ['-c', command], detached: true }
 }

@@ -12,7 +12,7 @@ import type { ToolContext } from '../src/core/tools/types.js'
 const home = mkdtempSync(path.join(tmpdir(), 'milo-jobs-'))
 process.env.MILO_HOME = home
 
-const { JobManager, announceJob, attachJobNotifier, jobPrompt } = await import('../src/core/jobs/index.js')
+const { JobManager, announceJob, attachJobNotifier, jobPrompt, jobSpawnSpec } = await import('../src/core/jobs/index.js')
 const { SILENT } = await import('../src/core/silent.js')
 const { buildSystemPrompt } = await import('../src/core/agent/system.js')
 const { createJobStatusTool, createJobWaitTool, createJobKillTool } = await import('../src/core/tools/jobs.js')
@@ -46,6 +46,16 @@ describe('JobManager', () => {
     expect(job.exitCode).toBe(0)
     expect(job.lines.join('\n')).toContain('hello')
     await jobs.close()
+  })
+
+  it('uses PowerShell without Unix process-group detachment on Windows', () => {
+    const win = jobSpawnSpec('Get-Process', 'win32')
+    expect(win.file).toBe('powershell.exe')
+    expect(win.args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-EncodedCommand'])
+    expect(win.detached).toBe(false)
+
+    const nix = jobSpawnSpec('sleep 1', 'linux')
+    expect(nix).toEqual({ file: '/bin/sh', args: ['-c', 'sleep 1'], detached: true })
   })
 
   it('keeps the exit code of a command that failed', async () => {
