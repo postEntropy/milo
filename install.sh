@@ -123,6 +123,19 @@ require_cmd() {
   fi
 }
 
+node_version_ok() {
+  if ! command -v node >/dev/null 2>&1; then
+    return 1
+  fi
+  local raw major minor
+  raw="$(node -p "process.versions.node" 2>/dev/null | tr -d '\r' || true)"
+  [[ -n "$raw" ]] || return 1
+  major="${raw%%.*}"
+  minor="${raw#*.}"
+  minor="${minor%%.*}"
+  (( major > MIN_NODE_MAJOR || (major == MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR) ))
+}
+
 check_node_version() {
   local raw major minor
   raw="$(node -p "process.versions.node" | tr -d '\r')"
@@ -134,6 +147,149 @@ check_node_version() {
     echo "Milo requires node:sqlite, which is built into Node.js 22.13+ and 24+." >&2
     exit 1
   fi
+}
+
+run_privileged() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    echo "Error: root privileges or 'sudo' are required to install system packages." >&2
+    exit 1
+  fi
+}
+
+install_git() {
+  echo "[0/5] Installing missing prerequisite: git..."
+  local os_name
+  os_name="$(uname -s 2>/dev/null || echo "")"
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    if command -v winget.exe >/dev/null 2>&1; then
+      winget.exe install --id Git.Git --exact --accept-package-agreements --accept-source-agreements --silent
+      return
+    fi
+    echo "Error: 'git' is required. Install Git for Windows (winget install Git.Git) and re-run." >&2
+    exit 1
+  elif [[ "$os_name" == "Darwin" ]]; then
+    if command -v brew >/dev/null 2>&1; then
+      brew install git
+      return
+    fi
+    echo "Installing Xcode Command Line Tools (provides git)..."
+    xcode-select --install || true
+    echo "Complete the Xcode Command Line Tools prompt, then re-run this installer." >&2
+    exit 1
+  else
+    if command -v apt-get >/dev/null 2>&1; then
+      run_privileged apt-get update -qq
+      run_privileged apt-get install -y git
+    elif command -v dnf >/dev/null 2>&1; then
+      run_privileged dnf install -y git
+    elif command -v yum >/dev/null 2>&1; then
+      run_privileged yum install -y git
+    elif command -v pacman >/dev/null 2>&1; then
+      run_privileged pacman -Sy --noconfirm git
+    elif command -v apk >/dev/null 2>&1; then
+      run_privileged apk add --no-cache git
+    elif command -v zypper >/dev/null 2>&1; then
+      run_privileged zypper --non-interactive install git
+    else
+      echo "Error: could not install 'git' automatically (unsupported package manager). Install git manually and re-run." >&2
+      exit 1
+    fi
+  fi
+}
+
+install_node() {
+  if command -v node >/dev/null 2>&1 && ! node_version_ok; then
+    echo "[0/5] Upgrading Node.js to >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}..."
+  else
+    echo "[0/5] Installing missing prerequisite: Node.js (>= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR})..."
+  fi
+
+  local os_name
+  os_name="$(uname -s 2>/dev/null || echo "")"
+
+  if [[ "$IS_WINDOWS" -eq 1 ]]; then
+    if command -v winget.exe >/dev/null 2>&1; then
+      if command -v node >/dev/null 2>&1; then
+        winget.exe upgrade --id OpenJS.NodeJS.LTS --exact --accept-package-agreements --accept-source-agreements --silent || \
+          winget.exe install --id OpenJS.NodeJS.LTS --exact --accept-package-agreements --accept-source-agreements --silent
+      else
+        winget.exe install --id OpenJS.NodeJS.LTS --exact --accept-package-agreements --accept-source-agreements --silent
+      fi
+      local win_node_dir
+      win_node_dir="$(to_posix_path "${ProgramFiles:-C:\\Program Files}\\nodejs")"
+      if [[ -d "$win_node_dir" ]]; then
+        export PATH="${win_node_dir}:${PATH}"
+      fi
+      return
+    fi
+    echo "Error: Node.js >= ${MIN_NODE_MAJOR}.${MIN_NODE_MINOR} is required. Install it (winget install OpenJS.NodeJS.LTS) and re-run." >&2
+    exit 1
+  fi
+
+  if [[ "$os_name" == "Darwin" ]] && command -v brew >/dev/null 2>&1; then
+    if brew list node >/dev/null 2>&1; then
+      brew upgrade node || true
+    else
+      brew install node
+    fi
+    return
+  fi
+
+  local os_tag arch_raw arch_tag
+  case "$os_name" in
+    Linux) os_tag="linux" ;;
+    Darwin) os_tag="darwin" ;;
+    *)
+      echo "Error: automatic Node.js installation is not supported on OS '${os_name}'." >&2
+      exit 1
+      ;;
+  esac
+
+  arch_raw="$(uname -m 2>/dev/null || echo "")"
+  case "$arch_raw" in
+    x86_64|amd64) arch_tag="x64" ;;
+    aarch64|arm64) arch_tag="arm64" ;;
+    armv7l) arch_tag="armv7l" ;;
+    *)
+      echo "Error: unsupported CPU architecture '${arch_raw}' for automatic Node.js install." >&2
+      exit 1
+      ;;
+  esac
+
+  require_cmd curl
+  require_cmd tar
+
+  local base_url="https://nodejs.org/dist/latest-v22.x"
+  local tarball
+  tarball="$(curl -fsSL "${base_url}/SHASUMS256.txt" | awk -v pat="node-v22\\.[0-9]+\\.[0-9]+-${os_tag}-${arch_tag}\\.tar\\.gz$" '$2 ~ pat { print $2; exit }')"
+  if [[ -z "$tarball" ]]; then
+    echo "Error: could not find a Node.js v22 archive for ${os_tag}-${arch_tag}." >&2
+    exit 1
+  fi
+
+  local node_install_dir
+  if [[ "$(id -u)" -eq 0 ]]; then
+    node_install_dir="/usr/local/lib/nodejs/node-v22"
+  else
+    node_install_dir="${XDG_DATA_HOME:-$HOME/.local/share}/milo/node"
+  fi
+
+  local tmp_tar
+  tmp_tar="$(mktemp)"
+  curl -fsSL "${base_url}/${tarball}" -o "$tmp_tar"
+  rm -rf "$node_install_dir"
+  mkdir -p "$node_install_dir" "$BIN_DIR"
+  tar -xzf "$tmp_tar" -C "$node_install_dir" --strip-components=1
+  rm -f "$tmp_tar"
+
+  export PATH="${node_install_dir}/bin:${PATH}"
+  ln -sf "${node_install_dir}/bin/node" "${BIN_DIR}/node"
+  ln -sf "${node_install_dir}/bin/npm" "${BIN_DIR}/npm"
+  ln -sf "${node_install_dir}/bin/npx" "${BIN_DIR}/npx"
 }
 
 write_wrapper() {
@@ -164,7 +320,14 @@ EOF
   fi
 }
 
+if ! command -v git >/dev/null 2>&1; then
+  install_git
+fi
 require_cmd git
+
+if ! node_version_ok || ! command -v npm >/dev/null 2>&1; then
+  install_node
+fi
 require_cmd node
 require_cmd npm
 check_node_version

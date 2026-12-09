@@ -93,6 +93,21 @@ function Invoke-Checked {
   }
 }
 
+function Test-NodeVersionOk {
+  $nodeCmd = Get-Command 'node' -ErrorAction SilentlyContinue
+  if (-not $nodeCmd) { return $false }
+  try {
+    $raw = (& node -p "process.versions.node" 2>$null | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $raw) { return $false }
+    $parts = $raw.Split('.')
+    $major = [int]$parts[0]
+    $minor = [int]$parts[1]
+    return ($major -gt $MinNodeMajor) -or ($major -eq $MinNodeMajor -and $minor -ge $MinNodeMinor)
+  } catch {
+    return $false
+  }
+}
+
 function Check-NodeVersion {
   $raw = (& node -p "process.versions.node" | Out-String).Trim()
   if ($LASTEXITCODE -ne 0 -or -not $raw) {
@@ -111,6 +126,89 @@ function Resolve-NpmExe {
   if ($npmCmd) { return $npmCmd.Source }
   $npm = Require-Command 'npm' 'Install Node.js >= 22.13 (which includes npm): winget install OpenJS.NodeJS.LTS'
   return $npm.Source
+}
+
+function Refresh-SessionPath {
+  $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  $entries = @()
+  $seen = @{}
+  foreach ($source in @($machinePath, $userPath, $env:Path)) {
+    if (-not $source) { continue }
+    foreach ($entry in ($source -split ';' | Where-Object { $_ -and $_.Trim() })) {
+      $trimmed = $entry.Trim()
+      $key = $trimmed.ToLowerInvariant()
+      if (-not $seen.ContainsKey($key)) {
+        $seen[$key] = $true
+        $entries += $trimmed
+      }
+    }
+  }
+  $env:Path = $entries -join ';'
+
+  $fallbackDirs = @(
+    (Join-Path $env:ProgramFiles 'Git\cmd'),
+    (Join-Path ${env:ProgramFiles(x86)} 'Git\cmd'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\Git\cmd'),
+    (Join-Path $env:ProgramFiles 'nodejs'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\nodejs')
+  )
+  foreach ($dir in $fallbackDirs) {
+    if ($dir -and (Test-Path $dir)) {
+      $key = $dir.TrimEnd('\').ToLowerInvariant()
+      if (-not $seen.ContainsKey($key)) {
+        $seen[$key] = $true
+        $env:Path = "$dir;$env:Path"
+      }
+    }
+  }
+}
+
+function Install-WithPackageManager {
+  param(
+    [string]$Name,
+    [string]$WingetId,
+    [string]$ChocoPkg,
+    [string]$ScoopPkg,
+    [switch]$UpgradeIfPresent
+  )
+  $winget = Get-Command 'winget' -ErrorAction SilentlyContinue
+  if ($winget) {
+    if ($UpgradeIfPresent) {
+      & $winget.Source upgrade --id $WingetId --exact --accept-package-agreements --accept-source-agreements --silent
+      if ($LASTEXITCODE -eq 0) {
+        Refresh-SessionPath
+        return
+      }
+    }
+    Invoke-Checked $winget.Source @('install', '--id', $WingetId, '--exact', '--accept-package-agreements', '--accept-source-agreements', '--silent')
+    Refresh-SessionPath
+    return
+  }
+
+  $scoop = Get-Command 'scoop' -ErrorAction SilentlyContinue
+  if ($scoop) {
+    if ($UpgradeIfPresent) {
+      & $scoop.Source update $ScoopPkg
+      if ($LASTEXITCODE -eq 0) {
+        Refresh-SessionPath
+        return
+      }
+    }
+    Invoke-Checked $scoop.Source @('install', $ScoopPkg)
+    Refresh-SessionPath
+    return
+  }
+
+  $choco = Get-Command 'choco' -ErrorAction SilentlyContinue
+  if ($choco) {
+    $verb = if ($UpgradeIfPresent) { 'upgrade' } else { 'install' }
+    Invoke-Checked $choco.Source @($verb, $ChocoPkg, '-y')
+    Refresh-SessionPath
+    return
+  }
+
+  throw "Error: '$Name' is missing and no supported package manager (winget, scoop, choco) was found. Install $Name manually and re-run."
 }
 
 function Write-Utf8NoBom {
@@ -202,7 +300,29 @@ function Test-IsAdmin {
   }
 }
 
+if (-not (Get-Command 'git' -ErrorAction SilentlyContinue)) {
+  Write-Host '[0/5] Installing missing prerequisite: Git...'
+  Install-WithPackageManager -Name 'Git' -WingetId 'Git.Git' -ChocoPkg 'git' -ScoopPkg 'git'
+}
 $null = Require-Command 'git' 'Install Git for Windows: winget install Git.Git'
+
+$hasNode = [bool](Get-Command 'node' -ErrorAction SilentlyContinue)
+$nodeOk = $hasNode -and (Test-NodeVersionOk)
+$hasNpm = [bool](Get-Command 'npm.cmd' -ErrorAction SilentlyContinue) -or [bool](Get-Command 'npm' -ErrorAction SilentlyContinue)
+if (-not $nodeOk -or -not $hasNpm) {
+  if ($hasNode -and -not $nodeOk) {
+    Write-Host "[0/5] Upgrading Node.js to >= $MinNodeMajor.$MinNodeMinor..."
+  } else {
+    Write-Host "[0/5] Installing missing prerequisite: Node.js LTS (>= $MinNodeMajor.$MinNodeMinor)..."
+  }
+  Install-WithPackageManager -Name 'Node.js LTS' -WingetId 'OpenJS.NodeJS.LTS' -ChocoPkg 'nodejs-lts' -ScoopPkg 'nodejs-lts' -UpgradeIfPresent:$hasNode
+  if (-not (Test-NodeVersionOk)) {
+    $stdNodeDir = Join-Path $env:ProgramFiles 'nodejs'
+    if (Test-Path (Join-Path $stdNodeDir 'node.exe')) {
+      $env:Path = "$stdNodeDir;$env:Path"
+    }
+  }
+}
 $nodeCmd = Require-Command 'node' 'Install Node.js >= 22.13: winget install OpenJS.NodeJS.LTS'
 $NpmExe = Resolve-NpmExe
 Check-NodeVersion
