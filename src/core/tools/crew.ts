@@ -101,6 +101,7 @@ export const crewTool: Tool<z.infer<typeof schema>> = {
       }
       if (args.action === 'remove') {
         const bot = await ctx.crew.remove(args.id)
+        await ctx.triggers?.removeForBot(bot.id)
         return { content: `Removed bot ${bot.name} (${bot.id}).` }
       }
       const bot = ctx.crew.get(args.id)

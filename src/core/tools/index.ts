@@ -39,7 +39,7 @@ import { shellTool } from './shell.js'
 import { createReadSkillTool } from './read-skill.js'
 import { taskTool } from './task.js'
 import { crewTool } from './crew.js'
-import { delegatedWorkTool } from './delegated-work.js'
+import { botTriggerTool } from './bot-trigger.js'
 import { todoTool } from './todo.js'
 import { taskListsTool } from './task-lists.js'
 import { instructionsTool } from './instructions.js'
@@ -77,6 +77,7 @@ export { searchHistoryTool } from './search-history.js'
 export { sendFileTool } from './send-file.js'
 export { shellTool } from './shell.js'
 export { taskTool } from './task.js'
+export { botTriggerTool } from './bot-trigger.js'
 export { todoTool } from './todo.js'
 export { taskListsTool } from './task-lists.js'
 export { createWebSearchTool } from './web-search.js'
@@ -110,7 +111,7 @@ export const builtinTools = [
   panelTool,
   taskTool,
   crewTool,
-  delegatedWorkTool,
+  botTriggerTool,
   todoTool,
   taskListsTool,
   providersTool,

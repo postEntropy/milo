@@ -10,8 +10,8 @@ import type { NewRoutine, Routine } from '../routines.js'
 import type { SessionSummary } from '../sessions/types.js'
 import type { TodoItem } from '../todos.js'
 import type { CrewStore } from '../crew.js'
-import type { DelegatedWorkStore } from '../delegated-work.js'
 import type { ComputerManager } from '../computer/session.js'
+import type { NewTriggerSource, SensorOutcome, TriggerSource, TriggerStore } from '../triggers/index.js'
 
 /**
  * How a session hands a tool the ability to write to its memory. Injected
@@ -71,7 +71,16 @@ export interface SettingsAdmin {
  * calls — and returns only what it finally answers. Delegation is one level:
  * the context handed to the subagent carries no `task` of its own.
  */
-export type TaskFn = (input: { description: string; prompt: string; name?: string; botId?: string; model?: string; provider?: string }) => Promise<ToolResult>
+export type TaskFn = (input: {
+  description: string
+  prompt: string
+  name?: string
+  botId?: string
+  model?: string
+  provider?: string
+  background?: boolean
+  allow?: string[]
+}) => Promise<ToolResult>
 
 /**
  * How a session hands a tool the install's routine list: read it, make one, change
@@ -137,7 +146,11 @@ export interface ToolContext {
   /** Absent on a context that cannot delegate (a subagent's own, a bare test one). */
   task?: TaskFn
   crew?: CrewStore
-  delegatedWork?: DelegatedWorkStore
+  triggers?: TriggerStore
+  testTriggerSource?: (
+    source: TriggerSource | NewTriggerSource,
+    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal },
+  ) => Promise<SensorOutcome>
   projectId?: string
   resolveProjectPath?: (id: string) => string | undefined
   /** Tools explicitly approved for an unattended run. */

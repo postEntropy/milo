@@ -64,7 +64,8 @@ export type PermissionAsker = (request: PermissionRequest) => Promise<Permission
  * false negative leaves someone looking at what was there before.
  */
 export function actsOnSomething(tool: Tool<unknown>, args: unknown): boolean {
-  if (tool.readOnly || tool.internal || tool.delegates) return false
+  if (tool.readOnly || tool.internal) return false
+  if (tool.delegates) return Boolean(tool.asksWhen?.(args))
   return !tool.asksWhen || tool.asksWhen(args)
 }
 
@@ -266,8 +267,9 @@ export function approvalKey(tool: string, args: unknown, cwd: string): string | 
     tool === 'gmail_draft' ||
     tool === 'gmail_modify' ||
     tool === 'mail_labels' ||
-    tool === 'delegated_work' ||
+    tool === 'task' ||
     tool === 'crew' ||
+    tool === 'bot_trigger' ||
     tool === 'providers' ||
     tool === 'settings' ||
     tool === 'computer_open' ||
@@ -396,7 +398,7 @@ export function withGrants(
   })
 }
 
-/** Delegated work may act only with its own grants, even in unrestricted mode. */
+/** Unattended runs may act only with their own grants, even in unrestricted mode. */
 export function withDelegatedGrants(policy: PermissionPolicy, granted: string[], cwd: string): PermissionPolicy {
   return wrapPolicy(policy, async (tool, args, options) => {
     const directory = options?.cwd ?? cwd
@@ -495,16 +497,101 @@ export function summarizeToolCall(args: unknown, tool?: string): string {
         return `Switch active provider to ${id}${model}`
       }
     }
-    if (tool === 'delegated_work') {
+    if (tool === 'bot_trigger') {
       const action = typeof record.action === 'string' ? record.action : 'create'
-      const objective = typeof record.objective === 'string' ? record.objective : typeof record.currentObjective === 'string' ? record.currentObjective : ''
+      const triggerName =
+        typeof record.name === 'string' && record.name.trim()
+          ? record.name.trim()
+          : typeof record.__triggerName === 'string' && record.__triggerName.trim()
+            ? record.__triggerName.trim()
+            : typeof record.id === 'string'
+              ? record.id
+              : ''
+      const botLabel = typeof record.__botName === 'string' && record.__botName.trim()
+        ? record.__botName.trim()
+        : typeof record.botId === 'string'
+          ? record.botId
+          : ''
+      const verb =
+        action === 'create'
+          ? 'Create trigger'
+          : action === 'update'
+            ? 'Update trigger'
+            : action === 'resume'
+              ? 'Resume trigger'
+              : action === 'remove'
+                ? 'Remove trigger'
+                : action === 'rotate_secret'
+                  ? 'Rotate webhook secret for trigger'
+                  : action === 'test'
+                    ? 'Test trigger command'
+                    : `${action} trigger`
+      const header = `${verb}${triggerName ? `: ${triggerName}` : ''}${botLabel ? ` (bot: ${botLabel})` : ''}`
+      const grants = Array.isArray(record.allow)
+        ? record.allow
+        : Array.isArray(record.__existingAllow)
+          ? record.__existingAllow
+          : []
+      const sourceKind = typeof record.sourceKind === 'string'
+        ? record.sourceKind
+        : typeof record.__existingSourceKind === 'string'
+          ? record.__existingSourceKind
+          : ''
+      const commandLine = typeof record.command === 'string' && record.command.trim()
+        ? `Command: ${record.command.trim()}`
+        : typeof record.__existingCommand === 'string' && record.__existingCommand.trim()
+          ? `Command: ${record.__existingCommand.trim()}`
+          : ''
+      const mcpDetail = sourceKind === 'mcp' && typeof record.server === 'string' && typeof record.tool === 'string'
+        ? `mcp (${record.server}/${record.tool})`
+        : sourceKind
+      const sourceLine = typeof record.__sourceLabel === 'string' && record.__sourceLabel.trim()
+        ? `Source: ${record.__sourceLabel.trim()}`
+        : mcpDetail
+          ? `Source: ${mcpDetail}`
+          : ''
+      const destLine = typeof record.__destination === 'string' && record.__destination.trim()
+        ? `Destination: ${record.__destination.trim()}`
+        : ''
+      const folderLine = typeof record.__folder === 'string' && record.__folder.trim()
+        ? `Folder: ${record.__folder.trim()}`
+        : ''
+      return [
+        header,
+        sourceLine,
+        commandLine,
+        action !== 'test' && action !== 'remove' && action !== 'rotate_secret'
+          ? `Unattended tools: ${grants.length ? grants.join(', ') : 'none'}`
+          : '',
+        destLine,
+        folderLine,
+      ].filter(Boolean).join('\n')
+    }
+    if (tool === 'task' && record.background === true) {
+      const label =
+        typeof record.name === 'string' && record.name.trim()
+          ? record.name.trim()
+          : typeof record.description === 'string' && record.description.trim()
+            ? record.description.trim()
+            : ''
+      const botLabel =
+        typeof record.__botName === 'string' && record.__botName.trim()
+          ? record.__botName.trim()
+          : typeof record.botId === 'string' && record.botId.trim()
+            ? record.botId.trim()
+            : ''
+      const promptText = typeof record.prompt === 'string' ? record.prompt.trim() : ''
       const grants = Array.isArray(record.allow) ? record.allow : []
-      return [`${action === 'create' ? 'Create' : action === 'update' ? 'Update' : 'Resume'} delegated work${typeof record.name === 'string' ? `: ${record.name}` : ''}`,
-        objective ? `Objective: ${objective}` : '', `Unattended tools: ${grants.length ? grants.join(', ') : 'none'}`,
-        typeof record.every === 'string' ? `Every: ${record.every}` : '', typeof record.at === 'string' ? `At: ${record.at}` : '',
-        Array.isArray(record.days) ? `Days: ${record.days.join(', ')}` : '', Array.isArray(record.dayOfMonth) ? `Dates: ${record.dayOfMonth.join(', ')}` : '', Array.isArray(record.month) ? `Months: ${record.month.join(', ')}` : '',
-        record.once === true ? 'Runs once' : '', typeof record.destination === 'string' ? `Destination: ${record.destination}` : '', typeof record.folder === 'string' ? `Folder: ${record.folder}` : '',
-        typeof record.currentSchedule === 'string' && record.currentSchedule ? `Current schedule: ${record.currentSchedule}` : '',
+      return [
+        `Run background subagent${label ? `: ${label}` : ''}${botLabel ? ` (bot: ${botLabel})` : ''}`,
+        promptText ? `Task: ${preview(promptText)}` : '',
+        `Unattended tools: ${grants.length ? grants.join(', ') : 'none'}`,
+        typeof record.__destination === 'string' && record.__destination.trim()
+          ? `Destination: ${record.__destination.trim()}`
+          : '',
+        typeof record.__folder === 'string' && record.__folder.trim()
+          ? `Folder: ${record.__folder.trim()}`
+          : '',
       ].filter(Boolean).join('\n')
     }
     if (tool === 'gmail_send' || tool === 'gmail_draft') {
