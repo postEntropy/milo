@@ -137,14 +137,6 @@ function crewRouteFromPath(pathname: string): CrewRoute {
   const path = pathname.replace(/\/+$/, '') || '/'
   const botMatch = /^\/crew\/bot\/([^/]+)$/.exec(path)
   if (botMatch) return { kind: 'bot', id: decodeURIComponent(botMatch[1]!) }
-  const workMatch = /^\/crew\/work\/([^/]+)(?:\/([^/]+))?$/.exec(path)
-  if (workMatch) {
-    return {
-      kind: 'work',
-      id: decodeURIComponent(workMatch[1]!),
-      runId: workMatch[2] ? decodeURIComponent(workMatch[2]) : null,
-    }
-  }
   return null
 }
 
@@ -508,11 +500,7 @@ export default function App() {
     } else if (view === 'work' && workRoute) {
       target = `${VIEW_PATH.work}/${encodeURIComponent(workRoute)}`
     } else if (view === 'crew' && crewRoute) {
-      target = crewRoute.kind === 'bot'
-        ? `${VIEW_PATH.crew}/bot/${encodeURIComponent(crewRoute.id)}`
-        : crewRoute.runId
-          ? `${VIEW_PATH.crew}/work/${encodeURIComponent(crewRoute.id)}/${encodeURIComponent(crewRoute.runId)}`
-          : `${VIEW_PATH.crew}/work/${encodeURIComponent(crewRoute.id)}`
+      target = `${VIEW_PATH.crew}/bot/${encodeURIComponent(crewRoute.id)}`
     } else if (view === 'chat') {
       if (pendingSessionPath.current && !sessionId) return
       if (sessionId) target = `/s/${encodeURIComponent(sessionId)}`
@@ -790,7 +778,7 @@ export default function App() {
       return
     }
     if (frame.type === 'routines-changed') { setRoutinesTick((current) => current + 1); return }
-    if (frame.type === 'crew-changed' || frame.type === 'delegated-work-changed') { setCrewTick((current) => current + 1); return }
+    if (frame.type === 'crew-changed' || frame.type === 'triggers-changed') { setCrewTick((current) => current + 1); return }
     if (frame.type === 'palette-state') {
       setSharedPalette({ sync: Boolean(frame.sync), palette: resolveColorPaletteId(frame.palette) })
       return

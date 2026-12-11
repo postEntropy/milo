@@ -49,7 +49,7 @@ const TOOL_ICONS: Record<string, IconName> = {
   drive_read: 'drive',
   task: 'spark',
   crew: 'crew',
-  delegated_work: 'crew',
+  bot_trigger: 'repeat',
   shell_command: 'terminal',
   browser_open: 'compass',
   browser_snapshot: 'eye',

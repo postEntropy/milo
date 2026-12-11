@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import type { CrewAvatar, CrewBot } from '../../../src/core/crew.js'
-import type { DelegatedWork } from '../../../src/core/delegated-work.js'
+import type { SensorOutcome, TriggerView } from '../../../src/core/triggers/index.js'
 import { api } from '../lib/api.js'
 import { formatDuration, stripMarkdown } from '../../../src/util/format.ts'
 import { message } from '../lib/format.js'
@@ -56,8 +56,6 @@ const BOT_ROLE_STARTERS = [
   },
 ]
 
-type WorkView = DelegatedWork & { scheduleLabel: string }
-
 function formatTiming(startedAt?: number, finishedAt?: number): string {
   if (!startedAt) return ''
   const when = new Date(startedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
@@ -69,7 +67,6 @@ function formatTiming(startedAt?: number, finishedAt?: number): string {
 
 export type CrewRoute =
   | { kind: 'bot'; id: string }
-  | { kind: 'work'; id: string; runId?: string | null }
   | null
 
 export function Crew({
@@ -84,7 +81,6 @@ export function Crew({
   onRoute?: (next: CrewRoute) => void
 }) {
   const [bots, setBots] = useState<CrewBot[] | null>(null)
-  const [work, setWork] = useState<WorkView[] | null>(null)
   const [localRoute, setLocalRoute] = useState<CrewRoute>(null)
   const route = controlledRoute !== undefined ? controlledRoute : localRoute
   const setRoute = useCallback(
@@ -95,15 +91,6 @@ export function Crew({
     [onRoute],
   )
   const selected = route?.kind === 'bot' ? route.id : null
-  const selectedWork = route?.kind === 'work' ? route.id : null
-  const openRun = route?.kind === 'work' ? (route.runId ?? null) : null
-  const setOpenRun = useCallback(
-    (runId: string | null) => {
-      if (route?.kind !== 'work') return
-      setRoute({ kind: 'work', id: route.id, runId })
-    },
-    [route, setRoute],
-  )
   const [customizing, setCustomizing] = useState(false)
   const [editing, setEditing] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -115,9 +102,6 @@ export function Crew({
   const [handle, setHandle] = useState('')
   const [instructions, setInstructions] = useState('')
   const [guidance, setGuidance] = useState('')
-  const [objective, setObjective] = useState('')
-  const [scheduleKind, setScheduleKind] = useState('every')
-  const [scheduleValue, setScheduleValue] = useState('')
   const [transcript, setTranscript] = useState<ChatMessage[] | null>(null)
   const [runError, setRunError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -125,10 +109,46 @@ export function Crew({
   const [saving, setSaving] = useState(false)
   const [showArchived, setShowArchived] = useState(false)
   const [query, setQuery] = useState('')
+  const [triggers, setTriggers] = useState<TriggerView[]>([])
+  const [openTriggerRun, setOpenTriggerRun] = useState<string | null>(null)
+  const [expandedTriggers, setExpandedTriggers] = useState<string[]>([])
+  const [creatingTrigger, setCreatingTrigger] = useState(false)
+  const [triggerName, setTriggerName] = useState('')
+  const [triggerSourceKind, setTriggerSourceKind] = useState<'schedule' | 'mail' | 'command' | 'mcp' | 'webhook'>('schedule')
+  const [triggerScheduleType, setTriggerScheduleType] = useState<'every' | 'at'>('every')
+  const [triggerEvery, setTriggerEvery] = useState('15m')
+  const [triggerAt, setTriggerAt] = useState('08:00')
+  const [triggerQuery, setTriggerQuery] = useState('')
+  const [triggerCommand, setTriggerCommand] = useState('')
+  const [triggerCommandCwd, setTriggerCommandCwd] = useState('')
+  const [triggerMcpServer, setTriggerMcpServer] = useState('')
+  const [triggerMcpTool, setTriggerMcpTool] = useState('')
+  const [triggerMcpArgs, setTriggerMcpArgs] = useState('')
+  const [triggerMcpItemsPath, setTriggerMcpItemsPath] = useState('')
+  const [triggerMcpKeyField, setTriggerMcpKeyField] = useState('')
+  const [triggerMcpSummaryField, setTriggerMcpSummaryField] = useState('')
+  const [triggerEveryMinutes, setTriggerEveryMinutes] = useState('5')
+  const [triggerKeyPath, setTriggerKeyPath] = useState('')
+  const [triggerSummaryPath, setTriggerSummaryPath] = useState('')
+  const [triggerPrompt, setTriggerPrompt] = useState('')
+  const [triggerMode, setTriggerMode] = useState<'per-item' | 'digest'>('per-item')
+  const [triggerSilent, setTriggerSilent] = useState(false)
+  const [triggerGateway, setTriggerGateway] = useState<'none' | 'web' | 'telegram' | 'discord'>('none')
+  const [triggerChatId, setTriggerChatId] = useState('')
+  const [triggerAllow, setTriggerAllow] = useState('')
+  const [triggerTesting, setTriggerTesting] = useState(false)
+  const [triggerTestResult, setTriggerTestResult] = useState<SensorOutcome | null>(null)
+  const [triggerTestsById, setTriggerTestsById] = useState<Record<string, SensorOutcome>>({})
+  const [triggerBusyId, setTriggerBusyId] = useState<string | null>(null)
+  const [webhookSecretBanner, setWebhookSecretBanner] = useState<{ botId: string; name: string; path: string; secret: string } | null>(null)
+  const [copiedSecret, setCopiedSecret] = useState(false)
   const generation = useRef(0)
 
   const openBot = (entry: CrewBot) => {
     setCreating(false)
+    setCreatingTrigger(false)
+    setTriggerTestResult(null)
+    setOpenTriggerRun(null)
     setRoute({ kind: 'bot', id: entry.id })
     setName(entry.name)
     setHandle(entry.handle ?? '')
@@ -138,36 +158,22 @@ export function Crew({
     setEditing(false)
   }
 
-  const openWorkItem = (entry: WorkView) => {
-    setCustomizing(false)
-    setEditing(false)
-    setRoute({ kind: 'work', id: entry.id, runId: null })
-    setObjective(entry.objective)
-    const restricted = entry.schedule?.kind === 'at' && Boolean(entry.schedule.days || entry.schedule.dayOfMonth || entry.schedule.month)
-    setScheduleKind(restricted ? 'existing' : entry.schedule?.kind ?? 'once')
-    setScheduleValue(
-      entry.schedule?.kind === 'every'
-        ? entry.scheduleLabel.replace(/^every /, '')
-        : entry.schedule?.kind === 'at'
-          ? entry.schedule.time
-          : '',
-    )
-  }
-
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const mine = ++generation.current
-    const [botsResult, workResult] = await Promise.allSettled([
+    const [botsResult, triggersResult] = await Promise.allSettled([
       api<CrewBot[]>('crew', { includeArchived: true }, signal),
-      api<WorkView[]>('delegated-work', undefined, signal),
+      api<TriggerView[]>('bot-triggers', undefined, signal),
     ])
     if (mine !== generation.current) return
-    const aborted = [botsResult, workResult].some(
+    const aborted = [botsResult, triggersResult].some(
       (result) => result.status === 'rejected' && result.reason instanceof DOMException && result.reason.name === 'AbortError',
     )
     if (aborted) return
     if (botsResult.status === 'fulfilled') setBots(botsResult.value)
-    if (workResult.status === 'fulfilled') setWork(workResult.value)
-    const failed = [botsResult, workResult].find((result): result is PromiseRejectedResult => result.status === 'rejected')
+    if (triggersResult.status === 'fulfilled') setTriggers(triggersResult.value)
+    const failed = [botsResult, triggersResult].find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    )
     setRefreshError(failed ? message(failed.reason) : null)
   }, [])
 
@@ -198,29 +204,32 @@ export function Crew({
   }, [refresh, tick])
 
   useEffect(() => {
-    if (!openRun) { setTranscript(null); setRunError(null); return }
+    if (!openTriggerRun) { setTranscript(null); setRunError(null); return }
     const controller = new AbortController()
     setTranscript(null)
     setRunError(null)
-    void api<TranscriptMessage[]>('run-transcript', { id: openRun }, controller.signal)
+    void api<TranscriptMessage[]>('run-transcript', { id: openTriggerRun }, controller.signal)
       .then((messages) => { if (!controller.signal.aborted) setTranscript(messages.map((entry, index) => ({ ...entry, id: `run-${index}` }))) })
       .catch((cause) => { if (!controller.signal.aborted) setRunError(message(cause)) })
     return () => controller.abort()
-  }, [openRun])
+  }, [openTriggerRun])
 
   const bot = bots?.find((entry) => entry.id === selected)
   const botAvatar = bot ? botAvatarOf(bot) : null
   const botState = bot?.assignments.at(-1)?.state
   const botRunning = bot?.assignments.some((entry) => entry.state === 'running') ?? false
+  const botTriggers = bot ? triggers.filter((entry) => entry.botId === bot.id) : []
   const needle = query.trim().toLowerCase()
   const matching = (bots ?? []).filter((entry) => !needle || [entry.name, entry.handle, entry.instructions, entry.assignments.at(-1)?.mission].some((text) => text?.toLowerCase().includes(needle)))
   const activeBots = matching.filter((entry) => entry.archivedAt === undefined)
   const archivedBots = matching.filter((entry) => entry.archivedAt !== undefined)
-  const job = work?.find((entry) => entry.id === selectedWork)
 
   const renderBotCard = (entry: CrewBot) => {
     const last = entry.assignments.at(-1)
     const avatar = botAvatarOf(entry)
+    const entryTriggers = triggers.filter((item) => item.botId === entry.id)
+    const erroredTriggers = entryTriggers.filter((item) => item.status === 'error').length
+    const activeTriggers = entryTriggers.filter((item) => item.enabled).length
     return <button className={`crew-bot-card ${last?.state === 'running' ? 'is-running' : ''} ${entry.archivedAt !== undefined ? 'is-archived' : ''}`} type="button" key={entry.id} onClick={() => openBot(entry)}>
       <div className="crew-bot-card-top">
         <span className="crew-bot-stage" style={{ '--bot-tone': botToneOf(avatar) } as CSSProperties}>
@@ -238,7 +247,13 @@ export function Crew({
       </div>
       {entry.instructions && !last?.mission && <p className="crew-instructions-preview">{stripMarkdown(entry.instructions)}</p>}
       {last?.mission && <p className="crew-bot-card-mission">{stripMarkdown(last.mission)}</p>}
-      {last && <span className="crew-bot-card-foot">{formatTiming(last.startedAt, last.finishedAt)}</span>}
+      {(last || entryTriggers.length > 0) && <div className="crew-bot-card-foot-row">
+        {last ? <span className="crew-bot-card-foot">{formatTiming(last.startedAt, last.finishedAt)}</span> : <span />}
+        {entryTriggers.length > 0 && <span className="crew-trigger-count">
+          <span className={`crew-trigger-dot ${erroredTriggers > 0 ? 'error' : activeTriggers > 0 ? 'active' : ''}`} />
+          <span>{erroredTriggers > 0 ? `${erroredTriggers} trigger error` : `${activeTriggers}/${entryTriggers.length} ${entryTriggers.length === 1 ? 'trigger' : 'triggers'}`}</span>
+        </span>}
+      </div>}
     </button>
   }
 
@@ -344,39 +359,231 @@ export function Crew({
     catch (cause) { setError(message(cause)) }
     finally { setSaving(false) }
   }
-  async function control(action: 'pause' | 'resume' | 'cancel') {
-    if (!job) return
-    if (action === 'cancel' && !(await confirm({
-      title: 'Cancel work?',
-      message: `Cancel "${job.name}"? Cancelled work cannot be resumed.`,
-      confirmLabel: 'Cancel work',
-      cancelLabel: 'Keep running',
+
+  const resetTriggerForm = () => {
+    setTriggerName('')
+    setTriggerSourceKind('schedule')
+    setTriggerScheduleType('every')
+    setTriggerEvery('15m')
+    setTriggerAt('08:00')
+    setTriggerQuery('')
+    setTriggerCommand('')
+    setTriggerCommandCwd('')
+    setTriggerMcpServer('')
+    setTriggerMcpTool('')
+    setTriggerMcpArgs('')
+    setTriggerMcpItemsPath('')
+    setTriggerMcpKeyField('')
+    setTriggerMcpSummaryField('')
+    setTriggerEveryMinutes('5')
+    setTriggerKeyPath('')
+    setTriggerSummaryPath('')
+    setTriggerPrompt('')
+    setTriggerMode('per-item')
+    setTriggerSilent(false)
+    setTriggerGateway('none')
+    setTriggerChatId('')
+    setTriggerAllow('')
+    setTriggerTestResult(null)
+  }
+
+  const buildTriggerSourcePayload = (): Record<string, unknown> => {
+    const minutes = Number(triggerEveryMinutes)
+    const everyMinutes = Number.isFinite(minutes) && minutes >= 1 && minutes <= 1440 ? minutes : 5
+    if (triggerSourceKind === 'schedule') {
+      return {
+        sourceKind: 'schedule',
+        ...(triggerScheduleType === 'every' ? { every: triggerEvery.trim() } : { at: triggerAt.trim() }),
+      }
+    }
+    if (triggerSourceKind === 'mail') {
+      return { sourceKind: 'mail', query: triggerQuery.trim(), everyMinutes }
+    }
+    if (triggerSourceKind === 'command') {
+      return {
+        sourceKind: 'command',
+        command: triggerCommand.trim(),
+        ...(triggerCommandCwd.trim() ? { cwd: triggerCommandCwd.trim() } : {}),
+        everyMinutes,
+      }
+    }
+    if (triggerSourceKind === 'mcp') {
+      return {
+        sourceKind: 'mcp',
+        server: triggerMcpServer.trim(),
+        tool: triggerMcpTool.trim(),
+        ...(triggerMcpArgs.trim() ? { args: triggerMcpArgs.trim() } : {}),
+        ...(triggerMcpItemsPath.trim() ? { itemsPath: triggerMcpItemsPath.trim() } : {}),
+        ...(triggerMcpKeyField.trim() ? { keyField: triggerMcpKeyField.trim() } : {}),
+        ...(triggerMcpSummaryField.trim() ? { summaryField: triggerMcpSummaryField.trim() } : {}),
+        everyMinutes,
+      }
+    }
+    return {
+      sourceKind: 'webhook',
+      ...(triggerKeyPath.trim() ? { keyPath: triggerKeyPath.trim() } : {}),
+      ...(triggerSummaryPath.trim() ? { summaryPath: triggerSummaryPath.trim() } : {}),
+    }
+  }
+
+  async function testNewTrigger() {
+    setTriggerTesting(true)
+    try {
+      const outcome = await api<SensorOutcome>('bot-trigger-test', buildTriggerSourcePayload())
+      setTriggerTestResult(outcome)
+      setError(null)
+    } catch (cause) {
+      setError(message(cause))
+    } finally {
+      setTriggerTesting(false)
+    }
+  }
+
+  async function createBotTrigger() {
+    if (!bot || !triggerName.trim()) return
+    setSaving(true)
+    try {
+      const allow = triggerAllow
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+      const target = triggerGateway === 'none'
+        ? { gateway: 'none' }
+        : { gateway: triggerGateway, chatId: triggerChatId.trim() }
+      const created = await api<{ trigger: TriggerView; webhookSecret?: string }>('bot-trigger-create', {
+        botId: bot.id,
+        name: triggerName.trim(),
+        ...buildTriggerSourcePayload(),
+        ...(triggerPrompt.trim() ? { prompt: triggerPrompt.trim() } : {}),
+        mode: triggerMode,
+        silent: triggerSilent,
+        target,
+        allow,
+      })
+      generation.current += 1
+      setTriggers((current) => [created.trigger, ...current])
+      if (created.webhookSecret && created.trigger.source.kind === 'webhook') {
+        setWebhookSecretBanner({
+          botId: bot.id,
+          name: created.trigger.name,
+          path: created.trigger.source.path,
+          secret: created.webhookSecret,
+        })
+        setCopiedSecret(false)
+      }
+      resetTriggerForm()
+      setCreatingTrigger(false)
+      setError(null)
+    } catch (cause) {
+      setError(message(cause))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function controlBotTrigger(id: string, action: 'pause' | 'resume') {
+    setTriggerBusyId(id)
+    try {
+      const updated = await api<TriggerView>('bot-trigger-control', { id, action })
+      generation.current += 1
+      setTriggers((current) => current.map((item) => (item.id === updated.id ? updated : item)))
+      setError(null)
+    } catch (cause) {
+      setError(message(cause))
+    } finally {
+      setTriggerBusyId(null)
+    }
+  }
+
+  async function testExistingTrigger(id: string) {
+    setTriggerBusyId(id)
+    try {
+      const outcome = await api<SensorOutcome>('bot-trigger-test', { id })
+      setTriggerTestsById((current) => ({ ...current, [id]: outcome }))
+      setError(null)
+    } catch (cause) {
+      setError(message(cause))
+    } finally {
+      setTriggerBusyId(null)
+    }
+  }
+
+  async function fireBotTrigger(id: string) {
+    setTriggerBusyId(id)
+    try {
+      await api('bot-trigger-fire', { id })
+      await refresh()
+      setExpandedTriggers((current) => (current.includes(id) ? current : [...current, id]))
+      setError(null)
+    } catch (cause) {
+      setError(message(cause))
+    } finally {
+      setTriggerBusyId(null)
+    }
+  }
+
+  async function rotateBotTriggerSecret(trigger: TriggerView) {
+    if (!(await confirm({
+      title: 'Rotate webhook secret?',
+      message: `Rotate the webhook secret for “${trigger.name}”? Existing webhook callers using the old secret will get 401 until updated.`,
+      confirmLabel: 'Rotate secret',
+    }))) return
+    setTriggerBusyId(trigger.id)
+    try {
+      const rotated = await api<{ trigger: TriggerView; webhookSecret: string }>('bot-trigger-rotate-secret', { id: trigger.id })
+      generation.current += 1
+      setTriggers((current) => current.map((item) => (item.id === rotated.trigger.id ? rotated.trigger : item)))
+      if (rotated.trigger.source.kind === 'webhook') {
+        setWebhookSecretBanner({
+          botId: rotated.trigger.botId,
+          name: rotated.trigger.name,
+          path: rotated.trigger.source.path,
+          secret: rotated.webhookSecret,
+        })
+        setCopiedSecret(false)
+      }
+      setError(null)
+    } catch (cause) {
+      setError(message(cause))
+    } finally {
+      setTriggerBusyId(null)
+    }
+  }
+
+  async function removeBotTrigger(trigger: TriggerView) {
+    if (!(await confirm({
+      title: 'Remove trigger?',
+      message: `Remove trigger “${trigger.name}”? Its schedule or webhook stops immediately.`,
+      confirmLabel: 'Remove',
       tone: 'danger',
     }))) return
-    setSaving(true)
+    setTriggerBusyId(trigger.id)
     try {
-      const updated = await api<WorkView>('delegated-work-control', { id: job.id, action })
+      await api('bot-trigger-remove', { id: trigger.id })
       generation.current += 1
-      setWork((current) => current?.map((item) => (item.id === updated.id ? updated : item)) ?? current)
+      setTriggers((current) => current.filter((item) => item.id !== trigger.id))
+      if (webhookSecretBanner?.name === trigger.name && webhookSecretBanner?.botId === trigger.botId) {
+        setWebhookSecretBanner(null)
+      }
       setError(null)
+    } catch (cause) {
+      setError(message(cause))
+    } finally {
+      setTriggerBusyId(null)
     }
-    catch (cause) { setError(message(cause)) }
-    finally { setSaving(false) }
   }
-  async function edit(patch: Record<string, unknown>) {
-    if (!job) return
-    setSaving(true)
+
+  const toggleTriggerRuns = (id: string) => {
+    setExpandedTriggers((current) => (current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id]))
+  }
+
+  const copySecret = async (secret: string) => {
     try {
-      const updated = await api<WorkView>('delegated-work-edit', { id: job.id, ...patch })
-      generation.current += 1
-      setWork((current) => current?.map((item) => (item.id === updated.id ? updated : item)) ?? current)
-      setObjective(updated.objective)
-      setScheduleKind(updated.schedule?.kind === 'at' && (updated.schedule.days || updated.schedule.dayOfMonth || updated.schedule.month) ? 'existing' : updated.schedule?.kind ?? 'once')
-      setScheduleValue(updated.schedule?.kind === 'every' ? updated.scheduleLabel.replace(/^every /, '') : updated.schedule?.kind === 'at' ? updated.schedule.time : '')
-      setError(null)
+      await navigator.clipboard.writeText(secret)
+      setCopiedSecret(true)
+    } catch {
+      setCopiedSecret(false)
     }
-    catch (cause) { setError(message(cause)) }
-    finally { setSaving(false) }
   }
 
   const openCreate = () => {
@@ -388,13 +595,11 @@ export function Crew({
     setCreating(true)
   }
 
-  const head = job
-    ? <PageHeader title={job.name} description={job.scheduleLabel} back={<button className="settings-back" type="button" onClick={() => setRoute(null)}><Icon name="arrow-left" /><span>Crew</span></button>} />
-    : bot
-      ? <PageHeader title={bot.name} description="Bot assignments and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false); setEditing(false) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
-      : <PageHeader title="Crew" description="Bots you can chat with, and tasks Milo delegated." />
+  const head = bot
+    ? <PageHeader title={bot.name} description="Bot triggers, assignments, and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false); setEditing(false); setCreatingTrigger(false); setOpenTriggerRun(null) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
+    : <PageHeader title="Crew" description="Bots you can chat with, automate with triggers, or delegate tasks to." />
 
-  return <div className={`crew-page ${bot ? 'is-bot' : job ? '' : 'is-list'}`}><Panel head={head}>
+  return <div className={`crew-page ${bot ? 'is-bot' : 'is-list'}`}><Panel head={head}>
     {((!creating && error) || (refreshError && bots !== null)) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}
     {bots === null
       ? (refreshError
@@ -403,60 +608,7 @@ export function Crew({
             <button className="button" type="button" onClick={() => void refresh()}>Retry</button>
           </div>
         : <SkeletonList rows={4} label="Loading Crew…" />)
-      : job ? <>
-      <div className="crew-work-hero">
-        <div className="crew-work-hero-head">
-          <h3>Objective</h3>
-          <span className={`crew-badge ${job.state}`}>{job.state}{job.pauseAfterRun ? ' · pausing after this run' : ''}</span>
-        </div>
-        <p className="crew-work-objective">{job.objective}</p>
-        <span className="routine-row-meta">{job.scheduleLabel} · Allowed tools: {job.allow.length ? job.allow.join(', ') : 'none'}</span>
-        <div className="crew-actions-row">
-          {(job.state === 'queued' || job.state === 'running' || job.state === 'waiting') && <button className="button" type="button" disabled={saving || job.pauseAfterRun} onClick={() => void control('pause')}><Icon name="pause" size={14} /><span>Pause</span></button>}
-          {(['paused', 'failed', 'interrupted'] as string[]).includes(job.state) && <button className="button primary" type="button" disabled={saving} onClick={() => void control('resume')}><Icon name="play" size={14} /><span>Resume</span></button>}
-          {!['completed', 'cancelled'].includes(job.state) && <button className="button danger" type="button" disabled={saving} onClick={() => void control('cancel')}><Icon name="x" size={14} /><span>Cancel work</span></button>}
-        </div>
-      </div>
-      {!['running', 'completed', 'cancelled'].includes(job.state) && <div className="crew-edit-grid">
-        <form className="crew-surface-card" onSubmit={(event) => { event.preventDefault(); void edit({ objective }) }}>
-          <Field label="Objective"><textarea value={objective} onChange={(event) => setObjective(event.target.value)} /></Field>
-          <button className="button primary" type="submit" disabled={saving || !objective.trim() || objective.trim() === job.objective.trim()}>Save objective</button>
-        </form>
-        <form className="crew-surface-card" onSubmit={(event) => { event.preventDefault(); const schedule = job.schedule; void edit(scheduleKind === 'once' ? { once: true } : scheduleKind === 'existing' && schedule?.kind === 'at' ? { at: scheduleValue, ...(schedule.days ? { days: schedule.days.map(String) } : {}), ...(schedule.dayOfMonth ? { dayOfMonth: schedule.dayOfMonth.map(String) } : {}), ...(schedule.month ? { month: schedule.month.map(String) } : {}) } : { [scheduleKind]: scheduleValue }) }}>
-          <Field label="Schedule"><Select label="Schedule" value={scheduleKind} onChange={setScheduleKind} choices={[...(job.schedule?.kind === 'at' && (job.schedule.days || job.schedule.dayOfMonth || job.schedule.month) ? [{ value: 'existing', label: job.scheduleLabel }] : []), { value: 'every', label: 'Interval' }, { value: 'at', label: 'Daily time' }, { value: 'once', label: 'Run once' }]} /></Field>
-          {scheduleKind !== 'once' && <Field label={scheduleKind === 'every' ? 'Interval, for example 2h' : 'Time, for example 08:00'}><input value={scheduleValue} onChange={(event) => setScheduleValue(event.target.value)} /></Field>}
-          <button className="button primary" type="submit" disabled={saving || (scheduleKind !== 'once' && !scheduleValue.trim())}>Save schedule</button>
-        </form>
-      </div>}
-      <h3 className="crew-section-title">Runs</h3>
-      {job.runs.length === 0 && <p>No runs yet.</p>}
-      {[...job.runs].reverse().map((run) => {
-        const timing = formatTiming(run.startedAt, run.finishedAt)
-        const showTranscript = Boolean(run.sessionId && openRun === run.sessionId)
-        return <section className="crew-history" key={run.id}><div className="routine-row-main">
-          <div className="crew-card-head">
-            <div className="crew-card-meta-group">
-              <span className={`crew-badge ${run.result}`}>{run.result}</span>
-              {timing && <span className="routine-row-meta">{timing}</span>}
-            </div>
-            {run.sessionId && <button className="button" type="button" onClick={() => setOpenRun(openRun === run.sessionId ? null : run.sessionId!)}>{openRun === run.sessionId ? 'Hide run' : 'Open run'}</button>}
-          </div>
-          {run.report && (!showTranscript || (transcript !== null && transcript.length === 0)) && <Markdown text={run.report} />}
-          {run.failure && <p role="alert">{run.failure}</p>}
-          {run.deliveryError && <p role="alert">Could not deliver: {run.deliveryError}</p>}
-          {showTranscript && (runError
-            ? <p role="alert">{runError}</p>
-            : transcript === null
-              ? <p>Reading run…</p>
-              : transcript.length === 0
-                ? <p className="routine-row-meta">No transcript stored for this run.</p>
-                : <MessageList messages={transcript} thinking="collapsed" />)}
-          <div className="crew-chip-row">
-            {bots.filter((entry) => entry.assignments.some((assignment) => assignment.sessionId === run.sessionId)).map((entry) => <button className="button crew-bot-chip" type="button" key={entry.id} onClick={() => openBot(entry)}><BotAvatar avatar={botAvatarOf(entry)} state={entry.assignments.at(-1)?.state} size={28} /><span>{entry.name}</span></button>)}
-          </div>
-        </div></section>
-      })}
-    </> : !creating && bots.length === 0 && (work ?? []).length === 0 ? <div className="panel-empty">
+      : !creating && bots.length === 0 ? <div className="panel-empty">
       <h3>No bots yet</h3>
       <p className="panel-empty-copy">Create a bot with permanent instructions to chat with it or mention it with @, or ask Milo to delegate a task.</p>
       <button className="button primary" type="button" onClick={() => setCreating(true)}>New bot</button>
@@ -562,6 +714,305 @@ export function Crew({
           return <button className="button danger" type="button" onClick={() => void stop()} disabled={saving || stopping}>{stopping ? 'Stopping…' : 'Stop bot'}</button>
         })()}
       </div>}
+      <div className="crew-section-head">
+        <h3>Triggers <span className="crew-count">{botTriggers.length}</span></h3>
+        <button
+          className="button primary"
+          type="button"
+          onClick={() => {
+            if (creatingTrigger) {
+              setCreatingTrigger(false)
+              setTriggerTestResult(null)
+            } else {
+              resetTriggerForm()
+              setCreatingTrigger(true)
+            }
+          }}
+        >
+          <Icon name={creatingTrigger ? 'x' : 'plus'} size={14} />
+          <span>{creatingTrigger ? 'Cancel' : 'New trigger'}</span>
+        </button>
+      </div>
+
+      {webhookSecretBanner && webhookSecretBanner.botId === bot.id && <section className="crew-secret-banner" role="status">
+        <div className="crew-card-head">
+          <strong>Webhook secret for {webhookSecretBanner.name}</strong>
+          <span className="crew-badge">Shown once</span>
+        </div>
+        <span className="routine-row-meta">Send POST requests with Authorization: Bearer &lt;secret&gt; or X-Milo-Hook-Secret: &lt;secret&gt;.</span>
+        <div className="crew-secret-row">
+          <code>POST {webhookSecretBanner.path}</code>
+        </div>
+        <div className="crew-secret-row">
+          <code>{webhookSecretBanner.secret}</code>
+          <div className="crew-secret-actions">
+            <button className="button" type="button" onClick={() => void copySecret(webhookSecretBanner.secret)}>
+              <Icon name={copiedSecret ? 'check' : 'copy'} size={14} />
+              <span>{copiedSecret ? 'Copied' : 'Copy secret'}</span>
+            </button>
+            <button className="button" type="button" onClick={() => setWebhookSecretBanner(null)}>Dismiss</button>
+          </div>
+        </div>
+      </section>}
+
+      {creatingTrigger && <form className="crew-trigger-form" onSubmit={(event) => { event.preventDefault(); void createBotTrigger() }}>
+        <div className="crew-trigger-grid">
+          <Field label="Trigger name">
+            <input value={triggerName} onChange={(event) => setTriggerName(event.target.value)} placeholder="e.g. Watch incoming claims" />
+          </Field>
+          <Field label="Source">
+            <Select
+              label="Source"
+              value={triggerSourceKind}
+              onChange={(value) => {
+                setTriggerSourceKind(value as 'schedule' | 'mail' | 'command' | 'mcp' | 'webhook')
+                setTriggerTestResult(null)
+              }}
+              choices={[
+                { value: 'schedule', label: 'Schedule' },
+                { value: 'mail', label: 'Mail (Gmail search)' },
+                { value: 'command', label: 'Command' },
+                { value: 'mcp', label: 'MCP (read-only tool)' },
+                { value: 'webhook', label: 'Webhook (HTTP POST)' },
+              ]}
+            />
+          </Field>
+        </div>
+
+        {triggerSourceKind === 'schedule' && <div className="crew-trigger-grid">
+          <Field label="Schedule type">
+            <Select
+              label="Schedule type"
+              value={triggerScheduleType}
+              onChange={(value) => setTriggerScheduleType(value as 'every' | 'at')}
+              choices={[
+                { value: 'every', label: 'Recurring interval' },
+                { value: 'at', label: 'Daily clock time' },
+              ]}
+            />
+          </Field>
+          {triggerScheduleType === 'every' ? <Field label="Interval (e.g. 15m, 2h)">
+            <input value={triggerEvery} onChange={(event) => setTriggerEvery(event.target.value)} placeholder="15m" />
+          </Field> : <Field label="Local time (HH:MM)">
+            <input value={triggerAt} onChange={(event) => setTriggerAt(event.target.value)} placeholder="08:00" />
+          </Field>}
+        </div>}
+
+        {triggerSourceKind === 'mail' && <div className="crew-trigger-grid">
+          <Field label="Gmail query">
+            <input value={triggerQuery} onChange={(event) => setTriggerQuery(event.target.value)} placeholder="from:alerts@example.com" />
+          </Field>
+          <Field label="Check every (minutes)">
+            <input type="number" min={1} max={1440} value={triggerEveryMinutes} onChange={(event) => setTriggerEveryMinutes(event.target.value)} />
+          </Field>
+        </div>}
+
+        {triggerSourceKind === 'command' && <>
+          <Field label="Shell command">
+            <input value={triggerCommand} onChange={(event) => setTriggerCommand(event.target.value)} placeholder='Empty stdout or JSON {"items": [...]}' />
+          </Field>
+          <div className="crew-trigger-grid">
+            <Field label="Working folder (optional)">
+              <input value={triggerCommandCwd} onChange={(event) => setTriggerCommandCwd(event.target.value)} placeholder="Default directory" />
+            </Field>
+            <Field label="Check every (minutes)">
+              <input type="number" min={1} max={1440} value={triggerEveryMinutes} onChange={(event) => setTriggerEveryMinutes(event.target.value)} />
+            </Field>
+          </div>
+        </>}
+
+        {triggerSourceKind === 'mcp' && <>
+          <div className="crew-trigger-grid">
+            <Field label="MCP server">
+              <input value={triggerMcpServer} onChange={(event) => setTriggerMcpServer(event.target.value)} placeholder="e.g. mercadolivre" />
+            </Field>
+            <Field label="Read-only tool name">
+              <input value={triggerMcpTool} onChange={(event) => setTriggerMcpTool(event.target.value)} placeholder="e.g. list_claims" />
+            </Field>
+            <Field label="Check every (minutes)">
+              <input type="number" min={1} max={1440} value={triggerEveryMinutes} onChange={(event) => setTriggerEveryMinutes(event.target.value)} />
+            </Field>
+          </div>
+          <div className="crew-trigger-grid">
+            <Field label="Arguments JSON (optional)">
+              <input value={triggerMcpArgs} onChange={(event) => setTriggerMcpArgs(event.target.value)} placeholder='{"status":"open"}' />
+            </Field>
+            <Field label="Items path (optional)">
+              <input value={triggerMcpItemsPath} onChange={(event) => setTriggerMcpItemsPath(event.target.value)} placeholder="e.g. data.claims" />
+            </Field>
+          </div>
+          <div className="crew-trigger-grid">
+            <Field label="Key field (optional)">
+              <input value={triggerMcpKeyField} onChange={(event) => setTriggerMcpKeyField(event.target.value)} placeholder="e.g. id" />
+            </Field>
+            <Field label="Summary field (optional)">
+              <input value={triggerMcpSummaryField} onChange={(event) => setTriggerMcpSummaryField(event.target.value)} placeholder="e.g. title" />
+            </Field>
+          </div>
+        </>}
+
+        {triggerSourceKind === 'webhook' && <div className="crew-trigger-grid">
+          <Field label="Deduplication key path (optional)">
+            <input value={triggerKeyPath} onChange={(event) => setTriggerKeyPath(event.target.value)} placeholder="e.g. data.id" />
+          </Field>
+          <Field label="Summary path (optional)">
+            <input value={triggerSummaryPath} onChange={(event) => setTriggerSummaryPath(event.target.value)} placeholder="e.g. event" />
+          </Field>
+        </div>}
+
+        <Field label="Instructions when triggered (optional)">
+          <textarea value={triggerPrompt} onChange={(event) => setTriggerPrompt(event.target.value)} placeholder="Extra guidance passed to the bot alongside the trigger event payload." />
+        </Field>
+
+        <div className="crew-trigger-grid">
+          <Field label="Event handling mode">
+            <Select
+              label="Event handling mode"
+              value={triggerMode}
+              onChange={(value) => setTriggerMode(value as 'per-item' | 'digest')}
+              choices={[
+                { value: 'per-item', label: 'Per item (one Session per event)' },
+                { value: 'digest', label: 'Digest (batch events into one Session)' },
+              ]}
+            />
+          </Field>
+          <Field label="Deliver output to">
+            <Select
+              label="Deliver output to"
+              value={triggerGateway}
+              onChange={(value) => setTriggerGateway(value as 'none' | 'web' | 'telegram' | 'discord')}
+              choices={[
+                { value: 'none', label: 'Crew history only' },
+                { value: 'web', label: 'Web chat' },
+                { value: 'telegram', label: 'Telegram' },
+                { value: 'discord', label: 'Discord' },
+              ]}
+            />
+          </Field>
+          {triggerGateway !== 'none' && <Field label="Target chat id">
+            <input value={triggerChatId} onChange={(event) => setTriggerChatId(event.target.value)} placeholder={triggerGateway === 'web' ? 'main' : 'Chat or channel id'} />
+          </Field>}
+        </div>
+
+        <Field label="Allowed tools (comma-separated, never gmail_send)">
+          <input value={triggerAllow} onChange={(event) => setTriggerAllow(event.target.value)} placeholder="e.g. read_file, gmail_search" />
+        </Field>
+
+        <label className="crew-trigger-check">
+          <input type="checkbox" checked={triggerSilent} onChange={(event) => setTriggerSilent(event.target.checked)} />
+          <span>Allow the bot to stay silent when nothing needs attention</span>
+        </label>
+
+        {triggerTestResult && <div className={`crew-trigger-test ${triggerTestResult.ok ? '' : 'is-error'}`}>
+          {triggerTestResult.ok ? <>
+            <strong>Test succeeded ({triggerTestResult.events.length} {triggerTestResult.events.length === 1 ? 'event' : 'events'})</strong>
+            {triggerTestResult.events.length > 0 && <ul>
+              {triggerTestResult.events.map((ev) => <li key={ev.key}>{ev.summary}</li>)}
+            </ul>}
+          </> : <span>Test failed: {triggerTestResult.error}</span>}
+        </div>}
+
+        <div className="crew-actions-row">
+          <button className="button" type="button" disabled={triggerTesting || saving} onClick={() => void testNewTrigger()}>
+            <Icon name="spark" size={14} />
+            <span>{triggerTesting ? 'Testing…' : 'Test source'}</span>
+          </button>
+          <button className="button primary" type="submit" disabled={saving || !triggerName.trim() || (triggerGateway !== 'none' && !triggerChatId.trim())}>
+            <Icon name="plus" size={14} />
+            <span>{saving ? 'Creating…' : 'Create trigger'}</span>
+          </button>
+        </div>
+      </form>}
+
+      {botTriggers.length === 0 && !creatingTrigger && <p className="routine-row-meta">No triggers yet. Add one to let {bot.name} wake up automatically on schedules, mail, commands, read-only MCP calls, or webhooks.</p>}
+
+      {botTriggers.map((trigger) => {
+        const isBusy = triggerBusyId === trigger.id
+        const isExpanded = expandedTriggers.includes(trigger.id)
+        const testOutcome = triggerTestsById[trigger.id]
+        const errorText = trigger.state.autoPausedReason ?? trigger.state.lastError
+        return <section className="crew-trigger-card" key={trigger.id}>
+          <div className="crew-card-head">
+            <div className="crew-card-meta-group">
+              <strong>{trigger.name}</strong>
+              <span className={`crew-badge ${trigger.status}`}>{trigger.status}</span>
+            </div>
+            <span className="routine-row-meta">{trigger.mode}</span>
+          </div>
+          <span className="routine-row-meta">
+            {trigger.sourceLabel} · {trigger.targetLabel}{trigger.allow.length ? ` · Allowed: ${trigger.allow.join(', ')}` : ''}
+          </span>
+          {errorText && <p className="crew-trigger-error" role="alert">{errorText}</p>}
+          {testOutcome && <div className={`crew-trigger-test ${testOutcome.ok ? '' : 'is-error'}`}>
+            {testOutcome.ok ? <>
+              <strong>Test succeeded ({testOutcome.events.length} {testOutcome.events.length === 1 ? 'event' : 'events'})</strong>
+              {testOutcome.events.length > 0 && <ul>
+                {testOutcome.events.map((ev) => <li key={ev.key}>{ev.summary}</li>)}
+              </ul>}
+            </> : <span>Test failed: {testOutcome.error}</span>}
+          </div>}
+          <div className="crew-trigger-actions">
+            <button
+              className="button"
+              type="button"
+              disabled={isBusy}
+              onClick={() => void controlBotTrigger(trigger.id, trigger.enabled ? 'pause' : 'resume')}
+            >
+              <Icon name={trigger.enabled ? 'pause' : 'play'} size={14} />
+              <span>{trigger.enabled ? 'Pause' : 'Resume'}</span>
+            </button>
+            <button className="button" type="button" disabled={isBusy} onClick={() => void testExistingTrigger(trigger.id)}>
+              <Icon name="spark" size={14} />
+              <span>Test</span>
+            </button>
+            <button className="button" type="button" disabled={isBusy || trigger.status === 'running'} onClick={() => void fireBotTrigger(trigger.id)}>
+              <Icon name="play" size={14} />
+              <span>Run now</span>
+            </button>
+            {trigger.source.kind === 'webhook' && <button className="button" type="button" disabled={isBusy} onClick={() => void rotateBotTriggerSecret(trigger)}>
+              <Icon name="key" size={14} />
+              <span>Rotate secret</span>
+            </button>}
+            <button className="button" type="button" onClick={() => toggleTriggerRuns(trigger.id)}>
+              <Icon name="history" size={14} />
+              <span>{isExpanded ? `Hide runs (${trigger.runs.length})` : `Runs (${trigger.runs.length})`}</span>
+            </button>
+            <button className="button danger" type="button" disabled={isBusy || trigger.status === 'running'} onClick={() => void removeBotTrigger(trigger)}>
+              <Icon name="trash" size={14} />
+              <span>Remove</span>
+            </button>
+          </div>
+          {isExpanded && <div className="crew-trigger-runs">
+            {trigger.runs.length === 0 ? <span className="routine-row-meta">No trigger runs yet.</span> : [...trigger.runs].reverse().slice(0, 10).map((run) => {
+              const timing = formatTiming(run.startedAt, run.finishedAt)
+              const showTranscript = Boolean(run.sessionId && openTriggerRun === run.sessionId)
+              return <div className="crew-trigger-run-row" key={run.id}>
+                <div className="crew-card-head">
+                  <div className="crew-card-meta-group">
+                    <span className={`crew-badge ${run.result}`}>{run.result}</span>
+                    <strong>{run.eventSummary}</strong>
+                  </div>
+                  {run.sessionId && <button className="button" type="button" onClick={() => setOpenTriggerRun(openTriggerRun === run.sessionId ? null : run.sessionId!)}>
+                    {showTranscript ? 'Hide run' : 'Open run'}
+                  </button>}
+                </div>
+                {timing && <span className="routine-row-meta">{timing}{run.eventCount && run.eventCount > 1 ? ` · ${run.eventCount} events` : ''}</span>}
+                {run.report && (!showTranscript || (transcript !== null && transcript.length === 0)) && <Markdown text={run.report} />}
+                {run.failure && <p className="crew-trigger-error" role="alert">{run.failure}</p>}
+                {run.deliveryError && <p className="crew-trigger-error" role="alert">Could not deliver: {run.deliveryError}</p>}
+                {showTranscript && (runError
+                  ? <p role="alert">{runError}</p>
+                  : transcript === null
+                    ? <p className="routine-row-meta">Reading run…</p>
+                    : transcript.length === 0
+                      ? <p className="routine-row-meta">No transcript stored for this run.</p>
+                      : <MessageList messages={transcript} thinking="collapsed" />)}
+              </div>
+            })}
+          </div>}
+        </section>
+      })}
+
       <h3 className="crew-section-title">Assignments</h3>
       {bot.assignments.length === 0 && <p className="routine-row-meta">No missions yet. Mention @{bot.handle ?? bot.name.toLowerCase()} in a Session or click Chat with bot above.</p>}
       {[...bot.assignments].reverse().map((assignment) => {
@@ -579,7 +1030,7 @@ export function Crew({
         </section>
       })}
     </div></div> : <>
-    {bots.length === 0 && (work ?? []).length === 0 ? <div className="crew-empty-card">
+    {bots.length === 0 ? <div className="crew-empty-card">
       <h3>No bots yet</h3>
       <p>Create a bot with permanent instructions to chat with it or mention it with @, or ask Milo to delegate a task.</p>
       <div className="crew-actions-row">
@@ -609,27 +1060,7 @@ export function Crew({
         <span>Archived task bots ({archivedBots.length})</span>
       </button>
       {showArchived && <div className="crew-grid">{archivedBots.map(renderBotCard)}</div>}
-    </div>}
-    {(work ?? []).length > 0 && <>
-      <h3 className="crew-section-title">Delegated work</h3>
-      <div className="crew-work-grid">{(work ?? []).map((entry) => {
-        const runIds = new Set(entry.runs.map((r) => r.sessionId).filter(Boolean))
-        const assignedBots = bots.filter((b) => b.assignments.some((a) => runIds.has(a.sessionId)))
-        return <button className="crew-work-card" type="button" key={entry.id} onClick={() => openWorkItem(entry)}>
-          <div className="crew-card-head">
-            <span className="routine-row-name">{entry.name}</span>
-            <span className={`crew-badge ${entry.state}`}>{entry.state}</span>
-          </div>
-          <p className="crew-bot-card-mission">{stripMarkdown(entry.objective)}</p>
-          <div className="crew-work-card-foot">
-            <span className="routine-row-meta">{entry.scheduleLabel}</span>
-            {assignedBots.length > 0 && <span className="crew-avatar-stack">
-              {assignedBots.slice(0, 4).map((b) => <BotAvatar key={b.id} avatar={botAvatarOf(b)} size={28} />)}
-            </span>}
-          </div>
-        </button>
-      })}</div>
-    </>}</>}
+    </div>}</>}
   </Panel>
   {creating && <NewBotDrawer
     name={newName}
