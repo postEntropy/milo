@@ -16,7 +16,14 @@ import type { Skill, SkillLibrary } from './skills/index.js'
 import type { PermissionPolicy } from './tools/index.js'
 import type { RoutineStore, ToolRegistry } from './tools/index.js'
 import { type CrewStore, toBotAuthor } from './crew.js'
-import type { DelegatedWorkStore } from './delegated-work.js'
+import type { BackgroundTaskStore } from './background-tasks.js'
+import {
+  testTriggerSource as probeTriggerSource,
+  type NewTriggerSource,
+  type SensorOutcome,
+  type TriggerSource,
+  type TriggerStore,
+} from './triggers/index.js'
 import { ROUTINE_GATEWAY } from './routines.js'
 import { addProject, placeProject, withProjectPlacement as lockProjectPlacement, type Project, type ProjectLookup, type ProjectPlacement } from './projects.js'
 import type { VerificationResult } from './verification.js'
@@ -128,7 +135,15 @@ export interface RuntimeOptions {
    */
   routine?: RoutineStore
   crew?: CrewStore
-  delegatedWork?: DelegatedWorkStore
+  triggers?: TriggerStore
+  testTriggerSource?: (
+    source: TriggerSource | NewTriggerSource,
+    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal },
+  ) => Promise<SensorOutcome>
+  fireTriggerNow?: (
+    id: string,
+  ) => Promise<{ ok: true; runId: string; sessionId?: string; answer: string } | { ok: false; error: string }>
+  backgroundTasks?: BackgroundTaskStore
   /**
    * What is known about a model — its window, output ceiling and reasoning mode —
    * for the compaction ceiling and the request's own limits.
@@ -189,6 +204,10 @@ export interface NewSessionOptions {
   surface?: SessionSurface
   /** Crew bot id to bind to a direct bot conversation Session. */
   botId?: string
+  /** Optional model id override for this Session. */
+  model?: string
+  /** Optional provider id override for this Session (paired with `model`). */
+  provider?: string
 }
 
 /**
@@ -212,6 +231,8 @@ export class AgentRuntime {
   private readonly workListeners = new Set<() => void>()
   /** Told when a session's working folder changed; see `onSessionFolderChanged`. */
   private readonly folderListeners = new Set<(sessionId: string, project?: ProjectPlacement) => void>()
+  private fireTriggerHandler?: RuntimeOptions['fireTriggerNow']
+  private kickBackgroundTasksHandler?: () => void
 
   constructor(options: RuntimeOptions) {
     this.options = options
@@ -554,8 +575,54 @@ export class AgentRuntime {
     return this.options.crew
   }
 
-  get delegatedWork(): DelegatedWorkStore | undefined {
-    return this.options.delegatedWork
+  get triggers(): TriggerStore | undefined {
+    return this.options.triggers
+  }
+
+  resolveProjectPath(id: string): string | undefined {
+    const placement = this.options.project?.(id)
+    return placement?.ok ? placement.project.path : undefined
+  }
+
+  setFireTriggerNow(handler: RuntimeOptions['fireTriggerNow']): void {
+    this.fireTriggerHandler = handler
+  }
+
+  async testTriggerSource(
+    source: TriggerSource | NewTriggerSource,
+    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal },
+  ): Promise<SensorOutcome> {
+    if (this.options.testTriggerSource) {
+      return this.options.testTriggerSource(source, options)
+    }
+    return probeTriggerSource(source, {
+      cwd: options?.cwd || this.options.cwd,
+      maxEvents: options?.maxEvents,
+      signal: options?.signal,
+      mcp: this.options.mcp,
+    })
+  }
+
+  async fireTriggerNow(
+    id: string,
+  ): Promise<{ ok: true; runId: string; sessionId?: string; answer: string } | { ok: false; error: string }> {
+    const handler = this.fireTriggerHandler ?? this.options.fireTriggerNow
+    if (!handler) {
+      return { ok: false, error: 'Running a trigger requires `milo serve` to be active.' }
+    }
+    return handler(id)
+  }
+
+  get backgroundTasks(): BackgroundTaskStore | undefined {
+    return this.options.backgroundTasks
+  }
+
+  setKickBackgroundTasks(handler?: () => void): void {
+    this.kickBackgroundTasksHandler = handler
+  }
+
+  kickBackgroundTasks(): void {
+    this.kickBackgroundTasksHandler?.()
   }
 
   /** The skills on this install, for `/skills`. */
@@ -769,13 +836,22 @@ export class AgentRuntime {
     // somewhere else in silence.
     const placement =
       record.project ? (this.options.project ?? placeProject)(record.project) : undefined
+    const sessionModel = options?.model ?? this.options.model
+    const sessionProvider = options?.provider
+      ? this.options.providerForBot?.(options.provider, sessionModel)
+      : sessionModel !== this.options.model && this.options.providerFor
+        ? this.options.providerFor(sessionModel)
+        : this.options.provider
+    if (options?.provider && !sessionProvider) {
+      throw new Error(`Provider "${options.provider}" is not configured.`)
+    }
     const session = new Session({
       scope,
-      provider: this.options.provider,
+      provider: sessionProvider ?? this.options.provider,
       providerFor: this.options.providerFor,
       providerForBot: this.options.providerForBot,
       mediaModels: this.options.mediaModels,
-      model: this.options.model,
+      model: sessionModel,
       system: this.options.system,
       registry: this.options.registry,
       memory: this.options.memory,
@@ -820,7 +896,10 @@ export class AgentRuntime {
       traces: this.options.traces,
       routine: this.options.routine,
       crew: this.options.crew,
-      delegatedWork: this.options.delegatedWork,
+      triggers: this.options.triggers,
+      testTriggerSource: (source, opts) => this.testTriggerSource(source, opts),
+      backgroundTasks: this.options.backgroundTasks,
+      onBackgroundTaskQueued: () => this.kickBackgroundTasks(),
       // The same list and drop the `/sessions` surface reads, so the agent's view
       // of the install's sessions cannot drift from the person's: one
       // implementation per behaviour. `listSessions` already hides routine runs,

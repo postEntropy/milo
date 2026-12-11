@@ -10,7 +10,6 @@ import {
   type JobInfo,
   type JobManager,
 } from '../jobs/index.js'
-import { describeWhen } from '../routines.js'
 import { sleep } from '../providers/retry.js'
 import { thinkingBudgetFor } from '../providers/thinking.js'
 import { dropOldSnapshots } from '../sessions/compact.js'
@@ -805,25 +804,89 @@ async function executeCall(
     }
   }
   let approvalArgs = call.args
-  if (call.name === 'delegated_work' && call.args && typeof call.args === 'object' && context.delegatedWork) {
+  if (
+    call.name === 'task' &&
+    call.args &&
+    typeof call.args === 'object' &&
+    (call.args as Record<string, unknown>).background === true
+  ) {
+    const args = call.args as Record<string, unknown>
+    const requestedAllow = Array.isArray(args.allow) ? args.allow.filter((entry): entry is string => typeof entry === 'string') : []
+    const hasUnknownAllow = Boolean(context.availableTools && requestedAllow.some((name) => !context.availableTools!.includes(name)))
+    const botId = typeof args.botId === 'string' ? args.botId.trim() : ''
+    let missingBot = false
+    let botName: string | undefined
+    if (botId) {
+      if (!context.crew) {
+        missingBot = true
+      } else {
+        try {
+          const bot = context.crew.get(botId)
+          if (!bot) missingBot = true
+          else botName = bot.name
+        } catch {
+          missingBot = true
+        }
+      }
+    }
+    if (hasUnknownAllow || missingBot) {
+      return registry.execute(call.name, call.args, context)
+    }
+    const destination = context.origin && ['web', 'telegram', 'discord'].includes(context.origin.gateway)
+      ? `${context.origin.gateway}:${context.origin.chatId}`
+      : 'none'
+    approvalArgs = {
+      ...args,
+      ...(botName ? { __botName: botName } : {}),
+      __destination: destination,
+      __folder: context.cwd,
+    }
+  } else if (call.name === 'bot_trigger' && call.args && typeof call.args === 'object' && context.triggers) {
     const args = call.args as Record<string, unknown>
     if (args.action === 'create') {
-      const destination = args.gateway === 'none' ? 'none' : typeof args.gateway === 'string' && typeof args.chatId === 'string'
-        ? `${args.gateway}:${args.chatId}` : context.origin && ['web', 'telegram', 'discord'].includes(context.origin.gateway)
-          ? `${context.origin.gateway}:${context.origin.chatId}` : 'none'
-      approvalArgs = { ...args, destination, folder: context.cwd }
-    } else if ((args.action === 'resume' || args.action === 'update') && typeof args.id === 'string') {
-      let work: ReturnType<NonNullable<ToolContext['delegatedWork']>['list']>[number] | undefined
-      try {
-        work = context.delegatedWork.list().find((item) => item.id === args.id)
-      } catch {
-        // Store read errors are reported directly by delegatedWorkTool.execute without prompting first.
+      const bot = typeof args.botId === 'string' ? context.crew?.get(args.botId.trim()) : undefined
+      const destination = args.gateway === 'none'
+        ? 'none'
+        : typeof args.gateway === 'string' && typeof args.chatId === 'string'
+          ? `${args.gateway}:${args.chatId}`
+          : context.origin && ['web', 'telegram', 'discord'].includes(context.origin.gateway)
+            ? `${context.origin.gateway}:${context.origin.chatId}`
+            : 'none'
+      approvalArgs = {
+        ...args,
+        ...(bot ? { __botName: bot.name } : {}),
+        __destination: destination,
+        __folder: context.cwd,
       }
-      if (!work) {
+    } else if (
+      (args.action === 'update' ||
+        args.action === 'resume' ||
+        args.action === 'remove' ||
+        args.action === 'rotate_secret' ||
+        (args.action === 'test' && args.sourceKind === undefined)) &&
+      typeof args.id === 'string'
+    ) {
+      let existing: ReturnType<NonNullable<ToolContext['triggers']>['get']>
+      try {
+        existing = context.triggers.get(args.id)
+      } catch {
+        // Store read errors are surfaced directly by botTriggerTool.execute without prompting first.
+      }
+      if (!existing) {
         return registry.execute(call.name, call.args, context)
       }
-      const folder = work.project ? (context.resolveProjectPath?.(work.project) ?? work.project) : 'default directory'
-      approvalArgs = { ...args, name: work.name, allow: work.allow, objective: args.action === 'resume' ? work.objective : args.objective, currentObjective: work.objective, currentSchedule: work.schedule ? describeWhen(work.schedule) : undefined, destination: work.target.gateway === 'none' ? 'none' : `${work.target.gateway}:${work.target.chatId}`, folder }
+      const bot = context.crew?.get(existing.botId)
+      const folder = existing.project ? (context.resolveProjectPath?.(existing.project) ?? existing.project) : 'default directory'
+      approvalArgs = {
+        ...args,
+        __triggerName: existing.name,
+        ...(bot ? { __botName: bot.name } : {}),
+        __existingSourceKind: existing.source.kind,
+        ...(existing.source.kind === 'command' ? { __existingCommand: existing.source.command } : {}),
+        __existingAllow: existing.allow,
+        __destination: existing.target.gateway === 'none' ? 'none' : `${existing.target.gateway}:${existing.target.chatId}`,
+        __folder: folder,
+      }
     }
   } else if (call.name === 'crew' && call.args && typeof call.args === 'object' && context.crew) {
     const args = call.args as Record<string, unknown>

@@ -105,7 +105,7 @@ export async function runSubagent(options: SubagentRun): Promise<ToolResult> {
       (tool) =>
         tool.name !== 'task' &&
         tool.name !== 'crew' &&
-        tool.name !== 'delegated_work' &&
+        tool.name !== 'bot_trigger' &&
         tool.name !== 'todo' &&
         tool.name !== 'sessions' &&
         tool.name !== 'panel' &&

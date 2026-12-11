@@ -696,12 +696,17 @@ export async function runRoutineOnce(
     project?: string
     strictGrants?: boolean
     strictProject?: boolean
+    botId?: string
+    model?: string
+    provider?: string
+    scopeChatId?: string
     onStarted?: (id: string) => void
     onEvent?: (event: AgentEvent) => void
   },
 ): Promise<RoutineRunResult> {
+  const scopeChatId = options?.scopeChatId ?? routine.id
   const session = await runtime.newSession(
-    { gateway: ROUTINE_GATEWAY, chatId: routine.id },
+    { gateway: ROUTINE_GATEWAY, chatId: scopeChatId },
     routine.name,
     // A run always has somewhere for a file to land: its own record, which the
     // Routines screen draws. A `none` routine posts to no chat, and that is the
@@ -712,8 +717,11 @@ export async function runRoutineOnce(
       strictGrants: options?.strictGrants ?? true,
       project: options?.project,
       strictProject: options?.strictProject,
+      botId: options?.botId,
+      model: options?.model,
+      provider: options?.provider,
       deliverTo: routine.target.gateway === 'none'
-        ? { gateway: ROUTINE_GATEWAY, chatId: routine.id }
+        ? { gateway: ROUTINE_GATEWAY, chatId: scopeChatId }
         : routine.target,
     },
   )

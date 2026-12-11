@@ -22,7 +22,7 @@ import type { HistoryEntry, HistoryWriter } from './history.js'
 import { deriveFacts, reviewRememberDuplicates } from './memory/derive.js'
 import { scopeKey, DEFAULT_RECALL_LIMIT, type Memory, type MemoryInput, type MemoryItem, type MemoryScope } from './memory/index.js'
 import type { SkillSummary } from './skills/index.js'
-import { ROUTINE_GATEWAY } from './routines.js'
+import { ROUTINE_GATEWAY, ROUTINE_GATEWAYS, type RoutineGateway, type RoutineTarget } from './routines.js'
 import { describeOutgoing, type OutgoingFile, type RoutineDelivery } from './outgoing.js'
 import { type BotAuthor, DEFAULT_REASONING_EFFORT, type Message, type Provider, type ReasoningEffort } from './providers/types.js'
 import type { ModelProfile } from './providers/profile.js'
@@ -45,7 +45,8 @@ import {
   resolveMessageMentions,
   unknownCrewBotsError,
 } from './crew-mentions.js'
-import type { DelegatedWorkStore } from './delegated-work.js'
+import type { BackgroundTaskStore } from './background-tasks.js'
+import type { NewTriggerSource, SensorOutcome, TriggerSource, TriggerStore } from './triggers/index.js'
 import { buildSystemPrompt, type PanelFacts, type SurfaceKind, type SystemPromptInput } from './agent/system.js'
 import type { Project, ProjectPlacement } from './projects.js'
 import { verificationText, type VerificationResult } from './verification.js'
@@ -234,7 +235,13 @@ export interface SessionOptions {
    */
   routine?: RoutineStore
   crew?: CrewStore
-  delegatedWork?: DelegatedWorkStore
+  triggers?: TriggerStore
+  testTriggerSource?: (
+    source: TriggerSource | NewTriggerSource,
+    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal },
+  ) => Promise<SensorOutcome>
+  backgroundTasks?: BackgroundTaskStore
+  onBackgroundTaskQueued?: () => void
   /**
    * The install's session list, for a turn that may read it and prune it. Absent
    * on a bare test session; a routine's own run and a surface that pools several
@@ -1005,10 +1012,10 @@ export class Session {
       this.options.settingsAdmin && this.scope.gateway !== ROUTINE_GATEWAY && (opts?.sessionsAllowed ?? true)
         ? this.options.settingsAdmin
         : undefined
-    // A shared chat or an unattended routine/delegated run must not expose bots
+    // A shared chat or an unattended routine/background run must not expose bots
     // across sessions via the `crew` tool, while `task` still records to crew.
     const crewToolAllowed = crew !== undefined && this.scope.gateway !== ROUTINE_GATEWAY
-    const delegatedWork = opts?.sessionsAllowed === false || this.scope.gateway === ROUTINE_GATEWAY ? undefined : this.options.delegatedWork
+    const botTriggerAllowed = this.options.triggers !== undefined && crewToolAllowed
     // Desktop access stays unavailable in Plan mode, routines, unattended delegation, shared chats, and headless runs.
     const computerAllowed =
       !plan &&
@@ -1044,7 +1051,7 @@ export class Session {
       .filter((tool) => tool.name !== 'providers' || providerAdmin !== undefined)
       .filter((tool) => tool.name !== 'settings' || settingsAdmin !== undefined)
       .filter((tool) => tool.name !== 'crew' || crewToolAllowed)
-      .filter((tool) => tool.name !== 'delegated_work' || delegatedWork !== undefined)
+      .filter((tool) => tool.name !== 'bot_trigger' || botTriggerAllowed)
       .filter((tool) => !isComputerToolName(tool.name) || computerAllowed)
       // A planning turn may read, keep Milo's own state, or delegate; it may not
       // write, run a command, commit, send a file, or prune the install's sessions.
@@ -1280,7 +1287,8 @@ export class Session {
           origin,
           sessionId: this.id,
           crew: crewToolAllowed ? crew : undefined,
-          delegatedWork,
+          triggers: botTriggerAllowed ? this.options.triggers : undefined,
+          testTriggerSource: botTriggerAllowed ? this.options.testTriggerSource : undefined,
           projectId: turnProject?.ok ? turnProject.project.id : undefined,
           resolveProjectPath: this.options.resolveFolder
             ? (id) => {
@@ -1304,8 +1312,18 @@ export class Session {
           // tools, permissions and stop: the same `ask` puts the subagent's
           // confirmations to the user, and the same signal stops both.
           task: async (input) => {
+            if (input.allow !== undefined && input.background !== true) {
+              return { content: 'allow only applies when background is true.', isError: true }
+            }
             if (input.botId && !crew) {
               return { content: 'Crew is not available in this session.', isError: true }
+            }
+            const trimmedBotId = input.botId?.trim() || undefined
+            if (input.botId !== undefined && !trimmedBotId) {
+              return { content: 'No bot has that id.', isError: true }
+            }
+            if (trimmedBotId && crew && !crew.get(trimmedBotId)) {
+              return { content: 'No bot has that id.', isError: true }
             }
             const botModel = input.model?.trim() || model
             if (input.provider && !input.model?.trim()) return { content: 'Choose a model id for the requested provider.', isError: true }
@@ -1316,6 +1334,54 @@ export class Session {
               ? this.options.providerForBot?.(input.provider, botModel)
               : botModel === model ? chosenProvider : this.options.providerFor!(botModel)
             if (!rawBotProvider) return { content: `Provider "${input.provider}" is not configured.`, isError: true }
+
+            if (input.background === true) {
+              if (plan) {
+                return { content: 'Background subagents cannot be launched in Plan mode.', isError: true }
+              }
+              if (this.scope.gateway === ROUTINE_GATEWAY) {
+                return { content: 'Background subagents cannot be launched from an unattended run.', isError: true }
+              }
+              if (!this.options.backgroundTasks) {
+                return { content: 'Background subagents are not available in this session.', isError: true }
+              }
+              const requestedAllow = input.allow ?? []
+              if (requestedAllow.includes('gmail_send')) {
+                return {
+                  content: 'Sending mail needs approval for each message and cannot be granted to a background subagent.',
+                  isError: true,
+                }
+              }
+              const availableTools = registry.specs().map((tool) => tool.name)
+              const unknown = requestedAllow.filter((name) => !availableTools.includes(name))
+              if (unknown.length > 0) {
+                return {
+                  content: `Unknown tools: ${unknown.join(', ')}. Available tools: ${availableTools.join(', ')}.`,
+                  isError: true,
+                }
+              }
+              const taskTarget: RoutineTarget =
+                origin && (ROUTINE_GATEWAYS as readonly string[]).includes(origin.gateway)
+                  ? { gateway: origin.gateway as RoutineGateway, chatId: origin.chatId }
+                  : { gateway: 'none' }
+              const queued = await this.options.backgroundTasks.enqueue({
+                name: input.name?.trim() || input.description.trim(),
+                description: input.description.trim(),
+                prompt: input.prompt.trim(),
+                ...(trimmedBotId ? { botId: trimmedBotId } : {}),
+                ...(input.model?.trim() ? { model: botModel } : {}),
+                ...(input.provider?.trim() ? { provider: input.provider.trim() } : {}),
+                allow: requestedAllow,
+                target: taskTarget,
+                ...(this.record.project ? { project: this.record.project } : {}),
+                originSessionId: this.id,
+              })
+              this.options.onBackgroundTaskQueued?.()
+              return {
+                content: `Started background subagent "${queued.name}" (${queued.id}). It runs when milo serve is active${taskTarget.gateway !== 'none' ? ' and will deliver its report back to this chat when finished' : ''}. Allowed tools: ${queued.allow.length ? queued.allow.join(', ') : 'none'}.`,
+              }
+            }
+
             const botProfile = botModel === model && (!input.provider || rawBotProvider.id === chosenProvider.id)
               ? profile
               : await this.options.modelProfile?.(botModel, input.provider ?? rawBotProvider.id)

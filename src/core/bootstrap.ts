@@ -1,6 +1,7 @@
 import { DEFAULT_SYSTEM_PROMPT } from './agent/system.js'
 import { CrewStore } from './crew.js'
-import { DelegatedWorkStore } from './delegated-work.js'
+import { BackgroundTaskStore } from './background-tasks.js'
+import { TriggerStore, testTriggerSource } from './triggers/index.js'
 import { BrowserSession } from './browser/index.js'
 import { ComputerManager, CuaDriverAdapter } from './computer/index.js'
 import { chatGptModels } from './chatgpt/models.js'
@@ -8,6 +9,7 @@ import { browserProfileDir, embedEngineDir, historyDir, memoryDir, recapsDir, se
 import { readAuth, readConfig, resolveClassifierKey, resolveProvider, resolveSearchKey, type LoadedConfig, type ResolvedProvider } from './config/load.js'
 import { findPreset } from './config/presets.js'
 import { fileHistory } from './history.js'
+import { tokenSource } from './google/access.js'
 import { googleState } from './google/state.js'
 import { JobManager } from './jobs/index.js'
 import { createMcpServers } from './mcp/servers.js'
@@ -119,14 +121,17 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
 
   const store = new FileSessionStore({ dir: sessionsDir() })
   const recaps = new FileRecapStore({ dir: recapsDir() })
-  const delegatedWork = new DelegatedWorkStore()
+  const backgroundTasks = new BackgroundTaskStore()
+  const triggers = new TriggerStore()
+  const googleTokens = google ? tokenSource(google.account) : undefined
   // A run leaves a session behind once it is spoken in, so the directory is
   // pruned on the way in — and the empties a run opened but never used are
   // swept with it. Not waited for: the first turn does not need it, and a prune
   // is not a reason to keep someone waiting at the prompt.
-  void pruneSessions(store, recaps, loaded.config.sessions.maxSessions, () =>
-    delegatedWork.list().flatMap((work) => work.runs.flatMap((run) => run.sessionId ? [run.sessionId] : [])),
-  ).catch((error) => {
+  void pruneSessions(store, recaps, loaded.config.sessions.maxSessions, () => [
+    ...backgroundTasks.list().flatMap((task) => task.sessionId ? [task.sessionId] : []),
+    ...triggers.list().flatMap((trigger) => trigger.runs.flatMap((run) => run.sessionId ? [run.sessionId] : [])),
+  ]).catch((error) => {
     logWarn(`could not prune old sessions: ${errorMessage(error)}`)
   })
 
@@ -248,7 +253,16 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
     // `milo serve` is what runs it.
     routine: routines,
     crew: new CrewStore(),
-    delegatedWork,
+    triggers,
+    testTriggerSource: (source, opts) =>
+      testTriggerSource(source, {
+        cwd: opts?.cwd || cwd,
+        signal: opts?.signal,
+        maxEvents: opts?.maxEvents,
+        getGoogleTokens: googleTokens,
+        mcp,
+      }),
+    backgroundTasks,
     skills,
     sessions: loaded.config.sessions,
     // Where a model's shape comes from: its window, output ceiling and reasoning

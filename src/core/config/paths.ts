@@ -86,8 +86,10 @@ export const scratchDir = (): string =>
 export const routinesFile = (): string => path.join(MILO_HOME, 'routines.json')
 /** The named assistants and their delegated assignments. */
 export const crewFile = (): string => path.join(MILO_HOME, 'crew.json')
-/** Delegated work and its execution history. */
-export const delegatedWorkFile = (): string => path.join(MILO_HOME, 'delegated-work.json')
+/** Bot triggers, sensor state, and execution history. */
+export const triggersFile = (): string => path.join(MILO_HOME, 'triggers.json')
+/** One-off background subagent tasks queued for `milo serve`. */
+export const backgroundTasksFile = (): string => path.join(MILO_HOME, 'background-tasks.json')
 /** Named task lists shared by every session in this Milo install. */
 export const taskListsFile = (): string => path.join(MILO_HOME, 'task-lists.json')
 /**
