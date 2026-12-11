@@ -37,9 +37,9 @@
 | `mail_labels` | conditional | Lists and edits Milo's own mail labels — local to `~/.milo/labels.json`, never written to Gmail — and says which messages carry one. A connected account is required; editing asks, or needs a standing grant for an unattended run. |
 | `drive_search` | yes | Search the connected Drive. |
 | `drive_read` | yes | One Drive file as text; Docs and Sheets come back exported. |
-| `task` | — | Runs a subtask in its own context (creating or reusing a Crew bot); only the report comes back. Works with or without a Session folder; never asks itself. |
+| `task` | conditional | Runs a subtask in its own context (creating or reusing a Crew bot); pass `background: true` to run asynchronously via `milo serve` and deliver the report back to chat (`allow` requests confirmation for unattended tools; `gmail_send` cannot be granted). |
 | `crew` | — | Lists, inspects, renames, customizes avatars, guides or stops persistent Crew bots; withheld from autonomous `ROUTINE_GATEWAY` runs and subagents. |
-| `delegated_work` | conditional | Creates, lists, shows, updates, pauses, resumes or cancels persistent background objectives executed by `milo serve`; creating with `allow`, updating or resuming asks for confirmation first, and `gmail_send` cannot be granted. |
+| `bot_trigger` | conditional | Creates, lists, shows, updates, pauses, resumes, tests, fires, rotates secrets for, or removes autonomous triggers (`schedule`, `mail`, `command`, `mcp`, `webhook`) bound to Crew bots; mutating actions and command tests ask for confirmation, and `gmail_send` cannot be granted. |
 | `browser_open` | yes | Opens an http(s) URL and returns the page as numbered elements. Only when the browser is on. |
 | `browser_snapshot` | yes | The current page again: its elements, its text, or a picture of the viewport for the model. |
 | `browser_screenshot` | no | A picture of the viewport written to a file, for the person. Asks, because it writes. |
@@ -284,10 +284,12 @@ simply not registered.
 transcript** and returns its report. The model may delegate when that helps, in or outside a project.
 When given a name, the assignment and report are kept in Crew. The `crew` tool lists and renames
 those bots, and a bot can be reused by id with its earlier reports for context. An assignment can
-select a model on another configured provider.
+select a model on another configured provider. Pass `background: true` to run asynchronously via
+`milo serve` and deliver the final report back to chat; any unattended side-effect tools listed in
+`allow` ask for user confirmation before queuing (and `gmail_send` cannot be granted).
 The subagent does not see the session and cannot ask anything. Its catalog excludes `task`, `crew`,
-`delegated_work`, `sessions`, `todo`, `panel`, `job_status`, `job_wait`, `job_kill`, and
-`computer_*`, so a delegation is one level deep. `task` never asks on its own, while every
+`bot_trigger`, `sessions`, `todo`, `panel`, `job_status`, `job_wait`, `job_kill`, and
+`computer_*`, so a delegation is one level deep. Synchronous `task` never asks on its own, while every
 write or command the subagent attempts is put to the user the same way the parent's would be; a `deny`
 entry for `task` blocks the delegation outright. Its own reads and searches are not streamed — only the
 report comes back.
