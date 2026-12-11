@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { SqliteMemory } from '../src/core/memory/sqlite.js'
-import type { ChatRequest, Message, Provider, ReasoningEffort, StreamEvent } from '../src/core/providers/types.js'
+import type { ChatRequest, Message, Provider, ReasoningEffort, StreamEvent, ToolSpec } from '../src/core/providers/types.js'
 import { Session } from '../src/core/session.js'
 import {
   cleanTitle,
@@ -44,6 +44,7 @@ function toolTurn(id: string): Message[] {
 class ScriptedProvider implements Provider {
   readonly id = 'scripted'
   readonly systems: string[] = []
+  readonly toolSets: ToolSpec[][] = []
   /** The effort each summary call asked for, in order. */
   readonly efforts: (ReasoningEffort | undefined)[] = []
   /** What the execution log would call each call, in order. */
@@ -58,6 +59,7 @@ class ScriptedProvider implements Provider {
 
   async *stream(req: ChatRequest): AsyncGenerator<StreamEvent> {
     this.systems.push(req.system ?? '')
+    this.toolSets.push(req.tools ?? [])
     this.purposes.push(req.trace?.purpose ?? '')
     this.prompts.push(req.messages.map((message) => message.content
       .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
@@ -675,7 +677,8 @@ describe('Session compaction', () => {
       registry: new ToolRegistry([]),
     })
     const full = await compactingSession(longSeed(), { maxInputTokens: 100_000 })
-    const catalog = estimateTools(createToolRegistry().specs())
+    const sentTools = full.provider.toolSets[0] ?? []
+    const catalog = estimateTools(sentTools)
 
     expect(catalog).toBeGreaterThan(0)
     expect(

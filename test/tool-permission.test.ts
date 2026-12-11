@@ -98,7 +98,7 @@ describe('tool permission gating', () => {
       panel: false,
       task: false,
       crew: false,
-      delegated_work: false,
+      bot_trigger: false,
       todo: false,
       task_lists: false,
       providers: false,

@@ -113,7 +113,7 @@ describe('a routine run is a session of its own', () => {
 })
 
 describe('a routine’s history outlives the generic prune', () => {
-  it('keeps sessions still referenced by delegated work', async () => {
+  it('keeps sessions still referenced by background runs', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'milo-runs-'))
     const { runtime, store, recaps } = build(dir)
     const run = await runRoutineOnce(runtime, routine('brave-otter-1'))

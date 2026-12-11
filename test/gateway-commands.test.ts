@@ -98,9 +98,10 @@ describe('/crew', () => {
     expect((await handleCommand('/crew remove bot-1', { crew: () => [] })).reply).toBe('Removing a bot is not available on this surface.')
   })
 
-  it('flags /crew and /delegated as immediate queue-bypassing commands and formats details safely', async () => {
+  it('flags /crew as an immediate queue-bypassing command and formats details and triggers safely', async () => {
     expect(isImmediateCrewCommand('/crew stop bot-1')).toBe(true)
-    expect(isImmediateCrewCommand('/delegated pause work-1')).toBe(true)
+    expect(isImmediateCrewCommand('/crew triggers')).toBe(true)
+    expect(isImmediateCrewCommand('/crew trigger pause trig-1')).toBe(true)
     expect(isImmediateCrewCommand('/sessions')).toBe(false)
 
     let avatarPatch: unknown
@@ -133,29 +134,49 @@ describe('/crew', () => {
     expect(botReply.indexOf('Second')).toBeLessThan(botReply.indexOf('First'))
     expect(botReply).toContain('stop requested')
 
-    const workItem = [{
-      id: 'w-1',
-      name: 'Nightly',
-      objective: 'Audit repo',
-      state: 'failed' as const,
-      schedule: { kind: 'every' as const, minutes: 60 },
-      allow: ['gmail_modify'],
-      target: { gateway: 'none' as const },
-      originSessionId: 's0',
-      createdAt: 1,
-      updatedAt: 2,
-      pauseAfterRun: true,
-      runs: [
-        { id: 'r1', startedAt: 10, finishedAt: 11, result: 'completed' as const, processId: 123 },
-        { id: 'r2', startedAt: 20, finishedAt: 21, result: 'failed' as const, failure: 'Provider 503', processId: 123 },
-      ],
-    }]
-    const delegatedReply = (await handleCommand('/delegated w-1', { delegatedWork: () => workItem })).reply ?? ''
-    expect(delegatedReply).toContain('Allowed: gmail_modify')
-    expect(delegatedReply).toContain('will pause after this run')
-    expect(delegatedReply).toContain('Schedule: every 1h')
-    expect(delegatedReply).toContain('Failure: Provider 503')
-    expect(delegatedReply.indexOf('Failure: Provider 503')).toBeLessThan(delegatedReply.indexOf('completed'))
+    const triggersList = await handleCommand('/crew triggers', {
+      crew: () => botWithHistory,
+      listTriggers: () => [{
+        id: 'trig-1',
+        botId: 'bot-1',
+        name: 'Inbox watcher',
+        enabled: true,
+        source: { kind: 'mail', query: 'label:claims', everyMinutes: 5 },
+        mode: 'per-item',
+        target: { gateway: 'none' },
+        allow: ['gmail_modify'],
+        createdAt: 1,
+        state: { watermark: 0, seenKeys: [], consecutiveErrors: 0 },
+        runs: [],
+        sourceLabel: 'Mail: label:claims (every 5m)',
+        targetLabel: 'Crew history only',
+        status: 'active',
+      }],
+    })
+    expect(triggersList.reply).toContain('Inbox watcher')
+    expect(triggersList.reply).toContain('trig-1')
+
+    const pausedReply = await handleCommand('/crew trigger pause trig-1', {
+      crew: () => botWithHistory,
+      controlTrigger: async (id, action) => ({
+        id,
+        botId: 'bot-1',
+        name: 'Inbox watcher',
+        enabled: action === 'resume',
+        source: { kind: 'mail', query: 'label:claims', everyMinutes: 5 },
+        mode: 'per-item',
+        target: { gateway: 'none' },
+        allow: [],
+        createdAt: 1,
+        state: { watermark: 0, seenKeys: [], consecutiveErrors: 0 },
+        runs: [],
+        sourceLabel: 'Mail: label:claims (every 5m)',
+        targetLabel: 'Crew history only',
+        status: action === 'resume' ? 'active' : 'paused',
+      }),
+    })
+    expect(pausedReply.reply).toContain('Inbox watcher')
+    expect(pausedReply.reply).toContain('paused')
   })
 })
 
