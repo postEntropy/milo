@@ -137,49 +137,58 @@ private struct CrewBot: Decodable, Identifiable {
     }
 }
 
-private struct DelegatedRun: Decodable, Identifiable {
+private struct TriggerRunView: Decodable, Identifiable {
     let id: String
+    let startedAt: Double
+    let finishedAt: Double?
     let sessionId: String?
+    let eventKey: String
+    let eventSummary: String
+    let eventCount: Int?
     let result: String
     let report: String?
     let failure: String?
     let deliveryError: String?
-    let startedAt: Double
-    let finishedAt: Double?
 }
 
-private struct DelegatedTarget: Decodable {
-    let gateway: String
-    let chatId: String?
+private struct TriggerStateView: Decodable {
+    let lastCheckedAt: Double?
+    let lastFiredAt: Double?
+    let nextCheckAt: Double?
+    let consecutiveErrors: Int
+    let lastError: String?
+    let autoPausedReason: String?
 }
 
-private struct DelegatedSchedule: Decodable {
+private struct PublicTriggerSource: Decodable {
     let kind: String
-    let time: String?
-    let minutes: Double?
-    let days: [Int]?
-    let dayOfMonth: [Int]?
-    let month: [Int]?
-    var restricted: Bool { days != nil || dayOfMonth != nil || month != nil }
+    let path: String?
 }
 
-private struct DelegatedWork: Decodable, Identifiable {
+private struct BotTriggerView: Decodable, Identifiable {
     let id: String
+    let botId: String
     let name: String
-    let objective: String
-    let state: String
-    let pauseAfterRun: Bool?
-    let scheduleLabel: String?
-    let schedule: DelegatedSchedule?
-    let nextAt: Double?
-    let createdAt: Double?
-    let project: String?
-    let target: DelegatedTarget?
+    let enabled: Bool
+    let source: PublicTriggerSource
+    let prompt: String?
+    let mode: String
+    let silent: Bool?
     let allow: [String]
-    let runs: [DelegatedRun]
+    let createdAt: Double
+    let state: TriggerStateView
+    let runs: [TriggerRunView]
+    let sourceLabel: String
+    let targetLabel: String
+    let status: String
 }
 
-private enum CrewPage: Hashable { case bot(String), work(String) }
+private struct TriggerFireAck: Decodable {
+    let ok: Bool
+    let runId: String
+}
+
+private enum CrewPage: Hashable { case bot(String) }
 
 struct CrewBotAvatar: View {
     let avatar: CrewAvatarModel
@@ -467,7 +476,7 @@ struct CrewView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(AppModel.self) private var model
     @State private var bots: [CrewBot] = []
-    @State private var work: [DelegatedWork] = []
+    @State private var triggers: [BotTriggerView] = []
     @State private var localPath = NavigationPath()
     @State private var activeBotPageId: String?
     @State private var error: String?
@@ -478,7 +487,7 @@ struct CrewView: View {
     @State private var refreshGeneration = 0
     @State private var customizingBot: IdentifiableBotId?
     @State private var expandedMissions: Set<String> = []
-    @State private var editingWork = false
+    @State private var expandedTriggers: Set<String> = []
     @State private var creatingBot = false
     @State private var newBotName = ""
     @State private var newBotHandle = ""
@@ -490,11 +499,9 @@ struct CrewView: View {
     @State private var profileInstructionsDraft = ""
     @State private var renameDraft = ""
     @State private var guidanceDraft = ""
-    @State private var objectiveDraft = ""
-    @State private var scheduleMode = "every"
-    @State private var scheduleDraft = ""
     @State private var renaming: CrewBot?
     @State private var removingBot: CrewBot?
+    @State private var removingTrigger: BotTriggerView?
     @State private var openRun: RoutineRun?
     @State private var runName = ""
 
@@ -557,6 +564,18 @@ struct CrewView: View {
                 if let bot = removingBot {
                     removingBot = nil
                     Task { await remove(bot.id) }
+                }
+            }
+        }
+        .confirmationDialog(
+            "Remove trigger “\(removingTrigger?.name ?? "")”?",
+            isPresented: Binding(get: { removingTrigger != nil }, set: { if !$0 { removingTrigger = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Remove", role: .destructive) {
+                if let trigger = removingTrigger {
+                    removingTrigger = nil
+                    Task { await removeTrigger(trigger.id) }
                 }
             }
         }
@@ -624,7 +643,6 @@ struct CrewView: View {
         let visibleRefreshError = (refreshErrorIsConnection && model.connectionLine != nil) ? nil : refreshError
         return CrewHome(
             bots: sortedBots,
-            work: work,
             loading: loading,
             error: error ?? visibleRefreshError,
             isTab: externalPath == nil,
@@ -643,19 +661,6 @@ struct CrewView: View {
                     guidanceDraft = ""
                     expandedMissions = []
                     pushPage(.bot(bot.id))
-                }
-            },
-            workRow: { item in
-                workRow(item) {
-                    objectiveDraft = item.objective
-                    scheduleMode = item.schedule?.kind == "at" && item.schedule?.restricted == true ? "existing" : item.schedule?.kind ?? "once"
-                    if item.schedule?.kind == "every" {
-                        scheduleDraft = item.scheduleLabel?.replacingOccurrences(of: "every ", with: "") ?? ""
-                    } else {
-                        scheduleDraft = item.schedule?.time ?? ""
-                    }
-                    editingWork = false
-                    pushPage(.work(item.id))
                 }
             }
         )
@@ -677,15 +682,6 @@ struct CrewView: View {
                 .onDisappear {
                     if activeBotPageId == id { activeBotPageId = nil }
                 }
-            case .work(let id):
-                Group {
-                    if let item = work.first(where: { $0.id == id }) {
-                        workDetailPage(item)
-                    } else {
-                        missingPage("Work not found.")
-                    }
-                }
-                .toolbarVisibility(.hidden, for: .tabBar)
             }
         }
     }
@@ -697,6 +693,9 @@ struct CrewView: View {
         let state = bot.currentState
         let isRunning = state == "running"
         let isAlert = state == "failed" || state == "interrupted"
+        let botTriggers = triggers.filter { $0.botId == bot.id }
+        let erroredTriggers = botTriggers.filter { $0.status == "error" }.count
+        let activeTriggers = botTriggers.filter(\.enabled).count
         let preset = MiloPaletteId.resolve(bot.resolvedAvatar.palette).preset
         let haloTone = Color.hex(preset.logoTop)
 
@@ -748,6 +747,19 @@ struct CrewView: View {
                         .foregroundStyle(MiloTheme.mutedStrong)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
+
+                    if !botTriggers.isEmpty {
+                        HStack(spacing: MiloTheme.Space.one + 2) {
+                            Circle()
+                                .fill(erroredTriggers > 0 ? MiloTheme.danger : activeTriggers > 0 ? MiloTheme.success : MiloTheme.muted)
+                                .frame(width: 7, height: 7)
+                            Text(erroredTriggers > 0
+                                 ? "\(erroredTriggers) trigger error"
+                                 : "\(activeTriggers)/\(botTriggers.count) \(botTriggers.count == 1 ? "trigger" : "triggers")")
+                                .font(MiloTheme.Text.meta)
+                                .foregroundStyle(erroredTriggers > 0 ? MiloTheme.danger : MiloTheme.muted)
+                        }
+                    }
                 }
             }
             .padding(MiloTheme.Space.four)
@@ -781,46 +793,6 @@ struct CrewView: View {
             .disabled(busy || isRunning)
             .tint(Color(.systemRed))
         }
-    }
-
-    private func workRow(_ item: DelegatedWork, action: @escaping () -> Void) -> some View {
-        let sessionIds = Set(item.runs.compactMap(\.sessionId))
-        let assignedBots = bots.filter { bot in bot.assignments.contains { sessionIds.contains($0.sessionId) } }
-        let tone = statusTone(item.state)
-        return Button(action: action) {
-            VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
-                HStack(spacing: MiloTheme.Space.two) {
-                    Text(item.name)
-                        .font(MiloTheme.Text.body.weight(.semibold))
-                        .foregroundStyle(MiloTheme.foreground)
-                        .lineLimit(1)
-                    Spacer()
-                    statusBadge(item.state, tone: tone)
-                }
-                Text(cleanSnippet(item.objective))
-                    .font(MiloTheme.Text.small)
-                    .foregroundStyle(MiloTheme.mutedStrong)
-                    .lineLimit(2)
-                HStack(spacing: MiloTheme.Space.two) {
-                    Label(item.scheduleLabel ?? "Runs once", systemImage: "clock")
-                        .font(MiloTheme.Text.meta)
-                        .foregroundStyle(MiloTheme.muted)
-                    Spacer()
-                    if !assignedBots.isEmpty {
-                        CrewAvatarStack(bots: assignedBots, limit: 4, size: 30)
-                    }
-                }
-            }
-            .padding(MiloTheme.Space.four)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .miloGlassCard(
-                radius: MiloTheme.Radius.xl,
-                tint: item.state == "running" ? MiloTheme.accent.opacity(0.14) : nil,
-                interactive: true
-            )
-            .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
-        }
-        .buttonStyle(PressableStyle())
     }
 
     // MARK: - Bot Detail Page
@@ -986,6 +958,8 @@ struct CrewView: View {
                     .padding(MiloTheme.Space.four)
                     .miloGlassCard(radius: MiloTheme.Radius.xl)
                 }
+
+                botTriggersSection(bot)
 
                 // Missions History
                 VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
@@ -1188,291 +1162,6 @@ struct CrewView: View {
         .miloGlassCard(radius: MiloTheme.Radius.xl)
     }
 
-    // MARK: - Work Detail Page
-
-    private func workDetailPage(_ item: DelegatedWork) -> some View {
-        let tone = statusTone(item.state)
-        let canEdit = !["running", "completed", "cancelled"].contains(item.state)
-
-        let visibleRefreshError = (refreshErrorIsConnection && model.connectionLine != nil) ? nil : refreshError
-        return ScrollView {
-            VStack(alignment: .leading, spacing: MiloTheme.Space.six) {
-                if let message = error ?? visibleRefreshError { HStack { MiloErrorPill(text: message); Button("Dismiss") { error = nil; refreshError = nil; refreshErrorIsConnection = false } } }
-
-                VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
-                    HStack {
-                        statusBadge(item.pauseAfterRun == true ? "Pausing after run" : item.state, tone: tone)
-                        Spacer()
-                        Text(item.scheduleLabel ?? "Runs once")
-                            .font(MiloTheme.Text.meta.weight(.medium))
-                            .foregroundStyle(MiloTheme.muted)
-                            .padding(.horizontal, MiloTheme.Space.three)
-                            .padding(.vertical, MiloTheme.Space.one)
-                            .background(MiloTheme.surfaceRaised, in: Capsule())
-                            .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
-                    }
-
-                    Text(item.name)
-                        .font(MiloTheme.Text.title.weight(.bold))
-                        .foregroundStyle(MiloTheme.foreground)
-
-                    Text(item.objective)
-                        .font(MiloTheme.Text.body)
-                        .foregroundStyle(MiloTheme.foreground2)
-
-                    Label(
-                        item.allow.isEmpty ? "Read-only while unattended" : "Allowed tools: \(item.allow.joined(separator: ", "))",
-                        systemImage: "shield"
-                    )
-                    .font(MiloTheme.Text.small)
-                    .foregroundStyle(MiloTheme.muted)
-
-                    if let target = item.target, target.gateway != "none" {
-                        Label("Delivers to \(target.gateway)\(target.chatId.map { " · \($0)" } ?? "")", systemImage: "paperplane")
-                            .font(MiloTheme.Text.small)
-                            .foregroundStyle(MiloTheme.muted)
-                    }
-                    if let nextAt = item.nextAt {
-                        Label("Next run \(RelativeTime.when(nextAt))", systemImage: "calendar.badge.clock")
-                            .font(MiloTheme.Text.small)
-                            .foregroundStyle(MiloTheme.muted)
-                    }
-                    if let project = item.project, !project.isEmpty {
-                        Label("Folder \(project)", systemImage: "folder")
-                            .font(MiloTheme.Text.small)
-                            .foregroundStyle(MiloTheme.muted)
-                    }
-                }
-                .padding(MiloTheme.Space.five)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .miloGlassCard(radius: MiloTheme.Radius.xl)
-
-                if canEdit && editingWork {
-                    VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
-                        MiloField(label: "Objective", text: $objectiveDraft, placeholder: "Describe the objective")
-                        Button {
-                            Task { await edit(item.id, field: "objective", value: objectiveDraft) }
-                        } label: {
-                            Text("Save objective")
-                                .font(MiloTheme.Text.small.weight(.semibold))
-                                .foregroundStyle(MiloTheme.accentOn)
-                                .padding(.horizontal, MiloTheme.Space.four)
-                                .frame(minHeight: 44)
-                                .background(MiloTheme.accent, in: Capsule())
-                        }
-                        .buttonStyle(PressableStyle())
-                        .disabled(busy || objectiveDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || objectiveDraft.trimmingCharacters(in: .whitespacesAndNewlines) == item.objective.trimmingCharacters(in: .whitespacesAndNewlines))
-
-                        Picker("Schedule", selection: $scheduleMode) {
-                            if item.schedule?.kind == "at" && item.schedule?.restricted == true {
-                                Text(item.scheduleLabel ?? "Current schedule").tag("existing")
-                            }
-                            Text("Interval").tag("every")
-                            Text("Daily time").tag("at")
-                            Text("Run once").tag("once")
-                        }
-                        .pickerStyle(.segmented)
-
-                        if scheduleMode != "once" {
-                            MiloField(
-                                label: scheduleMode == "every" ? "Interval" : "Time",
-                                text: $scheduleDraft,
-                                placeholder: scheduleMode == "every" ? "2h" : "08:00"
-                            )
-                        }
-                        Button {
-                            Task { await edit(item.id, field: scheduleMode, value: scheduleDraft) }
-                        } label: {
-                            Text("Save schedule")
-                                .font(MiloTheme.Text.small.weight(.semibold))
-                                .foregroundStyle(MiloTheme.accentOn)
-                                .padding(.horizontal, MiloTheme.Space.four)
-                                .frame(minHeight: 44)
-                                .background(MiloTheme.accent, in: Capsule())
-                        }
-                        .buttonStyle(PressableStyle())
-                        .disabled(busy || (scheduleMode != "once" && scheduleDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
-                    }
-                    .padding(MiloTheme.Space.four)
-                    .miloGlassCard(radius: MiloTheme.Radius.xl)
-                }
-
-                VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
-                    Text(item.runs.isEmpty ? "Runs" : "Runs · \(item.runs.count)")
-                        .font(MiloTheme.Text.title)
-                        .foregroundStyle(MiloTheme.foreground)
-
-                    if item.runs.isEmpty {
-                        Text("No runs yet.")
-                            .font(MiloTheme.Text.small)
-                            .foregroundStyle(MiloTheme.muted)
-                            .padding(MiloTheme.Space.five)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .miloGlassCard(radius: MiloTheme.Radius.xl)
-                    } else {
-                        ForEach(item.runs.reversed()) { run in
-                            workRunCard(item: item, run: run)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, MiloTheme.margin)
-            .padding(.top, MiloTheme.Space.four)
-            .padding(.bottom, MiloTheme.Space.six + 56)
-            .frame(maxWidth: 620, alignment: .leading)
-            .frame(maxWidth: .infinity)
-        }
-        .miloWallpaperBackground()
-        .navigationTitle(item.name)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible, for: .navigationBar)
-        .toolbar {
-            if canEdit {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        withAnimation(.snappy(duration: 0.22)) { editingWork.toggle() }
-                    } label: {
-                        Text(editingWork ? "Done" : "Edit")
-                            .font(MiloTheme.Text.small.weight(.semibold))
-                            .foregroundStyle(MiloTheme.foreground)
-                    }
-                }
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !["completed", "cancelled"].contains(item.state) {
-                HStack(spacing: MiloTheme.Space.two) {
-                    if ["queued", "running", "waiting"].contains(item.state) {
-                        Button {
-                            Task { await control(item.id, action: "pause") }
-                        } label: {
-                            Label("Pause", systemImage: "pause.fill")
-                                .font(MiloTheme.Text.base.weight(.semibold))
-                                .foregroundStyle(MiloTheme.foreground)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 50)
-                        }
-                        .buttonStyle(PressableStyle())
-                        .disabled(busy || item.pauseAfterRun == true)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                    }
-                    if ["paused", "failed", "interrupted"].contains(item.state) {
-                        Button {
-                            Task { await control(item.id, action: "resume") }
-                        } label: {
-                            Label("Resume", systemImage: "play.fill")
-                                .font(MiloTheme.Text.base.weight(.semibold))
-                                .foregroundStyle(MiloTheme.accentOn)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 50)
-                        }
-                        .buttonStyle(PressableStyle())
-                        .disabled(busy)
-                        .glassEffect(.regular.tint(MiloTheme.accent).interactive(), in: Capsule())
-                    }
-                    Button {
-                        Task { await control(item.id, action: "cancel") }
-                    } label: {
-                        Label("Cancel", systemImage: "xmark")
-                            .font(MiloTheme.Text.base.weight(.semibold))
-                            .foregroundStyle(MiloTheme.danger)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 50)
-                    }
-                    .buttonStyle(PressableStyle())
-                    .disabled(busy)
-                    .glassEffect(.regular.interactive(), in: Capsule())
-                }
-                .padding(.horizontal, MiloTheme.margin)
-                .padding(.vertical, MiloTheme.Space.three)
-            }
-        }
-    }
-
-    private func workRunCard(item: DelegatedWork, run: DelegatedRun) -> some View {
-        let tone = statusTone(run.result)
-        let runBots = bots.filter { bot in bot.assignments.contains { $0.sessionId == run.sessionId } }
-        let timing: String = {
-            let when = RelativeTime.when(run.startedAt)
-            if let finishedAt = run.finishedAt, finishedAt >= run.startedAt {
-                return "\(when) · \(RelativeTime.elapsed(finishedAt - run.startedAt))"
-            }
-            return when
-        }()
-
-        return VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
-            HStack(spacing: MiloTheme.Space.two) {
-                HStack(spacing: MiloTheme.Space.one + 2) {
-                    Circle().fill(tone).frame(width: 7, height: 7)
-                    Text(run.result == "completed" ? timing : "\(run.result.capitalized) · \(timing)")
-                        .font(MiloTheme.Text.meta.weight(.semibold))
-                        .foregroundStyle(run.result == "completed" ? MiloTheme.mutedStrong : tone)
-                }
-                Spacer()
-                if let id = run.sessionId {
-                    Button {
-                        runName = item.name
-                        openRun = RoutineRun(id: id, at: run.startedAt)
-                    } label: {
-                        Label("Open run", systemImage: "text.bubble")
-                            .font(MiloTheme.Text.meta.weight(.semibold))
-                            .foregroundStyle(MiloTheme.foreground)
-                            .padding(.horizontal, MiloTheme.Space.three)
-                            .frame(minHeight: 44)
-                            .glassEffect(.regular.interactive(), in: Capsule())
-                    }
-                    .buttonStyle(PressableStyle())
-                }
-            }
-
-            if let report = run.report, !report.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Prose(text: report, color: MiloTheme.foreground)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            if let failure = run.failure, !failure.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Label(failure, systemImage: "exclamationmark.triangle")
-                    .font(MiloTheme.Text.small)
-                    .foregroundStyle(MiloTheme.danger)
-            }
-
-            if let deliveryFailure = run.deliveryError {
-                Label("Could not deliver: \(deliveryFailure)", systemImage: "exclamationmark.triangle")
-                    .font(MiloTheme.Text.small)
-                    .foregroundStyle(MiloTheme.danger)
-            }
-
-            if !runBots.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: MiloTheme.Space.two) {
-                        ForEach(runBots) { bot in
-                            Button {
-                                guidanceDraft = ""
-                                expandedMissions = []
-                                pushPage(.bot(bot.id))
-                            } label: {
-                                HStack(spacing: MiloTheme.Space.two) {
-                                    CrewBotAvatar(avatar: bot.resolvedAvatar, state: bot.currentState, size: 30)
-                                    Text(bot.name)
-                                        .font(MiloTheme.Text.small.weight(.medium))
-                                        .foregroundStyle(MiloTheme.foreground)
-                                }
-                                .padding(.horizontal, MiloTheme.Space.three)
-                                .frame(minHeight: 44)
-                                .glassEffect(.regular.interactive(), in: Capsule())
-                            }
-                            .buttonStyle(PressableStyle())
-                        }
-                    }
-                }
-                .marksSidewaysDrag()
-            }
-        }
-        .padding(MiloTheme.Space.five)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .miloGlassCard(radius: MiloTheme.Radius.xl)
-    }
-
     // MARK: - Formatting & Helpers
 
     private func previewLine(for assignment: CrewAssignment?) -> String {
@@ -1556,8 +1245,8 @@ struct CrewView: View {
     private func statusTone(_ state: String) -> Color {
         switch state {
         case "running": return MiloTheme.accent
-        case "completed": return MiloTheme.success
-        case "failed", "interrupted", "cancelled": return MiloTheme.danger
+        case "completed", "active": return MiloTheme.success
+        case "failed", "interrupted", "cancelled", "error": return MiloTheme.danger
         case "paused": return MiloTheme.warning
         default: return MiloTheme.muted
         }
@@ -1584,11 +1273,11 @@ struct CrewView: View {
         let mine = refreshGeneration
         do {
             async let nextBots = MiloApi.call("crew", ["includeArchived": true], account: account, as: [CrewBot].self)
-            async let nextWork = MiloApi.call("delegated-work", account: account, as: [DelegatedWork].self)
-            let (fetchedBots, fetchedWork) = try await (nextBots, nextWork)
+            async let nextTriggers = MiloApi.call("bot-triggers", account: account, as: [BotTriggerView].self)
+            let (fetchedBots, fetchedTriggers) = try await (nextBots, nextTriggers)
             guard mine == refreshGeneration else { return }
             bots = fetchedBots
-            work = fetchedWork
+            triggers = fetchedTriggers
             refreshError = nil
             refreshErrorIsConnection = false
         } catch is CancellationError {
@@ -1726,36 +1415,265 @@ struct CrewView: View {
         } catch { self.error = error.localizedDescription }
     }
 
-    @MainActor private func control(_ id: String, action: String) async {
+    // MARK: - Triggers
+
+    @ViewBuilder
+    private func botTriggersSection(_ bot: CrewBot) -> some View {
+        let botTriggers = triggers.filter { $0.botId == bot.id }
+
+        VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
+            Text(botTriggers.isEmpty ? "Triggers" : "Triggers · \(botTriggers.count)")
+                .font(MiloTheme.Text.title)
+                .foregroundStyle(MiloTheme.foreground)
+
+            if botTriggers.isEmpty {
+                Text("No triggers yet. Ask Milo to set one up for \(bot.name).")
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.muted)
+                    .padding(MiloTheme.Space.five)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .miloGlassCard(radius: MiloTheme.Radius.xl)
+            } else {
+                LazyVStack(alignment: .leading, spacing: MiloTheme.Space.four) {
+                    ForEach(botTriggers) { trigger in
+                        triggerCard(trigger)
+                    }
+                }
+            }
+        }
+    }
+
+    private func triggerCard(_ trigger: BotTriggerView) -> some View {
+        let tone = statusTone(trigger.status)
+        let isExpanded = expandedTriggers.contains(trigger.id)
+        let recentRuns = Array(trigger.runs.reversed().prefix(5))
+        let timingLine: String? = {
+            if let lastFired = trigger.state.lastFiredAt {
+                return "Last fired \(RelativeTime.when(lastFired))"
+            }
+            if let nextCheck = trigger.state.nextCheckAt {
+                return "Next check \(RelativeTime.when(nextCheck))"
+            }
+            if let lastChecked = trigger.state.lastCheckedAt {
+                return "Checked \(RelativeTime.when(lastChecked))"
+            }
+            return nil
+        }()
+
+        return VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
+            HStack(alignment: .firstTextBaseline, spacing: MiloTheme.Space.two) {
+                Text(trigger.name)
+                    .font(MiloTheme.Text.body.weight(.semibold))
+                    .foregroundStyle(MiloTheme.foreground)
+                    .lineLimit(2)
+                Spacer(minLength: MiloTheme.Space.two)
+                statusBadge(trigger.status, tone: tone)
+            }
+
+            VStack(alignment: .leading, spacing: MiloTheme.Space.one) {
+                Text(trigger.sourceLabel)
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.foreground2)
+                HStack(spacing: MiloTheme.Space.two) {
+                    Text(trigger.targetLabel)
+                    if let timingLine {
+                        Text("·")
+                        Text(timingLine)
+                    }
+                }
+                .font(MiloTheme.Text.meta)
+                .foregroundStyle(MiloTheme.muted)
+            }
+
+            if trigger.source.kind == "webhook", let path = trigger.source.path {
+                Text("POST \(path)")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(MiloTheme.mutedStrong)
+                    .padding(.horizontal, MiloTheme.Space.three)
+                    .padding(.vertical, MiloTheme.Space.two)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(MiloTheme.surfaceWarm.opacity(0.75), in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+            }
+
+            if let prompt = trigger.prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                VStack(alignment: .leading, spacing: MiloTheme.Space.one) {
+                    Text("PROMPT")
+                        .font(MiloTheme.Text.meta.weight(.semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(MiloTheme.muted)
+                    Text(prompt)
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.foreground2)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(MiloTheme.Space.three)
+                .background(MiloTheme.surfaceWarm.opacity(0.75), in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+            }
+
+            if let pausedReason = trigger.state.autoPausedReason, !pausedReason.isEmpty {
+                Label(pausedReason, systemImage: "exclamationmark.triangle")
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.danger)
+            } else if let lastError = trigger.state.lastError, !lastError.isEmpty {
+                Label(lastError, systemImage: "exclamationmark.triangle")
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.danger)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: MiloTheme.Space.two) {
+                    Button {
+                        Task { await controlTrigger(trigger.id, action: trigger.enabled ? "pause" : "resume") }
+                    } label: {
+                        Label(trigger.enabled ? "Pause" : "Resume", systemImage: trigger.enabled ? "pause.fill" : "play.fill")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.foreground)
+                            .padding(.horizontal, MiloTheme.Space.three)
+                            .frame(minHeight: 38)
+                            .glassEffect(.regular.interactive(), in: Capsule())
+                    }
+                    .buttonStyle(PressableStyle())
+                    .disabled(busy)
+
+                    Button {
+                        Task { await fireTrigger(trigger.id) }
+                    } label: {
+                        Label("Run now", systemImage: "bolt.fill")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.foreground)
+                            .padding(.horizontal, MiloTheme.Space.three)
+                            .frame(minHeight: 38)
+                            .glassEffect(.regular.interactive(), in: Capsule())
+                    }
+                    .buttonStyle(PressableStyle())
+                    .disabled(busy)
+
+                    if !trigger.runs.isEmpty {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                if isExpanded {
+                                    expandedTriggers.remove(trigger.id)
+                                } else {
+                                    expandedTriggers.insert(trigger.id)
+                                }
+                            }
+                        } label: {
+                            Label(
+                                "Runs (\(trigger.runs.count))",
+                                systemImage: isExpanded ? "chevron.up" : "chevron.down"
+                            )
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.foreground)
+                            .padding(.horizontal, MiloTheme.Space.three)
+                            .frame(minHeight: 38)
+                            .glassEffect(.regular.interactive(), in: Capsule())
+                        }
+                        .buttonStyle(PressableStyle())
+                    }
+
+                    Button {
+                        removingTrigger = trigger
+                    } label: {
+                        Label("Remove", systemImage: "trash")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.danger)
+                            .padding(.horizontal, MiloTheme.Space.three)
+                            .frame(minHeight: 38)
+                            .glassEffect(.regular.interactive(), in: Capsule())
+                    }
+                    .buttonStyle(PressableStyle())
+                    .disabled(busy)
+                }
+            }
+
+            if isExpanded && !recentRuns.isEmpty {
+                VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
+                    ForEach(recentRuns) { run in
+                        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                            HStack(spacing: MiloTheme.Space.two) {
+                                HStack(spacing: MiloTheme.Space.one + 2) {
+                                    Circle().fill(statusTone(run.result)).frame(width: 7, height: 7)
+                                    Text("\(run.result.capitalized) · \(RelativeTime.when(run.startedAt))")
+                                        .font(MiloTheme.Text.meta.weight(.semibold))
+                                        .foregroundStyle(run.result == "completed" ? MiloTheme.mutedStrong : statusTone(run.result))
+                                }
+                                Spacer()
+                                if let sessionId = run.sessionId {
+                                    Button {
+                                        runName = trigger.name
+                                        openRun = RoutineRun(id: sessionId, at: run.startedAt)
+                                    } label: {
+                                        Label("Open run", systemImage: "text.bubble")
+                                            .font(MiloTheme.Text.meta.weight(.semibold))
+                                            .foregroundStyle(MiloTheme.foreground)
+                                            .padding(.horizontal, MiloTheme.Space.two + 2)
+                                            .frame(minHeight: 32)
+                                            .glassEffect(.regular.interactive(), in: Capsule())
+                                    }
+                                    .buttonStyle(PressableStyle())
+                                }
+                            }
+
+                            if !run.eventSummary.isEmpty {
+                                Text(run.eventSummary)
+                                    .font(MiloTheme.Text.meta)
+                                    .foregroundStyle(MiloTheme.muted)
+                            }
+
+                            if let report = run.report, !report.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Prose(text: report, color: MiloTheme.foreground)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+
+                            if let failure = run.failure, !failure.isEmpty {
+                                Text(failure)
+                                    .font(MiloTheme.Text.small)
+                                    .foregroundStyle(MiloTheme.danger)
+                            }
+
+                            if let deliveryError = run.deliveryError, !deliveryError.isEmpty {
+                                Text("Could not deliver: \(deliveryError)")
+                                    .font(MiloTheme.Text.small)
+                                    .foregroundStyle(MiloTheme.danger)
+                            }
+                        }
+                        .padding(MiloTheme.Space.three)
+                        .background(MiloTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                    }
+                }
+            }
+        }
+        .padding(MiloTheme.Space.four)
+        .miloGlassCard(radius: MiloTheme.Radius.xl)
+    }
+
+    @MainActor private func controlTrigger(_ id: String, action: String) async {
         busy = true; defer { busy = false }
         do {
-            let updated = try await MiloApi.call("delegated-work-control", ["id": id, "action": action], account: account, as: DelegatedWork.self)
+            let updated = try await MiloApi.call("bot-trigger-control", ["id": id, "action": action], account: account, as: BotTriggerView.self)
             refreshGeneration += 1
-            work = work.map { $0.id == updated.id ? updated : $0 }
+            triggers = triggers.map { $0.id == updated.id ? updated : $0 }
             error = nil
         } catch { self.error = error.localizedDescription }
     }
 
-    @MainActor private func edit(_ id: String, field: String, value: String) async {
+    @MainActor private func fireTrigger(_ id: String) async {
         busy = true; defer { busy = false }
         do {
-            let updated: DelegatedWork
-            if field == "once" {
-                updated = try await MiloApi.call("delegated-work-edit", ["id": id, "once": true], account: account, as: DelegatedWork.self)
-            } else if field == "existing", let schedule = work.first(where: { $0.id == id })?.schedule {
-                var body: [String: Any] = ["id": id, "at": value]
-                if let days = schedule.days { body["days"] = days.map(String.init) }
-                if let dates = schedule.dayOfMonth { body["dayOfMonth"] = dates.map(String.init) }
-                if let months = schedule.month { body["month"] = months.map(String.init) }
-                updated = try await MiloApi.call("delegated-work-edit", body, account: account, as: DelegatedWork.self)
-            } else {
-                updated = try await MiloApi.call("delegated-work-edit", ["id": id, field: value], account: account, as: DelegatedWork.self)
-            }
+            _ = try await MiloApi.call("bot-trigger-fire", ["id": id], account: account, as: TriggerFireAck.self)
+            error = nil
+            await refresh()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    @MainActor private func removeTrigger(_ id: String) async {
+        busy = true; defer { busy = false }
+        do {
+            _ = try await MiloApi.call("bot-trigger-remove", ["id": id], account: account, as: MiloApi.Ack.self)
             refreshGeneration += 1
-            work = work.map { $0.id == updated.id ? updated : $0 }
-            objectiveDraft = updated.objective
-            scheduleDraft = ""
-            editingWork = false
+            triggers.removeAll { $0.id == id }
+            expandedTriggers.remove(id)
             error = nil
         } catch { self.error = error.localizedDescription }
     }
@@ -2220,9 +2138,8 @@ private struct BotFormSheet: View {
 
 // MARK: - Home Screen
 
-private struct CrewHome<BotCardView: View, WorkRowView: View>: View {
+private struct CrewHome<BotCardView: View>: View {
     let bots: [CrewBot]
-    let work: [DelegatedWork]
     let loading: Bool
     let error: String?
     /// Whether this page is the tab itself, with no navigation bar above it. It keeps the
@@ -2232,7 +2149,6 @@ private struct CrewHome<BotCardView: View, WorkRowView: View>: View {
     let onNewBot: () -> Void
     let onRefresh: () async -> Void
     @ViewBuilder let botCard: (CrewBot) -> BotCardView
-    @ViewBuilder let workRow: (DelegatedWork) -> WorkRowView
 
     @Environment(AppModel.self) private var model
     @State private var showArchived = false
@@ -2263,9 +2179,6 @@ private struct CrewHome<BotCardView: View, WorkRowView: View>: View {
         if !archivedBots.isEmpty {
             parts.append("\(archivedBots.count) archived")
         }
-        if !work.isEmpty {
-            parts.append("\(work.count) delegated")
-        }
         return parts.joined(separator: " · ")
     }
 
@@ -2293,7 +2206,7 @@ private struct CrewHome<BotCardView: View, WorkRowView: View>: View {
                     Text("Crew")
                         .font(.largeTitle.weight(.bold))
                         .foregroundStyle(MiloTheme.foreground)
-                    Text("Bots you can chat with, and tasks Milo delegated.")
+                    Text("Bots you can chat with, automate with triggers, or delegate tasks to.")
                         .font(MiloTheme.Text.body)
                         .foregroundStyle(MiloTheme.muted)
 
@@ -2308,10 +2221,10 @@ private struct CrewHome<BotCardView: View, WorkRowView: View>: View {
 
                 if let error { HStack { MiloErrorPill(text: error); Button("Dismiss", action: onDismissError) } }
 
-                if loading && bots.isEmpty && work.isEmpty {
+                if loading && bots.isEmpty {
                     HStack { Spacer(); ProgressView(); Spacer() }
                         .padding(MiloTheme.Space.six)
-                } else if bots.isEmpty && work.isEmpty {
+                } else if bots.isEmpty {
                     VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
                         Image(systemName: "sparkles")
                             .font(.system(size: 22, weight: .medium))
@@ -2353,20 +2266,6 @@ private struct CrewHome<BotCardView: View, WorkRowView: View>: View {
                             Text("Archived task bots (\(archivedBots.count))")
                                 .font(MiloTheme.Text.small.weight(.semibold))
                                 .foregroundStyle(MiloTheme.muted)
-                        }
-                    }
-
-                    if !work.isEmpty {
-                        VStack(alignment: .leading, spacing: MiloTheme.Space.three + 2) {
-                            Text("Delegated work")
-                                .font(MiloTheme.Text.title)
-                                .foregroundStyle(MiloTheme.foreground)
-
-                            VStack(spacing: MiloTheme.Space.three + 2) {
-                                ForEach(work) { item in
-                                    workRow(item)
-                                }
-                            }
                         }
                     }
                 }

@@ -1174,7 +1174,7 @@ struct ToolRow: View {
             // see the colour.
             if let bot = taskBotInfo {
                 CrewBotAvatar(avatar: bot.avatar, state: tool.state, size: 24, animated: running)
-            } else if tool.name == "crew" || tool.name == "delegated_work" {
+            } else if tool.name == "crew" {
                 CrewDrawerMark()
                     .foregroundStyle(state)
             } else {

@@ -612,7 +612,7 @@ enum ServerFrame: Decodable {
     case sessionFolder(Project?)
     case routinesChanged
     case crewChanged
-    case delegatedWorkChanged
+    case triggersChanged
     /// A session's turn began or ended somewhere in the install: re-read the list that
     /// shows it running.
     case sessionsChanged
@@ -693,7 +693,7 @@ enum ServerFrame: Decodable {
             self = .sessionFolder(try container.decodeIfPresent(Project.self, forKey: .project))
         case "routines-changed": self = .routinesChanged
         case "crew-changed": self = .crewChanged
-        case "delegated-work-changed": self = .delegatedWorkChanged
+        case "triggers-changed": self = .triggersChanged
         case "sessions-changed": self = .sessionsChanged
         case "work-changed": self = .workChanged
         // Absent and null are the same thing here: nothing is open, which is the panel

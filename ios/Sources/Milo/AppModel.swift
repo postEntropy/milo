@@ -3212,7 +3212,7 @@ final class AppModel {
                 await refreshCrewBots()
                 await refreshSessions()
             }
-        case .delegatedWorkChanged:
+        case .triggersChanged:
             crewTick += 1
             Task { await refreshCrewBots() }
         case .sessionsChanged:
