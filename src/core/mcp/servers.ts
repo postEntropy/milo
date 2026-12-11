@@ -438,6 +438,30 @@ export class McpServers {
     this.rebuild()
   }
 
+  /** Whether an enabled server declares `toolName` read-only in mcp.json. */
+  isReadOnlyTool(serverName: string, toolName: string): boolean {
+    const server = this.config.servers[serverName]
+    return Boolean(server?.enabled && server.readOnly.includes(toolName))
+  }
+
+  /** Runs a tool listed in a server's `readOnly` set, refusing mutating or disabled tools. */
+  async callReadOnlyTool(
+    serverName: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const server = this.config.servers[serverName]
+    if (!server) throw new Error(`MCP server "${serverName}" is not configured in mcp.json.`)
+    if (!server.enabled) throw new Error(`MCP server "${serverName}" is disabled.`)
+    if (!server.readOnly.includes(toolName)) {
+      throw new Error(
+        `MCP tool "${serverName}/${toolName}" must be listed in readOnly in mcp.json before using it as a trigger.`,
+      )
+    }
+    return this.call(serverName, toolName, args, signal)
+  }
+
   /** The tool call a server's tools run through. */
   private async call(name: string, tool: string, args: unknown, signal: AbortSignal): Promise<unknown> {
     if (this.closed) throw new Error(`mcp server "${name}" is shutting down.`)
