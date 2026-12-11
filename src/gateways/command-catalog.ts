@@ -41,10 +41,9 @@ export const COMMAND_CATALOG: CommandEntry[] = [
   {
     name: 'crew',
     usage:
-      ' [id | create <name> | rename <id> <name> | handle <id> <handle> | instructions <id> <text|none> | chat <id> | avatar <id> [shuffle] | stop <id> | guide <id> <text> | remove <id>]',
-    hint: 'list, create, inspect, configure, chat with, customize, guide, stop or remove a bot',
+      ' [id | create <name> | rename <id> <name> | handle <id> <handle> | instructions <id> <text|none> | chat <id> | avatar <id> [shuffle] | stop <id> | guide <id> <text> | remove <id> | triggers [botId] | trigger pause|resume|test|remove <id>]',
+    hint: 'list, create, inspect, configure, chat with, customize, guide, stop or remove a bot and its triggers',
   },
-  { name: 'delegated', usage: ' [id | pause|resume|cancel <id>]', hint: 'inspect or control delegated work' },
   {
     name: 'compact',
     hint: 'fold the oldest turns into the summary now, instead of when the context fills up',

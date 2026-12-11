@@ -9,6 +9,7 @@ import {
   webReachLines,
   webUiBuilt,
   type RunningWebServer,
+  type WebhookHandler,
 } from './http.js'
 import { clearLiveWebState, writeLiveWebState } from './live.js'
 
@@ -18,6 +19,7 @@ export interface WebGatewayOptions {
   host: string
   port: number
   token?: string
+  onWebhook?: WebhookHandler
 }
 
 /**
@@ -42,6 +44,7 @@ export class WebGateway implements Gateway {
         host: this.options.host,
         port: this.options.port,
         token: this.options.token,
+        onWebhook: this.options.onWebhook,
       })
     } catch (error) {
       // A port someone else holds must not take the daemon down with it: the bots
@@ -99,7 +102,7 @@ export class WebGateway implements Gateway {
     this.running?.crewChanged()
   }
 
-  delegatedWorkChanged(): void {
-    this.running?.delegatedWorkChanged()
+  triggersChanged(): void {
+    this.running?.triggersChanged()
   }
 }

@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer, type WebSocket } from 'ws'
 import type { AgentRuntime } from '../../core/runtime.js'
+import type { WebhookResult } from '../../core/triggers/index.js'
 import { isImage, type OutgoingMessage } from '../../core/outgoing.js'
 import { MAX_INCOMING_BYTES } from '../../core/media.js'
 import { errorMessage } from '../../util/errors.js'
@@ -68,12 +69,20 @@ const MIME: Record<string, string> = {
   '.webmanifest': 'application/manifest+json; charset=utf-8',
 }
 
+export type WebhookHandler = (
+  triggerId: string,
+  secret: string,
+  body: unknown,
+  headers: Record<string, string | string[] | undefined>,
+) => Promise<WebhookResult>
+
 export interface WebServerOptions {
   runtime: AgentRuntime
   cwd: string
   host: string
   port: number
   token?: string
+  onWebhook?: WebhookHandler
 }
 
 export interface RunningWebServer {
@@ -93,7 +102,7 @@ export interface RunningWebServer {
   /** Tells every open page that a routine ran, so the history it shows re-reads. */
   routinesChanged(): void
   crewChanged(): void
-  delegatedWorkChanged(): void
+  triggersChanged(): void
   stop(): Promise<void>
 }
 
@@ -139,7 +148,7 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
   const claims = new ClaimLimiter()
   const panelTickets = new PanelTickets()
   const server = createServer((request, response) => {
-    void handleHttp(request, response, token, settings, hub, claims, panelTickets).catch((error: unknown) => {
+    void handleHttp(request, response, token, settings, hub, claims, panelTickets, options.onWebhook).catch((error: unknown) => {
       if (!response.headersSent) json(response, 500, { error: error instanceof Error ? error.message : String(error) })
       else response.destroy()
     })
@@ -278,7 +287,7 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
     showNotice: (chatId, message) => hub.showNotice(chatId, message),
     routinesChanged: () => hub.routinesChanged(),
     crewChanged: () => hub.crewChanged(),
-    delegatedWorkChanged: () => hub.delegatedWorkChanged(),
+    triggersChanged: () => hub.triggersChanged(),
     stop: () => new Promise<void>((resolve, reject) => {
       hub.close()
       // A page left open holds a keep-alive connection and a websocket, and
@@ -309,7 +318,16 @@ export function panelHeaders(mimeType: string, size: number): Record<string, str
   }
 }
 
-async function handleHttp(request: IncomingMessage, response: ServerResponse, token: string, settings: WebSettings, hub: WebHub, claims: ClaimLimiter, panelTickets: PanelTickets): Promise<void> {
+async function handleHttp(
+  request: IncomingMessage,
+  response: ServerResponse,
+  token: string,
+  settings: WebSettings,
+  hub: WebHub,
+  claims: ClaimLimiter,
+  panelTickets: PanelTickets,
+  onWebhook?: WebhookHandler,
+): Promise<void> {
   const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
   // Redeeming a pairing code: the one route with no token behind it, because the
   // app is here to get its first one. The code is what it spends instead — six
@@ -391,6 +409,42 @@ async function handleHttp(request: IncomingMessage, response: ServerResponse, to
     }
     response.end(looked.entry.bytes)
     return
+  }
+  if (url.pathname.startsWith('/api/hooks/')) {
+    if (request.method !== 'POST') return json(response, 405, { error: 'Use POST.' })
+    const rawId = url.pathname.slice('/api/hooks/'.length)
+    if (!rawId || rawId.includes('/')) return json(response, 404, { error: 'Not found.' })
+    let triggerId: string
+    try {
+      triggerId = decodeURIComponent(rawId)
+    } catch {
+      return json(response, 400, { error: 'Invalid trigger id.' })
+    }
+    if (!onWebhook) return json(response, 503, { error: 'Triggers are not running.' })
+    const authHeader = request.headers.authorization
+    const secretHeader = request.headers['x-milo-hook-secret']
+    const presentedSecret = authHeader?.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : typeof secretHeader === 'string'
+        ? secretHeader.trim()
+        : Array.isArray(secretHeader) && typeof secretHeader[0] === 'string'
+          ? secretHeader[0].trim()
+          : ''
+    if (!presentedSecret) return json(response, 401, { error: 'Unauthorized.' })
+    let body: unknown
+    try {
+      body = await readWebhookBody(request)
+    } catch (error) {
+      const msg = errorMessage(error)
+      return json(response, /exceeds 1 MiB/i.test(msg) ? 413 : 400, { error: msg })
+    }
+    const outcome = await onWebhook(triggerId, presentedSecret, body, request.headers)
+    if (!outcome.ok) return json(response, outcome.status, { error: outcome.error })
+    return json(response, 202, {
+      accepted: outcome.accepted,
+      duplicate: outcome.duplicate,
+      ...('runId' in outcome ? { runId: outcome.runId } : {}),
+    })
   }
   if (url.pathname.startsWith('/api/')) {
     if (isOpaqueOrigin(request) || !authorized(request, token, url.searchParams.get('t'))) return json(response, 401, { error: 'Unauthorized.' })
@@ -693,6 +747,24 @@ async function readBody(request: IncomingMessage): Promise<Record<string, unknow
   return parsed as Record<string, unknown>
 }
 
+async function readWebhookBody(request: IncomingMessage): Promise<unknown> {
+  let size = 0
+  const chunks: Buffer[] = []
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buffer.length
+    if (size > MAX_BODY) throw new Error('Request body exceeds 1 MiB.')
+    chunks.push(buffer)
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim()
+  if (!raw) return {}
+  try {
+    return JSON.parse(raw) as unknown
+  } catch {
+    throw new Error('Expected valid JSON.')
+  }
+}
+
 /**
  * Reads a raw body up to a ceiling, refused rather than buffered whole: an
  * unbounded body is how one request takes the process's memory with it.
@@ -714,8 +786,8 @@ export async function readRawBody(request: IncomingMessage, limit: number = MAX_
 
 function apiErrorStatus(message: string): number {
   if (/is not available\.?$/i.test(message)) return 503
-  if (/has that id\.?$|not found\.?$|no bot has that id|no delegated work/i.test(message)) return 404
-  if (/already working|still working|not working|current run|not accepting guidance|cannot be (paused|resumed|edited)|already finished/i.test(message)) return 409
+  if (/has that id\.?$|not found\.?$|no bot has that id|no trigger has that id|no delegated work/i.test(message)) return 404
+  if (/already working|still working|not working|current run|currently running|already running|not accepting guidance|cannot be (paused|resumed|edited)|already finished/i.test(message)) return 409
   if (/^could not read /i.test(message)) return 500
   return 400
 }

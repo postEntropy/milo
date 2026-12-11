@@ -251,7 +251,7 @@ export class TelegramGateway implements Gateway {
         return
       }
 
-      // `/crew` and `/delegated` inspect or steer active background bots, so queuing
+      // `/crew` inspects or steers active background bots, so queuing
       // behind a parent turn blocked on `task` would deadlock `/crew stop` and `/crew guide`.
       if (isImmediateCrewCommand(text)) {
         const userId = ctx.from?.id === undefined ? undefined : String(ctx.from.id)

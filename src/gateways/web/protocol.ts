@@ -349,8 +349,8 @@ export type ServerFrame =
   | { type: 'routines-changed' }
   /** Crew bot state changed somewhere in this install. */
   | { type: 'crew-changed' }
-  /** Delegated work state or history changed somewhere in this install. */
-  | { type: 'delegated-work-changed' }
+  /** Bot triggers or trigger run history changed somewhere in this install. */
+  | { type: 'triggers-changed' }
   /** A session's turn began or ended here: re-read the list that shows it running. */
   | { type: 'sessions-changed' }
   /**

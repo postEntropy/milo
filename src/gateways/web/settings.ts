@@ -82,7 +82,7 @@ import type { RegisterFile } from './transcript.js'
 import { WebEmailSettings } from './settings/email.js'
 import { WebWorkSettings } from './settings/work.js'
 import { WebRoutineSettings } from './settings/routines.js'
-import { describeWhen, parseWhen } from '../../core/routines.js'
+import { WebTriggerSettings } from './settings/triggers.js'
 import { optionalText, sessionId } from './settings/input.js'
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -93,6 +93,7 @@ export class WebSettings {
   private readonly email: WebEmailSettings
   private readonly work: WebWorkSettings
   private readonly routines: WebRoutineSettings
+  private readonly triggers: WebTriggerSettings
 
   /** The sign-in waiting for a browser, so a second click shows the same URL instead of a second server. */
   private chatGpt: ChatGptLogin | ChatGptDeviceLogin | null = null
@@ -113,12 +114,13 @@ export class WebSettings {
       sessionsChanged?: () => void
       projectUpdated?: (id?: string) => void
       crewChanged?: () => void
-      delegatedWorkChanged?: () => void
+      triggersChanged?: () => void
     },
   ) {
     this.email = new WebEmailSettings(runtime)
     this.work = new WebWorkSettings(runtime, cwd)
     this.routines = new WebRoutineSettings(runtime, files?.register ? { register: files.register.bind(files) } : undefined)
+    this.triggers = new WebTriggerSettings(runtime, cwd)
   }
 
   async handle(action: string, body: Record<string, unknown> = {}): Promise<unknown> {
@@ -266,57 +268,43 @@ export class WebSettings {
         if (typeof body.id !== 'string' || !body.id.trim()) throw new Error('Enter a bot id.')
         if (!this.runtime.crew) throw new Error('Crew is not available.')
         await this.runtime.crew.remove(body.id)
+        await this.runtime.triggers?.removeForBot(body.id)
         this.files?.crewChanged?.()
+        this.files?.triggersChanged?.()
         this.files?.sessionsChanged?.()
         return { removed: true }
       }
-      case 'delegated-work': {
-        if (!this.runtime.delegatedWork) throw new Error('Delegated work is not available.')
-        return this.runtime.delegatedWork.list().map((work) => ({ ...work, scheduleLabel: work.schedule ? describeWhen(work.schedule) : 'Runs once' }))
+      case 'bot-triggers': return this.triggers.listTriggers(body)
+      case 'bot-trigger-create': {
+        const result = await this.triggers.createTrigger(body)
+        this.files?.triggersChanged?.()
+        return result
       }
-      case 'delegated-work-control': {
-        if (typeof body.id !== 'string' || (body.action !== 'pause' && body.action !== 'resume' && body.action !== 'cancel')) throw new Error('Provide a work id and choose pause, resume or cancel.')
-        if (!this.runtime.delegatedWork) throw new Error('Delegated work is not available.')
-        const work = await this.runtime.delegatedWork.control(body.id, body.action)
-        this.files?.delegatedWorkChanged?.()
-        return { ...work, scheduleLabel: work.schedule ? describeWhen(work.schedule) : 'Runs once' }
+      case 'bot-trigger-update': {
+        const result = await this.triggers.updateTrigger(body)
+        this.files?.triggersChanged?.()
+        return result
       }
-      case 'delegated-work-edit': {
-        if (typeof body.id !== 'string') throw new Error('Enter a work id.')
-        if (!this.runtime.delegatedWork) throw new Error('Delegated work is not available.')
-        if (body.objective !== undefined && (typeof body.objective !== 'string' || body.objective.trim().length > 8_000)) {
-          throw new Error('Enter an objective up to 8000 characters.')
-        }
-        if (body.every !== undefined && typeof body.every !== 'string') throw new Error('Enter an interval.')
-        if (body.at !== undefined && typeof body.at !== 'string') throw new Error('Enter a time.')
-        const stringList = (value: unknown, field: string): string[] | undefined => {
-          if (value === undefined) return undefined
-          if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) throw new Error(`Invalid ${field}.`)
-          return value
-        }
-        const days = stringList(body.days, 'days')
-        const dayOfMonth = stringList(body.dayOfMonth, 'dayOfMonth')
-        const month = stringList(body.month, 'month')
-        if (body.once !== undefined && typeof body.once !== 'boolean') throw new Error('Choose whether the work runs once.')
-        if (body.every !== undefined && body.at !== undefined && body.every.trim() !== '' && body.at.trim() === '') {
-          throw new Error('Choose an interval or a time, not an empty time.')
-        }
-        const scheduled = body.every !== undefined || body.at !== undefined || days !== undefined || dayOfMonth !== undefined || month !== undefined
-        if (body.once === true && scheduled) throw new Error('Choose a schedule or one-time work, not both.')
-        const schedule = scheduled
-          ? parseWhen({
-              every: body.every as string | undefined,
-              at: body.at as string | undefined,
-              days,
-              dayOfMonth,
-              month,
-            })
-          : undefined
-        if (scheduled && !schedule) throw new Error('Choose a valid interval or local time.')
-        if (body.objective === undefined && !scheduled && body.once !== true) throw new Error('Enter an objective or schedule.')
-        const work = await this.runtime.delegatedWork.edit(body.id, { objective: body.objective as string | undefined, schedule: body.once === true ? null : schedule ?? undefined })
-        this.files?.delegatedWorkChanged?.()
-        return { ...work, scheduleLabel: work.schedule ? describeWhen(work.schedule) : 'Runs once' }
+      case 'bot-trigger-control': {
+        const result = await this.triggers.controlTrigger(body)
+        this.files?.triggersChanged?.()
+        return result
+      }
+      case 'bot-trigger-test': return this.triggers.testTrigger(body)
+      case 'bot-trigger-fire': {
+        const result = await this.triggers.fireTrigger(body)
+        this.files?.triggersChanged?.()
+        return result
+      }
+      case 'bot-trigger-rotate-secret': {
+        const result = await this.triggers.rotateSecret(body)
+        this.files?.triggersChanged?.()
+        return result
+      }
+      case 'bot-trigger-remove': {
+        const result = await this.triggers.removeTrigger(body)
+        this.files?.triggersChanged?.()
+        return result
       }
       case 'task-lists': return readTaskLists()
       case 'task-list-action': return this.taskListAction(body)

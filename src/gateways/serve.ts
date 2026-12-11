@@ -6,7 +6,9 @@ import { MILO_HOME } from '../core/config/paths.js'
 import { attachJobNotifier } from '../core/jobs/index.js'
 import type { OutgoingMessage } from '../core/outgoing.js'
 import { readRoutines, RoutineScheduler } from '../core/routines.js'
-import { DelegatedScheduler } from '../core/delegated-scheduler.js'
+import { BackgroundTaskRunner } from '../core/background-tasks.js'
+import { TriggerRunner } from '../core/triggers/index.js'
+import { tokenSource } from '../core/google/access.js'
 import { formatInstallVersion, readInstallVersion } from '../core/version.js'
 import type { Gateway } from './types.js'
 
@@ -29,6 +31,7 @@ export async function runServe(options: ServeOptions = {}): Promise<void> {
   const auth = readAuth()
   const gateways: Gateway[] = []
   const config = loaded.config.gateways
+  let triggerRunner: TriggerRunner | undefined
 
   if (config.telegram?.enabled) {
     const token = resolveGatewayToken('telegram', auth)
@@ -62,7 +65,7 @@ export async function runServe(options: ServeOptions = {}): Promise<void> {
   let webUi: {
     routinesChanged(): void
     crewChanged(): void
-    delegatedWorkChanged(): void
+    triggersChanged(): void
     showNotice(chatId: string, message: OutgoingMessage): Promise<void>
   } | undefined
   if (!options.noWeb && web.enabled) {
@@ -76,6 +79,10 @@ export async function runServe(options: ServeOptions = {}): Promise<void> {
       // what makes the URL survive a restart; with neither, the server mints a
       // fresh one per run — the old behaviour, and still the default.
       token: resolveGatewayToken('web', auth),
+      onWebhook: (id, secret, body, headers) =>
+        triggerRunner
+          ? triggerRunner.handleWebhook(id, secret, body, headers)
+          : Promise.resolve({ ok: false as const, status: 503, error: 'Triggers are not running.' }),
     })
     webUi = gateway
     gateways.push(gateway)
@@ -131,26 +138,48 @@ export async function runServe(options: ServeOptions = {}): Promise<void> {
     log: (line) => console.error(line),
   })
   scheduler.start()
-  const delegated = runtime.delegatedWork ? new DelegatedScheduler({
-    store: runtime.delegatedWork,
+  const bgTasks = runtime.backgroundTasks ? new BackgroundTaskRunner({
+    store: runtime.backgroundTasks,
     runtime,
-    deliver: async (work, message) => {
-      if (work.target.gateway === 'none') return
-      const gateway = gateways.find((candidate) => candidate.id === work.target.gateway)
-      if (!gateway?.deliver) throw new Error(`no ${work.target.gateway} surface to deliver to`)
-      await gateway.deliver(work.target.chatId, message)
+    deliver: async (task, message) => {
+      if (task.target.gateway === 'none') return
+      const gateway = gateways.find((candidate) => candidate.id === task.target.gateway)
+      if (!gateway?.deliver) throw new Error(`no ${task.target.gateway} surface to deliver to`)
+      await gateway.deliver(task.target.chatId, message)
     },
-    onChanged: () => webUi?.delegatedWorkChanged(),
+    onChanged: () => webUi?.crewChanged(),
     log: (line) => console.error(line),
   }) : undefined
+  runtime.setKickBackgroundTasks(bgTasks ? () => bgTasks.kick() : undefined)
+
+  triggerRunner = runtime.triggers ? new TriggerRunner({
+    store: runtime.triggers,
+    runtime,
+    cwd: DEFAULT_WORKING_DIRECTORY,
+    getGoogleTokens: loaded.config.google.enabled ? tokenSource(auth.google ?? null) : undefined,
+    mcp: runtime.mcp,
+    deliver: async (trigger, _bot, message) => {
+      if (trigger.target.gateway === 'none') return
+      const gateway = gateways.find((candidate) => candidate.id === trigger.target.gateway)
+      if (!gateway?.deliver) throw new Error(`no ${trigger.target.gateway} surface to deliver to`)
+      await gateway.deliver(trigger.target.chatId, message)
+    },
+    onChanged: () => webUi?.triggersChanged(),
+    log: (line) => console.error(line),
+  }) : undefined
+  runtime.setFireTriggerNow(triggerRunner ? (id) => triggerRunner!.fireNow(id) : undefined)
 
   let shuttingDown = false
 
   /** Lets go of everything this run holds. The port is free once it returns. */
   const stop = async (): Promise<void> => {
     scheduler.stop()
-    delegated?.stop()
-    await delegated?.settle().catch(() => undefined)
+    bgTasks?.stop()
+    runtime.setKickBackgroundTasks(undefined)
+    triggerRunner?.stop()
+    runtime.setFireTriggerNow(undefined)
+    await bgTasks?.settle().catch(() => undefined)
+    await triggerRunner?.settle().catch(() => undefined)
     detachJobs()
     for (const gateway of gateways) {
       await gateway.stop().catch(() => undefined)
@@ -161,12 +190,14 @@ export async function runServe(options: ServeOptions = {}): Promise<void> {
 
   try {
     await runtime.crew?.recover()
-    await delegated?.start()
+    await bgTasks?.start()
+    await triggerRunner?.start()
   } catch (error) {
     await stop()
     throw error
   }
   const routines = readRoutines().filter((routine) => routine.enabled).length
+  const activeTriggers = runtime.triggers?.list().filter((trigger) => trigger.enabled).length ?? 0
 
   console.error(`Milo serving: ${gateways.map((gateway) => gateway.id).join(', ')} (${formatInstallVersion(readInstallVersion())})`)
   // One line at the boundary, not one per turn: a daemon that logs every turn is
@@ -180,6 +211,7 @@ export async function runServe(options: ServeOptions = {}): Promise<void> {
       `effort ${runtime.reasoningEffort}`,
       `${runtime.skills.length} skill${runtime.skills.length === 1 ? '' : 's'}`,
       `${routines} routine${routines === 1 ? '' : 's'}`,
+      `${activeTriggers} trigger${activeTriggers === 1 ? '' : 's'}`,
       // A capability that only exists in the catalog is invisible in a daemon:
       // the TUI header is not there to show it, so the boot line says it.
       runtime.browser ? `browser ${loaded.config.browser.headless ? 'headless' : 'visible'}` : 'browser off',

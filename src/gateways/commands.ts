@@ -9,8 +9,7 @@ import type { CompactResult, SessionStats, SessionSummary } from '../core/sessio
 import { formatSkillList, type SkillSummary } from '../core/skills/index.js'
 import { jobSummary, type JobInfo } from '../core/jobs/index.js'
 import { formatBotAvatarBadge, resolveBotAvatar, type CrewAvatar, type CrewBot } from '../core/crew.js'
-import type { DelegatedWork } from '../core/delegated-work.js'
-import { describeWhen } from '../core/routines.js'
+import { toTriggerView, type SensorOutcome, type TriggerView } from '../core/triggers/index.js'
 import { DEFAULT_DISPLAY, type DisplayConfig } from '../core/config/schema.js'
 import {
   DEFAULT_REASONING_EFFORT,
@@ -107,8 +106,10 @@ export interface CommandContext {
   guideCrewBot?: (id: string, text: string) => Promise<void>
   keepCrewBot?: (id: string) => Promise<CrewBot>
   removeCrewBot?: (id: string) => Promise<CrewBot>
-  delegatedWork?: () => DelegatedWork[]
-  controlDelegatedWork?: (id: string, action: 'pause' | 'resume' | 'cancel') => Promise<DelegatedWork>
+  listTriggers?: (botId?: string) => TriggerView[]
+  controlTrigger?: (id: string, action: 'pause' | 'resume') => Promise<TriggerView>
+  testTrigger?: (id: string) => Promise<SensorOutcome>
+  removeTrigger?: (id: string) => Promise<TriggerView>
   /** Probes host Computer Use capabilities for `/computer setup`. */
   probeComputer?: () => Promise<ComputerCapabilityStatus>
 }
@@ -272,7 +273,7 @@ export function modelLockMessage(options: LockOptions): string | undefined {
 /** Sessions are per-person: one member listing or switching them would expose the others'. */
 export function sessionLockMessage(options: LockOptions): string | undefined {
   return lockedTo(
-    '/new, /sessions, /resume, /fork, /folder, /clear, /crew, /delegated and /computer',
+    '/new, /sessions, /resume, /fork, /folder, /clear, /crew and /computer',
     'Manage sessions from the terminal, or allow only your own id under Gateways.',
     options,
   )
@@ -295,6 +296,63 @@ export interface BuildCommandContextOptions {
   /** The sender, when the surface knows them: what the single-person lock is decided on. */
   userId?: string
   signal?: AbortSignal
+}
+
+/** Shared Crew and bot trigger handlers reused by gateway and CLI command contexts. */
+export function crewCommandHandlers(
+  runtime: Pick<AgentRuntime, 'crew'> &
+    Partial<Pick<AgentRuntime, 'triggers' | 'testTriggerSource' | 'resolveProjectPath'>>,
+): Pick<
+  CommandContext,
+  | 'crew'
+  | 'createCrewBot'
+  | 'updateCrewProfile'
+  | 'renameCrewBot'
+  | 'updateCrewAvatar'
+  | 'stopCrewBot'
+  | 'guideCrewBot'
+  | 'keepCrewBot'
+  | 'removeCrewBot'
+  | 'listTriggers'
+  | 'controlTrigger'
+  | 'testTrigger'
+  | 'removeTrigger'
+> {
+  return {
+    crew: runtime.crew ? (options) => runtime.crew!.list(options) : undefined,
+    createCrewBot: runtime.crew ? (input) => runtime.crew!.create(input) : undefined,
+    updateCrewProfile: runtime.crew ? (id, patch) => runtime.crew!.updateProfile(id, patch) : undefined,
+    renameCrewBot: runtime.crew ? (id, name) => runtime.crew!.rename(id, name) : undefined,
+    updateCrewAvatar: runtime.crew ? (id, patch) => runtime.crew!.updateAvatar(id, patch) : undefined,
+    stopCrewBot: runtime.crew ? (id) => runtime.crew!.stop(id) : undefined,
+    guideCrewBot: runtime.crew ? (id, text) => runtime.crew!.guide(id, text) : undefined,
+    keepCrewBot: runtime.crew ? (id) => runtime.crew!.keep(id) : undefined,
+    removeCrewBot: runtime.crew
+      ? async (id) => {
+          const bot = await runtime.crew!.remove(id)
+          await runtime.triggers?.removeForBot(bot.id)
+          return bot
+        }
+      : undefined,
+    listTriggers: runtime.triggers
+      ? (botId) => runtime.triggers!.list(botId ? { botId } : undefined).map(toTriggerView)
+      : undefined,
+    controlTrigger: runtime.triggers
+      ? async (id, action) => toTriggerView(await runtime.triggers!.setEnabled(id, action === 'resume'))
+      : undefined,
+    testTrigger:
+      runtime.triggers && runtime.testTriggerSource
+        ? async (id) => {
+            const trigger = runtime.triggers!.get(id)
+            if (!trigger) throw new Error(`No trigger has the id "${id}".`)
+            const cwd = trigger.project ? runtime.resolveProjectPath?.(trigger.project) : undefined
+            return runtime.testTriggerSource!(trigger.source, { cwd, maxEvents: 5 })
+          }
+        : undefined,
+    removeTrigger: runtime.triggers
+      ? async (id) => toTriggerView(await runtime.triggers!.remove(id))
+      : undefined,
+  }
 }
 
 /**
@@ -359,17 +417,7 @@ export function buildCommandContext(options: BuildCommandContextOptions): Comman
     // not what another conversation is doing.
     jobs: () => runtime.jobs?.list(session.id) ?? [],
     killJob: (id) => runtime.jobs?.kill(id, session.id) ?? false,
-    crew: runtime.crew ? (options) => runtime.crew!.list(options) : undefined,
-    createCrewBot: runtime.crew ? (input) => runtime.crew!.create(input) : undefined,
-    updateCrewProfile: runtime.crew ? (id, patch) => runtime.crew!.updateProfile(id, patch) : undefined,
-    renameCrewBot: runtime.crew ? (id, name) => runtime.crew!.rename(id, name) : undefined,
-    updateCrewAvatar: runtime.crew ? (id, patch) => runtime.crew!.updateAvatar(id, patch) : undefined,
-    stopCrewBot: runtime.crew ? (id) => runtime.crew!.stop(id) : undefined,
-    guideCrewBot: runtime.crew ? (id, text) => runtime.crew!.guide(id, text) : undefined,
-    keepCrewBot: runtime.crew ? (id) => runtime.crew!.keep(id) : undefined,
-    removeCrewBot: runtime.crew ? (id) => runtime.crew!.remove(id) : undefined,
-    delegatedWork: runtime.delegatedWork ? () => runtime.delegatedWork!.list() : undefined,
-    controlDelegatedWork: runtime.delegatedWork ? (id, action) => runtime.delegatedWork!.control(id, action) : undefined,
+    ...crewCommandHandlers(runtime),
     compactSession: () => session.compact(signal),
     memories: (limit, query, offset) => session.memories(limit, query, offset),
     updateMemory: (id, text) => session.updateMemory(id, text),
@@ -855,7 +903,76 @@ export async function handleCommand(
           const bot = await context.removeCrewBot(tokens[1]!)
           return { handled: true, reply: `Removed bot ${bot.name} (${bot.id}).` }
         }
-        if (tokens.length > 1) return { handled: true, reply: 'Usage: /crew [id | archived | create <name> | rename <id> <name> | handle <id> <handle> | instructions <id> <text|none> | chat <id> | avatar <id> [shuffle] | stop <id> | guide <id> <text> | keep <id> | remove <id>].' }
+        if (sub === 'triggers') {
+          if (tokens.length > 2) return { handled: true, reply: 'Usage: /crew triggers [botId].' }
+          if (!context.listTriggers) return { handled: true, reply: 'Triggers are not available on this surface.' }
+          let filterBot: CrewBot | undefined
+          if (tokens[1]) {
+            const bots = context.crew({ includeArchived: true })
+            const ref = tokens[1]
+            const normalizedRef = ref.replace(/^@+/, '').toLowerCase()
+            filterBot = bots.find((entry) => entry.id === ref || entry.handle === normalizedRef)
+            if (!filterBot) {
+              return { handled: true, reply: `No bot matched "${ref}". Use /crew to list bots.` }
+            }
+          }
+          const triggers = context.listTriggers(filterBot?.id)
+          if (!triggers.length) {
+            return {
+              handled: true,
+              reply: filterBot ? `No triggers for ${filterBot.name}.` : 'No bot triggers yet.',
+            }
+          }
+          return {
+            handled: true,
+            reply: triggers
+              .map(
+                (trigger) =>
+                  `${trigger.name} (${trigger.id}) — ${trigger.status} — ${trigger.sourceLabel}${trigger.state.lastError ? ` · Error: ${trigger.state.lastError}` : ''}`,
+              )
+              .join('\n'),
+          }
+        }
+        if (sub === 'trigger') {
+          const action = tokens[1]
+          const triggerId = tokens[2]
+          if (
+            !action ||
+            !['pause', 'resume', 'test', 'remove'].includes(action) ||
+            tokens.length !== 3 ||
+            !triggerId
+          ) {
+            return { handled: true, reply: 'Usage: /crew trigger pause|resume|test|remove <id>.' }
+          }
+          if (action === 'pause' || action === 'resume') {
+            mutating = true
+            if (!context.controlTrigger) {
+              return { handled: true, reply: 'Controlling triggers is not available on this surface.' }
+            }
+            const trigger = await context.controlTrigger(triggerId, action as 'pause' | 'resume')
+            return { handled: true, reply: `${trigger.name} (${trigger.id}) — ${trigger.status}.` }
+          }
+          if (action === 'test') {
+            if (!context.testTrigger) {
+              return { handled: true, reply: 'Testing triggers is not available on this surface.' }
+            }
+            const outcome = await context.testTrigger(triggerId)
+            if (!outcome.ok) return { handled: true, reply: `Trigger test failed: ${outcome.error}` }
+            if (!outcome.events.length) return { handled: true, reply: 'Trigger test succeeded: 0 matching events.' }
+            const preview = outcome.events.slice(0, 5).map((event) => `- ${event.summary}`)
+            return {
+              handled: true,
+              reply: `Trigger test succeeded (${outcome.events.length} ${outcome.events.length === 1 ? 'event' : 'events'}):\n${preview.join('\n')}`,
+            }
+          }
+          mutating = true
+          if (!context.removeTrigger) {
+            return { handled: true, reply: 'Removing triggers is not available on this surface.' }
+          }
+          const trigger = await context.removeTrigger(triggerId)
+          return { handled: true, reply: `Removed trigger ${trigger.name} (${trigger.id}).` }
+        }
+        if (tokens.length > 1) return { handled: true, reply: 'Usage: /crew [id | archived | create <name> | rename <id> <name> | handle <id> <handle> | instructions <id> <text|none> | chat <id> | avatar <id> [shuffle] | stop <id> | guide <id> <text> | keep <id> | remove <id> | triggers [botId] | trigger pause|resume|test|remove <id>].' }
         const formatBotLine = (bot: CrewBot) => {
           const last = bot.assignments.at(-1)
           const handleTag = bot.handle ? ` @${bot.handle}` : ''
@@ -894,11 +1011,21 @@ export async function handleCommand(
         if (!bot) return { handled: true, reply: 'No bot has that id. Use /crew to list bots, or /crew stop <id> to stop one.' }
         const handleLine = `${bot.handle ? `Mention: @${bot.handle} · ` : ''}ID: ${bot.id}${bot.archivedAt !== undefined ? ' · archived' : ''}`
         const instructionsLine = bot.instructions ? `Instructions:\n${bot.instructions}` : undefined
+        const botTriggers = context.listTriggers?.(bot.id) ?? []
+        const triggersLine = botTriggers.length
+          ? `Triggers:\n${botTriggers
+              .map(
+                (trigger) =>
+                  `${trigger.name} (${trigger.id}) — ${trigger.status} — ${trigger.sourceLabel}${trigger.state.lastError ? ` · Error: ${trigger.state.lastError}` : ''}`,
+              )
+              .join('\n')}`
+          : undefined
         return {
           handled: true,
           reply: [
             `${formatBotAvatarBadge(resolveBotAvatar(bot))} ${bot.name}\n${handleLine}`,
             ...(instructionsLine ? [instructionsLine] : []),
+            ...(triggersLine ? [triggersLine] : []),
             ...[...bot.assignments].reverse().map((item) => {
               const status = item.stopRequestedAt && item.state === 'running' ? `${item.state} (stop requested)` : item.state
               const guidance = (item.guidance ?? []).map((g) => `\n${g.text} — ${g.appliedAt ? 'applied' : item.state === 'running' ? 'queued' : 'not applied'}`).join('')
@@ -910,35 +1037,6 @@ export async function handleCommand(
       } catch (error) {
         return { handled: true, reply: `${mutating ? 'Could not manage Crew' : 'Could not read Crew'}: ${errorMessage(error)}` }
       }
-    }
-
-    case 'delegated': {
-      if (context.sessionLocked) return { handled: true, reply: context.sessionLocked }
-      if (!context.delegatedWork) return { handled: true, reply: 'Delegated work is not available on this surface.' }
-      try {
-        const parts = argument.trim().split(/\s+/).filter(Boolean)
-        if (parts.length === 2 && ['pause', 'resume', 'cancel'].includes(parts[0]!)) {
-          if (!context.controlDelegatedWork) return { handled: true, reply: 'Controlling delegated work is not available on this surface.' }
-          const work = await context.controlDelegatedWork(parts[1]!, parts[0] as 'pause' | 'resume' | 'cancel')
-          return { handled: true, reply: `${work.name}: ${work.state}${work.pauseAfterRun ? ' (will pause after this run)' : ''}.` }
-        }
-        if (parts.length > 1 || ['pause', 'resume', 'cancel'].includes(parts[0] ?? '')) return { handled: true, reply: 'Usage: /delegated [id | pause|resume|cancel <id>].' }
-        const items = context.delegatedWork()
-        if (!parts.length) return { handled: true, reply: items.length ? items.map((item) => `${item.name} (${item.id}) — ${item.state}`).join('\n') : 'No delegated work yet.' }
-        const work = items.find((item) => item.id === parts[0])
-        if (!work) return { handled: true, reply: 'No delegated work has that id. Use /delegated to list work.' }
-        return {
-          handled: true,
-          reply: [
-            work.name,
-            work.objective,
-            `Status: ${work.state}${work.pauseAfterRun ? ' (will pause after this run)' : ''}`,
-            `Schedule: ${work.schedule ? describeWhen(work.schedule) : 'Runs once'}`,
-            `Allowed: ${work.allow.length ? work.allow.join(', ') : 'none'}`,
-            ...[...work.runs].reverse().map((run) => `${run.result}${run.sessionId ? ` · Session ${run.sessionId}` : ''}${run.report ? `: ${run.report}` : ''}${run.failure ? `\nFailure: ${run.failure}` : ''}${run.deliveryError ? `\nCould not deliver: ${run.deliveryError}` : ''}`),
-          ].join('\n\n'),
-        }
-      } catch (error) { return { handled: true, reply: `Could not manage delegated work: ${errorMessage(error)}` } }
     }
 
     case 'clear':
@@ -1118,7 +1216,7 @@ export function parseTurnControl(raw: string): TurnControl | null {
 export function isImmediateCrewCommand(raw: string): boolean {
   if (!raw.startsWith('/')) return false
   const cmd = parse(raw).command.toLowerCase()
-  return cmd === 'crew' || cmd === 'delegated'
+  return cmd === 'crew'
 }
 
 /**

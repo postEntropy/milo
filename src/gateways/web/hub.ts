@@ -627,8 +627,8 @@ export class WebHub {
     }
   }
 
-  delegatedWorkChanged(): void {
-    const frame: ServerFrame = { type: 'delegated-work-changed' }
+  triggersChanged(): void {
+    const frame: ServerFrame = { type: 'triggers-changed' }
     for (const chat of this.chats.values()) {
       for (const client of chat.clients) client.send(frame)
     }

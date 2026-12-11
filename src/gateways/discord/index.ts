@@ -230,7 +230,7 @@ export class DiscordGateway implements Gateway {
         return
       }
 
-      // `/crew` and `/delegated` inspect or steer running bots out-of-band so they
+      // `/crew` inspects or steers running bots out-of-band so it
       // cannot deadlock behind a parent turn waiting for a `task` call.
       if (isImmediateCrewCommand(text)) {
         void (async () => {
