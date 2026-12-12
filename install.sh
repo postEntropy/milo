@@ -9,6 +9,7 @@ MIN_NODE_MINOR=13
 REPO_URL="${MILO_REPO_URL:-$DEFAULT_REPO}"
 BRANCH="${MILO_BRANCH:-$DEFAULT_BRANCH}"
 INSTALL_SERVICE="${MILO_SERVICE:-}"
+IMPORT_ARCHIVE="${MILO_IMPORT_ARCHIVE:-}"
 
 IS_WINDOWS=0
 case "$(uname -s 2>/dev/null || echo "")" in
@@ -65,12 +66,13 @@ Options:
   --bin-dir <path>  Executable directory (default: ~/.local/bin, or /usr/local/bin as root)
   --branch <ref>    Git branch to install/update (default: main)
   --repo <url>      Git repository URL (default: https://github.com/postEntropy/milo.git)
+  --import <path>   Restore an exported backup archive (.tar.gz) instead of running fresh setup
   --service         Install and start milo serve as a background service without prompting
   --no-service      Skip the background service prompt
   -h, --help        Show this help
 
 Environment variables:
-  MILO_INSTALL_DIR, MILO_BIN_DIR, MILO_BRANCH, MILO_REPO_URL, MILO_SERVICE
+  MILO_INSTALL_DIR, MILO_BIN_DIR, MILO_BRANCH, MILO_REPO_URL, MILO_IMPORT_ARCHIVE, MILO_SERVICE
 EOF
 }
 
@@ -94,6 +96,11 @@ while [[ $# -gt 0 ]]; do
     --repo)
       [[ $# -ge 2 ]] || { echo "Error: --repo requires a value." >&2; exit 1; }
       REPO_URL="$2"
+      shift 2
+      ;;
+    --import)
+      [[ $# -ge 2 ]] || { echo "Error: --import requires a value." >&2; exit 1; }
+      IMPORT_ARCHIVE="$2"
       shift 2
       ;;
     --service)
@@ -416,21 +423,70 @@ fi
 
 MILO_HOME_DIR="$(to_posix_path "${MILO_HOME:-$HOME/.milo}")"
 CONFIG_FILE="${MILO_HOME_DIR}/config.yml"
-if [[ ! -f "$CONFIG_FILE" ]]; then
+if [[ -n "$IMPORT_ARCHIVE" ]]; then
+  echo ""
+  echo "Importing Milo installation from ${IMPORT_ARCHIVE}..."
+  IMPORT_PATH="$(to_posix_path "$IMPORT_ARCHIVE")"
+  if [[ "$HAS_TTY" -eq 1 ]]; then
+    "${BIN_DIR}/milo" import "$IMPORT_PATH" </dev/tty
+  else
+    "${BIN_DIR}/milo" import "$IMPORT_PATH" --yes
+  fi
+elif [[ ! -f "$CONFIG_FILE" ]]; then
   if [[ "$HAS_NODE_TTY" -eq 1 ]]; then
     echo ""
-    printf "No Milo config found at %s. Run 'milo setup' now? [Y/n] " "$CONFIG_FILE"
-    read -r setup_reply </dev/tty || setup_reply=""
-    case "$setup_reply" in
-      [nN]|[nN][oO]) ;;
-      *)
-        "${BIN_DIR}/milo" setup </dev/tty
-        ;;
-    esac
+    echo "No Milo config found at ${CONFIG_FILE}."
+    echo "How would you like to set up Milo?"
+    echo "  [1] Fresh install (run 'milo setup') [default]"
+    echo "  [2] Import an existing installation ('milo import')"
+    echo "  [3] Skip for now"
+    while true; do
+      printf "Choice [1]: "
+      read -r setup_reply </dev/tty || setup_reply=""
+      case "$setup_reply" in
+        ""|1|[fF]|[fF][rR][eE][sS][hH])
+          "${BIN_DIR}/milo" setup </dev/tty
+          break
+          ;;
+        2|[iI]|[iI][mM][pP][oO][rR][tT])
+          while true; do
+            echo ""
+            printf "Path to backup archive (.tar.gz, or Enter to go back): "
+            read -r archive_reply </dev/tty || archive_reply=""
+            archive_reply="${archive_reply#"${archive_reply%%[![:space:]]*}"}"
+            archive_reply="${archive_reply%"${archive_reply##*[![:space:]]}"}"
+            if [[ "$archive_reply" == \"*\" && "$archive_reply" == *\" && ${#archive_reply} -ge 2 ]]; then
+              archive_reply="${archive_reply:1:${#archive_reply}-2}"
+            elif [[ "$archive_reply" == \'*\' && "$archive_reply" == *\' && ${#archive_reply} -ge 2 ]]; then
+              archive_reply="${archive_reply:1:${#archive_reply}-2}"
+            fi
+            if [[ -z "$archive_reply" ]]; then
+              break
+            fi
+            if [[ "$archive_reply" == "~/"* ]]; then
+              archive_reply="${HOME}/${archive_reply#\~/}"
+            elif [[ "$archive_reply" == "~" ]]; then
+              archive_reply="$HOME"
+            fi
+            archive_reply="$(to_posix_path "$archive_reply")"
+            if "${BIN_DIR}/milo" import "$archive_reply" </dev/tty; then
+              break 2
+            fi
+            echo "Could not import '${archive_reply}'. Check the path and try again, or press Enter to go back."
+          done
+          ;;
+        3|[nN]|[nN][oO]|[sS]|[sS][kK][iI][pP])
+          break
+          ;;
+        *)
+          echo "Please enter 1, 2, or 3."
+          ;;
+      esac
+    done
   elif [[ "$HAS_TTY" -eq 1 && "$IS_WINDOWS" -eq 1 ]]; then
     echo ""
     echo "No Milo config found at $(to_native_path "$CONFIG_FILE")."
-    echo "Run 'milo setup' in Windows Terminal, PowerShell, or Command Prompt to complete interactive setup."
+    echo "Run 'milo setup' for a fresh setup, or 'milo import <archive.tar.gz>' to restore a backup."
   fi
 fi
 

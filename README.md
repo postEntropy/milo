@@ -49,7 +49,7 @@ irm https://raw.githubusercontent.com/postEntropy/milo/main/install.ps1 | iex
 
 `install.sh` also works in Git Bash on Windows.
 
-During installation, the installer offers to run `milo setup` (if no config exists yet) and install `milo serve` as a background service (`systemd` on Linux, `launchd` on macOS, Task Scheduler on Windows). For unattended installs, pass `--service` / `--no-service` (`-Service` / `-NoService` in PowerShell) or set `MILO_SERVICE=1`.
+During installation, the installer offers a fresh setup (`milo setup`, default) or importing an existing backup (`milo import`), and can install `milo serve` as a background service (`systemd` on Linux, `launchd` on macOS, Task Scheduler on Windows). For unattended installs, pass `--import <archive>`, `--service` / `--no-service` (`-Import <archive>`, `-Service` / `-NoService` in PowerShell) or set `MILO_SERVICE=1`.
 
 Requirements: `git`, `npm`, and Node.js >= 22.13 (`node:sqlite`).
 

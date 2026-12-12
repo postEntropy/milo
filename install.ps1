@@ -4,6 +4,7 @@ param(
   [string]$BinDir = '',
   [string]$Branch = '',
   [string]$Repo = '',
+  [string]$Import = '',
   [switch]$Service,
   [switch]$NoService,
   [switch]$Help
@@ -30,12 +31,13 @@ Options:
   -BinDir <path>    Executable directory (default: %USERPROFILE%\.local\bin)
   -Branch <ref>     Git branch to install/update (default: main)
   -Repo <url>       Git repository URL (default: https://github.com/postEntropy/milo.git)
+  -Import <path>    Restore an exported backup archive (.tar.gz) instead of running fresh setup
   -Service          Install and start milo serve as a background service without prompting
   -NoService        Skip the background service prompt
   -Help             Show this help
 
 Environment variables:
-  MILO_INSTALL_DIR, MILO_BIN_DIR, MILO_BRANCH, MILO_REPO_URL, MILO_SERVICE
+  MILO_INSTALL_DIR, MILO_BIN_DIR, MILO_BRANCH, MILO_REPO_URL, MILO_IMPORT_ARCHIVE, MILO_SERVICE
 '@
 }
 
@@ -50,6 +52,7 @@ if ($Service -and $NoService) {
 
 $RepoUrl = if ($Repo) { $Repo } elseif ($env:MILO_REPO_URL) { $env:MILO_REPO_URL } else { $DefaultRepo }
 $TargetBranch = if ($Branch) { $Branch } elseif ($env:MILO_BRANCH) { $env:MILO_BRANCH } else { $DefaultBranch }
+$ImportArchive = if ($Import) { $Import } elseif ($env:MILO_IMPORT_ARCHIVE) { $env:MILO_IMPORT_ARCHIVE } else { '' }
 
 $DefaultInstallDir = if ($env:LOCALAPPDATA) {
   Join-Path $env:LOCALAPPDATA 'milo'
@@ -433,11 +436,56 @@ $IsInteractive = [Environment]::UserInteractive -and (-not [Console]::IsInputRed
 $MiloHome = if ($env:MILO_HOME -and $env:MILO_HOME.Trim()) { $env:MILO_HOME.Trim() } else { Join-Path $HOME '.milo' }
 $ConfigFile = Join-Path $MiloHome 'config.yml'
 
-if ($IsInteractive -and (-not (Test-Path $ConfigFile))) {
+if ($ImportArchive) {
   Write-Host ''
-  $setupReply = Read-Host "No Milo config found at $ConfigFile. Run 'milo setup' now? [Y/n]"
-  if ($setupReply -notmatch '^(n|no)$') {
-    & $MiloCmd setup
+  Write-Host "Importing Milo installation from $ImportArchive..."
+  if ($IsInteractive) {
+    Invoke-Checked $MiloCmd @('import', $ImportArchive)
+  } else {
+    Invoke-Checked $MiloCmd @('import', $ImportArchive, '--yes')
+  }
+} elseif ($IsInteractive -and (-not (Test-Path $ConfigFile))) {
+  Write-Host ''
+  Write-Host "No Milo config found at $ConfigFile."
+  Write-Host 'How would you like to set up Milo?'
+  Write-Host "  [1] Fresh install (run 'milo setup') [default]"
+  Write-Host "  [2] Import an existing installation ('milo import')"
+  Write-Host '  [3] Skip for now'
+  while ($true) {
+    $setupReply = (Read-Host 'Choice [1]').Trim()
+    if (-not $setupReply -or $setupReply -match '^(1|f|fresh)$') {
+      & $MiloCmd setup
+      break
+    } elseif ($setupReply -match '^(2|i|import)$') {
+      $importedOk = $false
+      while ($true) {
+        Write-Host ''
+        $archiveReply = (Read-Host 'Path to backup archive (.tar.gz, or Enter to go back)').Trim()
+        if (($archiveReply.StartsWith('"') -and $archiveReply.EndsWith('"') -and $archiveReply.Length -ge 2) -or
+            ($archiveReply.StartsWith("'") -and $archiveReply.EndsWith("'") -and $archiveReply.Length -ge 2)) {
+          $archiveReply = $archiveReply.Substring(1, $archiveReply.Length - 2)
+        }
+        if (-not $archiveReply) {
+          break
+        }
+        if ($archiveReply -eq '~') {
+          $archiveReply = $HOME
+        } elseif ($archiveReply.StartsWith('~/') -or $archiveReply.StartsWith('~\')) {
+          $archiveReply = Join-Path $HOME $archiveReply.Substring(2)
+        }
+        & $MiloCmd import $archiveReply
+        if ($LASTEXITCODE -eq 0) {
+          $importedOk = $true
+          break
+        }
+        Write-Host "Could not import '$archiveReply'. Check the path and try again, or press Enter to go back."
+      }
+      if ($importedOk) { break }
+    } elseif ($setupReply -match '^(3|n|no|s|skip)$') {
+      break
+    } else {
+      Write-Host 'Please enter 1, 2, or 3.'
+    }
   }
 }
 
