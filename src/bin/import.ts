@@ -1,6 +1,15 @@
+import { statSync } from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import process from 'node:process'
-import { hasExistingInstallation, importInstallation, inspectInstallationArchive } from '../core/backup.js'
+import {
+  formatBackupSummary,
+  formatBackupTimestamp,
+  hasExistingInstallation,
+  importInstallation,
+  inspectInstallationArchive,
+  summarizeBackupEntries,
+} from '../core/backup.js'
 import { MILO_HOME } from '../core/config/paths.js'
 import { errorMessage } from '../util/errors.js'
 import { humanSize, plural, shortenPath } from '../util/format.js'
@@ -84,6 +93,12 @@ export async function runImport(
   const out = io.out ?? ((line: string) => console.log(line))
   const err = io.err ?? ((line: string) => console.error(line))
   const confirm = io.confirm ?? confirmOnTty
+  const useColor = !io.out && Boolean(process.stdout.isTTY) && !process.env.NO_COLOR
+  const style = (code: string, text: string) => (useColor ? `\u001b[${code}m${text}\u001b[0m` : text)
+  const bold = (text: string) => style('1', text)
+  const dim = (text: string) => style('2', text)
+  const green = (text: string) => style('32', text)
+  const yellow = (text: string) => style('33', text)
 
   const parsed = parseImportArgs(argv)
   if (parsed.help) {
@@ -111,20 +126,46 @@ export async function runImport(
       return 1
     }
 
-    const { manifest } = inspected.result
+    const { manifest, entries } = inspected.result
+    const archiveBytes = statSync(path.resolve(parsed.archivePath)).size
+    const displayArchive = shortenPath(parsed.archivePath, home)
+    const displayTarget = shortenPath(miloHome, home)
+    const summaryLines = formatBackupSummary(summarizeBackupEntries(entries))
+    const exportedLabel = `${formatBackupTimestamp(manifest.exportedAt)} (from ${manifest.hostname})`
+    const versionLabel = `${manifest.appVersion}${manifest.commit ? ` (${manifest.commit})` : ''}`
+
     if (parsed.dryRun) {
-      out(`Backup archive: ${shortenPath(parsed.archivePath, home)}`)
-      out(`  Exported: ${manifest.exportedAt} (from ${manifest.hostname})`)
-      out(`  Version:  ${manifest.appVersion}${manifest.commit ? ` (${manifest.commit})` : ''}`)
-      out(`  Contents: ${plural(manifest.fileCount, 'file')} (${humanSize(manifest.rawBytes)} uncompressed)`)
-      out(`  Target:   ${shortenPath(miloHome, home)}`)
+      const targetExists = hasExistingInstallation(miloHome)
+      const targetNote = targetExists
+        ? parsed.backup
+          ? 'existing install will be backed up'
+          : 'existing install will be replaced'
+        : 'fresh target'
+      out(`${bold('Backup archive:')} ${displayArchive}`)
+      out(`  ${dim('Exported:')}  ${exportedLabel}`)
+      out(`  ${dim('Version:')}   ${versionLabel}`)
+      out(`  ${dim('Contents:')}  ${plural(manifest.fileCount, 'file')} (${humanSize(archiveBytes)} compressed, ${humanSize(manifest.rawBytes)} raw)`)
+      out(`  ${dim('Target:')}    ${displayTarget} (${targetNote})`)
+      if (summaryLines.length > 0) {
+        out('')
+        out(`  ${bold('Included:')}`)
+        for (const line of summaryLines) {
+          out(`    • ${line}`)
+        }
+      }
+      if (!manifest.includes.secrets) {
+        out('')
+        out(`  ${yellow('Note:')} archive excludes secrets (auth.json, devices.json).`)
+      }
+      out('')
+      out(`  ${dim('Next:')} run \`milo import ${displayArchive}\` to restore this backup.`)
       return 0
     }
 
     if (hasExistingInstallation(miloHome) && !parsed.yes) {
       const prompt = parsed.backup
-        ? `Replace ${shortenPath(miloHome, home)} with this backup (previous data will be kept as .bak)? [y/N] `
-        : `Permanently replace ${shortenPath(miloHome, home)} with this backup? [y/N] `
+        ? `Replace ${displayTarget} with this backup (previous data will be kept as .bak)? [y/N] `
+        : `Permanently replace ${displayTarget} with this backup? [y/N] `
       if (!(await confirm(prompt))) {
         out('Import cancelled. Re-run with --yes to confirm non-interactively.')
         return 1
@@ -142,18 +183,39 @@ export async function runImport(
     }
 
     const res = outcome.result
-    out(`Imported ${plural(res.manifest.fileCount, 'file')} into ${shortenPath(res.miloHome, home)}`)
+    out(`${green('✓')} ${bold(`Imported Milo backup into ${shortenPath(res.miloHome, home)}`)}`)
+    out(`  ${dim('Archive:')}   ${displayArchive}`)
+    out(`  ${dim('Exported:')}  ${exportedLabel}`)
+    out(`  ${dim('Version:')}   ${versionLabel}`)
+    out(`  ${dim('Restored:')}  ${plural(res.manifest.fileCount, 'file')} (${humanSize(res.manifest.rawBytes)})`)
     if (res.backupPath) {
-      out(`  Previous install saved at: ${shortenPath(res.backupPath, home)}`)
+      out(`  ${dim('Previous install saved at:')} ${shortenPath(res.backupPath, home)}`)
     }
-    if (res.missingProjects.length > 0) {
-      out(`Note: ${plural(res.missingProjects.length, 'project folder')} in projects.json do not exist on this machine:`)
-      for (const project of res.missingProjects) {
-        out(`  - ${project.name}: ${project.path}`)
+
+    if (summaryLines.length > 0) {
+      out('')
+      out(`  ${bold('Contents:')}`)
+      for (const line of summaryLines) {
+        out(`    • ${line}`)
       }
-      out('  Update paths with `milo projects move <id|name> <folder>`.')
     }
-    out('If `milo serve` is running, restart it so it picks up the restored state.')
+
+    if (!res.manifest.includes.secrets) {
+      out('')
+      out(`  ${yellow('Note:')} archive excluded secrets (auth.json, devices.json). Run \`milo setup\` to add API keys.`)
+    }
+
+    if (res.missingProjects.length > 0) {
+      out('')
+      out(`  ${yellow('Note:')} ${plural(res.missingProjects.length, 'project folder')} in projects.json do not exist on this machine:`)
+      for (const project of res.missingProjects) {
+        out(`    - ${project.name}: ${project.path}`)
+      }
+      out('    Update paths with `milo projects move <id|name> <folder>`.')
+    }
+
+    out('')
+    out(`  ${dim('Next:')} if \`milo serve\` is running, restart it so it picks up the restored state.`)
     return 0
   } catch (error) {
     err(errorMessage(error))

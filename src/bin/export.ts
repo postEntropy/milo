@@ -1,6 +1,10 @@
 import os from 'node:os'
 import process from 'node:process'
-import { exportInstallation } from '../core/backup.js'
+import {
+  exportInstallation,
+  formatBackupSummary,
+  summarizeBackupEntries,
+} from '../core/backup.js'
 import { MILO_HOME } from '../core/config/paths.js'
 import { errorMessage } from '../util/errors.js'
 import { humanSize, plural, shortenPath } from '../util/format.js'
@@ -90,6 +94,12 @@ export async function runExport(
 ): Promise<number> {
   const out = io.out ?? ((line: string) => console.log(line))
   const err = io.err ?? ((line: string) => console.error(line))
+  const useColor = !io.out && Boolean(process.stdout.isTTY) && !process.env.NO_COLOR
+  const style = (code: string, text: string) => (useColor ? `\u001b[${code}m${text}\u001b[0m` : text)
+  const bold = (text: string) => style('1', text)
+  const dim = (text: string) => style('2', text)
+  const green = (text: string) => style('32', text)
+  const yellow = (text: string) => style('33', text)
 
   const parsed = parseExportArgs(argv)
   if (parsed.help) {
@@ -103,8 +113,9 @@ export async function runExport(
   }
 
   try {
+    const miloHome = deps.miloHome ?? MILO_HOME
     const outcome = exportInstallation({
-      miloHome: deps.miloHome ?? MILO_HOME,
+      miloHome,
       outPath: parsed.outPath,
       includeBrowser: parsed.includeBrowser,
       includeEmbed: parsed.includeEmbed,
@@ -116,16 +127,47 @@ export async function runExport(
       return 1
     }
 
-    const { path: archivePath, bytes, manifest } = outcome.result
+    const { path: archivePath, bytes, manifest, entries } = outcome.result
     const home = process.env.HOME?.trim() || os.homedir()
-    out(`Exported ${plural(manifest.fileCount, 'file')} (${humanSize(bytes)} compressed)`)
-    out(`  Archive: ${shortenPath(archivePath, home)}`)
-    out(`  Version: ${manifest.appVersion}${manifest.commit ? ` (${manifest.commit})` : ''}`)
-    if (manifest.includes.secrets) {
-      out('Note: archive contains API keys and tokens (mode 0600). Transfer it privately.')
-    } else {
-      out('Note: secrets excluded (--no-secrets). Re-run `milo setup` or restore auth.json on the target.')
+    const displayArchive = shortenPath(archivePath, home)
+    const displaySource = shortenPath(manifest.miloHome, home)
+    const summaryLines = formatBackupSummary(summarizeBackupEntries(entries))
+
+    const excluded: string[] = []
+    if (!manifest.includes.secrets) excluded.push('auth.json and devices.json (--no-secrets)')
+    if (!manifest.includes.browser) excluded.push('browser profiles (--include-browser)')
+    if (!manifest.includes.embed) excluded.push('embed engine (--include-embed)')
+    if (!manifest.includes.caches) excluded.push('derived caches (--include-caches)')
+
+    out(`${green('✓')} ${bold('Exported Milo backup')}`)
+    out(`  ${dim('Archive:')}  ${displayArchive}`)
+    out(`  ${dim('Size:')}     ${humanSize(bytes)} compressed (${humanSize(manifest.rawBytes)} raw, ${plural(manifest.fileCount, 'file')})`)
+    out(`  ${dim('Source:')}   ${displaySource}`)
+    out(`  ${dim('Version:')}  ${manifest.appVersion}${manifest.commit ? ` (${manifest.commit})` : ''}`)
+
+    if (summaryLines.length > 0) {
+      out('')
+      out(`  ${bold('Included:')}`)
+      for (const line of summaryLines) {
+        out(`    • ${line}`)
+      }
     }
+
+    if (excluded.length > 0) {
+      out('')
+      out(`  ${bold('Excluded:')}`)
+      for (const item of excluded) {
+        out(`    • ${dim(item)}`)
+      }
+    }
+
+    out('')
+    if (manifest.includes.secrets) {
+      out(`  ${yellow('Note:')} archive contains API keys and tokens (mode 0600). Transfer it privately.`)
+    } else {
+      out(`  ${yellow('Note:')} secrets excluded (--no-secrets). Re-run \`milo setup\` or restore auth.json on the target.`)
+    }
+    out(`  ${dim('Next:')} run \`milo import ${displayArchive}\` on the target machine.`)
     return 0
   } catch (error) {
     err(errorMessage(error))

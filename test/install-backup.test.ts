@@ -5,8 +5,10 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   exportInstallation,
+  formatBackupSummary,
   importInstallation,
   inspectInstallationArchive,
+  summarizeBackupEntries,
 } from '../src/core/backup.js'
 import { loadSqlite } from '../src/core/memory/sql.js'
 import { formatInstallVersion, readInstallVersion } from '../src/core/version.js'
@@ -752,5 +754,77 @@ describe('installation export and import', () => {
     expect(statSync(path.join(destHome, 'sessions', 's1.json')).mode & 0o777).toBe(0o600)
     expect(statSync(path.join(destHome, 'sessions', 'recaps', 's1.json')).mode & 0o777).toBe(0o600)
     expect(statSync(path.join(destHome, 'exports', 's1.md')).mode & 0o777).toBe(0o600)
+  })
+
+  it('summarizes archive contents and prints detailed export and import reports', async () => {
+    const srcHome = makeTempDir('milo-report-src-')
+    const freshDest = path.join(makeTempDir('milo-report-dest-'), '.milo')
+    const outDir = makeTempDir('milo-report-out-')
+    seedMiloHome(srcHome)
+    writeFileSync(path.join(srcHome, 'routines.json'), '[]\n')
+    writeFileSync(path.join(srcHome, 'projects.json'), '[]\n')
+
+    const summary = summarizeBackupEntries([
+      'data/config.yml',
+      'data/auth.json',
+      'data/memory/memory.db',
+      'data/history/turns.db',
+      'data/projects.json',
+      'data/routines.json',
+      'data/sessions/s1.json',
+      'data/sessions/s2.json',
+      'data/skills/demo/SKILL.md',
+    ])
+    expect(summary.sessionCount).toBe(2)
+    expect(summary.skillCount).toBe(1)
+    expect(formatBackupSummary(summary)).toEqual([
+      'config.yml, credentials, memory.db, history, projects, routines',
+      '2 sessions, 1 skill',
+    ])
+
+    const archive = path.join(outDir, 'detailed.tar.gz')
+    const exportOut: string[] = []
+    expect(
+      await runExport(
+        ['export', archive, '--no-secrets'],
+        { out: (l) => exportOut.push(l), err: () => {} },
+        { miloHome: srcHome },
+      ),
+    ).toBe(0)
+    const exportText = exportOut.join('\n')
+    expect(exportText).toContain('Exported Milo backup')
+    expect(exportText).toContain('Included:')
+    expect(exportText).toContain('config.yml, memory.db, history, projects, routines')
+    expect(exportText).toContain('1 session, 1 skill')
+    expect(exportText).toContain('Excluded:')
+    expect(exportText).toContain('auth.json and devices.json (--no-secrets)')
+    expect(exportText).toContain('browser profiles (--include-browser)')
+
+    const dryOut: string[] = []
+    expect(
+      await runImport(
+        ['import', archive, '--dry-run'],
+        { out: (l) => dryOut.push(l), err: () => {} },
+        { miloHome: freshDest },
+      ),
+    ).toBe(0)
+    const dryText = dryOut.join('\n')
+    expect(dryText).toContain('fresh target')
+    expect(dryText).toContain('Included:')
+    expect(dryText).toContain('archive excludes secrets')
+
+    const impOut: string[] = []
+    expect(
+      await runImport(
+        ['import', archive],
+        { out: (l) => impOut.push(l), err: () => {} },
+        { miloHome: freshDest },
+      ),
+    ).toBe(0)
+    const impText = impOut.join('\n')
+    expect(impText).toContain('Imported Milo backup into')
+    expect(impText).toContain('Contents:')
+    expect(impText).toContain('1 session, 1 skill')
+    expect(impText).toContain('archive excluded secrets')
   })
 })

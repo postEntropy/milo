@@ -20,6 +20,7 @@ import { MILO_HOME } from './config/paths.js'
 import { loadSqlite } from './memory/sql.js'
 import { readInstallVersion } from './version.js'
 import { errorMessage } from '../util/errors.js'
+import { plural } from '../util/format.js'
 import { PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from '../util/fs.js'
 
 export interface InstallBackupManifest {
@@ -48,10 +49,29 @@ export interface ExportInstallOptions {
   includeSecrets?: boolean
 }
 
+export interface BackupSummary {
+  hasConfig: boolean
+  hasRules: boolean
+  hasSecrets: boolean
+  hasMemory: boolean
+  hasHistory: boolean
+  hasProjects: boolean
+  hasRoutines: boolean
+  hasCrew: boolean
+  hasTriggers: boolean
+  hasMcp: boolean
+  hasBrowser: boolean
+  hasEmbed: boolean
+  hasCaches: boolean
+  sessionCount: number
+  skillCount: number
+}
+
 export interface ExportInstallResult {
   path: string
   bytes: number
   manifest: InstallBackupManifest
+  entries: string[]
 }
 
 export interface InspectInstallResult {
@@ -76,7 +96,9 @@ export interface ImportInstallResult {
   dryRun: boolean
   miloHome: string
   backupPath?: string
+  archiveBytes: number
   manifest: InstallBackupManifest
+  entries: string[]
   missingProjects: MissingProjectRef[]
 }
 
@@ -352,6 +374,7 @@ export function exportInstallation(options: ExportInstallOptions = {}): Outcome<
     moveFile(tmpArchive, targetPath)
     chmodSync(targetPath, PRIVATE_FILE_MODE)
 
+    const entries = collectDataEntries(dataStage)
     const bytes = statSync(targetPath).size
     return {
       ok: true,
@@ -359,6 +382,7 @@ export function exportInstallation(options: ExportInstallOptions = {}): Outcome<
         path: targetPath,
         bytes,
         manifest,
+        entries,
       },
     }
   } catch (error) {
@@ -537,13 +561,18 @@ export function importInstallation(options: ImportInstallOptions): Outcome<Impor
   const inspected = inspectInstallationArchive(options.archivePath)
   if (!inspected.ok) return inspected
 
+  const archive = path.resolve(options.archivePath)
+  const archiveBytes = statSync(archive).size
+
   if (options.dryRun) {
     return {
       ok: true,
       result: {
         dryRun: true,
         miloHome,
+        archiveBytes,
         manifest: inspected.result.manifest,
+        entries: inspected.result.entries,
         missingProjects: [],
       },
     }
@@ -553,7 +582,6 @@ export function importInstallation(options: ImportInstallOptions): Outcome<Impor
   chmodSync(stagingRoot, PRIVATE_DIR_MODE)
 
   try {
-    const archive = path.resolve(options.archivePath)
     execFileSync('tar', ['-xzf', path.basename(archive), '-C', stagingRoot], {
       cwd: path.dirname(archive),
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -587,7 +615,9 @@ export function importInstallation(options: ImportInstallOptions): Outcome<Impor
         dryRun: false,
         miloHome,
         ...(backupPath ? { backupPath } : {}),
+        archiveBytes,
         manifest: inspected.result.manifest,
+        entries: inspected.result.entries,
         missingProjects,
       },
     }
@@ -596,4 +626,103 @@ export function importInstallation(options: ImportInstallOptions): Outcome<Impor
   } finally {
     rmSync(stagingRoot, { recursive: true, force: true })
   }
+}
+
+function collectDataEntries(dirPath: string, prefix = 'data'): string[] {
+  const results: string[] = []
+  for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+    const rel = `${prefix}/${entry.name}`
+    const full = path.join(dirPath, entry.name)
+    if (entry.isDirectory()) {
+      results.push(...collectDataEntries(full, rel))
+    } else if (entry.isFile()) {
+      results.push(rel)
+    }
+  }
+  return results
+}
+
+/** Summarizes the contents of a backup archive from its relative entry paths. */
+export function summarizeBackupEntries(entries: string[]): BackupSummary {
+  const skills = new Set<string>()
+  const summary: BackupSummary = {
+    hasConfig: false,
+    hasRules: false,
+    hasSecrets: false,
+    hasMemory: false,
+    hasHistory: false,
+    hasProjects: false,
+    hasRoutines: false,
+    hasCrew: false,
+    hasTriggers: false,
+    hasMcp: false,
+    hasBrowser: false,
+    hasEmbed: false,
+    hasCaches: false,
+    sessionCount: 0,
+    skillCount: 0,
+  }
+
+  for (const raw of entries) {
+    const clean = raw.replace(/^\.\//, '').replace(/\/$/, '')
+    if (clean === 'data/config.yml') summary.hasConfig = true
+    else if (clean === 'data/rules.yml' || clean === 'data/AGENTS.md') summary.hasRules = true
+    else if (clean === 'data/auth.json' || clean === 'data/devices.json') summary.hasSecrets = true
+    else if (clean === 'data/memory/memory.db') summary.hasMemory = true
+    else if (clean === 'data/history/turns.db' || /^data\/history\/[^/]+\.jsonl$/.test(clean)) summary.hasHistory = true
+    else if (clean === 'data/projects.json') summary.hasProjects = true
+    else if (clean === 'data/routines.json') summary.hasRoutines = true
+    else if (clean === 'data/crew.json') summary.hasCrew = true
+    else if (clean === 'data/triggers.json') summary.hasTriggers = true
+    else if (clean === 'data/mcp.json') summary.hasMcp = true
+    else if (clean.startsWith('data/browser/')) summary.hasBrowser = true
+    else if (clean.startsWith('data/embed/')) summary.hasEmbed = true
+    else if (clean === 'data/models.json' || clean === 'data/mcp-cache.json') summary.hasCaches = true
+    else if (/^data\/sessions\/[^/]+\.json$/.test(clean)) summary.sessionCount += 1
+    else {
+      const skillMatch = /^data\/skills\/([^/]+)\//.exec(clean)
+      if (skillMatch?.[1]) skills.add(skillMatch[1])
+    }
+  }
+
+  summary.skillCount = skills.size
+  return summary
+}
+
+/** Formats a BackupSummary into concise human-readable bullet lines. */
+export function formatBackupSummary(summary: BackupSummary): string[] {
+  const core: string[] = []
+  if (summary.hasConfig) core.push('config.yml')
+  if (summary.hasSecrets) core.push('credentials')
+  if (summary.hasRules) core.push('rules')
+  if (summary.hasMemory) core.push('memory.db')
+  if (summary.hasHistory) core.push('history')
+  if (summary.hasProjects) core.push('projects')
+  if (summary.hasRoutines) core.push('routines')
+  if (summary.hasCrew) core.push('crew')
+  if (summary.hasTriggers) core.push('triggers')
+  if (summary.hasMcp) core.push('mcp.json')
+
+  const extra: string[] = []
+  if (summary.sessionCount > 0) extra.push(plural(summary.sessionCount, 'session'))
+  if (summary.skillCount > 0) extra.push(plural(summary.skillCount, 'skill'))
+  if (summary.hasBrowser) extra.push('browser profiles')
+  if (summary.hasEmbed) extra.push('embed engine')
+  if (summary.hasCaches) extra.push('derived caches')
+
+  const lines: string[] = []
+  if (core.length > 0) lines.push(core.join(', '))
+  if (extra.length > 0) lines.push(extra.join(', '))
+  return lines
+}
+
+/** Formats an ISO timestamp into a local `YYYY-MM-DD HH:MM:SS` string. */
+export function formatBackupTimestamp(iso: string): string {
+  const parsed = new Date(iso)
+  if (Number.isNaN(parsed.getTime())) return iso
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return (
+    `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())} ` +
+    `${pad(parsed.getHours())}:${pad(parsed.getMinutes())}:${pad(parsed.getSeconds())}`
+  )
 }
