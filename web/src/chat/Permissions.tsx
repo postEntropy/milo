@@ -9,7 +9,7 @@ export function Permissions({ request, expiresAt, onDecision }: {
   /** `always` covers the same act for the rest of this session. */
   onDecision(action: 'allow' | 'always' | 'deny'): void
 }) {
-  const title = toolApprovalTitle(request.tool)
+  const title = toolApprovalTitle(request.tool, request.summary)
   const [remaining, setRemaining] = useState(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)))
   useEffect(() => {
     const update = () => setRemaining(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)))

@@ -142,7 +142,15 @@ const APPROVAL_TITLES: Record<string, string> = {
 }
 
 /** Pending-action heading for an approval prompt, shared across surfaces. */
-export function toolApprovalTitle(name: string): string {
+export function toolApprovalTitle(name: string, summary?: string): string {
+  if (name === 'routine' && summary) {
+    if (summary.startsWith('Routine ')) return 'Allow creating routine'
+    if (summary.startsWith('Update routine')) return 'Allow updating routine'
+    if (summary.startsWith('Remove routine')) return 'Allow removing routine'
+  }
+  if (name === 'browser_act' && summary && (summary.startsWith('Type into ') || summary.startsWith('Upload into '))) {
+    return 'Allow sensitive browser input'
+  }
   return APPROVAL_TITLES[name] ?? `Allow ${toolDisplayName(name)}`
 }
 

@@ -262,7 +262,15 @@ enum ToolIcons {
     }
 
     /// Pending-action heading for an approval prompt, matching `toolApprovalTitle`.
-    static func approvalTitle(_ name: String) -> String {
-        approvalTitles[name] ?? "Allow \(label(name))"
+    static func approvalTitle(_ name: String, summary: String? = nil) -> String {
+        if name == "routine", let summary {
+            if summary.hasPrefix("Routine ") { return "Allow creating routine" }
+            if summary.hasPrefix("Update routine") { return "Allow updating routine" }
+            if summary.hasPrefix("Remove routine") { return "Allow removing routine" }
+        }
+        if name == "browser_act", let summary, summary.hasPrefix("Type into ") || summary.hasPrefix("Upload into ") {
+            return "Allow sensitive browser input"
+        }
+        return approvalTitles[name] ?? "Allow \(label(name))"
     }
 }
