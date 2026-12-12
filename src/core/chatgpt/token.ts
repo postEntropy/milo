@@ -168,20 +168,23 @@ export function buildAuthorizeUrl(input: {
 
 /** The sentence a failed token call carries, without pasting the whole envelope. */
 export function tokenFailure(status: number, statusText: string, detail: string): string {
+  const code = statusText ? `${status} ${statusText}` : `${status}`
   const trimmed = detail.trim()
-  if (!trimmed) return `ChatGPT sign-in failed (${status} ${statusText}).`
+  if (!trimmed) return `ChatGPT sign-in failed (${code}).`
   try {
     const parsed: unknown = JSON.parse(trimmed)
     if (parsed && typeof parsed === 'object') {
       const record = parsed as Record<string, unknown>
+      const nested = record.error && typeof record.error === 'object' ? (record.error as Record<string, unknown>) : null
       const reason =
         (typeof record.error_description === 'string' && record.error_description) ||
         (typeof record.error === 'string' && record.error) ||
+        (nested && typeof nested.message === 'string' && nested.message) ||
         (typeof record.message === 'string' && record.message)
       if (reason) return `ChatGPT sign-in failed (${status}): ${reason}`
     }
   } catch {
     // Not JSON: the body is the sentence.
   }
-  return `ChatGPT sign-in failed (${status} ${statusText}): ${trimmed.slice(0, 500)}`
+  return `ChatGPT sign-in failed (${code}): ${trimmed.slice(0, 500)}`
 }

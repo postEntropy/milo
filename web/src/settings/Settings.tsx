@@ -228,17 +228,24 @@ function ChatGptAccount({ status, onChanged }: { status?: ChatGptStatus; onChang
     }
   }
 
-  if (status?.signedIn) {
+  if (status?.signedIn && !pending) {
     const plan = status.planName ?? chatGptPlanName(status.planType) ?? ''
     return (
       <SettingsGroup title="ChatGPT account">
         <SettingRow
           label={status.email ?? 'Signed in'}
-          description={plan ? `${plan} · Codex subscription active.` : 'Codex subscription active.'}
+          description={status.error ? status.error : (plan ? `${plan} · Codex subscription active.` : 'Codex subscription active.')}
         >
-          <button className="button settings-btn-sm" type="button" onClick={() => void signOut()} disabled={busy}>Sign out</button>
+          <div className="settings-inline-actions">
+            {status.error && (
+              <button className="button primary settings-btn-sm" type="button" onClick={() => void start(false)} disabled={busy}>Sign in again</button>
+            )}
+            <button className="button settings-btn-sm" type="button" onClick={() => void signOut()} disabled={busy}>Sign out</button>
+          </div>
         </SettingRow>
-        {error && <div className="settings-row"><p className="settings-row-desc settings-error-text">{error}</p></div>}
+        {(status.error || error) && (
+          <div className="settings-row"><p className="settings-row-desc settings-error-text">{error ?? status.error}</p></div>
+        )}
       </SettingsGroup>
     )
   }

@@ -701,6 +701,7 @@ struct SettingsOverview: Decodable {
         let planName: String?
         let expiresAt: Double?
         let codexLogin: Bool?
+        let error: String?
     }
 
     /// What a started sign-in hands the phone: the device page and its one-time

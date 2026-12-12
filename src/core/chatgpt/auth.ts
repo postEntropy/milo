@@ -38,6 +38,8 @@ export interface ChatGptStatus {
   expiresAt?: number
   /** A Codex login on this machine that `milo chatgpt login` can import. */
   codexLogin?: boolean
+  /** The last token refresh failure, when the stored session was rejected. */
+  error?: string
 }
 
 export interface ChatGptLogin {
@@ -68,6 +70,7 @@ export function chatGptStatus(): ChatGptStatus {
       ...(account.planType ? { planType: account.planType } : {}),
       ...(planName ? { planName } : {}),
       ...(account.expiresAt ? { expiresAt: account.expiresAt } : {}),
+      ...(lastRefreshError ? { error: lastRefreshError } : {}),
     }
   }
   return { signedIn: false, codexLogin: Boolean(readCodexAccount()) }
@@ -79,6 +82,7 @@ export function chatGptStatus(): ChatGptStatus {
  * that tool out of the account its person chose.
  */
 export function saveChatGptAccount(account: ChatGptAccount): void {
+  lastRefreshError = undefined
   const auth = readAuth()
   auth.chatgpt = account
   saveAuth(auth)
@@ -86,6 +90,7 @@ export function saveChatGptAccount(account: ChatGptAccount): void {
 }
 
 export function forgetChatGptAccount(): void {
+  lastRefreshError = undefined
   const auth = readAuth()
   delete auth.chatgpt
   saveAuth(auth)
@@ -152,13 +157,14 @@ function mirrorToCodex(account: ChatGptAccount): void {
  * a refresh token twice with the same value is how a grant is lost.
  */
 let refreshing: Promise<ChatGptAccount> | null = null
+let lastRefreshError: string | undefined
 
 export async function chatGptAccessToken(options: { force?: boolean } = {}): Promise<{
   token: string
   accountId: string
 }> {
   const account = loadChatGptAccount()
-  if (!account) throw new Error('ChatGPT is not signed in. Run `milo chatgpt login`.')
+  if (!account) throw new Error('ChatGPT is not signed in. Sign in from Providers or run `milo chatgpt login`.')
   const fresh =
     options.force === true || (account.expiresAt !== undefined && account.expiresAt - Date.now() <= REFRESH_MARGIN_MS)
   if (!fresh) return { token: account.accessToken, accountId: account.accountId }
@@ -187,7 +193,9 @@ async function doRefresh(account: ChatGptAccount): Promise<ChatGptAccount> {
   })
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
-    throw new Error(tokenFailure(response.status, response.statusText, detail))
+    const message = tokenFailure(response.status, response.statusText, detail)
+    lastRefreshError = message
+    throw new Error(message)
   }
   const tokens = (await response.json()) as ChatGptTokenResponse
   const next = accountFromTokens(tokens, account)
@@ -370,7 +378,9 @@ async function requestDeviceCode(): Promise<DeviceCodeRequest> {
   })
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
-    throw new Error(tokenFailure(response.status, response.statusText, detail))
+    const message = tokenFailure(response.status, response.statusText, detail)
+    lastRefreshError = message
+    throw new Error(message)
   }
   const body = (await response.json()) as {
     device_auth_id?: unknown
@@ -437,7 +447,9 @@ async function exchangeCode(input: {
   })
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
-    throw new Error(tokenFailure(response.status, response.statusText, detail))
+    const message = tokenFailure(response.status, response.statusText, detail)
+    lastRefreshError = message
+    throw new Error(message)
   }
   return (await response.json()) as ChatGptTokenResponse
 }
