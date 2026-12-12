@@ -49,8 +49,10 @@ struct PanelBrowser: View {
     var body: some View {
         VStack(spacing: MiloTheme.Space.three) {
             address
+            Spacer(minLength: MiloTheme.Space.two)
             stage
             if frame != nil, trouble != nil { word }
+            Spacer(minLength: MiloTheme.Space.two)
             field
         }
         .task(id: run) { await watch() }
@@ -58,16 +60,68 @@ struct PanelBrowser: View {
 
     private var address: some View {
         HStack(spacing: MiloTheme.Space.two) {
-            Image(systemName: "globe")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(MiloTheme.muted)
+            favicon
             Text(readable)
                 .font(MiloTheme.Text.small)
-                .foregroundStyle(MiloTheme.muted)
+                .foregroundStyle(MiloTheme.foreground2)
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 0)
+            if tab.url?.hasPrefix("https://") == true {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(MiloTheme.muted)
+            }
         }
+        .padding(.horizontal, MiloTheme.Space.three)
+        .padding(.vertical, MiloTheme.Space.two)
+        .background(MiloTheme.surfaceWarm, in: Capsule())
+    }
+
+    @ViewBuilder
+    private var favicon: some View {
+        if let faviconURL {
+            AsyncImage(url: faviconURL) { phase in
+                switch phase {
+                case .success(let image):
+                    image
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 16, height: 16)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                default:
+                    fallbackSiteIcon
+                }
+            }
+            .frame(width: 16, height: 16)
+        } else {
+            fallbackSiteIcon
+        }
+    }
+
+    private var fallbackSiteIcon: some View {
+        Image(systemName: "globe")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(MiloTheme.mutedStrong)
+            .frame(width: 16, height: 16)
+    }
+
+    private var faviconURL: URL? {
+        guard let raw = tab.url,
+              let url = URL(string: raw),
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "www.google.com"
+        components.path = "/s2/favicons"
+        components.queryItems = [
+            URLQueryItem(name: "domain", value: host),
+            URLQueryItem(name: "sz", value: "64"),
+        ]
+        return components.url
     }
 
     /// The address as a person reads it: the daemon's own `location.href` arrives
@@ -94,6 +148,7 @@ struct PanelBrowser: View {
         .aspectRatio(stageAspect, contentMode: .fit)
         .background(MiloTheme.surfaceWarm)
         .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+        .miloGlassCard(radius: MiloTheme.Radius.md)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { _, size in stageBox = size }
     }
 
@@ -156,17 +211,29 @@ struct PanelBrowser: View {
     /// the key, so a page waiting on one sees it.
     private var field: some View {
         HStack(spacing: MiloTheme.Space.two) {
-            TextField("Type into the page", text: $typed)
-                .font(MiloTheme.Text.base)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.send)
-                .onSubmit(commit)
-                .padding(.horizontal, MiloTheme.Space.four)
-                .frame(height: 40)
-                .background(MiloTheme.surfaceWarm, in: Capsule())
-                .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
-            MiloIconButton(systemName: "delete.left", size: 16, span: 40) {
+            HStack(spacing: MiloTheme.Space.two) {
+                TextField("Type into the page", text: $typed)
+                    .font(MiloTheme.Text.base)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.send)
+                    .onSubmit(commit)
+                if !typed.isEmpty {
+                    Button(action: commit) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 22))
+                            .foregroundStyle(MiloTheme.accent)
+                    }
+                    .buttonStyle(PressableStyle())
+                    .accessibilityLabel("Send text")
+                }
+            }
+            .padding(.leading, MiloTheme.Space.four)
+            .padding(.trailing, typed.isEmpty ? MiloTheme.Space.four : MiloTheme.Space.two)
+            .frame(height: 44)
+            .glassEffect(.regular.interactive(), in: Capsule())
+
+            MiloIconButton(systemName: "delete.left", size: 16, span: 44, glass: true) {
                 model.sendPanelInput(.key("Backspace", modifiers: 0))
             }
             .accessibilityLabel("Delete a character")

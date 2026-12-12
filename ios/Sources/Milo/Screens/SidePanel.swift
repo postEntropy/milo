@@ -108,7 +108,6 @@ struct SidePanel: View {
         }
         .foregroundStyle(front ? MiloTheme.foreground : MiloTheme.muted)
         .background(front ? MiloTheme.surfaceRaised : MiloTheme.surfaceWarm, in: Capsule())
-        .overlay(Capsule().stroke(MiloTheme.borderSoft, lineWidth: 1))
     }
 
     @ViewBuilder
@@ -128,7 +127,7 @@ struct SidePanel: View {
         // otherwise go on drawing it.
         .id(active.key)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .padding(.horizontal, MiloTheme.Space.three)
+        .padding(.horizontal, active.kind == .browser ? MiloTheme.Space.two : MiloTheme.Space.three)
         .padding(.bottom, MiloTheme.Space.three)
     }
 
