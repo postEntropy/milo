@@ -664,6 +664,7 @@ struct Composer: View {
             .foregroundStyle(MiloTheme.foreground)
             .frame(width: 36, height: 36)
             .background(Circle().fill(MiloTheme.foreground.opacity(0.14)))
+            .contentShape(Circle())
     }
 }
 
@@ -767,38 +768,75 @@ struct PermissionBar: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
+        let parts = splitSummary(pending.request.summary)
         VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
-            Text(ToolIcons.approvalTitle(pending.request.tool))
-                .font(MiloTheme.Text.small.weight(.semibold))
-                .foregroundStyle(MiloTheme.foreground)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text(pending.request.summary)
-                .font(MiloTheme.Text.small)
-                .foregroundStyle(MiloTheme.foreground2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if let scope = pending.request.approvalScope {
-                Text(scope).font(MiloTheme.Text.small).foregroundStyle(MiloTheme.foreground2)
+            HStack(alignment: .center, spacing: MiloTheme.Space.two) {
+                Image(systemName: ToolIcons.symbol(pending.request.tool))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(MiloTheme.accent)
+                Text(ToolIcons.approvalTitle(pending.request.tool, summary: pending.request.summary))
+                    .font(MiloTheme.Text.base.weight(.semibold))
+                    .foregroundStyle(MiloTheme.foreground)
+                Spacer(minLength: MiloTheme.Space.two)
+                // The daemon lets a prompt expire; the countdown says how long it holds.
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Label(remaining(at: context.date), systemImage: "clock")
+                        .font(MiloTheme.Text.small.monospacedDigit())
+                        .foregroundStyle(MiloTheme.muted)
+                }
             }
-            HStack(spacing: MiloTheme.Space.three) {
-                // The platform's own glass, as every control here is made. The browser's own
-                // pair is solid, and that is the browser's house: its surfaces are tokens, and
-                // this app's are the platform's material.
+
+            if !parts.body.isEmpty {
+                Text(parts.body)
+                    .font(MiloTheme.Text.base)
+                    .foregroundStyle(MiloTheme.foreground2)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if let unattended = parts.unattended {
+                HStack(alignment: .firstTextBaseline, spacing: MiloTheme.Space.two) {
+                    Image(systemName: "bolt.shield")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(MiloTheme.mutedStrong)
+                    Text("Unattended: \(unattended)")
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.mutedStrong)
+                }
+                .padding(.horizontal, MiloTheme.Space.three)
+                .padding(.vertical, MiloTheme.Space.two)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.sm))
+            }
+
+            if let scope = pending.request.approvalScope {
+                Text(scope)
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.muted)
+            }
+
+            HStack(spacing: MiloTheme.Space.two) {
                 MiloWideButton(title: "Deny") { model.answerPermission(allowed: false) }
                 if pending.request.approvalScope != nil {
                     MiloWideButton(title: "Session") { model.answerPermission(allowed: true, remember: true) }
                 }
                 MiloWideButton(title: "Allow", primary: true) { model.answerPermission(allowed: true) }
             }
-            // The daemon lets a prompt expire; the countdown says how long it holds.
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                Label(remaining(at: context.date), systemImage: "clock")
-                    .font(MiloTheme.Text.meta)
-                    .foregroundStyle(MiloTheme.muted)
-            }
         }
         .padding(MiloTheme.Space.four)
-        .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
+        .miloGlassCard(radius: MiloTheme.Radius.lg)
         .padding(.horizontal, MiloTheme.Space.three)
+    }
+
+    private func splitSummary(_ raw: String) -> (body: String, unattended: String?) {
+        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
+        if let index = lines.lastIndex(where: { $0.hasPrefix("Unattended: ") }) {
+            let unattended = String(lines[index].dropFirst("Unattended: ".count))
+            let body = lines.prefix(index).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (body, unattended.isEmpty ? nil : unattended)
+        }
+        return (raw, nil)
     }
 
     private func remaining(at now: Date) -> String {

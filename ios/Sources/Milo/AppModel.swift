@@ -1122,7 +1122,22 @@ final class AppModel {
         if !client.send(.panelInput(input)) { unsent() }
     }
 
+    enum SettingsRoute: Hashable {
+        case providers
+    }
+
+    var requestedSettingsRoute: SettingsRoute?
+
+    func openProvidersSettings() {
+        requestedSettingsRoute = .providers
+    }
+
     func stop() {
+        if owed != nil {
+            clearOwed()
+            busy = false
+            return
+        }
         client.send(.control(.stop))
     }
 

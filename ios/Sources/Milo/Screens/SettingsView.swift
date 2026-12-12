@@ -21,6 +21,7 @@ struct SettingsView: View {
     /// a binding rather than reading the key a second time.
     @AppStorage("appearance") private var appearance = "system"
     @State private var confirmUnpair = false
+    @State private var path: [AppModel.SettingsRoute] = []
 
     private var colorScheme: ColorScheme? {
         switch appearance {
@@ -31,7 +32,7 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             List {
                 // The sections the browser lists, in its own order: one row per
                 // category, an icon and its name. The value each one holds is read on
@@ -92,16 +93,16 @@ struct SettingsView: View {
                     Button("Unpair this phone", role: .destructive) {
                         confirmUnpair = true
                     }
+                    .confirmationDialog("Unpair this phone?", isPresented: $confirmUnpair, titleVisibility: .visible) {
+                        Button("Unpair", role: .destructive) { model.unpair(); dismiss() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("You will need a new pairing code to reconnect. The daemon and its history stay on the host.")
+                    }
                 }
             }
             .scrollContentBackground(.hidden)
             .miloWallpaperBackground()
-            .confirmationDialog("Unpair this phone?", isPresented: $confirmUnpair, titleVisibility: .visible) {
-                Button("Unpair", role: .destructive) { model.unpair(); dismiss() }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("You will need a new pairing code to reconnect. The daemon and its history stay on the host.")
-            }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             // The index carries no header on its first section, and the list reserves
@@ -114,7 +115,24 @@ struct SettingsView: View {
                     Button("Done") { dismiss() }
                 }
             }
-            .task { await model.loadSettings() }
+            .task {
+                await model.loadSettings()
+                if let route = model.requestedSettingsRoute {
+                    model.requestedSettingsRoute = nil
+                    path = [route]
+                }
+            }
+            .navigationDestination(for: AppModel.SettingsRoute.self) { route in
+                switch route {
+                case .providers:
+                    ProviderSettingsView()
+                }
+            }
+            .onChange(of: model.requestedSettingsRoute) { _, route in
+                guard let route else { return }
+                model.requestedSettingsRoute = nil
+                path = [route]
+            }
             .onChange(of: model.onlineEpoch) { _, _ in
                 Task { await model.loadSettings() }
             }
@@ -236,20 +254,7 @@ private struct ProviderSettingsView: View {
                 Text("Connect any OpenAI-compatible, Anthropic, or local endpoint with its own API key.")
             }
             Section {
-                if model.chatGpt?.signedIn == true {
-                    LabeledContent("Account", value: model.chatGpt?.email ?? "Signed in")
-                    if let plan = model.chatGpt?.planType, !plan.isEmpty {
-                        // The daemon spells the name; the fallback keeps an older daemon's
-                        // claim readable on the phone.
-                        LabeledContent("Plan", value: model.chatGpt?.planName ?? plan.prefix(1).uppercased() + String(plan.dropFirst()))
-                    }
-                    Button("Sign out", role: .destructive) {
-                        Task { await model.signOutChatGpt() }
-                    }
-                    Text("Choose a ChatGPT model above to use the subscription.")
-                        .font(MiloTheme.Text.small)
-                        .foregroundStyle(MiloTheme.muted)
-                } else if let prompt = model.chatGptLogin {
+                if let prompt = model.chatGptLogin {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Open the sign-in page and enter this code:")
                             .font(MiloTheme.Text.small)
@@ -298,6 +303,27 @@ private struct ProviderSettingsView: View {
                         Button("Cancel") { model.cancelChatGptSignIn() }
                             .font(MiloTheme.Text.small)
                     }
+                } else if model.chatGpt?.signedIn == true {
+                    LabeledContent("Account", value: model.chatGpt?.email ?? "Signed in")
+                    if let plan = model.chatGpt?.planType, !plan.isEmpty {
+                        // The daemon spells the name; the fallback keeps an older daemon's
+                        // claim readable on the phone.
+                        LabeledContent("Plan", value: model.chatGpt?.planName ?? plan.prefix(1).uppercased() + String(plan.dropFirst()))
+                    }
+                    if let error = model.chatGpt?.error, !error.isEmpty {
+                        Text(error)
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.danger)
+                        Button("Sign in again") {
+                            Task { await model.signInChatGpt() }
+                        }
+                    }
+                    Button("Sign out", role: .destructive) {
+                        Task { await model.signOutChatGpt() }
+                    }
+                    Text("Choose a ChatGPT model above to use the subscription.")
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.muted)
                 } else {
                     Button("Sign in with ChatGPT") {
                         Task { await model.signInChatGpt() }

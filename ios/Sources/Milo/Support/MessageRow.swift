@@ -297,6 +297,36 @@ struct MessageRow: View, Equatable {
                             .font(MiloTheme.Text.small)
                             .foregroundStyle(MiloTheme.muted)
                     }
+                    if foot, !message.streaming, isChatGptAuthError(message.error ?? message.prose) {
+                        HStack(spacing: MiloTheme.Space.two) {
+                            Button {
+                                Task {
+                                    model.openProvidersSettings()
+                                    await model.signInChatGpt()
+                                }
+                            } label: {
+                                Text("Sign in with ChatGPT")
+                                    .font(MiloTheme.Text.small.weight(.semibold))
+                                    .foregroundStyle(MiloTheme.accentOn)
+                                    .padding(.horizontal, MiloTheme.Space.three)
+                                    .padding(.vertical, MiloTheme.Space.two)
+                                    .background(Capsule().fill(MiloTheme.accent))
+                            }
+                            .buttonStyle(PressableStyle())
+
+                            Button {
+                                model.openProvidersSettings()
+                            } label: {
+                                Text("Providers")
+                                    .font(MiloTheme.Text.small.weight(.semibold))
+                                    .foregroundStyle(MiloTheme.foreground)
+                                    .padding(.horizontal, MiloTheme.Space.three)
+                                    .padding(.vertical, MiloTheme.Space.two)
+                                    .background(Capsule().fill(MiloTheme.surfaceWarm))
+                            }
+                            .buttonStyle(PressableStyle())
+                        }
+                    }
                     // The controls the browser draws under an answer. A turn still being
                     // written has nothing to act on yet, and a message with no words has
                     // nothing to copy. A routine's delivery is not a turn: there is
@@ -324,6 +354,14 @@ struct MessageRow: View, Equatable {
             // not: those fade in line by line where they are drawn.
             .animation(SettlesIn.motion, value: message.parts.count)
         }
+    }
+
+    private func isChatGptAuthError(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return text.contains("ChatGPT is not signed in")
+            || text.contains("ChatGPT sign-in failed")
+            || text.contains("refresh_token_invalidated")
+            || text.contains("Your session has ended")
     }
 
     /// What can be done with the person's own message, behind the press: its words, the
@@ -1191,36 +1229,38 @@ struct ToolRow: View {
                 Glare(text: wholeLine, font: MiloTheme.Text.body)
                     .lineLimit(1)
             } else {
-                HStack(spacing: 0) {
-                    Text(value.isEmpty ? name : "\(name) ")
-                        .font(MiloTheme.Text.body)
-                        .foregroundStyle(failed ? MiloTheme.danger : MiloTheme.muted)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if !value.isEmpty {
-                        Text(value)
+                HStack(alignment: .firstTextBaseline, spacing: MiloTheme.Space.two) {
+                    HStack(spacing: 0) {
+                        Text(value.isEmpty ? name : "\(name) ")
                             .font(MiloTheme.Text.body)
                             .foregroundStyle(failed ? MiloTheme.danger : MiloTheme.muted)
                             .lineLimit(1)
-                            .truncationMode(value.contains("/") ? .middle : .tail)
-                    }
-                }
-                // How much the call moved, in the same two tones the Work screen counts a
-                // folder's changes with: read on the line, before the fold is opened.
-                if totals.additions > 0 || totals.deletions > 0 {
-                    HStack(spacing: MiloTheme.Space.one) {
-                        if totals.additions > 0 {
-                            Text("+\(totals.additions)").foregroundStyle(MiloTheme.success)
-                        }
-                        if totals.deletions > 0 {
-                            Text("−\(totals.deletions)").foregroundStyle(MiloTheme.danger)
+                            .truncationMode(.middle)
+                        if !value.isEmpty {
+                            Text(value)
+                                .font(MiloTheme.Text.body)
+                                .foregroundStyle(failed ? MiloTheme.danger : MiloTheme.muted)
+                                .lineLimit(1)
+                                .truncationMode(value.contains("/") ? .middle : .tail)
                         }
                     }
-                    .font(MiloTheme.Text.meta.monospacedDigit())
+                    // How much the call moved, in the same two tones the Work screen counts a
+                    // folder's changes with: read on the line, before the fold is opened.
+                    if totals.additions > 0 || totals.deletions > 0 {
+                        HStack(spacing: MiloTheme.Space.one) {
+                            if totals.additions > 0 {
+                                Text("+\(totals.additions)").foregroundStyle(MiloTheme.success)
+                            }
+                            if totals.deletions > 0 {
+                                Text("−\(totals.deletions)").foregroundStyle(MiloTheme.danger)
+                            }
+                        }
+                        .font(MiloTheme.Text.meta.monospacedDigit())
+                    }
+                    if failed {
+                        Text("failed").font(MiloTheme.Text.meta).foregroundStyle(MiloTheme.danger)
+                    }
                 }
-            }
-            if failed {
-                Text("failed").font(MiloTheme.Text.meta).foregroundStyle(MiloTheme.danger)
             }
         }
     }
@@ -1232,35 +1272,47 @@ struct ToolRow: View {
         ScrollView(.horizontal, showsIndicators: false) {
             VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
                 ForEach(Array(files.enumerated()), id: \.offset) { _, file in
-                    VStack(alignment: .leading, spacing: MiloTheme.Space.one) {
+                    VStack(alignment: .leading, spacing: 0) {
                         if files.count > 1 {
                             Text(file.path + (file.created == true ? " (new)" : file.deleted == true ? " (deleted)" : ""))
                                 .font(MiloTheme.Text.meta)
                                 .foregroundStyle(MiloTheme.mutedStrong)
+                                .padding(.bottom, MiloTheme.Space.one)
                         }
-                        ForEach(Array(file.lines.enumerated()), id: \.offset) { _, line in
-                            HStack(spacing: MiloTheme.Space.two) {
-                                Text(line.old.map(String.init) ?? "")
-                                    .frame(width: 26, alignment: .trailing)
-                                    .foregroundStyle(MiloTheme.mutedStrong)
-                                Text(line.new.map(String.init) ?? "")
-                                    .frame(width: 26, alignment: .trailing)
-                                    .foregroundStyle(MiloTheme.mutedStrong)
-                                Text(line.kind == "add" ? "+" : line.kind == "remove" ? "−" : " ")
-                                    .foregroundStyle(line.kind == "add"
-                                        ? MiloTheme.success
-                                        : line.kind == "remove" ? MiloTheme.danger : MiloTheme.mutedStrong)
-                                Text(line.text.isEmpty ? " " : line.text)
-                                    .foregroundStyle(MiloTheme.foreground2)
+                        ForEach(Array(diffRuns(file.lines).enumerated()), id: \.offset) { _, run in
+                            // One wash behind consecutive lines of the same kind so added or
+                            // removed blocks read as a single uniform highlight without gaps.
+                            VStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(run.lines.enumerated()), id: \.offset) { _, line in
+                                    HStack(spacing: MiloTheme.Space.two) {
+                                        Text(line.old.map(String.init) ?? "")
+                                            .frame(width: 26, alignment: .trailing)
+                                            .foregroundStyle(MiloTheme.mutedStrong)
+                                        Text(line.new.map(String.init) ?? "")
+                                            .frame(width: 26, alignment: .trailing)
+                                            .foregroundStyle(MiloTheme.mutedStrong)
+                                        Text(line.kind == "add" ? "+" : line.kind == "remove" ? "−" : " ")
+                                            .foregroundStyle(line.kind == "add"
+                                                ? MiloTheme.success
+                                                : line.kind == "remove" ? MiloTheme.danger : MiloTheme.mutedStrong)
+                                        Text(line.text.isEmpty ? " " : line.text)
+                                            .foregroundStyle(MiloTheme.foreground2)
+                                    }
+                                    .font(MiloTheme.Text.mono)
+                                    .padding(.vertical, 2)
+                                    .padding(.horizontal, MiloTheme.Space.one)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }
-                            .font(MiloTheme.Text.mono)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(line.kind == "add"
+                            .background(run.kind == "add"
                                 ? MiloTheme.success.opacity(0.18)
-                                : line.kind == "remove" ? MiloTheme.danger.opacity(0.15) : Color.clear)
+                                : run.kind == "remove" ? MiloTheme.danger.opacity(0.15) : Color.clear)
                         }
                         if file.truncated == true {
-                            Text("…").font(MiloTheme.Text.mono).foregroundStyle(MiloTheme.mutedStrong)
+                            Text("…")
+                                .font(MiloTheme.Text.mono)
+                                .foregroundStyle(MiloTheme.mutedStrong)
+                                .padding(.top, MiloTheme.Space.one)
                         }
                     }
                 }
@@ -1271,6 +1323,18 @@ struct ToolRow: View {
         .miloGlassCard(radius: MiloTheme.Radius.md)
         .marksSidewaysDrag()
         .padding(.leading, 22)
+    }
+
+    private func diffRuns(_ lines: [ChangeLine]) -> [(kind: String, lines: [ChangeLine])] {
+        var runs: [(kind: String, lines: [ChangeLine])] = []
+        for line in lines {
+            if runs.last?.kind == line.kind {
+                runs[runs.count - 1].lines.append(line)
+            } else {
+                runs.append((kind: line.kind, lines: [line]))
+            }
+        }
+        return runs
     }
 
     /// The call's input and output share one full-width transcript, with the output quiet.

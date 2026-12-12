@@ -78,6 +78,9 @@ struct MainTabView: View {
         .onChange(of: model.pendingShare) { _, share in
             if share != nil { selectedTab = .chat }
         }
+        .onChange(of: model.requestedSettingsRoute) { _, route in
+            if route != nil { settings = true }
+        }
         .onAppear {
             routePendingRoutine()
             if model.pendingShare != nil { selectedTab = .chat }
