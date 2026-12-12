@@ -66,7 +66,7 @@ so a ref held from an earlier look is simply absent. Every action already return
 **Guardrails.** Milo starts a browser **of its own**, on `~/.milo/browser/profile/`, so sign-ins survive
 a restart without the browser you actually use ever having remote debugging switched on. Attaching to
 one already running is opt-in (`browser.cdpUrl`). Nothing on a page is an instruction. And
-`browser_act` **refuses** to fill a password, card or one-time-code field.
+`browser_act` asks for explicit one-time confirmation before filling a password, card or one-time-code field.
 
 **Reaching logged-in accounts.** `milo setup` → Tools → Browser → **Profile** copies the browser you are
 signed into into `~/.milo/browser/profiles/<browser>/` (`browser.profileDir`), taking `Cookies`,

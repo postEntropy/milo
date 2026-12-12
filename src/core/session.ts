@@ -1305,6 +1305,7 @@ export class Session {
           sendFile,
           jobs: this.options.jobs ?? undefined,
           turnId,
+          askPermission: asker ? (request) => asker({ ...request, approvalScope: request.approvalScope ?? null }) : undefined,
           visionConfirmed: profile?.vision === true,
           computerAllowed,
           computer: computerAllowed ? (this.options.computer ?? undefined) : undefined,

@@ -189,6 +189,13 @@ export interface ToolContext {
   jobs?: JobManager
   /** Unique id of the currently running turn, used to scope desktop window authorization. */
   turnId?: string
+  /** Ask the user for explicit one-time approval from within a tool execution. */
+  askPermission?: (request: {
+    tool: string
+    args: unknown
+    summary: string
+    approvalScope?: string | null
+  }) => Promise<{ allowed: boolean; remember?: boolean }>
   /** Whether user steering messages are waiting to be taken up at the next step boundary. */
   hasSteering?: () => boolean
   /** True only when the active model has confirmed vision support. */
