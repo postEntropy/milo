@@ -53,7 +53,7 @@ const WIRE_CHOICES: ReadonlyArray<{ value: ProviderWire; label: string }> = [
 ]
 
 type ProviderPreset = { id: string; name: string; baseURL: string; wire: string; keyless?: boolean; oauth?: 'chatgpt'; models: string[]; keyURL?: string }
-type ChatGptStatus = { signedIn: boolean; email?: string; planType?: string; planName?: string; expiresAt?: number; codexLogin?: boolean }
+type ChatGptStatus = { signedIn: boolean; email?: string; planType?: string; planName?: string; expiresAt?: number; codexLogin?: boolean; error?: string }
 type SettingsConfig = {
   provider: string
   model: string
