@@ -272,7 +272,7 @@ install_node() {
 
   local base_url="https://nodejs.org/dist/latest-v22.x"
   local tarball
-  tarball="$(curl -fsSL "${base_url}/SHASUMS256.txt" | awk -v pat="node-v22\\.[0-9]+\\.[0-9]+-${os_tag}-${arch_tag}\\.tar\\.gz$" '$2 ~ pat { print $2; exit }')"
+  tarball="$(curl -fsSL "${base_url}/SHASUMS256.txt" | awk -v pat="node-v22[.][0-9]+[.][0-9]+-${os_tag}-${arch_tag}[.]tar[.]gz$" '$2 ~ pat { print $2; exit }')"
   if [[ -z "$tarball" ]]; then
     echo "Error: could not find a Node.js v22 archive for ${os_tag}-${arch_tag}." >&2
     exit 1
@@ -282,7 +282,7 @@ install_node() {
   if [[ "$(id -u)" -eq 0 ]]; then
     node_install_dir="/usr/local/lib/nodejs/node-v22"
   else
-    node_install_dir="${XDG_DATA_HOME:-$HOME/.local/share}/milo/node"
+    node_install_dir="${XDG_DATA_HOME:-$HOME/.local/share}/milo-node"
   fi
 
   local tmp_tar
