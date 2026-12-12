@@ -22,7 +22,7 @@ struct MainTabView: View {
                     onOpenSettings: { settings = true }
                 )
             } label: {
-                tabIcon(systemName: "bubble.left.and.bubble.right", label: "Chat")
+                tabIcon(systemName: "bubble.left.and.bubble.right", label: "Chat", filled: selectedTab == .chat)
             }
 
             ForEach(pinnedStore.items) { item in
@@ -30,10 +30,10 @@ struct MainTabView: View {
                     pinnedTabView(for: item)
                 } label: {
                     if item == .crew {
-                        Image(uiImage: OutlinedTabIconCache.crewImage())
+                        Image(uiImage: TabIconCache.crewImage(filled: selectedTab == .pinned(item)))
                             .accessibilityLabel(item.title)
                     } else {
-                        tabIcon(systemName: item.symbol, label: item.title)
+                        tabIcon(systemName: item.symbol, label: item.title, filled: selectedTab == .pinned(item))
                     }
                 }
             }
@@ -47,7 +47,7 @@ struct MainTabView: View {
                     onOpenChat: { selectedTab = .chat }
                 )
             } label: {
-                tabIcon(systemName: "square.grid.2x2", label: "Hub")
+                tabIcon(systemName: "square.grid.2x2", label: "Hub", filled: selectedTab == .hub)
             }
         }
         .environment(\.symbolVariants, .none)
@@ -84,8 +84,8 @@ struct MainTabView: View {
         }
     }
 
-    private func tabIcon(systemName: String, label: String) -> some View {
-        Image(uiImage: OutlinedTabIconCache.image(named: systemName))
+    private func tabIcon(systemName: String, label: String, filled: Bool) -> some View {
+        Image(uiImage: TabIconCache.image(named: systemName, filled: filled))
             .accessibilityLabel(label)
     }
 
@@ -146,28 +146,35 @@ struct MainTabView: View {
     }
 }
 
-/// Renders an SF Symbol into a non-symbol template `UIImage` so `UITabBar` cannot
-/// auto-substitute `.fill` variants when a tab is selected, and normalizes optical size
-/// across glyphs of different aspect ratios.
+/// Renders an SF Symbol into a template `UIImage` using its `.fill` variant when
+/// selected (falling back to `.semibold` when a symbol has no `.fill` variant) and
+/// normalizes optical size across glyphs of different aspect ratios.
 @MainActor
-private enum OutlinedTabIconCache {
-    private static var cache: [String: UIImage] = [:]
-    private static var crewCached: UIImage?
+private enum TabIconCache {
+    private struct CacheKey: Hashable {
+        let name: String
+        let filled: Bool
+    }
+
+    private static var cache: [CacheKey: UIImage] = [:]
+    private static var crewCache: [Bool: UIImage] = [:]
     private static let canvasSide: CGFloat = 26
     private static let basePointSize: CGFloat = 19
     private static let targetOpticalSize: CGFloat = 20.0
 
-    static func crewImage() -> UIImage {
-        if let crewCached { return crewCached }
-        let rendered = CrewDrawerMark.tabImage(size: 25, canvasSize: canvasSide)
-        crewCached = rendered
+    static func crewImage(filled: Bool) -> UIImage {
+        if let cached = crewCache[filled] { return cached }
+        let rendered = CrewDrawerMark.tabImage(size: 25, canvasSize: canvasSide, filled: filled)
+        crewCache[filled] = rendered
         return rendered
     }
 
-    static func image(named systemName: String) -> UIImage {
-        if let cached = cache[systemName] { return cached }
-        let baseConfig = UIImage.SymbolConfiguration(pointSize: basePointSize, weight: .medium)
-        guard let baseSymbol = UIImage(systemName: systemName, withConfiguration: baseConfig) else {
+    static func image(named systemName: String, filled: Bool) -> UIImage {
+        let key = CacheKey(name: systemName, filled: filled)
+        if let cached = cache[key] { return cached }
+
+        let (resolvedName, weight, baseSymbol) = resolveSymbol(named: systemName, filled: filled)
+        guard let baseSymbol else {
             return UIImage()
         }
 
@@ -179,7 +186,7 @@ private enum OutlinedTabIconCache {
             ? min(22.0, max(16.5, basePointSize * (targetOpticalSize / optical)))
             : basePointSize
         let symbol = abs(adjustedPointSize - basePointSize) > 0.25
-            ? (UIImage(systemName: systemName, withConfiguration: UIImage.SymbolConfiguration(pointSize: adjustedPointSize, weight: .medium)) ?? baseSymbol)
+            ? (UIImage(systemName: resolvedName, withConfiguration: UIImage.SymbolConfiguration(pointSize: adjustedPointSize, weight: weight)) ?? baseSymbol)
             : baseSymbol
 
         let bounds = inkBounds(of: symbol)
@@ -194,8 +201,25 @@ private enum OutlinedTabIconCache {
             )
             symbol.draw(in: CGRect(origin: origin, size: symbol.size))
         }.withRenderingMode(.alwaysTemplate)
-        cache[systemName] = rendered
+        cache[key] = rendered
         return rendered
+    }
+
+    private static func resolveSymbol(
+        named systemName: String,
+        filled: Bool
+    ) -> (String, UIImage.SymbolWeight, UIImage?) {
+        if filled {
+            let filledName = "\(systemName).fill"
+            let medium = UIImage.SymbolConfiguration(pointSize: basePointSize, weight: .medium)
+            if let symbol = UIImage(systemName: filledName, withConfiguration: medium) {
+                return (filledName, .medium, symbol)
+            }
+            let semibold = UIImage.SymbolConfiguration(pointSize: basePointSize, weight: .semibold)
+            return (systemName, .semibold, UIImage(systemName: systemName, withConfiguration: semibold))
+        }
+        let medium = UIImage.SymbolConfiguration(pointSize: basePointSize, weight: .medium)
+        return (systemName, .medium, UIImage(systemName: systemName, withConfiguration: medium))
     }
 
     /// Computes the non-transparent ink bounding box in the image's UIKit point coordinates.

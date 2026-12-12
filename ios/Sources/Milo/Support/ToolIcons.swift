@@ -33,8 +33,9 @@ struct CrewDrawerMark: View {
 
     /// Renders `CrewDrawerMark` as a template `UIImage` so a pinned Crew tab uses the
     /// exact same mark as the Hub, optically sized and centered inside a 26pt tab canvas.
+    /// When `filled` is true, the robot head is solid with transparent eye cutouts.
     @MainActor
-    static func tabImage(size: CGFloat = 25, canvasSize: CGFloat = 26) -> UIImage {
+    static func tabImage(size: CGFloat = 25, canvasSize: CGFloat = 26, filled: Bool = false) -> UIImage {
         let canvas = CGSize(width: canvasSize, height: canvasSize)
         let format = UIGraphicsImageRendererFormat.preferred()
         format.opaque = false
@@ -56,12 +57,6 @@ struct CrewDrawerMark: View {
             cg.setLineCap(.round)
             cg.setLineJoin(.round)
 
-            let head = UIBezierPath(roundedRect: rect(4, 7, 16, 14), cornerRadius: 5.5 * s)
-            head.lineWidth = 1.8 * s
-            head.lineCapStyle = .round
-            head.lineJoinStyle = .round
-            head.stroke()
-
             let lines = UIBezierPath()
             lines.move(to: pt(12, 7))
             lines.addLine(to: pt(12, 4))
@@ -74,8 +69,24 @@ struct CrewDrawerMark: View {
             lines.stroke()
 
             UIBezierPath(ovalIn: rect(10.8, 1.8, 2.4, 2.4)).fill()
+
+            let head = UIBezierPath(roundedRect: rect(4, 7, 16, 14), cornerRadius: 5.5 * s)
+            head.lineWidth = 1.8 * s
+            head.lineCapStyle = .round
+            head.lineJoinStyle = .round
+            if filled {
+                head.fill()
+            }
+            head.stroke()
+
+            if filled {
+                cg.setBlendMode(.clear)
+            }
             UIBezierPath(roundedRect: rect(8.3, 11.5, 2.4, 5), cornerRadius: 1.2 * s).fill()
             UIBezierPath(roundedRect: rect(13.3, 11.5, 2.4, 5), cornerRadius: 1.2 * s).fill()
+            if filled {
+                cg.setBlendMode(.normal)
+            }
         }.withRenderingMode(.alwaysTemplate)
     }
 }
