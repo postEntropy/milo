@@ -1562,7 +1562,7 @@ export default function App() {
       const item = pendingMessagesRef.current.find((entry) => entry.id === id)
       if (!item || !composerRef.current?.restore(item.text, pendingFiles.current.get(id) ?? [])) return
       try { changePending((items) => items.filter((entry) => entry.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) }
-    }} onDismissPending={(id) => { try { changePending((items) => items.filter((item) => item.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) } }} suggestions={suggestions} hasIdeas={Boolean(ideas?.length)} sessionBot={sessionBot} crewBots={crewBots} sessionId={sessionId || undefined} switchingSession={switchingSession} />
+    }} onDismissPending={(id) => { try { changePending((items) => items.filter((item) => item.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) } }} suggestions={suggestions} sessionBot={sessionBot} crewBots={crewBots} sessionId={sessionId || undefined} switchingSession={switchingSession} />
   </>
 
   const workProject = (workRoute ? projects?.find((p) => p.id === workRoute) : null) ?? sessionProject ?? projects?.[0] ?? null

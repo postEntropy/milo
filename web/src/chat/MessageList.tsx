@@ -22,7 +22,7 @@ import { WaitLine } from '../ui/WaitLine.js'
 import { extractToolBot } from '../../../src/core/crew-avatars.js'
 import { extractCreatedRoutine } from '../../../src/core/routine-card.js'
 import { BotAvatar, botAvatarOf, botToneOf, type CrewAvatar } from '../crew/BotAvatar.js'
-import { defaultSuggestions, type Suggestion } from './suggestions.js'
+import type { Suggestion } from './suggestions.js'
 import type { ChatMessage } from './message.js'
 
 /**
@@ -459,7 +459,6 @@ export const MessageList = memo(function MessageList({
   onDismissPending,
   onRestorePending,
   suggestions,
-  hasIdeas,
   sessionBot,
   crewBots,
   sessionId,
@@ -479,10 +478,8 @@ export const MessageList = memo(function MessageList({
   onRegenerate?(text: string, upToTurn: number): void
   onDismissPending?(id: string): void
   onRestorePending?(id: string): void
-  /** What the welcome screen offers; absent: the standing four. */
+  /** What the welcome screen offers; empty until a recent session or generated ideas are present. */
   suggestions?: Suggestion[]
-  /** Whether the model's ideas have replaced the standing four on the home. */
-  hasIdeas?: boolean
   /** The bot bound to this direct Session, when chatting directly with a Crew bot. */
   sessionBot?: BotAuthor | null
   /** Live Crew bots so `task` delegations share the exact persisted/seeded avatar. */
@@ -532,27 +529,27 @@ export const MessageList = memo(function MessageList({
         </div>
         <h1 id="welcome-title">What’s on your mind?</h1>
         <p className="welcome-description">Let’s make something of it.</p>
-        {/* Remounted when the ideas take over from the standing four, so the chips
-            fade in rather than the set jumping in place. */}
-        <div className="suggestion-grid" key={hasIdeas ? 'ideas' : 'standing'}>
-          {(suggestions ?? defaultSuggestions).map((item) => {
-            const isResume = Boolean(item.action?.startsWith('resume:'))
-            return (
-              <button
-                className={`suggestion ${isResume ? 'is-resume' : ''}`}
-                key={item.title}
-                type="button"
-                onClick={() => (item.action ? onAction?.(item.action) : onPrompt?.(item.prompt ?? ''))}
-              >
-                <span className="suggestion-icon"><Icon name={item.icon} size={16} /></span>
-                <span className="suggestion-copy">
-                  <span className="suggestion-title">{item.title}</span>
-                  <span className="suggestion-detail">{item.detail}</span>
-                </span>
-              </button>
-            )
-          })}
-        </div>
+        {suggestions && suggestions.length > 0 && (
+          <div className="suggestion-grid">
+            {suggestions.map((item) => {
+              const isResume = Boolean(item.action?.startsWith('resume:'))
+              return (
+                <button
+                  className={`suggestion ${isResume ? 'is-resume' : ''}`}
+                  key={item.title}
+                  type="button"
+                  onClick={() => (item.action ? onAction?.(item.action) : onPrompt?.(item.prompt ?? ''))}
+                >
+                  <span className="suggestion-icon"><Icon name={item.icon} size={16} /></span>
+                  <span className="suggestion-copy">
+                    <span className="suggestion-title">{item.title}</span>
+                    <span className="suggestion-detail">{item.detail}</span>
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        )}
       </section>
     )
   }

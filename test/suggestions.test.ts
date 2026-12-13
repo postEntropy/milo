@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildSuggestions, defaultSuggestions } from '../web/src/chat/suggestions.js'
+import { buildSuggestions } from '../web/src/chat/suggestions.js'
 
 const session = (
   id: string,
@@ -7,18 +7,20 @@ const session = (
 ) => ({ id, preview: '', messageCount: 1, ...over })
 
 describe('buildSuggestions', () => {
-  it('offers the standing four when nothing is known yet', () => {
-    expect(buildSuggestions({ sessions: [] })).toEqual(defaultSuggestions)
+  it('offers nothing when there are no past sessions and no ideas yet', () => {
+    expect(buildSuggestions({ sessions: [] })).toEqual([])
   })
 
   it('offers to open a recent session again, rather than starting from nothing', () => {
     const cards = buildSuggestions({ sessions: [session('calm-otter-7', { title: 'Deploy status' })] })
-    expect(cards[0]).toEqual({
-      icon: 'history',
-      title: 'Deploy status',
-      detail: 'Pick up where you left off',
-      action: 'resume:calm-otter-7',
-    })
+    expect(cards).toEqual([
+      {
+        icon: 'history',
+        title: 'Deploy status',
+        detail: 'Pick up where you left off',
+        action: 'resume:calm-otter-7',
+      },
+    ])
   })
 
   it('never offers the session already on screen, nor one that never spoke', () => {
@@ -46,26 +48,32 @@ describe('buildSuggestions', () => {
   })
 
   it('draws no more than four cards', () => {
-    const sessions = Array.from({ length: 6 }, (_, index) => session(`s-${index}`, { title: `Session ${index}` }))
-    expect(buildSuggestions({ sessions })).toHaveLength(4)
+    const sessions = [session('s-0', { title: 'Session 0' })]
+    const ideas = Array.from({ length: 5 }, (_, index) => ({ title: `Idea ${index}`, prompt: `Prompt ${index}` }))
+    expect(buildSuggestions({ sessions, ideas })).toHaveLength(4)
   })
 
-  it('lets the model’s ideas take the slots the standing four would hold', () => {
+  it('shows only generated ideas without padding with placeholders', () => {
     const ideas = [
       { title: 'Investigate the deploy', prompt: 'Why did the deploy fail last night?' },
       { title: 'Tidy the memory', prompt: 'Help me clean up what you remember.' },
     ]
     const cards = buildSuggestions({ sessions: [], ideas })
 
-    expect(cards[0]).toEqual({
-      icon: 'spark',
-      title: 'Investigate the deploy',
-      detail: 'Why did the deploy fail last night?',
-      prompt: 'Why did the deploy fail last night?',
-    })
-    expect(cards[1].title).toBe('Tidy the memory')
-    // Ideas replace the standing four, and the standing four pad a short list.
-    expect(cards.slice(2).map((card) => card.title)).toEqual(defaultSuggestions.slice(0, 2).map((card) => card.title))
+    expect(cards).toEqual([
+      {
+        icon: 'spark',
+        title: 'Investigate the deploy',
+        detail: 'Why did the deploy fail last night?',
+        prompt: 'Why did the deploy fail last night?',
+      },
+      {
+        icon: 'spark',
+        title: 'Tidy the memory',
+        detail: 'Help me clean up what you remember.',
+        prompt: 'Help me clean up what you remember.',
+      },
+    ])
   })
 
   it('keeps a recent session ahead of the ideas', () => {
@@ -93,7 +101,7 @@ describe('buildSuggestions', () => {
     expect(cards[2].icon).toBe('spark')
   })
 
-  it('stands on the four when no ideas have arrived', () => {
-    expect(buildSuggestions({ sessions: [], ideas: null })).toEqual(defaultSuggestions)
+  it('waits for ideas without placeholders when none have arrived', () => {
+    expect(buildSuggestions({ sessions: [], ideas: null })).toEqual([])
   })
 })

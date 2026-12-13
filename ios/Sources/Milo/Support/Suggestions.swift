@@ -41,34 +41,6 @@ struct Suggestion: Identifiable, Hashable {
     var id: String { title }
 }
 
-/// What stands on the welcome screen when nothing better is known — the web's own four.
-let defaultSuggestions: [Suggestion] = [
-    Suggestion(
-        symbol: Suggestion.Mark.mail.symbol,
-        title: "Triage my inbox",
-        detail: "Say what actually needs an answer",
-        act: .send("Go through my inbox and tell me what actually needs me.")
-    ),
-    Suggestion(
-        symbol: Suggestion.Mark.listCheck.symbol,
-        title: "Plan today",
-        detail: "Shape what is open into a short list",
-        act: .send("Look at my task lists and help me plan today.")
-    ),
-    Suggestion(
-        symbol: Suggestion.Mark.`repeat`.symbol,
-        title: "Set up a routine",
-        detail: "Put a job on a schedule",
-        act: .send("Help me set up a routine that runs on a schedule.")
-    ),
-    Suggestion(
-        symbol: Suggestion.Mark.file.symbol,
-        title: "Summarize a file",
-        detail: "Read a document back in plain words",
-        act: .send("Help me summarize a file in this project.")
-    ),
-]
-
 /// The cards the welcome screen draws, from what is actually here: the last
 /// Session, opened again with one press, and the ideas the model drew from what
 /// Milo knows.
@@ -103,10 +75,10 @@ func buildSuggestions(
         )
     }
 
-    for fallback in drawn + defaultSuggestions {
+    for idea in drawn {
         if lines.count >= 4 { break }
-        if lines.contains(where: { $0.title == fallback.title }) { continue }
-        lines.append(fallback)
+        if lines.contains(where: { $0.title == idea.title }) { continue }
+        lines.append(idea)
     }
 
     return Array(lines.prefix(4))

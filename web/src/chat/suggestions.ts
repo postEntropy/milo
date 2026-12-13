@@ -11,14 +11,6 @@ export interface Suggestion {
   action?: string
 }
 
-/** What stands on the welcome screen when nothing better is known. */
-export const defaultSuggestions: Suggestion[] = [
-  { icon: 'mail', title: 'Triage my inbox', detail: 'Say what actually needs an answer', prompt: 'Go through my inbox and tell me what actually needs me.' },
-  { icon: 'list-check', title: 'Plan today', detail: 'Shape what is open into a short list', prompt: 'Look at my task lists and help me plan today.' },
-  { icon: 'repeat', title: 'Set up a routine', detail: 'Put a job on a schedule', prompt: 'Help me set up a routine that runs on a schedule.' },
-  { icon: 'file', title: 'Summarize a file', detail: 'Read a document back in plain words', prompt: 'Help me summarize a file in this project.' },
-]
-
 export interface SuggestInput {
   /** Saved sessions, newest first, as the sidebar lists them. */
   sessions: { id: string; title?: string; preview: string; messageCount: number; recap?: string }[]
@@ -46,9 +38,7 @@ function iconForSymbol(symbol?: string): SuggestionIcon {
  * conversation, opened again with one press, and the ideas the model drew from
  * what Milo knows. One recent session, not several: the rest of the sidebar is a
  * press away, so the screen spends its slots on what is new — the ideas — instead
- * of listing what is already in front of the person. Ideas take the slots the
- * standing four would hold, and the standing four pad a shorter list, so the
- * screen is never bare and never two cards of the same thing.
+ * of listing what is already in front of the person.
  */
 export function buildSuggestions({ sessions, ideas, currentId }: SuggestInput): Suggestion[] {
   const cards: Suggestion[] = []
@@ -68,10 +58,10 @@ export function buildSuggestions({ sessions, ideas, currentId }: SuggestInput): 
     prompt: idea.prompt,
   }))
 
-  for (const fallback of [...generated, ...defaultSuggestions]) {
+  for (const idea of generated) {
     if (cards.length >= 4) break
-    if (cards.some((card) => card.title === fallback.title)) continue
-    cards.push(fallback)
+    if (cards.some((card) => card.title === idea.title)) continue
+    cards.push(idea)
   }
 
   return cards.slice(0, 4)
