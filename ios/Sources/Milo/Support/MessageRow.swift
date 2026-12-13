@@ -439,7 +439,7 @@ struct MessageToolbar: View {
         // and the box around a mark is what keeps them apart. Nothing between them but
         // the height of the row.
         HStack(spacing: 0) {
-            control(copied ? "checkmark" : "doc.on.doc", label: copied ? "Copied" : "Copy") {
+            control(copied ? "checkmark" : "doc.on.doc", label: copied ? "Copied" : "Copy", leading: true) {
                 UIPasteboard.general.string = message.prose
                 copied = true
                 Task {
@@ -470,6 +470,9 @@ struct MessageToolbar: View {
                 .padding(.leading, 6)
             }
         }
+        // Trim the top box padding so the visual gap under the text stays tight while
+        // keeping the 28pt touch target height.
+        .padding(.top, -6)
         .sheet(isPresented: $showSources) {
             if let sources = message.sources, !sources.isEmpty {
                 SourcesSheet(sources: sources)
@@ -503,9 +506,10 @@ struct MessageToolbar: View {
         _ name: String,
         label: String,
         disabled: Bool = false,
+        leading: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) { glyph(name) }
+        Button(action: action) { glyph(name, leading: leading) }
             .buttonStyle(PressableStyle())
             .disabled(disabled)
             .opacity(disabled ? 0.35 : 1)
@@ -514,11 +518,11 @@ struct MessageToolbar: View {
 
     /// The mark itself, in the box a finger needs — the shape every one of these
     /// controls shares, so the row lines up whatever the glyph is.
-    private func glyph(_ name: String) -> some View {
+    private func glyph(_ name: String, leading: Bool = false) -> some View {
         Image(systemName: name)
             .font(.system(size: 16, weight: .medium))
             .foregroundStyle(MiloTheme.muted)
-            .frame(width: 32, height: 28)
+            .frame(width: leading ? 28 : 32, height: 28, alignment: leading ? .leading : .center)
             .contentShape(Rectangle())
     }
 }
