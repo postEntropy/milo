@@ -102,7 +102,7 @@ struct SettingsView: View {
                 }
             }
             .scrollContentBackground(.hidden)
-            .miloWallpaperBackground()
+            .miloWallpaperBackground(grouped: true)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             // The index carries no header on its first section, and the list reserves
@@ -425,7 +425,7 @@ private struct CustomProviderSheet: View {
                 SettingsErrorSection()
             }
             .scrollContentBackground(.hidden)
-            .miloWallpaperBackground()
+            .miloWallpaperBackground(grouped: true)
             .navigationTitle(draft.editingId == nil ? "Add provider" : "Edit provider")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -682,44 +682,38 @@ private struct MemorySettingsView: View {
             }
 
             Section {
-                LabeledContent("State", value: embeddingSummary)
-                Button {
+                embeddingChoice(
+                    title: "Use this machine",
+                    description: "Downloads the engine (~1.9 GB) and a model, and runs them on the host.",
+                    selected: embeddingMode == "ollama",
+                    detail: embeddingMode == "ollama" ? model.memoryEmbedding?.model : nil
+                ) {
                     Task { await model.runSetupJob(kind: "embed-provision") }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Use this machine")
-                        Text("Downloads the engine (~1.9 GB) and a model, and runs them on the host.")
-                            .font(MiloTheme.Text.small)
-                            .foregroundStyle(MiloTheme.muted)
-                    }
                 }
-                .disabled(model.setupJob?.status == "running")
 
-                Button {
+                embeddingChoice(
+                    title: "Use OpenRouter",
+                    description: "Uses the OpenRouter key. The notes leave the host machine.",
+                    selected: embeddingMode == "openrouter",
+                    detail: embeddingMode == "openrouter" ? model.memoryEmbedding?.model : nil
+                ) {
                     Task { await model.setMemoryEmbeddingOpenRouter() }
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Use OpenRouter")
-                        Text("Uses the OpenRouter key. The notes leave the host machine.")
-                            .font(MiloTheme.Text.small)
-                            .foregroundStyle(MiloTheme.muted)
-                    }
                 }
-                .disabled(model.setupJob?.status == "running")
 
-                if model.memoryEmbedding != nil {
-                    Button("Turn off", role: .destructive) {
-                        Task { await model.clearMemoryEmbedding() }
-                    }
-                    .disabled(model.setupJob?.status == "running")
+                embeddingChoice(
+                    title: "Off (word matching only)",
+                    description: "Recall matches exact keywords without embeddings.",
+                    selected: embeddingMode == "off",
+                    detail: nil
+                ) {
+                    Task { await model.clearMemoryEmbedding() }
                 }
+                .disabled(model.setupJob?.status == "running" || embeddingMode == "off")
             } header: {
                 Text("Recall by meaning")
             } footer: {
                 if model.memoryEmbedding != nil {
                     Text("Restart Milo to apply embedding changes.")
-                } else {
-                    Text("When off, recall matches words only.")
                 }
             }
 
@@ -806,7 +800,7 @@ private struct MemorySettingsView: View {
         .navigationTitle("Memory")
         .navigationBarTitleDisplayMode(.inline)
         .scrollContentBackground(.hidden)
-        .miloWallpaperBackground()
+        .miloWallpaperBackground(grouped: true)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
                 Spacer()
@@ -855,13 +849,46 @@ private struct MemorySettingsView: View {
         )
     }
 
-    private var embeddingSummary: String {
-        guard let embedding = model.memoryEmbedding else { return "Off" }
-        let place = embedding.provider == "ollama" ? "on this machine" : "on OpenRouter"
-        if let modelName = embedding.model, !modelName.isEmpty {
-            return "On — \(place) (\(modelName))"
+    private var embeddingMode: String {
+        guard let embedding = model.memoryEmbedding else { return "off" }
+        return embedding.provider == "ollama" ? "ollama" : "openrouter"
+    }
+
+    private func embeddingChoice(
+        title: String,
+        description: String,
+        selected: Bool,
+        detail: String?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: MiloTheme.Space.three) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: MiloTheme.Space.two) {
+                        Text(title)
+                            .font(MiloTheme.Text.body)
+                            .foregroundStyle(MiloTheme.foreground)
+                        if let detail, !detail.isEmpty {
+                            Text(detail)
+                                .font(MiloTheme.Text.small)
+                                .foregroundStyle(MiloTheme.muted)
+                                .lineLimit(1)
+                        }
+                    }
+                    Text(description)
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(MiloTheme.accent)
+                }
+            }
+            .contentShape(Rectangle())
         }
-        return "On — \(place)"
+        .disabled(model.setupJob?.status == "running")
     }
 
     private func commitRecallLimit() {
@@ -1524,7 +1551,7 @@ private struct SkillsSettingsView: View {
         .navigationTitle("Skills")
         .navigationBarTitleDisplayMode(.inline)
         .scrollContentBackground(.hidden)
-        .miloWallpaperBackground()
+        .miloWallpaperBackground(grouped: true)
         .task(id: model.accountDisplay) {
             await model.ensureSettingsLoaded()
             await model.loadPopularSkills()

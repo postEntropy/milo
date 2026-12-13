@@ -6,13 +6,15 @@ import SwiftUI
 struct MiloWallpaper: View {
     static let gradientStorageKey = "milo-wallpaper-gradient"
 
+    var grouped = false
+
     @AppStorage(Self.gradientStorageKey) private var gradientEnabled = true
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
-            MiloTheme.background
+            baseColor
             if gradientEnabled {
                 mesh
                     .allowsHitTesting(false)
@@ -21,13 +23,17 @@ struct MiloWallpaper: View {
         }
     }
 
+    private var baseColor: Color {
+        grouped ? Color(.systemGroupedBackground) : MiloTheme.background
+    }
+
     private var mesh: some View {
         let preset = model.effectivePalette.preset
         let top = Color.hex(preset.logoTop)
         let bottom = Color.hex(preset.logoBottom)
         let accent = preset.accentColor
         let dark = colorScheme == .dark
-        let base = MiloTheme.background
+        let base = baseColor
 
         let topWash = top.opacity(dark ? 0.24 : 0.16)
         let bottomWash = bottom.opacity(dark ? 0.18 : 0.15)
@@ -56,9 +62,10 @@ struct MiloWallpaper: View {
 
 extension View {
     /// Applies the active app wallpaper (or plain `MiloTheme.background`) across full-screen surfaces.
-    func miloWallpaperBackground() -> some View {
+    /// Set `grouped: true` behind inset-grouped `List`s so light-mode section cards keep contrast.
+    func miloWallpaperBackground(grouped: Bool = false) -> some View {
         background {
-            MiloWallpaper()
+            MiloWallpaper(grouped: grouped)
                 .ignoresSafeArea()
         }
     }
