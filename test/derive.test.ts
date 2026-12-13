@@ -261,3 +261,14 @@ it('grounds each batched fact in one user message with its own timestamp', async
     { text: 'Second', quote: 'every Sunday', observedAt: 200, category: 'episodic' },
   ])
 })
+
+it('limits facts by source message even if two turns have the same timestamp', async () => {
+  const provider = new ScriptedProvider([
+    answered('A\tred\nB\tblue\nC\tgreen\nD\torange'),
+    answered('KEEP 1\nKEEP 2\nKEEP 3\nKEEP 4'),
+  ])
+  expect(await deriveFacts({
+    provider, model: 'test', messages: [],
+    person: [{ text: 'red blue green', observedAt: 1 }, { text: 'orange', observedAt: 1 }],
+  })).toEqual(['A', 'B', 'D'])
+})
