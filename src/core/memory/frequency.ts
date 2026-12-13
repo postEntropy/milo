@@ -8,7 +8,7 @@ const priority = /\b(?:remember|memorize|memorise|make a note|keep in mind|from 
 
 export function memoryTiming(input: string): 'skip' | 'immediate' | 'idle' {
   const text = input.trim().toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
-    .replace(/[👍👌🙏✅👏\u{1F3FB}-\u{1F3FF}]/gu, ' ').replace(/\s+/g, ' ')
+    .replace(/[👍👌🙏✅👏]\p{Emoji_Modifier}?/gu, ' ').replace(/\s+/g, ' ')
   if (priority.test(text)) return 'immediate'
   const trivial = text.split(/[,.!?;:]+/).every(part => {
     const phrase = part.trim().replace(/^ok(?:ay)? /, '')
