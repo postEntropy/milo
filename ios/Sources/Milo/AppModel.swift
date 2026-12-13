@@ -2771,6 +2771,11 @@ final class AppModel {
         skillChoices = nil
     }
 
+    func skillDetail(name: String, source: String? = nil) async throws -> SkillDetail {
+        guard let account else { throw ApiError.refused("Not connected to a daemon.") }
+        return try await MiloApi.skillDetail(account, name: name, source: source)
+    }
+
     func installSkill(source: String, skill: String? = nil) async -> Bool {
         guard let account else { return false }
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)

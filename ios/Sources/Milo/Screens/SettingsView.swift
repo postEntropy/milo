@@ -1452,6 +1452,7 @@ private struct SkillsSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var source = ""
     @State private var busy = false
+    @State private var selectedSkill: SkillSheetSelection?
 
     var body: some View {
         List {
@@ -1461,20 +1462,27 @@ private struct SkillsSettingsView: View {
                         .foregroundStyle(MiloTheme.muted)
                 } else {
                     ForEach(model.installedSkills) { skill in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(skill.name)
-                                    .font(MiloTheme.Text.body)
-                                Spacer()
-                                Button("Remove", role: .destructive) {
-                                    Task { await model.removeSkill(skill.name) }
+                        HStack {
+                            Button {
+                                selectedSkill = SkillSheetSelection(installed: skill)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(skill.name)
+                                        .font(MiloTheme.Text.body)
+                                        .foregroundStyle(MiloTheme.foreground)
+                                    Text(skill.origin.map { "\(skill.description) · \($0)" } ?? skill.description)
+                                        .font(MiloTheme.Text.small)
+                                        .foregroundStyle(MiloTheme.muted)
                                 }
-                                .font(MiloTheme.Text.small)
-                                .buttonStyle(.borderless)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
-                            Text(skill.origin.map { "\(skill.description) · \($0)" } ?? skill.description)
-                                .font(MiloTheme.Text.small)
-                                .foregroundStyle(MiloTheme.muted)
+                            .buttonStyle(.plain)
+                            Button("Remove", role: .destructive) {
+                                Task { await model.removeSkill(skill.name) }
+                            }
+                            .font(MiloTheme.Text.small)
+                            .buttonStyle(.borderless)
                         }
                         .padding(.vertical, 2)
                         .swipeActions(edge: .trailing) {
@@ -1523,24 +1531,35 @@ private struct SkillsSettingsView: View {
                     ForEach(model.popularSkills) { item in
                         let installed = model.installedSkills.contains { $0.name == item.name }
                         HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.name)
-                                    .font(MiloTheme.Text.body)
-                                Text(popularSubtitle(item))
-                                    .font(MiloTheme.Text.small)
-                                    .foregroundStyle(MiloTheme.muted)
+                            Button {
+                                selectedSkill = SkillSheetSelection(popular: item, installed: installed)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name)
+                                        .font(MiloTheme.Text.body)
+                                        .foregroundStyle(MiloTheme.foreground)
+                                    Text(popularSubtitle(item))
+                                        .font(MiloTheme.Text.small)
+                                        .foregroundStyle(MiloTheme.muted)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
-                            Spacer()
-                            Button(installed ? "Installed" : "Install") {
+                            .buttonStyle(.plain)
+                            MiloIconButton(
+                                systemName: installed ? "checkmark" : "plus",
+                                size: 13,
+                                span: 32,
+                                glass: true,
+                                disabled: installed || busy
+                            ) {
                                 Task {
                                     busy = true
                                     defer { busy = false }
-                                    _ = await model.installSkill(source: item.repo, skill: item.name)
+                                    _ = await model.installSkill(source: item.source ?? item.repo, skill: item.name)
                                 }
                             }
-                            .font(MiloTheme.Text.small)
-                            .buttonStyle(.borderless)
-                            .disabled(installed || busy)
+                            .accessibilityLabel(installed ? "Installed" : "Install")
                         }
                     }
                 }
@@ -1556,6 +1575,11 @@ private struct SkillsSettingsView: View {
             await model.ensureSettingsLoaded()
             await model.loadPopularSkills()
         }
+        .sheet(item: $selectedSkill) { selection in
+            SkillDetailSheet(selection: selection) { updated in
+                selectedSkill = updated
+            }
+        }
     }
 
     private func install(skill: String?) async {
@@ -1568,8 +1592,8 @@ private struct SkillsSettingsView: View {
 
     private func popularSubtitle(_ item: PopularSkill) -> String {
         var parts = [item.repo]
-        if let installs = item.installs {
-            parts.append("\(installs.formatted()) installs")
+        if let installs = item.installs, !installs.isEmpty {
+            parts.append("\(installs) installs")
         }
         if let description = item.description, !description.isEmpty {
             parts.append(description)

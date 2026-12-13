@@ -63,6 +63,7 @@ import {
 import { chromeVersion, copyProfile, findProfiles, listBrowsers, tryInstall } from '../../core/browser/index.js'
 import { INSTALL_SCOPE, memoryStatus } from '../../core/memory/index.js'
 import { provisionEmbedding } from '../../core/memory/provision.js'
+import { parseSkill, readSkillFolders } from '../../core/skills/index.js'
 import { listInstalled, removeSkill, installSkill } from '../../core/skills/install.js'
 import { fetchPopular } from '../../core/skills/catalog.js'
 import { resolveSource } from '../../core/skills/sources.js'
@@ -157,6 +158,7 @@ export class WebSettings {
       case 'export': return this.export(body)
       case 'skills': return this.skills()
       case 'popular-skills': return fetchPopular(20)
+      case 'skill-detail': return this.skillDetail(body)
       case 'install-skill': return this.install(body)
       case 'remove-skill': return this.remove(body)
       case 'context-budget': return { budget: await this.runtime.contextBudget() }
@@ -694,6 +696,43 @@ export class WebSettings {
 
   private skills(): unknown {
     return listInstalled(skillsDir())
+  }
+
+  /**
+   * Reads a skill's full `SKILL.md` body and metadata — from disk for an
+   * installed skill, or from its remote/local source for a directory entry.
+   */
+  private async skillDetail(body: Record<string, unknown>): Promise<unknown> {
+    const name = typeof body.name === 'string' ? body.name.trim() : ''
+    const source = typeof body.source === 'string' ? body.source.trim() : ''
+
+    if (!source) {
+      if (!name || !SAFE_ID.test(name) || name.includes('..')) {
+        throw new Error('Invalid skill name.')
+      }
+      const dir = skillsDir()
+      const found = readSkillFolders(dir).find((entry) => entry.skill.name === name)
+      if (!found) throw new Error(`Skill "${name}" is not installed.`)
+      const installed = listInstalled(dir).find((entry) => entry.name === name)
+      return {
+        name: found.skill.name,
+        description: found.skill.description,
+        body: found.skill.body,
+        origin: installed?.origin,
+        installedAt: installed?.installedAt,
+      }
+    }
+
+    const resolved = await resolveSource(source, { cwd: this.cwd, skill: name || undefined })
+    const match = (name ? resolved.find((entry) => entry.name === name) : undefined) ?? resolved[0]
+    if (!match) throw new Error('Skill could not be found at that source.')
+    const parsed = parseSkill(match.markdown, { fallbackName: match.name, path: match.origin })
+    return {
+      name: parsed?.name ?? match.name,
+      description: parsed?.description ?? match.description,
+      body: parsed?.body ?? match.markdown,
+      origin: match.origin,
+    }
   }
 
   /**

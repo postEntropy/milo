@@ -634,6 +634,12 @@ enum MiloApi {
         try await call("popular-skills", account: account, as: [PopularSkill].self)
     }
 
+    static func skillDetail(_ account: Account, name: String, source: String? = nil) async throws -> SkillDetail {
+        var body: [String: Any] = ["name": name]
+        if let source, !source.isEmpty { body["source"] = source }
+        return try await call("skill-detail", body, account: account, as: SkillDetail.self)
+    }
+
     static func installSkill(_ account: Account, source: String, skill: String? = nil) async throws -> SkillInstallOutcome {
         var body: [String: Any] = ["source": source]
         if let skill { body["skill"] = skill }
@@ -929,14 +935,24 @@ struct InstalledSkill: Decodable, Identifiable, Equatable {
     let name: String
     let description: String
     let origin: String?
+    let installedAt: String?
 }
 
 struct PopularSkill: Decodable, Identifiable, Equatable {
     var id: String { "\(repo)/\(name)" }
     let name: String
     let repo: String
-    let installs: Int?
+    let source: String?
+    let installs: String?
     let description: String?
+}
+
+struct SkillDetail: Decodable, Equatable {
+    let name: String
+    let description: String
+    let body: String
+    let origin: String?
+    let installedAt: String?
 }
 
 struct SkillInstallOutcome: Decodable {

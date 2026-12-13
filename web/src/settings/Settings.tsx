@@ -18,6 +18,7 @@ import { settingsSectionGroups, settingsSections } from './sections.js'
 import { MobileModelSheet } from './MobileModelPicker.js'
 import { DisplayPreview } from './DisplayPreview.js'
 import { Disclosure, Segmented, SettingRow, SettingsGroup, SettingStack, Switch } from './Controls.js'
+import { SkillDrawer, type SkillDrawerTarget } from './SkillDrawer.js'
 import { MiloMark } from '../ui/MiloMark.js'
 import {
   COLOR_PALETTES,
@@ -301,7 +302,8 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   const [secrets, setSecrets] = useState<Record<string, string>>({})
   const [skillSource, setSkillSource] = useState('')
   const [skillChoice, setSkillChoice] = useState<string[] | null>(null)
-  const [popular, setPopular] = useState<Array<{ name: string; repo: string; installs?: number; description?: string }>>([])
+  const [popular, setPopular] = useState<Array<{ name: string; repo: string; source?: string; installs?: string; description?: string }>>([])
+  const [selectedSkill, setSelectedSkill] = useState<SkillDrawerTarget | null>(null)
   const [busy, setBusy] = useState(true)
   const [saving, setSaving] = useState(false)
   const [paletteSaving, setPaletteSaving] = useState(false)
@@ -1527,7 +1529,21 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                   data.skills.map((skill) => (
                     <SettingRow
                       key={skill.name}
-                      label={skill.name}
+                      label={
+                        <button
+                          className="skill-row-trigger"
+                          type="button"
+                          onClick={() => setSelectedSkill({
+                            name: skill.name,
+                            description: skill.description,
+                            origin: skill.origin,
+                            installedAt: skill.installedAt,
+                            installed: true,
+                          })}
+                        >
+                          {skill.name}
+                        </button>
+                      }
                       description={skill.description ? `${skillOriginLabel(skill.origin)} · ${skill.description}` : skillOriginLabel(skill.origin)}
                     >
                       <button className="button danger settings-btn-sm" type="button" onClick={() => void remove(skill.name)}>Remove</button>
@@ -1563,18 +1579,36 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
 
               {popular.length > 0 && (
                 <SettingsGroup title="Popular">
-                  {popular.map((skill) => (
-                    <SettingRow
-                      key={`${skill.repo}-${skill.name}`}
-                      label={skill.name}
-                      description={skill.description ?? skill.repo}
-                    >
-                      <div className="settings-inline-actions">
-                        {skill.installs ? <span className="row-count">{skill.installs} install{skill.installs === 1 ? '' : 's'}</span> : null}
-                        <button className="button settings-btn-sm" type="button" onClick={() => void install(`${skill.repo}/${skill.name}`)}>Install</button>
-                      </div>
-                    </SettingRow>
-                  ))}
+                  {popular.map((skill) => {
+                    const installed = data.skills.some((item) => item.name === skill.name)
+                    return (
+                      <SettingRow
+                        key={`${skill.repo}-${skill.name}`}
+                        label={
+                          <button
+                            className="skill-row-trigger"
+                            type="button"
+                            onClick={() => setSelectedSkill({
+                              name: skill.name,
+                              description: skill.description,
+                              repo: skill.repo,
+                              source: skill.source,
+                              installs: skill.installs,
+                              installed,
+                            })}
+                          >
+                            {skill.name}
+                          </button>
+                        }
+                        description={skill.description ?? skill.repo}
+                      >
+                        <div className="settings-inline-actions">
+                          {skill.installs ? <span className="row-count">{skill.installs} install{skill.installs === '1' ? '' : 's'}</span> : null}
+                          <button className="button settings-btn-sm" type="button" disabled={installed} onClick={() => void install(skill.source ?? `${skill.repo}/${skill.name}`, skill.name)}>{installed ? 'Installed' : 'Install'}</button>
+                        </div>
+                      </SettingRow>
+                    )
+                  })}
                 </SettingsGroup>
               )}
             </div>
@@ -2102,6 +2136,21 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
         </div>
       </div>}
     </div>}
+    {selectedSkill && (
+      <SkillDrawer
+        skill={selectedSkill}
+        busy={busy}
+        onClose={() => setSelectedSkill(null)}
+        onInstall={async (source, name) => {
+          await install(source, name)
+          setSelectedSkill((current) => current ? { ...current, installed: true } : null)
+        }}
+        onRemove={async (name) => {
+          await remove(name)
+          setSelectedSkill(null)
+        }}
+      />
+    )}
   </div>
 }
 

@@ -1397,6 +1397,18 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .routine-drawer-scrim { position: absolute; inset: 0; border: 0; background: rgb(0 0 0 / 38%); animation: fade-in var(--motion-base) var(--ease-standard); }
 .routine-drawer { position: relative; width: min(560px, 100%); height: 100%; overflow: auto; background: var(--bg); box-shadow: var(--shadow-menu); animation: routine-drawer-in var(--motion-drawer) var(--ease-standard); }
 @keyframes routine-drawer-in { from { transform: translateX(28px); opacity: .7; } to { transform: translateX(0); opacity: 1; } }
+.skill-row-trigger { border: 0; background: transparent; padding: 0; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.skill-row-trigger:hover { color: var(--accent); }
+.skill-drawer-content { display: flex; flex-direction: column; gap: var(--space-5); }
+.skill-drawer-summary { margin: 0; color: var(--fg); font-size: var(--text-sm); line-height: 1.5; }
+.skill-drawer-origin { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-4) var(--space-5); border-radius: var(--radius-md); background: var(--surface); }
+.skill-drawer-origin-label { color: var(--muted); font-size: var(--text-xs); font-weight: 500; }
+.skill-drawer-origin-link, .skill-drawer-origin-code { color: var(--fg); font: var(--text-xs) var(--font-mono); overflow-wrap: anywhere; text-decoration: none; }
+.skill-drawer-origin-link:hover { text-decoration: underline; }
+.skill-drawer-section { display: flex; flex-direction: column; gap: var(--space-3); }
+.skill-drawer-section-title { color: var(--muted); font-size: var(--text-xs); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.skill-drawer-doc { padding: var(--space-5); border-radius: var(--radius-md); background: var(--surface); }
+.skill-drawer-error { margin: 0; color: var(--danger); font-size: var(--text-sm); }
 .routine-feed-list { display: flex; flex-direction: column; gap: var(--space-3); }
 .routine-feed-row { display: flex; width: 100%; flex-direction: column; gap: var(--space-2); border: 0; border-radius: var(--radius-md); background: var(--surface); padding: var(--space-6) var(--space-7); text-align: start; transition: background var(--motion-fast); }
 .routine-feed-row:hover { background: var(--surface-warm); }

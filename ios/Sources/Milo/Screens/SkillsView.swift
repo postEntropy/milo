@@ -7,6 +7,7 @@ struct SkillsView: View {
     @Environment(AppModel.self) private var model
     @State private var source = ""
     @State private var busy = false
+    @State private var selectedSkill: SkillSheetSelection?
 
     var body: some View {
         Group {
@@ -63,6 +64,11 @@ struct SkillsView: View {
             Task {
                 await model.loadSettings()
                 await model.loadPopularSkills()
+            }
+        }
+        .sheet(item: $selectedSkill) { selection in
+            SkillDetailSheet(selection: selection) { updated in
+                selectedSkill = updated
             }
         }
     }
@@ -180,16 +186,22 @@ struct SkillsView: View {
                 VStack(spacing: MiloTheme.Space.two) {
                     ForEach(model.installedSkills) { skill in
                         HStack(alignment: .top, spacing: MiloTheme.Space.three) {
-                            VStack(alignment: .leading, spacing: MiloTheme.Space.one) {
-                                Text(skill.name)
-                                    .font(MiloTheme.Text.body.weight(.semibold))
-                                    .foregroundStyle(MiloTheme.foreground)
-                                Text(skill.origin.map { "\(skill.description) · \($0)" } ?? skill.description)
-                                    .font(MiloTheme.Text.small)
-                                    .foregroundStyle(MiloTheme.muted)
-                                    .fixedSize(horizontal: false, vertical: true)
+                            Button {
+                                selectedSkill = SkillSheetSelection(installed: skill)
+                            } label: {
+                                VStack(alignment: .leading, spacing: MiloTheme.Space.one) {
+                                    Text(skill.name)
+                                        .font(MiloTheme.Text.body.weight(.semibold))
+                                        .foregroundStyle(MiloTheme.foreground)
+                                    Text(skill.origin.map { "\(skill.description) · \($0)" } ?? skill.description)
+                                        .font(MiloTheme.Text.small)
+                                        .foregroundStyle(MiloTheme.muted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
-                            Spacer(minLength: 0)
+                            .buttonStyle(.plain)
                             MiloIconButton(systemName: "trash", size: 14, span: 36, glass: true) {
                                 Task { await model.removeSkill(skill.name) }
                             }
@@ -232,32 +244,36 @@ struct SkillsView: View {
                     ForEach(model.popularSkills) { item in
                         let installed = model.installedSkills.contains { $0.name == item.name }
                         HStack(alignment: .center, spacing: MiloTheme.Space.three) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.name)
-                                    .font(MiloTheme.Text.body.weight(.semibold))
-                                    .foregroundStyle(MiloTheme.foreground)
-                                Text(popularSubtitle(item))
-                                    .font(MiloTheme.Text.small)
-                                    .foregroundStyle(MiloTheme.muted)
-                                    .lineLimit(3)
-                            }
-                            Spacer(minLength: 0)
                             Button {
+                                selectedSkill = SkillSheetSelection(popular: item, installed: installed)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name)
+                                        .font(MiloTheme.Text.body.weight(.semibold))
+                                        .foregroundStyle(MiloTheme.foreground)
+                                    Text(popularSubtitle(item))
+                                        .font(MiloTheme.Text.small)
+                                        .foregroundStyle(MiloTheme.muted)
+                                        .lineLimit(3)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            MiloIconButton(
+                                systemName: installed ? "checkmark" : "plus",
+                                size: 13,
+                                span: 32,
+                                glass: true,
+                                disabled: installed || busy
+                            ) {
                                 Task {
                                     busy = true
                                     defer { busy = false }
-                                    _ = await model.installSkill(source: item.repo, skill: item.name)
+                                    _ = await model.installSkill(source: item.source ?? item.repo, skill: item.name)
                                 }
-                            } label: {
-                                Text(installed ? "Installed" : "Install")
-                                    .font(MiloTheme.Text.small.weight(.semibold))
-                                    .foregroundStyle(installed ? MiloTheme.muted : MiloTheme.accentOn)
-                                    .padding(.horizontal, MiloTheme.Space.three)
-                                    .padding(.vertical, MiloTheme.Space.two)
-                                    .background(installed ? MiloTheme.surface : MiloTheme.accent, in: Capsule())
                             }
-                            .buttonStyle(PressableStyle())
-                            .disabled(installed || busy)
+                            .accessibilityLabel(installed ? "Installed" : "Install")
                         }
                         .padding(MiloTheme.Space.four)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -278,12 +294,211 @@ struct SkillsView: View {
 
     private func popularSubtitle(_ item: PopularSkill) -> String {
         var parts = [item.repo]
-        if let installs = item.installs {
-            parts.append("\(installs.formatted()) installs")
+        if let installs = item.installs, !installs.isEmpty {
+            parts.append("\(installs) installs")
         }
         if let description = item.description, !description.isEmpty {
             parts.append(description)
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+struct SkillSheetSelection: Identifiable, Equatable {
+    var id: String { "\(installed ? "installed" : "popular"):\(name):\(repo ?? "")" }
+    let name: String
+    let description: String?
+    let repo: String?
+    let source: String?
+    let installs: String?
+    let origin: String?
+    let installedAt: String?
+    var installed: Bool
+
+    init(installed skill: InstalledSkill) {
+        self.name = skill.name
+        self.description = skill.description
+        self.repo = nil
+        self.source = nil
+        self.installs = nil
+        self.origin = skill.origin
+        self.installedAt = skill.installedAt
+        self.installed = true
+    }
+
+    init(popular item: PopularSkill, installed: Bool) {
+        self.name = item.name
+        self.description = item.description
+        self.repo = item.repo
+        self.source = item.source
+        self.installs = item.installs
+        self.origin = nil
+        self.installedAt = nil
+        self.installed = installed
+    }
+}
+
+struct SkillDetailSheet: View {
+    let selection: SkillSheetSelection
+    var onChange: (SkillSheetSelection?) -> Void
+
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var detail: SkillDetail?
+    @State private var loading = true
+    @State private var error: String?
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
+                    metaCard
+                    instructionsCard
+                }
+                .padding(.horizontal, MiloTheme.margin)
+                .padding(.top, MiloTheme.Space.three)
+                .padding(.bottom, MiloTheme.Space.six)
+            }
+            .miloWallpaperBackground()
+            .navigationTitle(selection.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("Close")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if selection.installed {
+                        Button("Remove", role: .destructive) {
+                            Task {
+                                busy = true
+                                defer { busy = false }
+                                await model.removeSkill(selection.name)
+                                onChange(nil)
+                                dismiss()
+                            }
+                        }
+                        .disabled(busy)
+                    } else if let installSource {
+                        MiloIconButton(
+                            systemName: "plus",
+                            size: 14,
+                            span: 32,
+                            primary: true,
+                            disabled: busy
+                        ) {
+                            Task {
+                                busy = true
+                                defer { busy = false }
+                                if await model.installSkill(source: installSource, skill: selection.name) {
+                                    var next = selection
+                                    next.installed = true
+                                    onChange(next)
+                                }
+                            }
+                        }
+                        .accessibilityLabel("Install \(selection.name)")
+                    }
+                }
+            }
+            .task(id: selection.id) {
+                await loadDetail()
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var installSource: String? {
+        selection.source ?? selection.repo
+    }
+
+    private var metaCard: some View {
+        let description = detail?.description ?? selection.description
+        let origin = detail?.origin ?? selection.origin ?? selection.source ?? selection.repo
+        return VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+            if let subtitle = metaLine, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.muted)
+            }
+            if let description, !description.isEmpty {
+                Text(description)
+                    .font(MiloTheme.Text.body)
+                    .foregroundStyle(MiloTheme.foreground)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let origin, !origin.isEmpty {
+                if let url = URL(string: origin), origin.hasPrefix("http://") || origin.hasPrefix("https://") {
+                    Link(origin, destination: url)
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.accent)
+                } else {
+                    Text(origin)
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.muted)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(MiloTheme.Space.four)
+        .miloGlassCard(radius: MiloTheme.Radius.lg)
+    }
+
+    private var instructionsCard: some View {
+        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+            Text("INSTRUCTIONS")
+                .font(MiloTheme.Text.meta.weight(.semibold))
+                .tracking(1.0)
+                .foregroundStyle(MiloTheme.muted)
+
+            if loading {
+                HStack(spacing: MiloTheme.Space.two) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading instructions…")
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.muted)
+                }
+            } else if let error {
+                Text(error)
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.danger)
+            } else if let body = detail?.body, !body.isEmpty {
+                Prose(text: body, color: MiloTheme.foreground)
+            } else {
+                Text("No instructions found.")
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.muted)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(MiloTheme.Space.four)
+        .miloGlassCard(radius: MiloTheme.Radius.lg)
+    }
+
+    private var metaLine: String? {
+        var parts: [String] = []
+        if let repo = selection.repo, !repo.isEmpty { parts.append(repo) }
+        if let installs = selection.installs, !installs.isEmpty { parts.append("\(installs) installs") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func loadDetail() async {
+        loading = true
+        error = nil
+        do {
+            detail = try await model.skillDetail(
+                name: selection.name,
+                source: selection.installed ? nil : installSource
+            )
+        } catch {
+            self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+        loading = false
     }
 }
