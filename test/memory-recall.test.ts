@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { AgentEvent } from '../src/core/agent/events.js'
 import type { HistoryEntry, HistoryWriter } from '../src/core/history.js'
 import { installMemory, type MemoryScope } from '../src/core/memory/index.js'
@@ -281,4 +281,70 @@ describe('local extraction filter', () => {
     expect(events).toContainEqual(expect.objectContaining({ type: 'tool-end', name: 'remember', isError: false }))
     expect(provider.systems).toHaveLength(2)
   })
+})
+
+describe('scheduled memory extraction', () => {
+  it('combines ordinary turns after twenty quiet seconds and reviews their sources once', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const calls: ChatRequest[] = []
+      const provider: Provider = {
+        id: 'batched',
+        async *stream(request): AsyncGenerator<StreamEvent> {
+          calls.push(request)
+          const delta = request.system?.startsWith('You read one exchange')
+            ? 'I swim in the lake on Sundays.\tAt the lake on Sundays.'
+            : request.system?.startsWith('Review candidate') ? 'KEEP 1 semantic' : 'Understood.'
+          yield { type: 'text', delta }
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      }
+      const { build, memory, scope } = install({ gateway: 'cli', chatId: 'idle' }, provider, { derive: true })
+      const session = await build()
+      await ask(session, 'Swimming is a weekly habit.')
+      await vi.advanceTimersByTimeAsync(15_000)
+      await ask(session, 'At the lake on Sundays.')
+      await vi.advanceTimersByTimeAsync(19_999)
+      expect(calls).toHaveLength(2)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(calls[2]?.messages.map(message => message.role)).toEqual(['user', 'assistant', 'user', 'assistant'])
+      await session.settle()
+      expect(calls).toHaveLength(4)
+      expect(await memory.list(scope)).toMatchObject([{
+        text: 'I swim in the lake on Sundays.',
+        source: { session: session.id, quote: 'At the lake on Sundays.' },
+      }])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('starts a batch at four turns without waiting for inactivity and flushes the remainder on shutdown', async () => {
+    const provider = new NoteReadingProvider()
+    const { build } = install({ gateway: 'cli', chatId: 'limit' }, provider, { derive: true })
+    const session = await build()
+    const extractions = () => provider.systems.filter(system => system.startsWith('You read one exchange')).length
+    for (let i = 0; i < 3; i++) await ask(session, `Look at section ${i}.`)
+    expect(extractions()).toBe(0)
+    await ask(session, 'Now compare the sections.')
+    expect(extractions()).toBe(1)
+    await ask(session, 'Check the appendix.')
+    await session.settle()
+    await session.settle()
+    expect(extractions()).toBe(2)
+  })
+
+  it.each(['Prefiro chá.', 'Remember my cat is Mio.', 'Na verdade, troquei para Vim.', 'I no longer use it.'])(
+    'expedites a durable signal in “%s” and includes pending context',
+    async input => {
+      const provider = new NoteReadingProvider()
+      const { build } = install({ gateway: 'cli', chatId: 'urgent' }, provider, { derive: true })
+      const session = await build()
+      await ask(session, 'Check the previous choice.')
+      await ask(session, input)
+      expect(provider.systems[2]).toMatch(/^You read one exchange/)
+      await session.settle()
+      expect(provider.systems).toHaveLength(3)
+    },
+  )
 })

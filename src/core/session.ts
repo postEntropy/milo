@@ -19,7 +19,7 @@ import {
 import type { GoogleState } from './google/state.js'
 import type { McpFacts } from './mcp/servers.js'
 import type { HistoryEntry, HistoryWriter } from './history.js'
-import { trivialMessage } from './memory/frequency.js'
+import { MAX_BATCH_CHARS, MAX_BATCH_TURNS, MEMORY_IDLE_MS, memoryTiming } from './memory/frequency.js'
 import { deriveFacts, reviewRememberDuplicates } from './memory/derive.js'
 import { scopeKey, DEFAULT_RECALL_LIMIT, type EvidenceStatus, type NotePage, type Memory, type MemoryInput, type MemoryItem, type MemoryScope } from './memory/index.js'
 import type { SkillSummary } from './skills/index.js'
@@ -97,6 +97,17 @@ const VERIFICATION_WRITES = new Set([
   'shell_command',
   'git_commit',
 ])
+
+interface MemoryTurn {
+  input: string
+  answer: string
+  observedAt: number
+  turnId: string
+  scope: MemoryScope
+  projectId?: string
+  provider: Provider
+  model: string
+}
 
 interface PreparedCompaction {
   baseProvider: Provider
@@ -481,6 +492,9 @@ export class Session {
    * `busy` and `settle` cannot cover one of them and forget the other.
    */
   private readonly background = new Set<Promise<void>>()
+  private pendingMemory: MemoryTurn[] = []
+  private memoryTimer?: NodeJS.Timeout
+  private extracting?: Promise<void>
   /**
    * Files the running turn asked to send to its chat, held until the turn ends.
    * Held rather than sent at once because a delivery takes the session's lease —
@@ -785,6 +799,7 @@ export class Session {
         messages: [...this.messages, { role: 'assistant' as const, at: Date.now(), content: [{ type: 'text' as const, text }] }],
       }
       await this.store.save(next, this.baseVersion)
+      this.flushMemory()
       this.adoptLatest(next)
       this.approved.clear()
       this.setPlan(false)
@@ -837,6 +852,7 @@ export class Session {
     /** Whether a turn actually ran, so the end is announced only where a begin was. */
     let ranTurn = false
     this.sending += 1
+    clearTimeout(this.memoryTimer)
     try {
       const free = await this.store.tryAcquire(this.id)
       if (free) {
@@ -881,6 +897,10 @@ export class Session {
         await lease?.release()
       } finally {
         this.sending -= 1
+        if (!this.sending && this.pendingMemory.length) {
+          this.memoryTimer = setTimeout(() => this.flushMemory(), MEMORY_IDLE_MS)
+          this.memoryTimer.unref()
+        }
         this.notifyIfIdle()
         // Said after the lease is let go, so the same re-read finds it over: the frame
         // and the store agree by the time a screen acts on it.
@@ -1831,13 +1851,14 @@ export class Session {
       })
     }
 
-    // Reading the turn for facts worth keeping is a model call of its own, so it
-    // is started and left alone: the answer is already on screen. What the person
-    // said is in the history log either way — this only adds the tidier version of
-    // it, and nothing is lost if it never lands.
+    // Keep the full user message for grounding. The assistant reply only
+    // supplies context, so a long answer need not fill the extraction request.
     if (this.options.derive && !opts?.notice && !errored && !abort.aborted &&
-      !explicitlyReviewed && answer.trim() && !trivialMessage(input)) {
-      this.inBackground(withTraceContext({ turn: turnId, session: this.id, surface: this.scope.gateway }, () => this.extract(input, answer, startedAt, memoryProject)))
+      !explicitlyReviewed && answer.trim()) {
+      this.queueMemory({
+        input, answer: answer.slice(0, 1200), observedAt: startedAt, turnId,
+        scope: this.scope, projectId: memoryProject, provider: this.options.provider, model: this.options.model,
+      })
     }
 
     // Naming the session is the same kind of call: drawn from the turn it opened
@@ -1900,44 +1921,70 @@ export class Session {
     })
   }
 
-  /**
-   * Reads a finished turn for durable facts and files them, as `fact`s — the
-   * layer nothing evicts. The store folds a reworded fact into the one it already
-   * has, so a note that comes back in other words does not multiply.
-   */
-  private async extract(input: string, answer: string, observedAt: number, projectId?: string): Promise<void> {
+  private queueMemory(turn: MemoryTurn): void {
+    const timing = memoryTiming(turn.input)
+    if (timing === 'skip') return
+    const first = this.pendingMemory[0]
+    const chars = this.pendingMemory.reduce((sum, item) => sum + item.input.length + item.answer.length,
+      turn.input.length + turn.answer.length)
+    if (first && (first.projectId !== turn.projectId || first.provider !== turn.provider ||
+      first.model !== turn.model || scopeKey(first.scope) !== scopeKey(turn.scope) || chars > MAX_BATCH_CHARS)) {
+      this.flushMemory()
+    }
+    this.pendingMemory.push(turn)
+    if (timing === 'immediate' || this.pendingMemory.length >= MAX_BATCH_TURNS ||
+      turn.input.length + turn.answer.length >= MAX_BATCH_CHARS || turn.scope.gateway === ROUTINE_GATEWAY) {
+      this.flushMemory()
+    }
+  }
+
+  private flushMemory(): void {
+    clearTimeout(this.memoryTimer)
+    const turns = this.pendingMemory
+    const last = turns.at(-1)
+    if (!last) return
+    this.pendingMemory = []
+    // Review in source order so a correction sees the preceding batch's write.
+    // The idle timer itself never blocks compaction, folder changes or a reply.
+    const run = () => withTraceContext({ turn: last.turnId, session: this.id, surface: last.scope.gateway },
+      () => this.extract(turns, last))
+    const work = this.extracting ? this.extracting.then(run) : run()
+    this.extracting = work
+    this.inBackground(work.finally(() => {
+      if (this.extracting === work) this.extracting = undefined
+    }))
+  }
+
+  private async extract(turns: MemoryTurn[], context: MemoryTurn): Promise<void> {
     try {
+      const { provider, model, projectId, scope } = context
       const facts = await deriveFacts({
-        provider: this.options.provider,
-        model: this.options.model,
-        // The fact has to stand on what the person said; the answer is only
-        // context for reading it.
-        person: input,
-        projectId,
-        existing: texts => this.relatedMemories(texts, projectId),
-        messages: [
+        provider, model, projectId,
+        person: turns.map(({ input, observedAt }) => ({ text: input, observedAt })),
+        existing: texts => this.relatedMemories(texts, projectId, scope),
+        messages: turns.flatMap<Message>(({ input, answer }) => [
           { role: 'user', content: [{ type: 'text', text: input }] },
           { role: 'assistant', content: [{ type: 'text', text: answer }] },
-        ],
+        ]),
       })
       if (facts.length === 0) return
       await this.options.memory.remember(
-        this.scope,
-        facts.map(({ quote, ...fact }) => ({ ...fact, observedAt, preserveDistinct: true, tags: ['derived'], ...(quote ? { source: { session: this.id, quote } } : {}) })),
+        scope,
+        facts.map(({ quote, ...fact }) => ({ ...fact, preserveDistinct: true, tags: ['derived'], ...(quote ? { source: { session: this.id, quote } } : {}) })),
       )
     } catch (error) {
-      // Never the turn's problem: it answered already, and what it said is kept.
       logWarn(`could not keep the facts of a turn: ${errorMessage(error)}`)
     }
   }
 
-  private async relatedMemories(texts: string[], projectId?: string): Promise<MemoryItem[]> {
+  private async relatedMemories(texts: string[], projectId?: string, scope = this.scope): Promise<MemoryItem[]> {
     const { memory } = this.options
-    return memory.related?.(this.scope, texts, projectId) ?? memory.list(this.scope, { limit: 32 })
+    return memory.related?.(scope, texts, projectId) ?? memory.list(scope, { limit: 32, projectId: projectId ?? null })
   }
 
   /** Waits for the background model calls still in flight. No turn ever waits on one. */
   async settle(): Promise<void> {
+    this.flushMemory()
     while (this.background.size > 0) await Promise.all([...this.background])
   }
 
@@ -1996,6 +2043,7 @@ export class Session {
     try {
       this.discardPreparedCompaction()
       if (lease.latest) this.adoptLatest(lease.latest)
+      this.flushMemory()
       this.messages.length = 0
       this.summary = undefined
       this.record.droppedTokens = undefined
