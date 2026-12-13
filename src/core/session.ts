@@ -20,7 +20,7 @@ import type { GoogleState } from './google/state.js'
 import type { McpFacts } from './mcp/servers.js'
 import type { HistoryEntry, HistoryWriter } from './history.js'
 import { deriveFacts, reviewRememberDuplicates } from './memory/derive.js'
-import { scopeKey, DEFAULT_RECALL_LIMIT, type Memory, type MemoryInput, type MemoryItem, type MemoryScope } from './memory/index.js'
+import { scopeKey, DEFAULT_RECALL_LIMIT, type EvidenceStatus, type NotePage, type Memory, type MemoryInput, type MemoryItem, type MemoryScope } from './memory/index.js'
 import type { SkillSummary } from './skills/index.js'
 import { ROUTINE_GATEWAY, ROUTINE_GATEWAYS, type RoutineGateway, type RoutineTarget } from './routines.js'
 import { describeOutgoing, type OutgoingFile, type RoutineDelivery } from './outgoing.js'
@@ -961,12 +961,14 @@ export class Session {
 
     // What this turn leaves in the log: the question, every tool it ran, and
     // what it answered — with the reasoning that got there.
+    const memoryProject = turnProject?.ok ? turnProject.project.incarnation ?? turnProject.project.id : undefined
     const entries: HistoryEntry[] = []
     const note = (entry: Omit<HistoryEntry, 'at' | 'session' | 'scope'>) => {
       entries.push({
         at: new Date().toISOString(),
         session: this.id,
         scope: scopeKey(this.scope),
+        ...(memoryProject && { projectId: memoryProject }),
         ...entry,
       })
     }
@@ -1058,13 +1060,16 @@ export class Session {
       .filter((tool) => !plan || isPlanTool(registry.get(tool.name)))
       .map((tool) => (tool.name === 'task' ? { ...tool, description: taskDescription(inProject) } : tool))
     // An instruction-only turn has nothing of the person's to recall against.
+    let memoryEvidence: EvidenceStatus | undefined
     const recalled = opts?.notice
       ? []
       : (
           await withTraceContext({ turn: turnId, session: this.id, surface: this.scope.gateway }, () => memory.recall(this.scope, input, {
+            onEvidence: status => { memoryEvidence = status },
+            projectId: memoryProject,
             limit: this.options.recallLimit ?? DEFAULT_RECALL_LIMIT,
           }))
-        ).sort((a, b) => a.text.localeCompare(b.text))
+        )
     const prompt = {
       base: system,
       surface,
@@ -1096,6 +1101,7 @@ export class Session {
       // because a transport told only in prose has nowhere else to be taught.
       genui: draws,
       memories: recalled,
+      memoryEvidence,
       // Per turn, from the surface: the prompt is frozen for the turn once built,
       // and what the model opens mid-turn is reported by its own tool result.
       panel: opts?.panel ?? null,
@@ -1201,10 +1207,17 @@ export class Session {
     // to another conversation while it is running.
     const remember = async (items: MemoryInput[]) => {
       try {
-        const existing = await this.allMemories()
-        const unique = await reviewRememberDuplicates({ provider, model, person: input, messages: [], signal: abort }, items, existing)
+        for (const item of items) {
+          if (item.tags?.includes('project') || item.category === 'procedural') {
+            if (!memoryProject) return { ok: false as const, error: 'Choose a Session folder before saving a project convention.' }
+            item.projectId = memoryProject
+            item.category = 'procedural'
+          }
+        }
+        const existing = await this.relatedMemories(items.map(item => item.text), memoryProject)
+        const unique = await reviewRememberDuplicates({ provider, model, person: input, projectId: memoryProject, messages: [], signal: abort }, items, existing)
         if (unique === null) return { ok: false as const, error: 'Could not check the notes for duplicates. Try again.' }
-        if (unique.length) await memory.remember(this.scope, unique.map((item) => ({ ...item, preserveDistinct: existing.length > 0 })))
+        if (unique.length) await memory.remember(this.scope, unique.map((item) => ({ ...item, observedAt: startedAt, source: { session: this.id, quote: input }, preserveDistinct: true })))
         return { ok: true as const, processed: unique.length, duplicates: items.length - unique.length }
       } catch (error) {
         return { ok: false as const, error: `Could not save the notes: ${errorMessage(error)}` }
@@ -1217,7 +1230,7 @@ export class Session {
     // that matched nothing come back so the tool can say so rather than claim a
     // deletion that never happened.
     const memories = {
-      list: (opts?: { limit?: number; offset?: number; query?: string }) => memory.list(this.scope, opts),
+      list: (opts?: NotePage) => memory.list(this.scope, { ...opts, projectId: memoryProject ?? null }),
       update: (id: string, text: string) => memory.update(this.scope, id, text),
       forget: async (ids: string[]) => {
         const forgotten: string[] = []
@@ -1820,7 +1833,7 @@ export class Session {
     // said is in the history log either way — this only adds the tidier version of
     // it, and nothing is lost if it never lands.
     if (!errored && this.options.derive && answer.trim()) {
-      this.inBackground(withTraceContext({ turn: turnId, session: this.id, surface: this.scope.gateway }, () => this.extract(input, answer)))
+      this.inBackground(withTraceContext({ turn: turnId, session: this.id, surface: this.scope.gateway }, () => this.extract(input, answer, startedAt, memoryProject)))
     }
 
     // Naming the session is the same kind of call: drawn from the turn it opened
@@ -1888,7 +1901,7 @@ export class Session {
    * layer nothing evicts. The store folds a reworded fact into the one it already
    * has, so a note that comes back in other words does not multiply.
    */
-  private async extract(input: string, answer: string): Promise<void> {
+  private async extract(input: string, answer: string, observedAt: number, projectId?: string): Promise<void> {
     try {
       const facts = await deriveFacts({
         provider: this.options.provider,
@@ -1896,7 +1909,8 @@ export class Session {
         // The fact has to stand on what the person said; the answer is only
         // context for reading it.
         person: input,
-        existing: () => this.allMemories(),
+        projectId,
+        existing: texts => this.relatedMemories(texts, projectId),
         messages: [
           { role: 'user', content: [{ type: 'text', text: input }] },
           { role: 'assistant', content: [{ type: 'text', text: answer }] },
@@ -1905,7 +1919,7 @@ export class Session {
       if (facts.length === 0) return
       await this.options.memory.remember(
         this.scope,
-        facts.map((fact) => ({ text: fact.text, preserveDistinct: true, tags: ['derived'], ...(fact.quote ? { source: { session: this.id, quote: fact.quote } } : {}) })),
+        facts.map(({ quote, ...fact }) => ({ ...fact, observedAt, preserveDistinct: true, tags: ['derived'], ...(quote ? { source: { session: this.id, quote } } : {}) })),
       )
     } catch (error) {
       // Never the turn's problem: it answered already, and what it said is kept.
@@ -1913,10 +1927,9 @@ export class Session {
     }
   }
 
-  private async allMemories(): Promise<MemoryItem[]> {
-    // One query gives the comparison a consistent snapshot even if another
-    // session saves a note while the review is being prepared.
-    return this.options.memory.list(this.scope, { limit: Number.MAX_SAFE_INTEGER })
+  private async relatedMemories(texts: string[], projectId?: string): Promise<MemoryItem[]> {
+    const { memory } = this.options
+    return memory.related?.(this.scope, texts, projectId) ?? memory.list(this.scope, { limit: 32 })
   }
 
   /** Waits for the background model calls still in flight. No turn ever waits on one. */

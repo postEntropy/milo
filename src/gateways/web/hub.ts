@@ -1113,7 +1113,8 @@ export class WebHub {
     notes: string[]
     sessions: { title?: string; preview?: string; recap?: string }[]
   } | null> {
-    const notes = (await this.runtime.memory.list(INSTALL_SCOPE, { limit: IDEAS_NOTES_LIMIT }))
+    const notes = (await this.runtime.memory.list(INSTALL_SCOPE, { limit: IDEAS_NOTES_LIMIT, projectId: null }))
+      .filter(note => note.validUntil === undefined && !note.conflictsWith)
       .map((note) => note.text)
     const sessions = (await this.runtime.listSessions())
       .filter((session) => session.messageCount > 0)

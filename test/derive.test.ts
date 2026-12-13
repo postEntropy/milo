@@ -21,7 +21,8 @@ class ScriptedProvider implements Provider {
   constructor(private readonly scripts: StreamEvent[][]) {}
 
   async *stream(): AsyncGenerator<StreamEvent> {
-    const script = this.scripts[this.calls] ?? answered('KEEP 1\nKEEP 2')
+    const initial = this.scripts[0]?.find(event => event.type === 'text')
+    const script = this.scripts[this.calls] ?? answered(initial?.type === 'text' && initial.delta.includes('\n') ? 'KEEP 1\nKEEP 2' : 'KEEP 1')
     this.calls += 1
     for (const event of script) yield event
   }

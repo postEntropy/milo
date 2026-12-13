@@ -1,3 +1,4 @@
+import { categories } from '../memory/types.js'
 import { z } from 'zod'
 import type { Tool } from './types.js'
 
@@ -7,6 +8,8 @@ const schema = z.object({
     .min(1)
     .max(20)
     .describe('One or more standalone facts to keep.'),
+  category: z.enum(categories).optional()
+    .describe('Use procedural for conventions tied to the current project, preference for personal choices, episodic for past events and semantic for other facts.'),
   tags: z
     .array(z.string())
     .optional()
@@ -31,9 +34,8 @@ export const rememberTool: Tool<RememberArgs> = {
       .filter((text) => text.length > 0)
       .map((text) => ({
         text,
+        ...(args.category && { category: args.category }),
         tags: args.tags?.length ? args.tags : ['assistant'],
-        // A durable fact, not a raw turn: recall reads these first, and eviction
-        // never drops one to make room for chatter.
         kind: 'fact' as const,
       }))
 

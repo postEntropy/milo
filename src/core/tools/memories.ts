@@ -87,7 +87,7 @@ async function listAll(memory: MemoryAdmin, args: MemoriesArgs): Promise<ToolRes
   return {
     content: [
       `Notes I keep (${notes.length} shown, offset ${offset}, most recent first):`,
-      ...notes.map((note) => `- ${shortId(note.id)}  ${formatWhen(note.createdAt)}  ${note.text}${note.source ? ` (source: “${note.source.quote}”, session ${note.source.session})` : ' (source unavailable)'}`),
+      ...notes.map((note) => `- ${shortId(note.id)}  ${formatWhen(note.createdAt)}  ${note.text}${note.validUntil !== undefined ? ` (superseded ${formatWhen(note.validUntil)})` : ''}${note.projectId ? ' (current project)' : ''}${note.source ? ` (source: “${note.source.quote}”, session ${note.source.session})` : ' (source unavailable)'}`),
       `${reach} Edit or forget one with its id.`,
     ].join('\n'),
   }

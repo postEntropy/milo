@@ -2,7 +2,7 @@ import type { z } from 'zod'
 import type { Config } from '../config/schema.js'
 import type { FileChange } from '../change.js'
 import type { JobManager } from '../jobs/index.js'
-import type { MemoryInput, MemoryItem, MemoryScope } from '../memory/types.js'
+import type { MemoryInput, MemoryItem, MemoryScope, NotePage } from '../memory/types.js'
 import type { OutgoingFile } from '../outgoing.js'
 import type { PanelRequest } from '../panel.js'
 import type { AttachmentPart, ImageMime, ImagePart } from '../providers/types.js'
@@ -32,7 +32,7 @@ export type RecallFn = (query: string, opts?: { limit?: number }) => Promise<Ses
  * deletion that never happened.
  */
 export interface MemoryAdmin {
-  list(opts?: { limit?: number; offset?: number; query?: string }): Promise<MemoryItem[]>
+  list(opts?: NotePage): Promise<MemoryItem[]>
   update(id: string, text: string): Promise<{ ok: true } | { ok: false; error: string }>
   forget(ids: string[]): Promise<{ forgotten: string[]; unknown: string[] }>
 }

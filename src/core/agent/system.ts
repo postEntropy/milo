@@ -5,6 +5,7 @@ import { DEFAULT_WORKING_DIRECTORY, scratchDir } from '../config/paths.js'
 import type { ProjectPlacement } from '../projects.js'
 import type { ProjectInstructions } from './instructions.js'
 import { modelFamily, type ModelFamily } from './model-family.js'
+import type { EvidenceStatus } from '../memory/types.js'
 import { shortId, type MemoryItem } from '../memory/index.js'
 import type { ToolSpec } from '../providers/types.js'
 import type { SkillSummary } from '../skills/index.js'
@@ -285,6 +286,7 @@ export interface SystemPromptInput {
   /** Index of the skills on disk; the bodies are loaded on demand, not here. */
   skills?: SkillSummary[]
   memories: MemoryItem[]
+  memoryEvidence?: EvidenceStatus
   /** Compaction summary of the turns already dropped from the transcript. */
   summary?: string
   /** What the browser is right now; absent when this install has none. */
@@ -833,10 +835,20 @@ export function buildSystemPrompt(input: SystemPromptInput): string {
     )
   }
 
+  if (input.memoryEvidence) {
+    sections.push(`Memory retrieval: ${input.memoryEvidence}. Check that the notes actually establish the requested detail. For questions about the person, acknowledge missing details unless another reliable source supplies them. Prefer current facts over past events, respect validity dates and use preferences only as context.`)
+  }
   if (input.memories.length > 0) {
     // Each note carries the front of its id, so the model can name the exact one
     // when the person asks for it to be dropped — the same prefix a surface shows.
-    const list = input.memories.map((item) => `- ${shortId(item.id)}  ${item.text}`)
+    const list = input.memories.map(item => {
+      const metadata = [item.category, item.projectId && 'current project',
+        item.conflictsWith && `possible conflict with ${shortId(item.conflictsWith)}, confirm before relying on it`,
+        item.validFrom !== undefined && `from ${new Date(item.validFrom).toISOString()}`,
+        item.validUntil !== undefined && `until ${new Date(item.validUntil).toISOString()}`,
+        item.category === 'episodic' && item.validFrom === undefined && new Date(item.createdAt).toISOString()].filter(Boolean)
+      return `- ${shortId(item.id)}  ${item.text}${metadata.length ? ` [${metadata.join(', ')}]` : ''}`
+    })
     // Fenced and framed as data: these lines come from earlier messages, so
     // without it anything said once is a way to put text in the system prompt.
     sections.push(

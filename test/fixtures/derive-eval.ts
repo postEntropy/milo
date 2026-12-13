@@ -1,3 +1,4 @@
+import { reviewLine } from '../../src/core/memory/derive.js'
 import type { FinishReason } from '../../src/core/providers/types.js'
 
 export interface DeriveCase {
@@ -177,6 +178,6 @@ export function derivationCompleted(calls: DeriveCall[]): boolean {
     if (call.error || call.finishReason !== 'stop') return false
     if (call.stage !== 'review') return true
     const lines = call.text.trim().split('\n').map((line) => line.trim())
-    return call.text.trim() === 'NONE' || lines.every((line) => /^KEEP [1-5]$/.test(line))
+    return call.text.trim() === 'NONE' || lines.every(line => Number(reviewLine.exec(line)?.[1]) <= 5)
   })
 }
