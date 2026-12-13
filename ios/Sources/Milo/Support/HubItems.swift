@@ -10,6 +10,7 @@ enum HubItem: String, CaseIterable, Codable, Hashable, Identifiable {
     case folders
     case memory
     case skills
+    case settings
 
     var id: String { rawValue }
 
@@ -22,6 +23,7 @@ enum HubItem: String, CaseIterable, Codable, Hashable, Identifiable {
         case .folders: "Folders"
         case .memory: "Memory"
         case .skills: "Skills"
+        case .settings: "Settings"
         }
     }
 
@@ -34,6 +36,7 @@ enum HubItem: String, CaseIterable, Codable, Hashable, Identifiable {
         case .folders: "folder"
         case .memory: "cylinder"
         case .skills: "sparkles"
+        case .settings: "gearshape"
         }
     }
 
@@ -46,6 +49,7 @@ enum HubItem: String, CaseIterable, Codable, Hashable, Identifiable {
         case .folders: MiloPaletteId.apricot.preset.accentColor
         case .memory: MiloPaletteId.rose.preset.accentColor
         case .skills: MiloPaletteId.lime.preset.accentColor
+        case .settings: MiloPaletteId.ocean.preset.accentColor
         }
     }
 }

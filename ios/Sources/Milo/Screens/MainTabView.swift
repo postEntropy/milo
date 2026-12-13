@@ -43,7 +43,6 @@ struct MainTabView: View {
                     account: account,
                     pinnedStore: pinnedStore,
                     path: $hubPath,
-                    onOpenSettings: { settings = true },
                     onOpenChat: { selectedTab = .chat }
                 )
             } label: {
@@ -145,6 +144,10 @@ struct MainTabView: View {
             }
         case .skills:
             SkillsView(embeddedInHub: false)
+        case .settings:
+            SettingsView(account: account, embeddedInHub: false, showDone: false) {
+                selectedTab = .chat
+            }
         }
     }
 }

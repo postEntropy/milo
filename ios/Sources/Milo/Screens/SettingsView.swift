@@ -13,6 +13,8 @@ import UIKit
  */
 struct SettingsView: View {
     let account: Account
+    var embeddedInHub = false
+    var showDone = true
     var onOpenSession: (() -> Void)? = nil
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -32,8 +34,25 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        NavigationStack(path: $path) {
-            List {
+        Group {
+            if embeddedInHub {
+                listContent
+            } else {
+                NavigationStack(path: $path) {
+                    listContent
+                }
+                .tint(MiloTheme.accent)
+                .preferredColorScheme(colorScheme)
+                .presentationBackground(MiloTheme.background)
+                .overlay(alignment: .top) {
+                    MiloNoteToast(topPadding: 52)
+                }
+            }
+        }
+    }
+
+    private var listContent: some View {
+        List {
                 // The sections the browser lists, in its own order: one row per
                 // category, an icon and its name. The value each one holds is read on
                 // its own page, not previewed here.
@@ -111,8 +130,10 @@ struct SettingsView: View {
             .contentMargins(.top, 0, for: .scrollContent)
             .environment(\.defaultMinListHeaderHeight, 0)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
+                if !embeddedInHub && showDone {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done") { dismiss() }
+                    }
                 }
             }
             .task {
@@ -136,13 +157,6 @@ struct SettingsView: View {
             .onChange(of: model.onlineEpoch) { _, _ in
                 Task { await model.loadSettings() }
             }
-        }
-        .tint(MiloTheme.accent)
-        .preferredColorScheme(colorScheme)
-        .presentationBackground(MiloTheme.background)
-        .overlay(alignment: .top) {
-            MiloNoteToast(topPadding: 52)
-        }
     }
 
     /// One category: its icon, its name, and the page behind it. Nothing about what is

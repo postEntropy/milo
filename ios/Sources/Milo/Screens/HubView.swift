@@ -6,7 +6,6 @@ struct HubView: View {
     let account: Account
     let pinnedStore: PinnedTabsStore
     @Binding var path: NavigationPath
-    let onOpenSettings: () -> Void
     let onOpenChat: () -> Void
 
     @Environment(AppModel.self) private var model
@@ -44,48 +43,36 @@ struct HubView: View {
             }
             .miloWallpaperBackground()
             .safeAreaInset(edge: .top, spacing: 0) {
-                VStack(spacing: MiloTheme.Space.one) {
-                    HStack(spacing: MiloTheme.Space.two) {
-                        Spacer(minLength: 0)
+                if pinnedStore.items.count > 1 || model.connectionLine != nil {
+                    VStack(spacing: MiloTheme.Space.one) {
                         if pinnedStore.items.count > 1 {
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                reordering = true
-                            } label: {
-                                Image(systemName: "arrow.left.arrow.right")
-                                    .font(.system(size: 17, weight: .semibold))
-                                    .foregroundStyle(MiloTheme.foreground)
-                                    .frame(width: 30, height: 30)
+                            HStack(spacing: MiloTheme.Space.two) {
+                                Spacer(minLength: 0)
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    reordering = true
+                                } label: {
+                                    Image(systemName: "arrow.left.arrow.right")
+                                        .font(.system(size: 17, weight: .semibold))
+                                        .foregroundStyle(MiloTheme.foreground)
+                                        .frame(width: 30, height: 30)
+                                }
+                                .buttonStyle(.glass)
+                                .buttonBorderShape(.circle)
+                                .controlSize(.regular)
+                                .tint(MiloTheme.foreground)
+                                .accessibilityLabel("Reorder tab bar")
+                                .transition(.opacity.combined(with: .scale(scale: 0.9)))
                             }
-                            .buttonStyle(.glass)
-                            .buttonBorderShape(.circle)
-                            .controlSize(.regular)
-                            .tint(MiloTheme.foreground)
-                            .accessibilityLabel("Reorder tab bar")
-                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                            .frame(minHeight: 46)
                         }
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            onOpenSettings()
-                        } label: {
-                            Image(systemName: "gearshape")
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(MiloTheme.foreground)
-                                .frame(width: 30, height: 30)
-                        }
-                        .buttonStyle(.glass)
-                        .buttonBorderShape(.circle)
-                        .controlSize(.regular)
-                        .tint(MiloTheme.foreground)
-                        .accessibilityLabel("Settings")
+                        ConnectionPill()
                     }
-                    .frame(minHeight: 46)
+                    .padding(.horizontal, MiloTheme.margin)
+                    .padding(.bottom, MiloTheme.Space.two)
                     .animation(.smooth(duration: 0.2), value: pinnedStore.items.count > 1)
-                    ConnectionPill()
+                    .animation(.smooth(duration: 0.22), value: model.connectionLine)
                 }
-                .padding(.horizontal, MiloTheme.margin)
-                .padding(.bottom, MiloTheme.Space.two)
-                .animation(.smooth(duration: 0.22), value: model.connectionLine)
             }
             .toolbar(.hidden, for: .navigationBar)
             .toolbarVisibility(.visible, for: .tabBar)
@@ -243,6 +230,11 @@ struct HubView: View {
             }
         case .skills:
             SkillsView(embeddedInHub: true)
+        case .settings:
+            SettingsView(account: account, embeddedInHub: true) {
+                path = NavigationPath()
+                onOpenChat()
+            }
         }
     }
 }
