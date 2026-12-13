@@ -245,3 +245,19 @@ describe('deriveFacts', () => {
     expect(system).toMatch(/NONE/)
   })
 })
+
+it('grounds each batched fact in one user message with its own timestamp', async () => {
+  const provider = new ScriptedProvider([
+    answered('First\tread novels\nFalse bridge\tnovels every\nSecond\tevery Sunday\nInvented\tassistant only'),
+    answered('KEEP 1 semantic\nKEEP 2 episodic'),
+  ])
+  const facts = await deriveWithSources({
+    provider, model: 'test',
+    person: [{ text: 'I read novels', observedAt: 100 }, { text: 'every Sunday', observedAt: 200 }],
+    messages: [],
+  })
+  expect(facts).toEqual([
+    { text: 'First', quote: 'read novels', observedAt: 100, category: 'semantic' },
+    { text: 'Second', quote: 'every Sunday', observedAt: 200, category: 'episodic' },
+  ])
+})
