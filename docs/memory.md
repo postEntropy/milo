@@ -13,6 +13,33 @@ The store holds:
 - **the turns themselves** — what the person typed, already in the history log and indexed from there by
   `turns.db`. One copy, in the artifact that outlives every session, `/clear` and compaction.
 
+## When extraction runs
+
+With automatic extraction enabled, a local filter skips short acknowledgements,
+greetings and approval emoji. It only skips whole messages, so a short factual answer
+can still reach review. Notices, failed or cancelled turns and turns already handled
+by a successful `remember` call skip automatic extraction. The explicit tool still
+runs during the turn.
+
+A preference, correction or request to remember recognized by the English and
+Portuguese rules starts background extraction after the answer. This includes pending
+context. Other messages accumulate until 20 seconds of Session inactivity or four
+eligible turns. A new turn suspends the timer until the answer finishes. These are
+timing heuristics. An unrecognized preference can take the slower path.
+
+Each batch uses one extraction and, only when candidates survive grounding, one
+review under normal provider operation. Each user message stays intact. Only the
+first 1,200 characters of each assistant reply supply context. A batch flushes before
+adding a turn would exceed 12,000 characters. A larger single turn runs separately.
+Every accepted quote must occur within one user message. The stored time comes from
+that message, even when the review runs later.
+
+Batches run in order within a Session. They stay separate across projects, gateway
+scopes, models and providers. Changing folders or clearing the Session flushes pending
+work. Cache eviction and normal shutdown also drain it. A sudden process failure can
+lose an in-memory batch, though the history log remains. Routine turns run immediately
+when eligible.
+
 ## Saving and consolidating
 
 Both explicit `remember` and background extraction compare candidates with a bounded
@@ -23,7 +50,7 @@ that window can still be missed. Enabling embeddings also enables a lookup durin
 The selection and the exchange go to the configured review provider.
 
 Automatic extraction requires supporting words from the person's message. The separate
-review accepts at most two facts. It omits redundant paraphrases and can link an explicit
+review accepts at most two facts per user message. It omits redundant paraphrases and can link an explicit
 correction or a fuller account to the earlier note. An ambiguous conflict keeps both
 claims available and prompts the agent to check before relying on them. Malformed review
 output saves nothing. An explicit save reports a failed comparison to the caller.

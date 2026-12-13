@@ -36,6 +36,17 @@ A hosted free model may require pacing. Stress results are withheld and the proc
 if any embedding request failed, so lexical fallback cannot masquerade as semantic recall.
 The ordinary evaluation also withholds affected semantic rows.
 
+## Extraction frequency
+
+Run `npm test -- test/memory-recall.test.ts test/derive.test.ts test/runtime.test.ts`
+to check scheduling, grounding and shutdown. The twelve-turn editing test uses four
+acknowledgements, seven ordinary messages and one preference with a scripted provider.
+Against commit `8258e6a`, extraction requests dropped from twelve to two. Both versions
+made one review request and saved the same preference. Total memory model calls fell
+from thirteen to three in that sequence. The test excludes chat responses, embedding
+calls and provider retries. Different pauses or more explicit preferences change the
+savings. It does not estimate a billing reduction.
+
 ## Timeline and independent validation, 2026-12-13
 
 Run `npm test -- test/memory-timeline.test.ts` for a six-month simulation with more
