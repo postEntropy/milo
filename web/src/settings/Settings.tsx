@@ -30,6 +30,7 @@ import { CLASSIFIER_BACKENDS, PERMISSION_MODES, SEARCH_PROVIDERS, THINKING_LEVEL
 import { GOOGLE_SHORTCUT, GOOGLE_STEPS } from '../../../src/core/google/walkthrough.ts'
 import { chatGptPlanName } from '../../../src/core/chatgpt/plan.ts'
 import { computerSetupHelp, type ComputerStatusWithHelp } from '../../../src/core/computer/setup-help.ts'
+import { noteAnnotations, type Category } from '../../../src/core/memory/types.ts'
 
 type ProviderWire = 'openai' | 'anthropic' | 'responses' | 'auto'
 type ProviderFormState = {
@@ -79,7 +80,17 @@ type SettingsConfig = {
 }
 type Skill = { name: string; description: string; origin?: string; installedAt?: string }
 type MemoryStats = { backend: string; location: string; scopes: number; facts: number; bytes: number }
-type Note = { id: string; text: string; createdAt: number; source?: { session: string; quote: string } }
+type Note = {
+  id: string
+  text: string
+  createdAt: number
+  category?: Category
+  projectId?: string
+  projectName?: string
+  validUntil?: number
+  conflictsWith?: string
+  source?: { session: string; quote: string }
+}
 type Browser = { id: string; name: string; path: string; version: string | null }
 type Profile = { id: string; name: string; dir: string; bytes: number }
 type ComputerStatus = Omit<ComputerStatusWithHelp, 'setupHelp'> & {
@@ -1741,7 +1752,17 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                             </div>
                           </div>
                         ) : (
-                          <div className="settings-row-label">{note.text}</div>
+                          <>
+                            <div className="settings-row-label">{note.text}</div>
+                            {(() => {
+                              const tags = noteAnnotations(note, { projectName: note.projectName, when: formatWhen })
+                              return tags.length > 0 ? (
+                                <div className="settings-note-tags">
+                                  {tags.map((tag) => <span className="settings-note-tag" key={tag}>{tag}</span>)}
+                                </div>
+                              ) : null
+                            })()}
+                          </>
                         )}
                         <p className="settings-row-desc">
                           {formatWhen(note.createdAt)} · <span className="mono">{note.id.slice(0, 8)}</span>

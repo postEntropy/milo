@@ -265,6 +265,24 @@ describe('/memory', () => {
     expect(result.reply).toMatch(/\d{2}\/07\/2026/)
   })
 
+  it('shows superseded, conflict and category metadata on listed notes', async () => {
+    const result = await handleCommand('/memory', {
+      memories: async () => [
+        {
+          id: 'cccc3333-0000',
+          text: 'Office is in York',
+          createdAt: Date.parse('2026-07-14T12:00:00Z'),
+          category: 'preference',
+          conflictsWith: 'aaaa1111-2222',
+          validUntil: Date.parse('2026-07-15T12:00:00Z'),
+        },
+      ],
+    })
+    expect(result.reply).toContain('superseded ')
+    expect(result.reply).toContain('conflicts with aaaa1111')
+    expect(result.reply).toContain('preference')
+  })
+
   it('says so plainly when nothing was kept', async () => {
     const result = await handleCommand('/memory', { memories: async () => [] })
     expect(result.reply).toContain('Nothing is remembered yet')

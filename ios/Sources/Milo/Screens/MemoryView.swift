@@ -260,6 +260,8 @@ struct MemoryView: View {
                 .foregroundStyle(MiloTheme.foreground)
                 .fixedSize(horizontal: false, vertical: true)
 
+            MemoryNoteBadges(note: note)
+
             if let source = note.source {
                 VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
                     Text("Source: “\(source.quote)”")
@@ -487,5 +489,21 @@ struct MemoryView: View {
         }
         guard parsed != model.memoryRecallLimit else { return }
         Task { await model.setMemoryRecallLimit(parsed) }
+    }
+}
+
+struct MemoryNoteBadges: View {
+    let note: MemoryNote
+
+    var body: some View {
+        let labels = note.annotations
+        if !labels.isEmpty {
+            Text(labels.joined(separator: " · "))
+                .font(MiloTheme.Text.meta)
+                .foregroundStyle(MiloTheme.muted)
+                .padding(.horizontal, MiloTheme.Space.two)
+                .padding(.vertical, MiloTheme.Space.one)
+                .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.sm))
+        }
     }
 }

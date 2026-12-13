@@ -745,6 +745,7 @@ private struct MemorySettingsView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(note.text)
                                     .font(MiloTheme.Text.body)
+                                MemoryNoteBadges(note: note)
                                 if let source = note.source {
                                     Text("Source: “\(source.quote)”")
                                         .font(MiloTheme.Text.small)

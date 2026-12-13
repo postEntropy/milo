@@ -235,6 +235,16 @@ export function projectNames(): Map<string, string> {
   return new Map(readProjects().map((project) => [project.id, project.name]))
 }
 
+/** Resolves both a project's id and its incarnation uuid to the project's name. */
+export function memoryProjectNames(): Map<string, string> {
+  const names = new Map<string, string>()
+  for (const project of readProjects()) {
+    names.set(project.id, project.name)
+    if (project.incarnation) names.set(project.incarnation, project.name)
+  }
+  return names
+}
+
 /**
  * What a message that opens with `@` named. `none` is a message that does not, and
  * `error` is a mention the list cannot answer — a name it does not have, or a name

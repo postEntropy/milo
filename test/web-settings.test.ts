@@ -299,6 +299,25 @@ describe('web Settings memory notes', () => {
     expect(forgotten).toEqual([NOTE.id])
     await expect(settings.handle('forget-note', {})).rejects.toThrow('note id')
   })
+
+  it('resolves project names onto project-scoped notes by id or incarnation', async () => {
+    writeConfig()
+    writeFileSync(
+      path.join(home, 'projects.json'),
+      JSON.stringify([
+        { id: 'calm-otter-7', name: 'Milo', path: home, createdAt: 1, incarnation: 'inc-uuid-1' },
+      ]),
+    )
+    const settings = new WebSettings(build({
+      list: async () => [
+        { ...NOTE, id: 'p1', projectId: 'inc-uuid-1', category: 'procedural' },
+        { ...NOTE, id: 'p2', projectId: 'calm-otter-7', category: 'procedural' },
+      ],
+    }), home)
+
+    const listed = await settings.handle('memory-notes') as { notes: Array<{ id: string; projectName?: string }> }
+    expect(listed.notes.map((note) => note.projectName)).toEqual(['Milo', 'Milo'])
+  })
 })
 
 describe('web Settings routines', () => {

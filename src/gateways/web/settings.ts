@@ -74,6 +74,7 @@ import { readTaskLists } from '../../core/task-lists.js'
 import { taskListsTool } from '../../core/tools/task-lists.js'
 import {
   findProject,
+  memoryProjectNames,
   unknownProjectError,
 } from '../../core/projects.js'
 import { SESSION_SURFACES, type SessionSurface } from '../../core/sessions/types.js'
@@ -892,7 +893,14 @@ export class WebSettings {
     const query = typeof body.query === 'string' ? body.query.trim() : ''
     const offset = typeof body.offset === 'number' && Number.isSafeInteger(body.offset) && body.offset >= 0 ? body.offset : 0
     const page = await this.runtime.memory.list(INSTALL_SCOPE, { limit: 51, offset, query })
-    return { notes: page.slice(0, 50), hasMore: page.length > 50 }
+    const projects = memoryProjectNames()
+    return {
+      notes: page.slice(0, 50).map((note) => ({
+        ...note,
+        ...(note.projectId && projects.has(note.projectId) ? { projectName: projects.get(note.projectId) } : {}),
+      })),
+      hasMore: page.length > 50,
+    }
   }
 
   private async forgetNote(body: Record<string, unknown>): Promise<unknown> {

@@ -49,6 +49,25 @@ describe('memories', () => {
     expect(result.content).toContain('That is the end of the list (2 note(s)).')
   })
 
+  it('shows conflict, project, category and superseded annotations on listed notes', async () => {
+    const { ctx } = contextWithStore([
+      {
+        id: 'c1c2c3c4-0000',
+        text: 'Use pnpm in this repository',
+        createdAt: 1_700_000_000_000,
+        category: 'procedural',
+        projectId: 'proj-1',
+        conflictsWith: 'd1d2d3d4-0000',
+        validUntil: 1_700_000_500_000,
+      },
+    ])
+    const result = await memoriesTool.execute({}, ctx)
+    expect(result.content).toContain('superseded ')
+    expect(result.content).toContain('conflicts with d1d2d3d4')
+    expect(result.content).toContain('current project')
+    expect(result.content).toContain('procedural')
+  })
+
   it('pages: a full page points at the offset for the next one', async () => {
     const three: MemoryItem[] = [
       { id: 'aaaaaaaa-0000', text: 'um', createdAt: 3 },

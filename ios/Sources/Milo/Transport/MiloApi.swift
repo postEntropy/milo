@@ -927,7 +927,33 @@ struct MemoryNote: Decodable, Identifiable, Equatable {
     let id: String
     let text: String
     let createdAt: Double
+    let category: String?
+    let projectId: String?
+    let projectName: String?
+    let validUntil: Double?
+    let conflictsWith: String?
     let source: Source?
+
+    var annotations: [String] {
+        var labels: [String] = []
+        if let validUntil {
+            labels.append("superseded \(RelativeTime.when(validUntil))")
+        }
+        if let conflictsWith {
+            labels.append("conflicts with \(String(conflictsWith.prefix(8)))")
+        }
+        if projectId != nil {
+            if let projectName, !projectName.isEmpty {
+                labels.append("project \(projectName)")
+            } else {
+                labels.append("project")
+            }
+        }
+        if let category, category != "semantic" {
+            labels.append(category)
+        }
+        return labels
+    }
 }
 
 struct InstalledSkill: Decodable, Identifiable, Equatable {

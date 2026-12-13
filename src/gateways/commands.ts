@@ -18,7 +18,7 @@ import {
 } from '../core/providers/types.js'
 import type { ModelInfo } from '../core/providers/models.js'
 import type { PermissionMode, PermissionPolicy } from '../core/tools/permission.js'
-import { MEMORY_ID_CHARS, shortId, type MemoryItem } from '../core/memory/index.js'
+import { MEMORY_ID_CHARS, noteAnnotations, shortId, type MemoryItem } from '../core/memory/index.js'
 import {
   computerSetupHelp,
   computerSetupUnavailableReply,
@@ -27,7 +27,7 @@ import {
 } from '../core/computer/index.js'
 import type { TurnQueue } from './turns.js'
 import { buildSessionsList, type ActionContext, type ActionRow, type SessionCardItem } from './actions.js'
-import { projectNames } from '../core/projects.js'
+import { memoryProjectNames, projectNames } from '../core/projects.js'
 import { normalize } from './access.js'
 import { errorMessage } from '../util/errors.js'
 import { COMMAND_CATALOG } from './command-catalog.js'
@@ -456,7 +456,7 @@ export async function handleCrewChatAction(options: {
 }
 
 /** One note per line: what `/memory` shows on every surface. */
-export function formatMemoryList(notes: MemoryItem[]): string {
+export function formatMemoryList(notes: MemoryItem[], projects?: ReadonlyMap<string, string>): string {
   if (notes.length === 0) {
     return 'Nothing is remembered yet. Say something worth keeping, or ask me to remember it.'
   }
@@ -465,9 +465,14 @@ export function formatMemoryList(notes: MemoryItem[]): string {
     // When, not just what: a note is something said at a moment, and without the
     // moment there is no telling a stale one from one from this morning. It is
     // when the note was last said, which is also what recall orders by.
-    ...notes.map(
-      (note) => `${shortId(note.id)}  ${formatWhen(note.createdAt)}  ${note.text}\n  ${note.source ? `Source: “${note.source.quote}” · Session ${note.source.session}` : 'Source unavailable'}`,
-    ),
+    ...notes.map((note) => {
+      const annotations = noteAnnotations(note, {
+        projectName: note.projectId ? projects?.get(note.projectId) : undefined,
+        when: formatWhen,
+      })
+      const meta = annotations.length ? ` [${annotations.join(' · ')}]` : ''
+      return `${shortId(note.id)}  ${formatWhen(note.createdAt)}  ${note.text}${meta}\n  ${note.source ? `Source: “${note.source.quote}” · Session ${note.source.session}` : 'Source unavailable'}`
+    }),
     '',
     `Edit: /memory edit <id> <text> · Forget: /memory forget <id> — the first ${MEMORY_ID_CHARS} characters are enough.`,
   ].join('\n')
@@ -1076,7 +1081,7 @@ export async function handleCommand(
       if (notes.length === 0 && search) return { handled: true, reply: 'No notes match your search.' }
       if (notes.length === 0 && offset > 0) return { handled: true, reply: 'No notes on that page.' }
       const next = search ? `/memory search ${search[1]} --page ${pageNumber + 1}` : `/memory page ${pageNumber + 1}`
-      return { handled: true, reply: `${formatMemoryList(notes.slice(0, 12))}${notes.length > 12 ? `\nMore notes: ${next}` : ''}` }
+      return { handled: true, reply: `${formatMemoryList(notes.slice(0, 12), memoryProjectNames())}${notes.length > 12 ? `\nMore notes: ${next}` : ''}` }
 
     }
 
