@@ -221,8 +221,8 @@ export class AgentRuntime {
   private readonly recaps: RecapStore
   private readonly seen: SessionSeen
   private readonly options: RuntimeOptions
-  /** Recaps being written in the background; a switch never waits for them. */
-  private readonly pendingRecaps = new Set<Promise<void>>()
+  /** Recaps and work still owned by a Session leaving the cache. */
+  private readonly pendingWrites = new Set<Promise<void>>()
   /** Scopes this process has opened a session for; see `sessionFor`. */
   private readonly opened = new Set<string>()
   /** Told when a session here began or ended a turn; see `onSessionsChanged`. */
@@ -484,7 +484,7 @@ export class AgentRuntime {
   async removeSession(id: string): Promise<boolean> {
     const record = await this.store.load(id)
     if (!record) return false
-    this.cache.delete(id)
+    this.releaseSession(id)
     await this.store.remove(id)
     await this.recaps.remove(id)
     this.seen.forget(id)
@@ -515,13 +515,13 @@ export class AgentRuntime {
   }
 
   /**
-   * Waits for the recaps still being written in the background. A switch never
+   * Waits for recaps and writes from evicted Sessions. A switch never
    * waits for them, so this is the seam for a caller that is about to exit. A
    * recap that failed is already logged and must not fail this too.
    */
   async flush(): Promise<void> {
-    while (this.pendingRecaps.size > 0) {
-      await Promise.allSettled([...this.pendingRecaps])
+    while (this.pendingWrites.size > 0) {
+      await Promise.allSettled([...this.pendingWrites])
     }
   }
 
@@ -532,8 +532,7 @@ export class AgentRuntime {
   /**
    * The way out: the recaps still being written, the fact extractions still in
    * flight, and the browser, if one was started. Safe to call more than once,
-   * and safe to call when a caller only ever wanted the recaps — `flush()`
-   * remains the seam for that.
+   * and safe after earlier calls to `flush()`.
    */
   async close(): Promise<void> {
     await this.flush()
@@ -778,7 +777,7 @@ export class AgentRuntime {
   }
 
   reset(): void {
-    this.cache.clear()
+    for (const id of this.cache.keys()) this.releaseSession(id)
   }
 
   private async createSession(
@@ -818,8 +817,12 @@ export class AgentRuntime {
     const pending = this.adopt(record, scope)
       .recap()
       .catch((error) => logWarn(`could not recap session ${bound}: ${errorMessage(error)}`))
-    this.pendingRecaps.add(pending)
-    void pending.finally(() => this.pendingRecaps.delete(pending))
+    this.trackWrite(pending)
+  }
+
+  private trackWrite(pending: Promise<void>): void {
+    this.pendingWrites.add(pending)
+    void pending.finally(() => this.pendingWrites.delete(pending))
   }
 
   private adopt(record: SessionRecord, scope: MemoryScope, options?: NewSessionOptions): Session {
@@ -977,12 +980,22 @@ export class AgentRuntime {
   }
 
   private cacheSession(id: string, session: Session): void {
-    this.cache.delete(id)
+    this.releaseSession(id)
     this.cache.set(id, session)
     this.pruneCache()
   }
 
+  private releaseSession(id: string): void {
+    const session = this.cache.get(id)
+    if (!session) return
+    this.cache.delete(id)
+    // An idle Session can still hold a batch whose timer has not fired.
+    // Start it now and keep shutdown responsible for the outstanding write.
+    this.trackWrite(session.settle().catch(error => logWarn(`could not settle Session ${id}: ${errorMessage(error)}`)))
+  }
+
   private onSessionIdle(session: Session): void {
+    if (this.cache.get(session.id) !== session) return
     // Routine sessions run once and are never resumed interactively.
     if (session.scope.gateway === ROUTINE_GATEWAY) {
       this.cache.delete(session.id)
@@ -997,7 +1010,7 @@ export class AgentRuntime {
     for (const [id, session] of this.cache.entries()) {
       if (this.cache.size <= limit) break
       if (!session.busy) {
-        this.cache.delete(id)
+        this.releaseSession(id)
       }
     }
   }

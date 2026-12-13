@@ -588,3 +588,23 @@ describe('a session that works in a project', () => {
     expect(provider.lastSystem).toContain('Run `npm test` before you call it done.')
   })
 })
+
+describe('pending memory at the end of a Session', () => {
+  it.each(['close', 'reset', 'eviction', 'removal'])('drains the idle batch exactly once on %s', async boundary => {
+    const options = runtimeOptions(mkdtempSync(path.join(tmpdir(), 'milo-pending-')))
+    const provider = new StubProvider()
+    const runtime = new AgentRuntime({ ...options, provider, maxCachedSessions: 1, derive: true })
+    const session = await runtime.getSession(cli)
+    await drain(session.send('Look through these sections.'))
+    await new Promise(resolve => setImmediate(resolve))
+    expect(provider.calls).toBe(1)
+    if (boundary === 'reset') runtime.reset()
+    if (boundary === 'eviction') await runtime.newSession({ gateway: 'cli', chatId: 'other' })
+    if (boundary === 'removal') await runtime.removeSession(session.id)
+    await runtime.close()
+    expect(provider.calls).toBe(2)
+    expect(provider.lastSystem).toMatch(/^You read one exchange/)
+    await session.settle()
+    expect(provider.calls).toBe(2)
+  })
+})
