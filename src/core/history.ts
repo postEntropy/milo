@@ -15,6 +15,7 @@ export interface HistoryEntry {
   at: string
   /** The session's name (`calm-otter-7`), and the address it came from. */
   session: string
+  projectId?: string
   scope: string
   kind: 'user' | 'assistant' | 'tool'
   text?: string

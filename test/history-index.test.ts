@@ -284,7 +284,7 @@ describe('TurnIndex', () => {
     }
     const plan = internals.db
       .prepare(`explain query plan ${TURNS_SQL}`)
-      .all('deploy', 5)
+      .all('deploy', null, '9999', 5)
       .map((row) => row.detail)
 
     expect(plan[0]).toContain('turns_fts')

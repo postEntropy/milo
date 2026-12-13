@@ -237,7 +237,7 @@ describe('SqliteMemory', () => {
     }
     const plan = internals.db
       .prepare(`explain query plan ${RECALL_SQL}`)
-      .all('deploy', 'cli:plan', 5)
+      .all('deploy', 'cli:plan', null, 0, 1, 1, 5)
       .map((row) => row.detail)
 
     expect(plan[0]).toContain('memories_fts')

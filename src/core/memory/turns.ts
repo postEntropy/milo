@@ -8,7 +8,7 @@ import { logWarn } from '../../util/log.js'
 import { dayOf, type HistoryEntry } from '../history.js'
 import { redactSecrets } from '../secrets.js'
 import { hashOf, loadSqlite, tightenDb, toMatchQuery } from './sql.js'
-import type { MemoryItem, MemoryScope, TurnSource } from './types.js'
+import type { MemoryItem, MemoryScope, RecallOptions, TurnSource } from './types.js'
 
 const DB_FILE = 'turns.db'
 const FILE_NAME = /^\d{4}-\d{2}-\d{2}\.jsonl$/
@@ -80,15 +80,16 @@ create table if not exists files (name text primary key, offset integer not null
  * per row, which is half a second per recall on a log of any size.
  */
 export const TURNS_SQL = `
-  select t.hash as uid, t.text as text, t.at as at
+  select t.hash as uid, t.text as text, t.at as at, t.session as session
     from turns_fts
     cross join turns t on t.id = turns_fts.rowid
-   where turns_fts match ?
+   where turns_fts match ? and (t.project_id is null or t.project_id = ?) and t.at <= ?
    order by bm25(turns_fts), t.at desc
    limit ?
 `
 
 interface TurnRow {
+  session: string
   uid: string
   text: string
   at: string
@@ -147,8 +148,8 @@ export class TurnIndex implements TurnSource {
     tightenDb(this.location)
 
     this.insertStmt = this.db.prepare(`
-      insert into turns (at, session, scope, text, hash)
-      values (?, ?, ?, ?, ?)
+      insert into turns (at, session, scope, text, hash, project_id)
+      values (?, ?, ?, ?, ?, ?)
       on conflict(hash) do update set
         at = excluded.at,
         session = excluded.session,
@@ -170,7 +171,7 @@ export class TurnIndex implements TurnSource {
   async recall(
     _scope: MemoryScope,
     query: string,
-    opts?: { limit?: number },
+    opts?: RecallOptions,
   ): Promise<MemoryItem[]> {
     const match = toMatchQuery(query)
     if (!match) return []
@@ -181,14 +182,19 @@ export class TurnIndex implements TurnSource {
       // the other one, and a question asked now should see what was typed a
       // moment ago. A pass with nothing new behind it is one `stat` per day-file.
       this.sync()
-      const rows = this.selectStmt.all(match, limit) as unknown as TurnRow[]
-      return rows.map((row, index) => ({
-        id: row.uid,
-        text: redactSecrets(row.text).text,
-        createdAt: Date.parse(row.at) || 0,
-        tags: ['user'],
-        score: 1 / (1 + index),
-      }))
+      const until = opts?.asOf === undefined ? '9999' : new Date(opts.asOf).toISOString()
+      const rows = this.selectStmt.all(match, opts?.projectId ?? null, until, limit) as unknown as TurnRow[]
+      return rows.map((row, index) => {
+        const text = redactSecrets(row.text).text
+        return {
+          id: row.uid,
+          source: { session: row.session, quote: text },
+          text,
+          createdAt: Date.parse(row.at) || 0,
+          tags: ['user'],
+          score: 1 / (1 + index),
+        }
+      })
     } catch (error) {
       // Same rule as the facts store: recall is on the path of every turn, so it
       // may answer nothing and may never take the turn down.
@@ -279,7 +285,7 @@ export class TurnIndex implements TurnSource {
 
   /** One pass of a whole number of lines: the rows go in, or the offset does not move. */
   private index(name: string, chunk: string, offset: number): void {
-    const rows: { at: string; session: string; scope: string; text: string; hash: string }[] = []
+    const rows: { at: string; session: string; scope: string; projectId?: string; text: string; hash: string }[] = []
     for (const line of chunk.split('\n')) {
       if (line.trim() === '') continue
       let entry: HistoryEntry
@@ -299,7 +305,8 @@ export class TurnIndex implements TurnSource {
         session: entry.session ?? '',
         scope: entry.scope ?? '',
         text,
-        hash: hashOf(text),
+        projectId: entry.projectId,
+        hash: hashOf(text, entry.projectId),
       })
     }
     if (rows.length === 0) {
@@ -309,7 +316,7 @@ export class TurnIndex implements TurnSource {
 
     this.transaction(() => {
       for (const row of rows) {
-        this.insertStmt.run(row.at, row.session, row.scope, row.text, row.hash)
+        this.insertStmt.run(row.at, row.session, row.scope, row.text, row.hash, row.projectId ?? null)
       }
       this.markStmt.run(name, offset)
     })
@@ -345,6 +352,17 @@ function openDatabase(location: string, DatabaseSync: typeof import('node:sqlite
   // without this the loser gets `SQLITE_BUSY` instantly instead of waiting.
   db.exec('pragma busy_timeout = 5000')
   db.exec(SCHEMA)
+  const column = db.prepare("select 1 from pragma_table_info('turns') where name = 'project_id'")
+  if (!column.get()) {
+    db.exec('begin immediate')
+    try {
+      if (!column.get()) db.exec('alter table turns add column project_id text')
+      db.exec('commit')
+    } catch (error) {
+      db.exec('rollback')
+      throw error
+    }
+  }
   return db
 }
 

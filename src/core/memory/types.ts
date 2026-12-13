@@ -24,19 +24,43 @@ export function readScope(value: unknown): MemoryScope | undefined {
   }
 }
 
-export interface MemoryInput {
+export const categories = ['semantic', 'preference', 'episodic', 'procedural'] as const
+export type Category = typeof categories[number]
+
+export type EvidenceStatus = 'unknown' | 'partial' | 'supported'
+
+export interface RecallOptions {
+  onEvidence?: (status: EvidenceStatus) => void
+  limit?: number
+  projectId?: string
+  asOf?: number
+  history?: boolean
+}
+
+interface Context {
+  source?: { session: string; quote: string }
+  category?: Category
+  projectId?: string
+  supersedes?: string
+  conflictsWith?: string
+}
+
+export interface MemoryInput extends Context {
+  /** Refuse a stale review if a person edited the note before the write. */
+  reviewedText?: string
+  observedAt?: number
   text: string
   /** The semantic review found a difference; do not fold it by word overlap. */
   preserveDistinct?: boolean
   tags?: string[]
-  source?: { session: string; quote: string }
 }
 
-export interface MemoryItem {
+export interface MemoryItem extends Context {
+  validFrom?: number
+  validUntil?: number
   id: string
   text: string
   createdAt: number
-  source?: { session: string; quote: string }
   tags?: string[]
   /**
    * 1 is the best match for the query, and it decreases from there. Comparable
@@ -55,14 +79,25 @@ export interface MemoryStatus {
   bytes: number
 }
 
+export interface NotePage {
+  limit?: number
+  offset?: number
+  query?: string
+  /** Omitted for administrative views across the install. */
+  projectId?: string | null
+}
+
 export interface Memory {
+  readonly coverage?: boolean
+  filterTurns?(scope: MemoryScope, items: MemoryItem[], opts: RecallOptions): MemoryItem[]
+  related?(scope: MemoryScope, texts: string[], projectId?: string): Promise<MemoryItem[]>
   remember(scope: MemoryScope, items: MemoryInput[]): Promise<void>
-  recall(scope: MemoryScope, query: string, opts?: { limit?: number }): Promise<MemoryItem[]>
+  recall(scope: MemoryScope, query: string, opts?: RecallOptions): Promise<MemoryItem[]>
   /**
    * What is kept, newest first — what `/memory` shows. `offset` skips that many,
    * so a caller can read the store a page at a time rather than all at once.
    */
-  list(scope: MemoryScope, opts?: { limit?: number; offset?: number; query?: string }): Promise<MemoryItem[]>
+  list(scope: MemoryScope, opts?: NotePage): Promise<MemoryItem[]>
   /**
    * Drops one note. A full id, or as much of the front of one as stays
    * unambiguous; false when nothing was removed.
@@ -88,7 +123,7 @@ export interface Memory {
  * nothing evicts it.
  */
 export interface TurnSource {
-  recall(scope: MemoryScope, query: string, opts?: { limit?: number }): Promise<MemoryItem[]>
+  recall(scope: MemoryScope, query: string, opts?: RecallOptions): Promise<MemoryItem[]>
 }
 
 export function scopeKey(scope: MemoryScope): string {

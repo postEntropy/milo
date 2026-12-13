@@ -58,8 +58,9 @@ export function toMatchQuery(query: string): string | null {
 }
 
 /** Case and spacing are not a difference: the same text twice is one row. */
-export function hashOf(text: string): string {
-  return createHash('sha1').update(text.trim().replace(/\s+/g, ' ').toLowerCase()).digest('hex')
+export function hashOf(text: string, project?: string | null): string {
+  const hash = createHash('sha1').update(text.trim().replace(/\s+/g, ' ').toLowerCase()).digest('hex')
+  return project ? JSON.stringify([project, hash]) : hash
 }
 
 /** A database and the write-ahead log beside it: what the file costs, not what is live. */
