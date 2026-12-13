@@ -36,6 +36,34 @@ A hosted free model may require pacing. Stress results are withheld and the proc
 if any embedding request failed, so lexical fallback cannot masquerade as semantic recall.
 The ordinary evaluation also withholds affected semantic rows.
 
+## Timeline and independent validation, 2026-12-13
+
+Run `npm test -- test/memory-timeline.test.ts` for a six-month simulation with more
+than 200 fresh Sessions across four gateways, two projects, changing preferences,
+dates, unrelated events and missing facts in English and Portuguese. It exercises the
+real Session, extraction parser, review, SQLite store, history and system prompt.
+A scripted provider controls extraction and review and reads the first recalled line.
+This checks what reaches an answer under controlled decisions. It cannot measure
+a live chat model's judgment.
+
+Run `npm run eval:memory -- --validation --coverage-only` for sixteen separate
+questions introduced after tuning, eight of them unanswerable. Add `--semantic`
+to measure the configured model. The stress set and validation set are separate
+runs. Only model calls are paced.
+
+| Configuration | Precision | Recall | Paraphrases | Exact stress | Exact validation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FTS with filtering | 90.2% | 97.0% | 0/13 | 11/12 | 14/16 |
+| FTS with Nemotron 3.5 Embed 8B | 94.5% | 100% | 12/13 | 12/12 | 15/16 |
+
+The original evaluation ran against OpenRouter's `nvidia/nemotron-3.5-embed-8b:free`
+with a median latency of 241 ms. Replaying the synthetic inputs' vectors locally
+reproduced those quality metrics. The stress and validation runs also used replayed
+vectors from the same model. No personal notes were used. Both configurations returned nothing for all eight unknown validation questions.
+The hybrid miss retrieved the requested book genre alongside an extra note about an
+author. Scores on the original questions and stress cases reflect tuning on those sets.
+None of these small samples establishes a general similarity threshold.
+
 ## Findings, 2026-11-09
 
 The original keyword evaluation with coverage retained 97.0% recall, 73.5% precision and

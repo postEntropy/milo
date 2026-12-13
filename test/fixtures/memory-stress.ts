@@ -98,9 +98,43 @@ const CASES: Scenario[] = [
   },
 ]
 
-export async function stressRecall(options: { embedder?: Embedder; coverage?: boolean; pauseMs?: number } = {}) {
+// Independent examples added after tuning, using the same fixed set of
+// distractors for both known and unknown questions.
+const validationNotes = [
+  'My dentist Mira works in Glasgow.',
+  'I ride a bicycle to work every morning.',
+  'Meu cachorro se chama Pingo.',
+  'I read detective novels before bed.',
+  'A reunião da equipe Aurora acontece na quarta-feira.',
+  'Our design team uses Figma.',
+  'My favourite author is Ursula Le Guin.',
+  'Prefiro tomar chá verde sem adoçar.',
+]
+const validationQuestions: [string, number?][] = [
+  ['Where does my dentist Mira work?', 0],
+  ['How do I commute?', 1],
+  ['Qual o nome do meu cachorro?', 2],
+  ['What genre of books do I enjoy?', 3],
+  ['Quando acontece a reunião da equipe Aurora?', 4],
+  ['What does the design team use?', 5],
+  ['Who is my favourite author?', 6],
+  ['Como prefiro tomar chá verde?', 7],
+  ['What is Mira’s phone number?'],
+  ['Qual é o email da equipe Aurora?'],
+  ['What is the postcode of my dentist?'],
+  ['Qual o salário da Mira?'],
+  ['Who composed the opera Carmen?'],
+  ['Qual é a distância entre a Terra e a Lua?'],
+  ['What is the melting point of gold?'],
+  ['Quanto custa uma passagem para Roma?'],
+]
+const validation: Scenario[] = validationQuestions.map(([query, index]) => ({
+  name: query, query, notes: validationNotes, answers: index === undefined ? [] : [validationNotes[index]!],
+}))
+
+export async function stressRecall(options: { embedder?: Embedder; coverage?: boolean; pauseMs?: number; validation?: boolean } = {}) {
   const results = []
-  for (const scenario of CASES) {
+  for (const scenario of options.validation ? validation : CASES) {
     const dir = mkdtempSync(path.join(tmpdir(), 'milo-memory-stress-'))
     const memory = new SqliteMemory({ dir, ...options })
     let turns: TurnIndex | undefined

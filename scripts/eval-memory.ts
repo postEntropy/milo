@@ -39,13 +39,16 @@ import { stressRecall } from '../test/fixtures/memory-stress.js'
  * pause is taken between questions, outside the measured call.
  */
 const args = new Set(process.argv.slice(2))
-const validArgs = new Set(['--semantic', '--no-coverage', '--json', '--stress', '--coverage-only'])
+const validArgs = new Set(['--semantic', '--no-coverage', '--json', '--stress', '--validation', '--coverage-only'])
 for (const arg of args) {
   if (!validArgs.has(arg)) throw new Error(`Unknown argument ${arg}. Valid arguments: ${[...validArgs].join(', ')}`)
 }
 if (args.has('--coverage-only') && args.has('--no-coverage')) {
   throw new Error('Choose either --coverage-only or --no-coverage')
 }
+if (args.has('--validation') && args.has('--stress')) throw new Error('Choose either --validation or --stress')
+const validation = args.has('--validation')
+const scenarios = validation || args.has('--stress')
 const wantSemantic = args.has('--semantic')
 const wantCoverage = !args.has('--no-coverage')
 const asJson = args.has('--json')
@@ -100,8 +103,8 @@ function watch(embedder: Embedder) {
 /** One configuration, measured on its own store so nothing leaks between them. */
 async function measure(config: string, options: { embedder?: Embedder; coverage: boolean }) {
   const watched = options.embedder ? watch(options.embedder) : null
-  if (args.has('--stress')) {
-    const results = await stressRecall({ embedder: watched?.embedder, coverage: options.coverage, pauseMs: PACE_MS })
+  if (scenarios) {
+    const results = await stressRecall({ validation, embedder: watched?.embedder, coverage: options.coverage, pauseMs: watched ? PACE_MS : 0 })
     if (watched && watched.state.failures > 0) throw new Error(`${config}: embedding calls failed; stress results withheld`)
     const row = { config, passed: results.filter((result) => result.passed).length, total: results.length, results }
     stressRows.push(row)
@@ -129,7 +132,7 @@ async function measure(config: string, options: { embedder?: Embedder; coverage:
     metrics = await runEval(
       (query, limit) => seeded.memory.recall(INSTALL_SCOPE, query, { limit }),
       EVAL_LIMIT,
-      { pauseMs: PACE_MS },
+      { pauseMs: watched ? PACE_MS : 0 },
     )
   } finally {
     seeded.close()
@@ -159,7 +162,7 @@ function print(row: Row): void {
   )
 }
 
-report(args.has('--stress') ? '\nrecall stress eval — isolated evidence cases\n' : `\nrecall eval — ${NOTES.length} notes, ${EVAL_LIMIT} per reply\n`)
+report(validation ? '\nrecall validation — independent questions\n' : scenarios ? '\nrecall stress eval — isolated evidence cases\n' : `\nrecall eval — ${NOTES.length} notes, ${EVAL_LIMIT} per reply\n`)
 
 report('keyword')
 if (!args.has('--coverage-only')) await measure('keyword', { coverage: false })
@@ -191,5 +194,5 @@ if (wantSemantic) {
   }
 }
 
-if (asJson) console.log(JSON.stringify(args.has('--stress') ? stressRows : rows, null, 2))
-else if (!args.has('--stress')) console.log('\n`no-answer` is the share of questions nothing answers that returned notes anyway.\n')
+if (asJson) console.log(JSON.stringify(scenarios ? stressRows : rows, null, 2))
+else if (!scenarios) console.log('\n`no-answer` is the share of questions nothing answers that returned notes anyway.\n')
