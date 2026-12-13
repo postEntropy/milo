@@ -252,3 +252,33 @@ describe('reading a finished turn for facts', () => {
     expect(calls).toBe(1)
   })
 })
+
+describe('local extraction filter', () => {
+  it('skips acknowledgements and notices but keeps short factual answers eligible', async () => {
+    const provider = new NoteReadingProvider()
+    const { build } = install({ gateway: 'cli', chatId: 'filter' }, provider, { derive: true })
+    const session = await build()
+    for (const message of ['OK, pode fazer!', '👍🏽', 'Obrigado!', 'Go ahead.', 'Okay, thanks']) {
+      await ask(session, message)
+    }
+    for await (const _event of session.notify('A background job finished.')) { /* drain */ }
+    await session.settle()
+    expect(provider.systems).toHaveLength(6)
+    await ask(session, 'Recife.')
+    await session.settle()
+    expect(provider.systems.filter(system => system.startsWith('You read one exchange'))).toHaveLength(1)
+  })
+
+  it('avoids extracting an explicit save again', async () => {
+    const provider = new NoteReadingProvider([
+      { type: 'tool-call', id: 'explicit', name: 'remember', args: { facts: ['My dog is called Max.'] } },
+      { type: 'done', finishReason: 'tool_calls' },
+    ])
+    const { build } = install({ gateway: 'cli', chatId: 'save' }, provider, { derive: true })
+    const session = await build()
+    const { events } = await ask(session, 'Remember that my dog is called Max.')
+    await session.settle()
+    expect(events).toContainEqual(expect.objectContaining({ type: 'tool-end', name: 'remember', isError: false }))
+    expect(provider.systems).toHaveLength(2)
+  })
+})

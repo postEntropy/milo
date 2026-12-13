@@ -19,6 +19,7 @@ import {
 import type { GoogleState } from './google/state.js'
 import type { McpFacts } from './mcp/servers.js'
 import type { HistoryEntry, HistoryWriter } from './history.js'
+import { trivialMessage } from './memory/frequency.js'
 import { deriveFacts, reviewRememberDuplicates } from './memory/derive.js'
 import { scopeKey, DEFAULT_RECALL_LIMIT, type EvidenceStatus, type NotePage, type Memory, type MemoryInput, type MemoryItem, type MemoryScope } from './memory/index.js'
 import type { SkillSummary } from './skills/index.js'
@@ -1205,6 +1206,7 @@ export class Session {
     }
     // Read through `this.scope` at call time: a gateway can rebind the session
     // to another conversation while it is running.
+    let explicitlyReviewed = false
     const remember = async (items: MemoryInput[]) => {
       try {
         for (const item of items) {
@@ -1218,6 +1220,7 @@ export class Session {
         const unique = await reviewRememberDuplicates({ provider, model, person: input, projectId: memoryProject, messages: [], signal: abort }, items, existing)
         if (unique === null) return { ok: false as const, error: 'Could not check the notes for duplicates. Try again.' }
         if (unique.length) await memory.remember(this.scope, unique.map((item) => ({ ...item, observedAt: startedAt, source: { session: this.id, quote: input }, preserveDistinct: true })))
+        explicitlyReviewed = true
         return { ok: true as const, processed: unique.length, duplicates: items.length - unique.length }
       } catch (error) {
         return { ok: false as const, error: `Could not save the notes: ${errorMessage(error)}` }
@@ -1832,7 +1835,8 @@ export class Session {
     // is started and left alone: the answer is already on screen. What the person
     // said is in the history log either way — this only adds the tidier version of
     // it, and nothing is lost if it never lands.
-    if (!errored && this.options.derive && answer.trim()) {
+    if (this.options.derive && !opts?.notice && !errored && !abort.aborted &&
+      !explicitlyReviewed && answer.trim() && !trivialMessage(input)) {
       this.inBackground(withTraceContext({ turn: turnId, session: this.id, surface: this.scope.gateway }, () => this.extract(input, answer, startedAt, memoryProject)))
     }
 
