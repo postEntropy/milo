@@ -6,10 +6,11 @@ import { errorMessage } from '../../util/errors.js'
 import { ensurePrivateDir } from '../../util/fs.js'
 import { logWarn } from '../../util/log.js'
 import { InputRefusedError, isNoise, type Embedder } from './embed.js'
+import { specificMatch } from './evidence.js'
 import { keepCovered } from './coverage.js'
 import { readLegacyMemory } from './migrate.js'
 import { hashOf, loadSqlite, sizeOnDisk, tightenDb, toMatchQuery } from './sql.js'
-import { contentWords } from './tokenize.js'
+import { contentWords, tokenize } from './tokenize.js'
 import {
   INSTALL_SCOPE,
   scopeKey,
@@ -359,40 +360,64 @@ export class SqliteMemory implements Memory {
     opts: RecallOptions,
   ): Promise<Row[]> {
     const lexical = match ? this.select(key, match, limit, opts) : []
-    const candidates = lexical.map((row) => ({
-      item: row,
-      text: row.text,
-      byMeaningOnly: false,
-    }))
+    const terms = tokenize(text)
+    const covered = this.coverage ? keepCovered(lexical, terms) : lexical
+    const full = covered.length >= limit && covered.every(({ text }) => {
+      const words = tokenize(text)
+      return [...terms].every(term => words.has(term))
+    })
+    if (!this.embedder || full || !terms.size) return covered
 
-    // Count the notes that survive coverage, not the noisy matches it removes.
-    const covered = this.coverage ? keepCovered(candidates, text) : candidates
-    if (covered.length < limit) {
-      const vector = await this.queryVector(text)
-      if (vector) {
-        const seen = new Set(lexical.map((row) => row.uid))
-        for (const row of this.nearest(key, vector, limit + lexical.length, opts)) {
-          if (seen.has(row.uid)) continue
-          covered.push({ item: row, text: row.text, byMeaningOnly: true })
+    const vector = await this.queryVector(text)
+    if (!vector) return covered
+    // Rank only retained lexical hits. A weak keyword tail must not re-enter
+    // through the second index. Agreement gets the sum of both reciprocal ranks.
+    const seen = new Set(lexical.map(row => row.uid))
+    const scores = new Map(covered.map((item, index) => {
+      const weight = specificMatch(terms, item.text) ? 1 : 0.5
+      return [item.uid, { item, score: weight / (61 + index) }]
+    }))
+    // Similarity distributions vary by model. The hosted model was measured
+    // separately on bilingual queries. Other engines use the relative gap only.
+    const calibrated = this.coverage && this.embedder.model === 'nvidia/nemotron-3.5-embed-8b:free'
+    const personal = /\b(my|our|meu|minha|eu|meus|minhas|nosso|nossa|we|i)\b/i.test(text)
+    const minimum = calibrated ? (covered.length ? 0.16 : personal ? 0.2 : 0.27) : 0
+    const nearest = this.nearest(key, vector, limit + lexical.length, opts, minimum)
+    const close = new Set(nearest.map(row => row.uid))
+    // Do not use an incomplete embedding index to veto a lexical hit.
+    if (calibrated && !opts.history && covered.some(item => close.has(item.uid))) {
+      for (const item of covered) {
+        if (close.has(item.uid) || item.supersedes || item.conflictsWith) continue
+        const tokens = tokenize(item.text)
+        if ([...terms].every(term => tokens.has(term))) continue
+        if (this.db.prepare('select 1 from memories where uid = ? and vector is not null').get(item.uid)) {
+          scores.delete(item.uid)
         }
       }
     }
-
-    return covered.slice(0, limit).map((entry) => entry.item)
+    nearest.forEach((item, index) => {
+      const previous = scores.get(item.uid)
+      if (!previous && seen.has(item.uid)) return
+      scores.set(item.uid, { item, score: (previous?.score ?? 0) + 1 / (61 + index) })
+    })
+    return [...scores.values()].sort((a, b) => b.score - a.score).map(entry => entry.item)
   }
 
   /** The notes closest to the query, by cosine, best first. */
-  private nearest(key: string, query: Float32Array, limit: number, opts: RecallOptions): Row[] {
+  private nearest(key: string, query: Float32Array, limit: number, opts: RecallOptions, minimum = 0): Row[] {
     let rows: VectorRow[]
     try {
       rows = this.vectorStmt.all(...bindings(key, opts)) as unknown as VectorRow[]
-    } catch {
+    } catch (error) {
+      logWarn(`Could not rank memory vectors: ${errorMessage(error)}`)
       return []
     }
     return rows
       .filter((row) => row.vector && row.vector.byteLength === query.length * 4)
       .map((row) => ({ row, score: dot(query, toVector(row.vector!)) }))
+      .filter(entry => entry.score > minimum)
       .sort((a, b) => b.score - a.score)
+      .filter((entry, _, ranked) => !this.coverage || entry.score >= ranked[0]!.score * (minimum ? 0.82 : 0.5))
       .slice(0, limit)
       .map((entry) => entry.row)
   }

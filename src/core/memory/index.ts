@@ -12,6 +12,7 @@ import type { TraceWriter } from '../traces.js'
 import { currentTraceContext } from '../trace-context.js'
 import { redactSecrets } from '../secrets.js'
 import { createOllama, createOpenAiEmbeddings, type Embedder } from './embed.js'
+import { evidence, temporalQuery } from './evidence.js'
 import { sharesWords } from './coverage.js'
 import { SqliteMemory, sqliteMemoryFile, sqliteMemoryStatus } from './sqlite.js'
 import {
@@ -159,10 +160,19 @@ export function installMemory(
   scope: MemoryScope = INSTALL_SCOPE,
 ): Memory {
   return {
+    related: (_, texts, project) => memory.related?.(scope, texts, project) ?? memory.list(scope, { limit: 32 }),
     remember: (_conversation, items) => memory.remember(scope, items),
     recall: async (_conversation, query, opts) => {
       const limit = opts?.limit ?? DEFAULT_RECALL_LIMIT
-      const facts = await memory.recall(scope, query, opts)
+      const window = { ...temporalQuery(query), ...opts }
+      // Keep calendar numbers out of FTS when they are the time filter.
+      const search = window.asOf === undefined ? query : query.replace(/\b\d{4}-\d\d-\d\d\b/g, ' ')
+      const finish = (items: MemoryItem[]) => {
+        const result = evidence(search, items)
+        opts?.onEvidence?.(result.status)
+        return memory.coverage === false ? items : result.matches
+      }
+      const facts = await memory.recall(scope, search, window)
       // Only the notes the question's own words reached count as filling the
       // reply. A note that meaning brought in is not evidence that the history
       // has nothing to add — and a question whose answer was *said* rather than
@@ -170,10 +180,11 @@ export function installMemory(
       // reply to five, three questions whose answer lives in the log stopped
       // being recalled at all, because this shortcut started firing.
       const matched = facts.filter((item) => sharesWords(query, item.text)).length
-      if (!turns || matched >= limit) return facts.slice(0, limit)
+      if (!turns || matched >= limit) return finish(facts.slice(0, limit))
 
-      const said = await turns.recall(scope, query, { limit })
-      return merge(facts, said, limit, query)
+      const said = await turns.recall(scope, search, { ...window, limit })
+      const usable = said.filter(item => window.asOf === undefined || item.createdAt <= window.asOf)
+      return finish(merge(facts, memory.filterTurns?.(scope, usable, window) ?? usable, limit, query))
     },
     list: (_conversation, opts) => memory.list(scope, opts),
     forget: (_conversation, id) => memory.forget(scope, id),
@@ -188,14 +199,8 @@ export function installMemory(
  * A fact and the turn it was extracted from are the same words, and both would
  * otherwise claim a line of the block.
  *
- * Order is by evidence, and then by score. Evidence first, because a note the
- * question's own words never touched must not hold a line that the log might
- * have answered — that is the failure this order was written from: meaning
- * padding the reply to five left the history unasked and lost three questions
- * whose answer was said rather than saved. Within the same evidence the better
- * note goes first, and a fact wins an exact tie, which is what keeps a handful of
- * durable notes from being drowned by the last thing said. The scores are
- * rewritten to the final order, so `1` is still the best note of the reply.
+ * Preserve each index's ranking. An event that mentions the subject can
+ * take a slot ahead of a semantic suggestion when space is limited.
  */
 function merge(
   facts: MemoryItem[],
@@ -204,38 +209,24 @@ function merge(
   query: string,
 ): MemoryItem[] {
   const seen = new Set(facts.map(textKey))
-  const merged = [...facts]
+  const history: MemoryItem[] = []
 
   for (const turn of turns) {
     const key = textKey(turn)
     if (seen.has(key)) continue
     seen.add(key)
-    merged.push(turn)
+    history.push({ ...turn, category: 'episodic' })
   }
 
-  // Where each fact came in its own reply, so an exact tie can be broken towards
-  // the durable note without disturbing the order of anything else.
-  const factOrder = new Map<string, number>()
-  facts.forEach((item, index) => {
-    factOrder.set(textKey(item), index)
-  })
-
-  return merged
-    .sort((a, b) => {
-      const byEvidence =
-        (sharesWords(query, a.text) ? 0 : 1) - (sharesWords(query, b.text) ? 0 : 1)
-      if (byEvidence !== 0) return byEvidence
-
-      const byScore = (b.score ?? 0) - (a.score ?? 0)
-      if (byScore !== 0) return byScore
-      const aFact = factOrder.get(textKey(a))
-      const bFact = factOrder.get(textKey(b))
-      if (aFact === undefined || bFact === undefined) {
-        if (aFact === bFact) return 0
-        return aFact === undefined ? 1 : -1
-      }
-      return aFact - bFact
-    })
+  // Keep the fused fact order. History can take an unfilled slot before a
+  // semantic-only tail, without re-sorting facts against one another.
+  const firstSemantic = facts.findIndex(item => !sharesWords(query, item.text))
+  const split = firstSemantic < 0 ? facts.length : firstSemantic
+  const ranked = history.length ? [
+    ...facts.slice(0, split), ...history.filter(item => sharesWords(query, item.text)),
+    ...facts.slice(split), ...history.filter(item => !sharesWords(query, item.text)),
+  ] : facts
+  return ranked
     .slice(0, limit)
     .map((item, index) => ({ ...item, score: 1 / (1 + index) }))
 }

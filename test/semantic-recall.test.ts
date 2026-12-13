@@ -246,16 +246,12 @@ describe('recall by meaning', () => {
     expect(keys).toContain('Bearer sk-or-test')
   })
 
-  it('has no similarity cut-off, because none separates the two', async () => {
+  it('discards a semantic result with zero similarity', async () => {
     const memory = new SqliteMemory({ dir: tempDir(), embedder: fakeEmbedder() })
     await memory.remember(scope, [{ text: 'Meu editor e o Neovim.' }])
 
     // A question about something else entirely, sharing no word and no subject.
-    // The nearest note comes back anyway — measured against two real models the
-    // bands overlapped (right notes 0.01–0.70, wrong ones 0.05–0.31), so a cut-off
-    // either loses a correct answer or keeps an unrelated one. This is the
-    // decided behaviour, recorded so nobody adds a threshold back by reflex.
-    expect((await memory.recall(scope, 'como esta o tempo hoje?')).length).toBeGreaterThan(0)
+    expect(await memory.recall(scope, 'como esta o tempo hoje?')).toEqual([])
     memory.close()
   })
 
@@ -327,4 +323,27 @@ describe('recall by meaning', () => {
     expect(embedCalls).toBe(1)
     reader.close()
   })
+})
+
+it('lets agreement between meaning and words promote a lower lexical hit', async () => {
+  const memory = new SqliteMemory({
+    dir: tempDir(),
+    embedder: {
+      model: 'fusion',
+      async embed(texts) {
+        return texts.map(text => Float32Array.from(text.includes('furniture') ? [0, 1] : [1, 0]))
+      },
+    },
+  })
+  try {
+    await memory.remember(scope, [
+      { text: 'I use the studio for rehearsals with my band.' },
+      { text: 'Studio furniture.' },
+    ])
+    await memory.whenEmbedded()
+    expect((await memory.recall(scope, 'studio', { limit: 1 }))[0]?.text).toBe('Studio furniture.')
+    expect((await memory.recall(scope, 'studio music'))[0]?.text).toContain('rehearsals')
+  } finally {
+    memory.close()
+  }
 })
