@@ -82,7 +82,10 @@ export function SkillDrawer({
   if (skill.repo) meta.push(skill.repo)
   else if (skill.installed) meta.push(skillOriginLabel(origin))
   if (skill.installs) meta.push(`${skill.installs} install${skill.installs === '1' ? '' : 's'}`)
-  if (installedAt) meta.push(`Installed ${formatWhen(installedAt)}`)
+  if (installedAt) {
+    const ms = Date.parse(installedAt)
+    if (Number.isFinite(ms)) meta.push(`Installed ${formatWhen(ms)}`)
+  }
 
   const installSource = skill.source ?? (skill.repo ? `${skill.repo}/${skill.name}` : '')
 
@@ -101,7 +104,7 @@ export function SkillDrawer({
               }
               title={skill.name}
               description={meta.join(' · ') || undefined}
-              right={
+              action={
                 skill.installed ? (
                   <button
                     className="button danger settings-btn-sm"
