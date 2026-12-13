@@ -272,3 +272,17 @@ it('limits facts by source message even if two turns have the same timestamp', a
     person: [{ text: 'red blue green', observedAt: 1 }, { text: 'orange', observedAt: 1 }],
   })).toEqual(['A', 'B', 'D'])
 })
+
+it('accepts blank lines between review decisions', async () => {
+  const provider = new ScriptedProvider([
+    answered('Uses Neovim\tmy editor is Neovim\nPrefers short replies\tshort replies'),
+    answered('KEEP 1 preference\n\nKEEP 2 preference'),
+  ])
+  const facts = await deriveWithSources({
+    provider,
+    model: 'test',
+    person: 'my editor is Neovim and I prefer short replies',
+    messages: [],
+  })
+  expect(facts.map((fact) => fact.text)).toEqual(['Uses Neovim', 'Prefers short replies'])
+})

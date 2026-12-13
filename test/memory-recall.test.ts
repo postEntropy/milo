@@ -409,3 +409,92 @@ it('keeps batches separate across Sessions, gateway rebindings and provider chan
     ['one', 'Draft alpha.'], ['one', 'Draft gamma.'], ['two', 'Draft delta.'], ['one', 'Draft beta.'],
   ])
 })
+
+it('flushes a pending idle batch before an explicit remember call runs', async () => {
+  const seenReviews: string[] = []
+  let turn = 0
+  const provider: Provider = {
+    id: 'ordered',
+    async *stream(request): AsyncGenerator<StreamEvent> {
+      if (request.trace?.purpose === 'derive') {
+        if (request.system?.startsWith('You read one exchange')) {
+          yield { type: 'text', delta: 'Works on project Orion.\tproject Orion' }
+        } else {
+          seenReviews.push(JSON.stringify(request.messages))
+          yield { type: 'text', delta: 'KEEP 1 semantic' }
+        }
+        yield { type: 'done', finishReason: 'stop' }
+        return
+      }
+      turn += 1
+      if (turn === 2) {
+        yield { type: 'tool-call', id: 'save', name: 'remember', args: { facts: ['My editor is Neovim.'] } }
+        yield { type: 'done', finishReason: 'tool_calls' }
+        return
+      }
+      yield { type: 'text', delta: 'Noted.' }
+      yield { type: 'done', finishReason: 'stop' }
+    },
+  }
+  const { build, memory, scope } = install({ gateway: 'cli', chatId: 'drain-order' }, provider, { derive: true })
+  const session = await build()
+  await ask(session, 'I am working on project Orion today.')
+  await ask(session, 'Remember my editor is Neovim.')
+  await session.settle()
+  expect(seenReviews[0]).toContain('project Orion')
+  expect(seenReviews[1]).toContain('Works on project Orion.')
+  expect((await memory.list(scope)).map((note) => note.text)).toContain('Works on project Orion.')
+})
+
+it('unblocks an explicit remember call promptly when the turn is aborted while draining', async () => {
+  let markExtractStarted!: () => void
+  const extractStarted = new Promise<void>((resolve) => {
+    markExtractStarted = resolve
+  })
+  let releaseExtract!: () => void
+  const extractGate = new Promise<void>((resolve) => {
+    releaseExtract = resolve
+  })
+  let turn = 0
+  const toolResults: string[] = []
+  const provider: Provider = {
+    id: 'abort-drain',
+    async *stream(request): AsyncGenerator<StreamEvent> {
+      if (request.trace?.purpose === 'derive') {
+        markExtractStarted()
+        await extractGate
+        yield { type: 'text', delta: 'NONE' }
+        yield { type: 'done', finishReason: 'stop' }
+        return
+      }
+      turn += 1
+      if (turn === 2) {
+        yield { type: 'tool-call', id: 'save', name: 'remember', args: { facts: ['My editor is Neovim.'] } }
+        yield { type: 'done', finishReason: 'tool_calls' }
+        return
+      }
+      yield { type: 'text', delta: 'Noted.' }
+      yield { type: 'done', finishReason: 'stop' }
+    },
+  }
+  const { build } = install({ gateway: 'cli', chatId: 'abort-drain' }, provider, { derive: true })
+  const session = await build()
+  await ask(session, 'I am working on project Orion today.')
+
+  const controller = new AbortController()
+  const runTurn2 = (async () => {
+    for await (const event of session.send('Remember my editor is Neovim.', { signal: controller.signal })) {
+      if (event.type === 'tool-end' && event.name === 'remember') {
+        toolResults.push(event.result)
+      }
+    }
+  })()
+
+  await extractStarted
+  controller.abort()
+  await runTurn2
+
+  expect(toolResults).toEqual(['Cancelled.'])
+  releaseExtract()
+  await session.settle()
+})

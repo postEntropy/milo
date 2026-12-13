@@ -14,6 +14,7 @@ import { redactSecrets } from '../secrets.js'
 import { createOllama, createOpenAiEmbeddings, type Embedder } from './embed.js'
 import { evidence, temporalQuery } from './evidence.js'
 import { sharesWords } from './coverage.js'
+import { toMatchQuery } from './sql.js'
 import { SqliteMemory, sqliteMemoryFile, sqliteMemoryStatus } from './sqlite.js'
 import {
   INSTALL_SCOPE,
@@ -160,13 +161,15 @@ export function installMemory(
   scope: MemoryScope = INSTALL_SCOPE,
 ): Memory {
   return {
-    related: (_, texts, project) => memory.related?.(scope, texts, project) ?? memory.list(scope, { limit: 32 }),
+    related: (_, texts, project) => memory.related?.(scope, texts, project) ?? memory.list(scope, { limit: 32, projectId: project ?? null }),
     remember: (_conversation, items) => memory.remember(scope, items),
     recall: async (_conversation, query, opts) => {
       const limit = opts?.limit ?? DEFAULT_RECALL_LIMIT
       const window = { ...temporalQuery(query), ...opts }
-      // Keep calendar numbers out of FTS when they are the time filter.
-      const search = window.asOf === undefined ? query : query.replace(/\b\d{4}-\d\d-\d\d\b/g, ' ')
+      // Keep calendar numbers out of FTS when they are the time filter, unless
+      // removing the date leaves nothing searchable.
+      const stripped = window.asOf === undefined ? query : query.replace(/\b\d{4}-\d\d-\d\d\b/g, ' ')
+      const search = toMatchQuery(stripped) ? stripped : query
       const finish = (items: MemoryItem[]) => {
         const result = evidence(search, items)
         opts?.onEvidence?.(result.status)
@@ -218,13 +221,13 @@ function merge(
     history.push({ ...turn, category: 'episodic' })
   }
 
-  // Keep the fused fact order. History can take an unfilled slot before a
-  // semantic-only tail, without re-sorting facts against one another.
-  const firstSemantic = facts.findIndex(item => !sharesWords(query, item.text))
-  const split = firstSemantic < 0 ? facts.length : firstSemantic
+  // Keep the fused fact order within each tier: lexical facts stay ahead of
+  // lexical history, which stays ahead of semantic-only suggestions.
+  const lexicalFacts = facts.filter(item => sharesWords(query, item.text))
+  const semanticFacts = facts.filter(item => !sharesWords(query, item.text))
   const ranked = history.length ? [
-    ...facts.slice(0, split), ...history.filter(item => sharesWords(query, item.text)),
-    ...facts.slice(split), ...history.filter(item => !sharesWords(query, item.text)),
+    ...lexicalFacts, ...history.filter(item => sharesWords(query, item.text)),
+    ...semanticFacts, ...history.filter(item => !sharesWords(query, item.text)),
   ] : facts
   return ranked
     .slice(0, limit)

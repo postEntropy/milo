@@ -511,4 +511,32 @@ describe('the sweep', () => {
     expect(await memory.prune(scope)).toEqual({ dropped: 0, folded: 0 })
     expect(await memory.list(scope)).toHaveLength(2)
   })
+
+  it('counts scopes and facts on a pre-migration database without valid_until', () => {
+    const dir = tempDir()
+    const file = sqliteMemoryFile(dir)
+    const { DatabaseSync } = loadSqlite()
+    const db = new DatabaseSync(file)
+    db.exec(`
+      create table memories (
+        id integer primary key autoincrement,
+        uid text not null unique,
+        scope text not null,
+        text text not null,
+        tags text not null,
+        created_at integer not null,
+        hash text not null
+      );
+      insert into memories (uid, scope, text, tags, created_at, hash) values
+        ('u1', 'cli:one', 'Uses Neovim', '[]', 1, 'h1'),
+        ('u2', 'cli:one', 'Uses fish', '[]', 2, 'h2'),
+        ('u3', 'cli:two', 'Lives in Porto', '[]', 3, 'h3');
+    `)
+    db.close()
+
+    const status = sqliteMemoryStatus(file)
+    expect(status.scopes).toBe(2)
+    expect(status.facts).toBe(3)
+    expect(status.bytes).toBeGreaterThan(0)
+  })
 })

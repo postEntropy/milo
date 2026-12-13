@@ -1236,6 +1236,10 @@ export class Session {
             item.category = 'procedural'
           }
         }
+        // Drain any earlier idle batch before reading existing notes so an
+        // explicit save sees prior facts and never lands out of chronological order.
+        await this.drainMemory(abort)
+        if (abort.aborted) return { ok: false as const, error: 'Cancelled.' }
         const existing = await this.relatedMemories(items.map(item => item.text), memoryProject)
         const unique = await reviewRememberDuplicates({ provider, model, person: input, projectId: memoryProject, messages: [], signal: abort }, items, existing)
         if (unique === null) return { ok: false as const, error: 'Could not check the notes for duplicates. Try again.' }
@@ -1953,6 +1957,31 @@ export class Session {
     this.inBackground(work.finally(() => {
       if (this.extracting === work) this.extracting = undefined
     }))
+  }
+
+  private async drainMemory(signal?: AbortSignal): Promise<void> {
+    while (this.pendingMemory.length > 0 || this.extracting) {
+      if (signal?.aborted) return
+      this.flushMemory()
+      if (this.extracting) {
+        if (!signal) {
+          await this.extracting
+        } else {
+          let onAbort: (() => void) | undefined
+          try {
+            await Promise.race([
+              this.extracting,
+              new Promise<void>((resolve) => {
+                onAbort = resolve
+                signal.addEventListener('abort', onAbort, { once: true })
+              }),
+            ])
+          } finally {
+            if (onAbort) signal.removeEventListener('abort', onAbort)
+          }
+        }
+      }
+    }
   }
 
   private async extract(turns: MemoryTurn[], context: MemoryTurn): Promise<void> {

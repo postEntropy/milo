@@ -85,6 +85,8 @@ export interface NotePage {
   query?: string
   /** Omitted for administrative views across the install. */
   projectId?: string | null
+  /** Exclude superseded notes before applying `limit`. */
+  activeOnly?: boolean
 }
 
 export interface Memory {
@@ -151,4 +153,36 @@ export const MEMORY_ID_CHARS = 8
 /** The front of a note's id, as a surface and the prompt both read it. */
 export function shortId(uid: string): string {
   return uid.slice(0, MEMORY_ID_CHARS)
+}
+
+export interface NoteAnnotationOptions {
+  currentProject?: boolean
+  projectName?: string
+  when?: (ts: number) => string
+}
+
+/**
+ * Status, scope and category labels for one stored note, shared across tools,
+ * chat commands and Settings so every surface describes a note the same way.
+ */
+export function noteAnnotations(
+  note: Pick<MemoryItem, 'category' | 'projectId' | 'validUntil' | 'conflictsWith'>,
+  options?: NoteAnnotationOptions,
+): string[] {
+  const labels: string[] = []
+  if (note.validUntil !== undefined) {
+    labels.push(options?.when ? `superseded ${options.when(note.validUntil)}` : 'superseded')
+  }
+  if (note.conflictsWith) {
+    labels.push(`conflicts with ${shortId(note.conflictsWith)}`)
+  }
+  if (note.projectId) {
+    if (options?.currentProject) labels.push('current project')
+    else if (options?.projectName) labels.push(`project ${options.projectName}`)
+    else labels.push('project')
+  }
+  if (note.category && note.category !== 'semantic') {
+    labels.push(note.category)
+  }
+  return labels
 }

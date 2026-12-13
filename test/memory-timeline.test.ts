@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { INSTALL_SCOPE, installMemory, SqliteMemory, TurnIndex, type Category } from '../src/core/memory/index.js'
+import { sqliteMemoryFile, sqliteMemoryStatus } from '../src/core/memory/sqlite.js'
 import { reviewRememberDuplicates } from '../src/core/memory/derive.js'
 import type { Provider, StreamEvent } from '../src/core/providers/types.js'
 import { Session } from '../src/core/session.js'
@@ -153,7 +154,7 @@ it('keeps ambiguous claims active, reports partial support and preserves their s
     expect(await memory.recall(scope, 'Where is the marina?', { onEvidence })).toEqual([])
     await memory.forget(scope, existing[0]!.id)
     await memory.recall(scope, 'My office?', { onEvidence })
-    expect(states).toEqual(['partial', 'partial', 'unknown', 'supported'])
+    expect(states).toEqual(['partial', 'unknown', 'unknown', 'supported'])
   } finally {
     close()
   }
@@ -186,6 +187,153 @@ it('does not transfer contact details from another person who shares an attribut
     await memory.remember(scope, [{ text: 'My colleague Dina lives in Lisbon.' }, { text: 'Rita has a birthday on May 3.' }])
     expect(await memory.recall(scope, 'When is Dina’s birthday?')).toEqual([])
     expect(await memory.recall(scope, 'When is Rita’s birthday?')).toMatchObject([{ text: 'Rita has a birthday on May 3.' }])
+  } finally {
+    close()
+  }
+})
+
+it('surfaces conflicts on both notes and lets a later confirmation settle them', async () => {
+  const { memory, db, dir, close } = setup()
+  try {
+    await memory.remember(scope, [{ text: 'My office is in Leeds.', observedAt: 10 }])
+    const [leeds] = await db.list(scope)
+    await memory.remember(scope, [{ text: 'My office is in York.', observedAt: 20, conflictsWith: leeds!.id, reviewedText: leeds!.text }])
+    const active = await db.list(scope)
+    const york = active.find((note) => note.text.includes('York'))!
+    expect(active.find((note) => note.id === leeds!.id)?.conflictsWith).toBe(york.id)
+    expect(york.conflictsWith).toBe(leeds!.id)
+
+    // Confirming York as the replacement for Leeds resolves the conflict without duplicating York.
+    await memory.remember(scope, [{ text: 'My office is in York.', observedAt: 30, supersedes: leeds!.id, reviewedText: leeds!.text }])
+    const after = await db.list(scope)
+    expect(after.filter((note) => note.validUntil === undefined)).toHaveLength(1)
+    expect(after.find((note) => note.id === york.id)?.conflictsWith).toBeUndefined()
+    expect(after.find((note) => note.id === york.id)?.supersedes).toBe(leeds!.id)
+    expect(sqliteMemoryStatus(sqliteMemoryFile(dir)).facts).toBe(1)
+    expect(await db.list(scope, { activeOnly: true })).toHaveLength(1)
+  } finally {
+    close()
+  }
+})
+
+it('clears both sides of a conflict when the original note is edited manually', async () => {
+  const { db, close } = setup()
+  try {
+    await db.remember(scope, [{ text: 'My office is in Leeds.', observedAt: 10 }])
+    const [leeds] = await db.list(scope)
+    await db.remember(scope, [{ text: 'My office is in York.', observedAt: 20, conflictsWith: leeds!.id, reviewedText: leeds!.text }])
+    expect(await db.update(scope, leeds!.id, 'My old office was in Leeds.')).toEqual({ ok: true })
+    const notes = await db.list(scope)
+    expect(notes.every((note) => note.conflictsWith === undefined)).toBe(true)
+  } finally {
+    close()
+  }
+})
+
+it('keeps CamelCase entities intact and respects leading names in attribute questions', async () => {
+  const { memory, close } = setup()
+  try {
+    await memory.remember(scope, [
+      { text: 'My GitHub password rotates every quarter.' },
+      { text: 'My git alias for status is st.' },
+      { text: 'Dina lives in Lisbon.' },
+      { text: 'Rita was born on May 3.' },
+    ])
+    expect(await memory.recall(scope, 'What is my GitHub password?')).toMatchObject([
+      { text: 'My GitHub password rotates every quarter.' },
+    ])
+    let status = ''
+    expect(await memory.recall(scope, 'Dina’s birthday?', { onEvidence: (value) => { status = value } })).toEqual([])
+    expect(status).toBe('unknown')
+    expect(await memory.recall(scope, 'When is Rita’s birthday?')).toMatchObject([
+      { text: 'Rita was born on May 3.' },
+    ])
+  } finally {
+    close()
+  }
+})
+
+it('does not treat everyday phrasing or future months as historical recall windows', async () => {
+  const { memory, db, close } = setup()
+  try {
+    vi.setSystemTime(new Date(2026, 11, 13, 12))
+    await memory.remember(scope, [{ text: 'My editor is Vim.', observedAt: Date.UTC(2026, 0, 1) }])
+    const [vim] = await db.list(scope)
+    await memory.remember(scope, [{ text: 'My editor is Neovim.', observedAt: Date.UTC(2026, 2, 1), supersedes: vim!.id }])
+    await memory.remember(scope, [
+      { text: 'I review changes in git diff before committing.', observedAt: Date.UTC(2026, 6, 1) },
+      { text: 'My conference in May will be in Porto.', observedAt: Date.UTC(2026, 10, 1) },
+    ])
+    const ordinary = await memory.recall(scope, 'What was my review process for changes before committing?')
+    expect(ordinary.some((note) => note.text === 'My editor is Vim.')).toBe(false)
+    expect(ordinary.some((note) => note.text.includes('git diff'))).toBe(true)
+    const future = await memory.recall(scope, 'Where will my conference in May be?')
+    expect(future).toMatchObject([{ text: 'My conference in May will be in Porto.' }])
+  } finally {
+    close()
+  }
+})
+
+it('clears conflicts on archived notes when a conflicting note is superseded', async () => {
+  const { memory, db, close } = setup()
+  try {
+    await db.remember(scope, [{ text: 'My office is in Leeds.', observedAt: 10 }])
+    const [leeds] = await db.list(scope)
+    await db.remember(scope, [{ text: 'My office is in York.', observedAt: 20, conflictsWith: leeds!.id, reviewedText: leeds!.text }])
+    const york = (await db.list(scope)).find((note) => note.text.includes('York'))!
+    await db.remember(scope, [{ text: 'My office is in Bath.', observedAt: 30, supersedes: york.id, reviewedText: york.text }])
+
+    const all = await db.list(scope)
+    expect(all.find((note) => note.id === york.id)?.conflictsWith).toBeUndefined()
+    expect(all.find((note) => note.id === leeds!.id)?.conflictsWith).toBeUndefined()
+
+    const history = await memory.recall(scope, 'Where is my office?', { history: true })
+    expect(history.find((note) => note.id === york.id)?.conflictsWith).toBeUndefined()
+    expect(history.find((note) => note.id === leeds!.id)?.conflictsWith).toBeUndefined()
+  } finally {
+    close()
+  }
+})
+
+it('preserves an unrelated conflict when confirming a note as replacement of another', async () => {
+  const { db, close } = setup()
+  try {
+    await db.remember(scope, [
+      { text: 'My office is in Leeds.', observedAt: 10 },
+      { text: 'My office is in Porto.', observedAt: 15 },
+    ])
+    const notes = await db.list(scope)
+    const leeds = notes.find((note) => note.text.includes('Leeds'))!
+    const porto = notes.find((note) => note.text.includes('Porto'))!
+
+    await db.remember(scope, [{ text: 'My office is in York.', observedAt: 20, conflictsWith: porto.id, reviewedText: porto.text }])
+    const york = (await db.list(scope)).find((note) => note.text.includes('York'))!
+
+    await db.remember(scope, [{ text: 'My office is in York.', observedAt: 30, supersedes: leeds.id, reviewedText: leeds.text }])
+    const after = await db.list(scope)
+    expect(after.find((note) => note.id === york.id)?.conflictsWith).toBe(porto.id)
+    expect(after.find((note) => note.id === porto.id)?.conflictsWith).toBe(york.id)
+    expect(after.find((note) => note.id === leeds.id)?.conflictsWith).toBeUndefined()
+  } finally {
+    close()
+  }
+})
+
+it('handles imperative, polite and multi-sentence attribute questions without dropping valid notes', async () => {
+  const { memory, close } = setup()
+  try {
+    await memory.remember(scope, [
+      { text: 'My GitHub password rotates every quarter.' },
+      { text: 'Dina lives in Lisbon.' },
+      { text: 'Rita was born on May 3.' },
+      { text: 'Rita phone is 555-0199.' },
+    ])
+    expect(await memory.recall(scope, 'Tell me Rita’s birthday?')).toMatchObject([{ text: 'Rita was born on May 3.' }])
+    expect(await memory.recall(scope, 'Please check my GitHub password?')).toMatchObject([
+      { text: 'My GitHub password rotates every quarter.' },
+    ])
+    expect(await memory.recall(scope, 'Oi! Qual o telefone da Rita?')).toMatchObject([{ text: 'Rita phone is 555-0199.' }])
+    expect(await memory.recall(scope, 'Dina’s birthday?')).toEqual([])
   } finally {
     close()
   }

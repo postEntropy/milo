@@ -5,8 +5,9 @@ import { createServer, type Server } from 'node:http'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Embedder } from '../src/core/memory/embed.js'
 import { InputRefusedError } from '../src/core/memory/embed.js'
-import { createMemory } from '../src/core/memory/index.js'
+import { createMemory, installMemory, TurnIndex } from '../src/core/memory/index.js'
 import { SqliteMemory } from '../src/core/memory/sqlite.js'
+import { writeFileSync, mkdirSync } from 'node:fs'
 
 let open: Server | null = null
 
@@ -345,5 +346,43 @@ it('lets agreement between meaning and words promote a lower lexical hit', async
     expect((await memory.recall(scope, 'studio music'))[0]?.text).toContain('rehearsals')
   } finally {
     memory.close()
+  }
+})
+
+it('keeps lexical facts ahead of history even when a semantic-only note outscores a generic-verb fact', async () => {
+  const dir = tempDir()
+  const historyDir = path.join(dir, 'history')
+  mkdirSync(historyDir, { recursive: true })
+  const day = new Date().toISOString().slice(0, 10)
+  writeFileSync(
+    path.join(historyDir, `${day}.jsonl`),
+    `${JSON.stringify({ at: new Date().toISOString(), session: 's1', scope: 'cli:main', kind: 'user', text: 'I use zsh with custom prompts.' })}\n`,
+  )
+  const db = new SqliteMemory({
+    dir: path.join(dir, 'memory'),
+    embedder: {
+      model: 'custom',
+      async embed(texts) {
+        return texts.map((text) => Float32Array.from(text.includes('Neovim') || text.includes('tool') ? [1, 0] : [0, 1]))
+      },
+    },
+  })
+  const turns = new TurnIndex({ dir: historyDir })
+  const memory = installMemory(db, turns, scope)
+  try {
+    await db.remember(scope, [
+      { text: 'My editor is Neovim.' },
+      { text: 'I use tmux.' },
+    ])
+    await db.whenEmbedded()
+    const results = await memory.recall(scope, 'use tool', { limit: 3 })
+    expect(results.map((item) => item.text)).toEqual([
+      'I use tmux.',
+      'I use zsh with custom prompts.',
+      'My editor is Neovim.',
+    ])
+  } finally {
+    turns.close()
+    db.close()
   }
 })

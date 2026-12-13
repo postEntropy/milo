@@ -137,7 +137,10 @@ interface VectorRow extends Row {
 const fields = `m.uid, m.text, m.created_at as createdAt, m.tags, m.source_session as sourceSession,
   m.source_quote as sourceQuote, m.category, m.project_id as projectId,
   coalesce(m.valid_from,m.created_at) as validFrom, m.valid_until as validUntil, m.supersedes,
-  (select other.uid from memories other where other.uid = m.conflicts_with and other.valid_until is null) as conflictsWith`
+  case when m.valid_until is null then coalesce(
+    (select other.uid from memories other where other.uid = m.conflicts_with and other.valid_until is null),
+    (select other.uid from memories other where other.scope = m.scope and other.conflicts_with = m.uid and other.valid_until is null order by other.created_at desc, other.id desc limit 1)
+  ) end as conflictsWith`
 
 function note(row: Row): MemoryItem {
   return {
@@ -196,6 +199,15 @@ export class SqliteMemory implements Memory {
   private readonly retextStmt: StatementSync
   private readonly vectorStmt: StatementSync
   private readonly setVectorStmt: StatementSync
+  private readonly previousTurnStmt: StatementSync
+  private readonly recentStmt: StatementSync
+  private readonly conflictCheckStmt: StatementSync
+  private readonly supersedeStmt: StatementSync
+  private readonly exactStmt: StatementSync
+  private readonly retextSourceStmt: StatementSync
+  private readonly touchSourceStmt: StatementSync
+  private readonly resolveConflictStmt: StatementSync
+  private readonly clearConflictStmt: StatementSync
   private readonly embedder?: Embedder
   readonly coverage: boolean
   /** The fill-in, once per process. Nothing waits on it. */
@@ -237,6 +249,7 @@ export class SqliteMemory implements Memory {
         this.db.exec('update memories set valid_from = created_at')
       }
       this.db.exec('create index if not exists memories_previous on memories(scope, source_session) where valid_until is not null')
+      this.db.exec('create index if not exists memories_conflicts on memories(scope, conflicts_with) where conflicts_with is not null')
     })
     tightenDb(this.location)
 
@@ -248,7 +261,7 @@ export class SqliteMemory implements Memory {
     this.selectStmt = this.db.prepare(RECALL_SQL)
     this.listStmt = this.db.prepare(`
       select ${fields} from memories m
-       where scope = ? and (? or project_id is null or project_id = ?)
+       where scope = ? and (? or project_id is null or project_id = ?) and (? or valid_until is null)
        order by created_at desc, id desc
        limit ? offset ?
     `)
@@ -276,6 +289,21 @@ export class SqliteMemory implements Memory {
       `select ${fields}, vector from memories m where ${visible} and vector is not null`,
     )
     this.setVectorStmt = this.db.prepare('update memories set vector = ? where uid = ? and text = ?')
+    this.previousTurnStmt = this.db.prepare(`select 1 from memories where scope = ? and source_session = ?
+      and valid_until is not null and valid_until <= ? and length(source_quote) > 0
+      and instr(?, source_quote) > 0 limit 1`)
+    this.recentStmt = this.db.prepare(`select ${fields} from memories m where ${visible}
+      order by created_at desc, id desc limit 8`)
+    this.conflictCheckStmt = this.db.prepare(`select 1 from memories where uid = ? and scope = ?
+      and project_id is ? and valid_until is null and (? is null or text = ?)`)
+    this.supersedeStmt = this.db.prepare(`update memories set valid_until = ?, hash = 'archive:' || uid, conflicts_with = null
+      where uid = ? and scope = ? and project_id is ? and valid_until is null
+      and coalesce(valid_from,created_at) <= ? and (? is null or text = ?)`)
+    this.exactStmt = this.db.prepare('select uid from memories where scope = ? and hash = ?')
+    this.retextSourceStmt = this.db.prepare('update memories set source_session = ?, source_quote = ? where uid = ?')
+    this.touchSourceStmt = this.db.prepare('update memories set source_session = ?, source_quote = ? where uid = ? and scope = ? and text = ?')
+    this.resolveConflictStmt = this.db.prepare('update memories set created_at = max(created_at, ?), conflicts_with = case when conflicts_with = ? then null else conflicts_with end, supersedes = coalesce(supersedes, ?) where uid = ? and scope = ?')
+    this.clearConflictStmt = this.db.prepare('update memories set conflicts_with = null where scope = ? and conflicts_with = ?')
 
     this.migrate()
     this.unify()
@@ -303,11 +331,9 @@ export class SqliteMemory implements Memory {
     if (!items.length || opts.history) return items
     // A superseded quote in the independent history index must not restore
     // the old value to current recall. The original log stays intact.
-    const previous = this.db.prepare(`select 1 from memories where scope = ? and source_session = ?
-      and valid_until is not null and valid_until <= ? and length(source_quote) > 0
-      and instr(?, source_quote) > 0 limit 1`)
-    return items.filter(item => !item.source || !previous.get(scopeKey(scope), item.source.session,
-      opts.asOf ?? Number.MAX_SAFE_INTEGER, item.text))
+    const key = scopeKey(scope)
+    const asOf = opts.asOf ?? Number.MAX_SAFE_INTEGER
+    return items.filter(item => !item.source || !this.previousTurnStmt.get(key, item.source.session, asOf, item.text))
   }
 
   async related(scope: MemoryScope, texts: string[], projectId?: string): Promise<MemoryItem[]> {
@@ -324,8 +350,7 @@ export class SqliteMemory implements Memory {
     }
     const vector = this.embedder && await this.queryVector(texts.join(' '))
     if (vector) this.nearest(key, vector, 8, opts).forEach(add)
-    const recent = this.db.prepare(`select ${fields} from memories m where ${visible}
-      order by created_at desc, id desc limit 8`).all(...bindings(key, opts)) as unknown as Row[]
+    const recent = this.recentStmt.all(...bindings(key, opts)) as unknown as Row[]
     recent.forEach(add)
     return [...found.values()]
   }
@@ -377,24 +402,7 @@ export class SqliteMemory implements Memory {
       const weight = specificMatch(terms, item.text) ? 1 : 0.5
       return [item.uid, { item, score: weight / (61 + index) }]
     }))
-    // Similarity distributions vary by model. The hosted model was measured
-    // separately on bilingual queries. Other engines use the relative gap only.
-    const calibrated = this.coverage && this.embedder.model === 'nvidia/nemotron-3.5-embed-8b:free'
-    const personal = /\b(my|our|meu|minha|eu|meus|minhas|nosso|nossa|we|i)\b/i.test(text)
-    const minimum = calibrated ? (covered.length ? 0.16 : personal ? 0.2 : 0.27) : 0
-    const nearest = this.nearest(key, vector, limit + lexical.length, opts, minimum)
-    const close = new Set(nearest.map(row => row.uid))
-    // Do not use an incomplete embedding index to veto a lexical hit.
-    if (calibrated && !opts.history && covered.some(item => close.has(item.uid))) {
-      for (const item of covered) {
-        if (close.has(item.uid) || item.supersedes || item.conflictsWith) continue
-        const tokens = tokenize(item.text)
-        if ([...terms].every(term => tokens.has(term))) continue
-        if (this.db.prepare('select 1 from memories where uid = ? and vector is not null').get(item.uid)) {
-          scores.delete(item.uid)
-        }
-      }
-    }
+    const nearest = this.nearest(key, vector, limit + lexical.length, opts)
     nearest.forEach((item, index) => {
       const previous = scores.get(item.uid)
       if (!previous && seen.has(item.uid)) return
@@ -404,7 +412,7 @@ export class SqliteMemory implements Memory {
   }
 
   /** The notes closest to the query, by cosine, best first. */
-  private nearest(key: string, query: Float32Array, limit: number, opts: RecallOptions, minimum = 0): Row[] {
+  private nearest(key: string, query: Float32Array, limit: number, opts: RecallOptions): Row[] {
     let rows: VectorRow[]
     try {
       rows = this.vectorStmt.all(...bindings(key, opts)) as unknown as VectorRow[]
@@ -415,9 +423,9 @@ export class SqliteMemory implements Memory {
     return rows
       .filter((row) => row.vector && row.vector.byteLength === query.length * 4)
       .map((row) => ({ row, score: dot(query, toVector(row.vector!)) }))
-      .filter(entry => entry.score > minimum)
+      .filter(entry => entry.score > 0)
       .sort((a, b) => b.score - a.score)
-      .filter((entry, _, ranked) => !this.coverage || entry.score >= ranked[0]!.score * (minimum ? 0.82 : 0.5))
+      .filter((entry, _, ranked) => !this.coverage || entry.score >= ranked[0]!.score * 0.5)
       .slice(0, limit)
       .map((entry) => entry.row)
   }
@@ -588,11 +596,11 @@ export class SqliteMemory implements Memory {
     const match = terms.map((term) => `"${term}"*`).join(' AND ')
     if (query && !match) return []
     const page = [scopeKey(scope), Number(opts?.projectId === undefined), opts?.projectId ?? null,
-      opts?.limit ?? DEFAULT_LIST_LIMIT, opts?.offset ?? 0]
+      Number(!opts?.activeOnly), opts?.limit ?? DEFAULT_LIST_LIMIT, opts?.offset ?? 0]
     const rows = (match
       ? this.db.prepare(`select ${fields}
           from memories_fts cross join memories m on m.id = memories_fts.rowid
-          where memories_fts match ? and m.scope = ? and (? or m.project_id is null or m.project_id = ?)
+          where memories_fts match ? and m.scope = ? and (? or m.project_id is null or m.project_id = ?) and (? or m.valid_until is null)
           order by m.created_at desc, m.id desc limit ? offset ?`)
           .all(match, ...page)
       : this.listStmt.all(...page)) as unknown as Row[]
@@ -617,6 +625,7 @@ export class SqliteMemory implements Memory {
       if (duplicate) return { ok: false as const, error: 'Another note already has that text.' }
       this.db.prepare('update memories set text = ?, hash = ?, created_at = ?, vector = null, conflicts_with = null, source_session = null, source_quote = null where uid = ? and scope = ?')
         .run(corrected, hash, Date.now(), uid, key)
+      this.clearConflictStmt.run(key, uid)
       return { ok: true as const, uid }
     })
     if (!changed.ok) return changed
@@ -755,23 +764,29 @@ export class SqliteMemory implements Memory {
 
       const at = item.observedAt ?? item.createdAt ?? Date.now()
       if (item.conflictsWith) {
-        const current = this.db.prepare(`select 1 from memories where uid = ? and scope = ?
-          and project_id is ? and valid_until is null and text = ?`)
-          .get(item.conflictsWith, scope, item.projectId ?? null, item.reviewedText ?? null)
+        const current = this.conflictCheckStmt.get(
+          item.conflictsWith, scope, item.projectId ?? null, item.reviewedText ?? null, item.reviewedText ?? null,
+        )
         if (!current || item.supersedes) throw new Error('The conflicting note changed during review.')
       }
       if (item.supersedes) {
-        const result = this.db.prepare(`update memories set valid_until = ?, hash = 'archive:' || uid
-          where uid = ? and scope = ? and project_id is ? and valid_until is null
-          and coalesce(valid_from,created_at) <= ? and (? is null or text = ?)`)
-          .run(at, item.supersedes, scope, item.projectId ?? null, at, item.reviewedText ?? null, item.reviewedText ?? null)
+        const result = this.supersedeStmt.run(
+          at, item.supersedes, scope, item.projectId ?? null, at, item.reviewedText ?? null, item.reviewedText ?? null,
+        )
         if (!result.changes) throw new Error('The memory being replaced is no longer current in this project.')
+        this.clearConflictStmt.run(scope, item.supersedes)
       }
       const hash = hashOf(item.text, item.projectId)
       // A semantic review can recognize a correction the word-set comparison
       // cannot. Respect that decision, while still collapsing exactly equal text.
-      const exact = this.db.prepare('select uid from memories where scope = ? and hash = ?').get(scope, hash) as { uid: string } | undefined
-      if (exact && item.supersedes) throw new Error('The replacement already exists. Review the current notes.')
+      const exact = this.exactStmt.get(scope, hash) as { uid: string } | undefined
+      if (exact && item.supersedes) {
+        // Confirming an already-active note as the replacement of a conflicting
+        // note settles the conflict without creating a duplicate row.
+        this.resolveConflictStmt.run(at, item.supersedes, item.supersedes, exact.uid, scope)
+        if (item.source) this.touchSourceStmt.run(item.source.session, item.source.quote, exact.uid, scope, item.text)
+        continue
+      }
       const same = exact ? { uid: exact.uid, upgrade: false }
         : item.preserveDistinct || item.supersedes || item.conflictsWith ? null : this.sameFact(scope, item.text, item.projectId)
       if (same) {
@@ -779,8 +794,7 @@ export class SqliteMemory implements Memory {
           // The new telling is the richer one: the note is upgraded to it, and
           // its vector is dropped so the embed pass rebuilds it for the new text.
           this.retextStmt.run(item.text, hash, at, same.uid, scope)
-          this.db.prepare('update memories set source_session = ?, source_quote = ? where uid = ?')
-            .run(item.source?.session ?? null, item.source?.quote ?? null, same.uid)
+          this.retextSourceStmt.run(item.source?.session ?? null, item.source?.quote ?? null, same.uid)
           written.push({ uid: same.uid, text: item.text })
         } else {
           // Reinforced: it is the same fact, so recency follows the new telling
@@ -788,8 +802,7 @@ export class SqliteMemory implements Memory {
           this.touchStmt.run(at, same.uid, scope)
           // Only the exact same note can inherit this source. A shorter
           // repetition may not support the richer text already kept.
-          if (item.source) this.db.prepare('update memories set source_session = ?, source_quote = ? where uid = ? and scope = ? and text = ?')
-            .run(item.source.session, item.source.quote, same.uid, scope, item.text)
+          if (item.source) this.touchSourceStmt.run(item.source.session, item.source.quote, same.uid, scope, item.text)
         }
         continue
       }
@@ -976,11 +989,17 @@ export function sqliteMemoryStatus(location: string): MemoryStatus {
   let db: DatabaseSync | undefined
   try {
     db = new (loadSqlite().DatabaseSync)(location)
+    const columns = db.prepare(`select name from pragma_table_info('memories')`).all() as Array<{ name: string }>
+    const hasValidUntil = columns.some((col) => col.name === 'valid_until')
     const counts = db
       .prepare(
-        `select count(distinct scope) as scopes,
-                count(*) as facts
-           from memories`,
+        hasValidUntil
+          ? `select count(distinct case when valid_until is null then scope end) as scopes,
+                    count(case when valid_until is null then 1 end) as facts
+               from memories`
+          : `select count(distinct scope) as scopes,
+                    count(*) as facts
+               from memories`,
       )
       .get() as { scopes: number; facts: number | null }
     return {
