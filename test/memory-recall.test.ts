@@ -348,3 +348,64 @@ describe('scheduled memory extraction', () => {
     },
   )
 })
+
+it('uses two extractions and one review for a twelve-turn editing session', async () => {
+  const preference = 'Prefiro respostas curtas.'
+  const turns = [
+    'Oi!', 'Review the first paragraph.', 'Ok, pode fazer.', 'How would the second paragraph read?',
+    'Remove the repeated sentence.', 'Read the introduction again.', 'Obrigado!', 'Is the conclusion clear?',
+    'Add a specific example.', 'Compare both drafts.', preference, '👍🏽',
+  ]
+  const calls: string[] = []
+  const provider: Provider = {
+    id: 'count',
+    async *stream(request): AsyncGenerator<StreamEvent> {
+      let delta = 'Here is the result.'
+      if (request.trace?.purpose === 'derive') {
+        const review = request.system?.startsWith('Review candidate')
+        calls.push(review ? 'review' : 'extract')
+        delta = review ? 'KEEP 1 preference'
+          : JSON.stringify(request.messages).includes(preference) ? `${preference}\t${preference}` : 'NONE'
+      }
+      yield { type: 'text', delta }
+      yield { type: 'done', finishReason: 'stop' }
+    },
+  }
+  const { build, memory, scope } = install({ gateway: 'cli', chatId: 'editing' }, provider, { derive: true })
+  const session = await build()
+  for (const input of turns) await ask(session, input)
+  await session.settle()
+  expect(calls).toEqual(['extract', 'extract', 'review'])
+  expect(await memory.list(scope)).toMatchObject([{ text: preference, category: 'preference' }])
+})
+
+it('keeps batches separate across Sessions, gateway rebindings and provider changes', async () => {
+  const batches: string[][] = []
+  function provider(id: string): Provider {
+    return {
+      id,
+      async *stream(request): AsyncGenerator<StreamEvent> {
+        if (request.trace?.purpose === 'derive') {
+          batches.push([id, ...request.messages.flatMap(message => message.role === 'user'
+            ? message.content.flatMap(part => part.type === 'text' ? [part.text] : []) : [])])
+        }
+        yield { type: 'text', delta: 'NONE' }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+  }
+  const { build } = install({ gateway: 'cli', chatId: 'first' }, provider('one'), { derive: true })
+  const first = await build()
+  const other = await build()
+  await ask(first, 'Draft alpha.')
+  await ask(other, 'Draft beta.')
+  first.scope = { gateway: 'telegram', chatId: 'new' }
+  await ask(first, 'Draft gamma.')
+  first.setProvider(provider('two'))
+  await ask(first, 'Draft delta.')
+  await first.settle()
+  await other.settle()
+  expect(batches).toEqual([
+    ['one', 'Draft alpha.'], ['one', 'Draft gamma.'], ['two', 'Draft delta.'], ['one', 'Draft beta.'],
+  ])
+})
