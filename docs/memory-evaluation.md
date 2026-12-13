@@ -70,7 +70,9 @@ runs. Only model calls are paced.
 The original evaluation ran against OpenRouter's `nvidia/nemotron-3.5-embed-8b:free`
 with a median latency of 241 ms. Replaying the synthetic inputs' vectors locally
 reproduced those quality metrics. The stress and validation runs also used replayed
-vectors from the same model. No personal notes were used. Both configurations returned nothing for all eight unknown validation questions.
+vectors from the same model. That Nemotron row was measured under model-specific
+thresholds that were later removed in favour of the uniform relative-gap rule across
+embedders. No personal notes were used. Both configurations returned nothing for all eight unknown validation questions.
 The hybrid miss retrieved the requested book genre alongside an extra note about an
 author. Scores on the original questions and stress cases reflect tuning on those sets.
 None of these small samples establishes a general similarity threshold.

@@ -40,7 +40,11 @@ apply, because they carry live state and behaviour the persona cannot know.
 - **Live state** — the surface, the environment, the tool catalog, the setup, the skills,
   the remembered notes and the compaction summary. The environment names the host (OS, arch,
   distro, desktop, shell and timezone) and the session's project; the code manual is what
-  turns that fact into how to work. Spotlight turns
+  turns that fact into how to work. Recalled notes arrive in `<memories>` ordered by
+  relevance (lexical facts, matching history, then semantic matches) with their category,
+  project scope, validity window, any active conflict id, and a `Retrieval status` line
+  (`supported`, `partial`, or `unknown`) when notes are present so the model checks
+  evidence before answering. Spotlight turns
   carry their own surface so the agent keeps answers and updates brief for the popup;
   continuing the Session on another surface uses that surface's instructions.
 - **The verification gate** — not a prompt section: an event after the turn. When

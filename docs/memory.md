@@ -57,10 +57,12 @@ output saves nothing. An explicit save reports a failed comparison to the caller
 A reviewer can still misinterpret a change.
 
 A replacement transaction checks the original text, project and active status. It closes
-the old interval and inserts a new note with its own source and predecessor id. A return
-to an earlier value starts another interval. Stale writes fail and roll back. Validity starts
-at the turn that supplied the fact. The time records when Milo learned it, which can differ
-from the date of the event. Manual edits still correct the selected record in place.
+the old interval, clears stale conflict markers on the replaced note and inserts a
+new note (or settles an already-active conflicting note) with its own source and
+predecessor id. A return to an earlier value starts another interval. Stale writes fail
+and roll back. Validity starts at the turn that supplied the fact. The time records when
+Milo learned it, which can differ from the date of the event. Manual edits still correct
+the selected record in place and clear conflicts on both sides.
 
 ## Context and time
 
@@ -83,10 +85,9 @@ heuristic. Callers can also supply `asOf` in milliseconds or `history: true`.
 FTS5 ranks terms with BM25. An optional embedding model ranks by cosine similarity.
 Weighted reciprocal rank fusion rewards agreement and discounts hits on generic verbs.
 A full page covering all query terms skips the embedding request. Nonpositive cosine
-scores are excluded. Other models use a relative gap, while the measured Nemotron
-3.5 8B model also uses minimum scores of 0.16 with keyword evidence, 0.20 for personal
-queries and 0.27 otherwise. Its retained scores must reach 82% of the best score.
-These thresholds are development choices specific to that model.
+scores are excluded, and when coverage filtering is enabled semantic candidates must
+reach at least 50% of the best cosine score. Lexical facts stay ahead of matching
+history turns, which stay ahead of semantic-only suggestions.
 
 After merging history, Milo distinguishes `supported`, `partial` and `unknown`. Shared
 names alone cannot establish details such as a phone number or birthday. A vocabulary
