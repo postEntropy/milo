@@ -61,10 +61,26 @@ describe('buildSystemPrompt', () => {
       model: 'm',
       tools: [],
       memories: [],
+      memoryEvidence: 'unknown',
     })
     expect(prompt).not.toContain('Available tools')
     expect(prompt).not.toContain('What you remember')
+    expect(prompt).not.toContain('Retrieval status:')
     expect(prompt).toContain('## Environment')
+  })
+
+  it('includes retrieval status inside the memory section when memories are present', () => {
+    const prompt = buildSystemPrompt({
+      base: 'BASE',
+      cwd: '/a',
+      provider: 'p',
+      model: 'm',
+      tools: [],
+      memories: [{ id: '1', text: 'likes tmux', createdAt: 0 }],
+      memoryEvidence: 'partial',
+    })
+    expect(prompt).toContain('Retrieval status: partial.')
+    expect(prompt).toContain('## What you remember')
   })
 
   it('follows the instructions of the folder it works in', () => {
