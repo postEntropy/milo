@@ -2,7 +2,7 @@
 
 Memory sits behind a thin, vendor-agnostic interface (`remember` / `recall`). Milo's own store is **one
 SQLite file** at `~/.milo/memory/memory.db`, written `0600`, searched with FTS5/BM25 — no account, no
-key, no service, no network, and with the embedder off nothing you said leaves the machine. It is the
+key or network required for lexical search. Model calls follow the configured provider. It is the
 only backend: `scripts/eval-mem0.ts` runs the same eval set through mem0 as a yardstick, not as a store
 Milo uses.
 
@@ -13,30 +13,59 @@ The store holds:
 - **the turns themselves** — what the person typed, already in the history log and indexed from there by
   `turns.db`. One copy, in the artifact that outlives every session, `/clear` and compaction.
 
-Recall reads the question as an FTS5 `MATCH` (words OR-ed, diacritics folded), reads facts first and
-fills the rest of the reply with turns, so a durable note is not drowned by chatter. The same note saved
-twice is one row; a turn collapses to the newest telling, with the verbatim history left in the log.
-The `remember` tool is the deliberate half, and the end of a turn is read for facts as well. A derived
-fact has to stand on the person's own words — it carries a verbatim quote from their message, and a
-line that cannot quote them is dropped, so the answer is context for reading it, never the source.
-Automatic extraction then asks the model to review its candidates independently against the full
-list of saved notes and keeps at most two that the review explicitly accepts. The review treats a
-correction as a distinct fact and skips a candidate only when an existing note already covers it; an unavailable or malformed review keeps none. This is a second
-model call only when there are candidates, with its own latency and cost. It sends the saved notes
-to the same provider used for extraction, which can increase the request size. It reduces noise but cannot
-guarantee a judgment is correct. The separate `remember` tool compares requested facts with the
-same full list for duplicates but does not apply the automatic extraction's quality filter. A failed or
-unreadable comparison reports an error rather than claiming to have saved the note. The tool is reserved
-by its instructions for explicit requests to remember; that instruction is not a technical guarantee
-that a model will obey it. The comparison is a snapshot: concurrent turns can still race, while the
-store itself checks all notes for lexical duplicates at the time of writing.
+## Saving and consolidating
+
+Both explicit `remember` and background extraction compare candidates with a bounded
+selection of active notes. Each candidate contributes up to eight FTS matches. Eight
+recent notes and up to eight semantic neighbours of the combined text can supplement
+them. The reviewer receives the deduplicated selection, so an older paraphrase outside
+that window can still be missed. Enabling embeddings also enables a lookup during review.
+The selection and the exchange go to the configured review provider.
+
+Automatic extraction requires supporting words from the person's message. The separate
+review accepts at most two facts. It omits redundant paraphrases and can link an explicit
+correction or a fuller account to the earlier note. An ambiguous conflict keeps both
+claims available and prompts the agent to check before relying on them. Malformed review
+output saves nothing. An explicit save reports a failed comparison to the caller.
+A reviewer can still misinterpret a change.
+
+A replacement transaction checks the original text, project and active status. It closes
+the old interval and inserts a new note with its own source and predecessor id. A return
+to an earlier value starts another interval. Stale writes fail and roll back. Validity starts
+at the turn that supplied the fact. The time records when Milo learned it, which can differ
+from the date of the event. Manual edits still correct the selected record in place.
+
+## Context and time
+
+Semantic facts and personal preferences follow the person across Sessions. Episodic notes
+and retrieved turns describe events. Procedural notes belong to the active project. The
+agent's automatic recall and note search include only global notes and the current project.
+Administrative lists retain all versions and projects. New history entries record the
+project to prevent the same procedure returning through a different Session's log. Old
+entries without a project remain global. The original log remains available to explicit
+history searches.
+
+Current recall omits superseded notes and their identifiable source quotes. An ISO date
+selects the end of that local day. A month in English or Portuguese selects month end,
+using the most recent occurrence when no year is supplied. Questions about changes
+can retrieve several versions with validity dates. Temporal language recognition is
+heuristic. Callers can also supply `asOf` in milliseconds or `history: true`.
 
 ## Recall by meaning, off by default
 
-Words match words, so a note saying "editor" is not found by a question saying "IDE". An **opt-in**
-embedding layer scores the same rows, and what it finds is added **after** what the words found, never
-above it. There is deliberately **no similarity cutoff**. Two ways to get a model, both from
-`milo setup` → **Memory**:
+FTS5 ranks terms with BM25. An optional embedding model ranks by cosine similarity.
+Weighted reciprocal rank fusion rewards agreement and discounts hits on generic verbs.
+A full page covering all query terms skips the embedding request. Nonpositive cosine
+scores are excluded. Other models use a relative gap, while the measured Nemotron
+3.5 8B model also uses minimum scores of 0.16 with keyword evidence, 0.20 for personal
+queries and 0.27 otherwise. Its retained scores must reach 82% of the best score.
+These thresholds are development choices specific to that model.
+
+After merging history, Milo distinguishes `supported`, `partial` and `unknown`. Shared
+names alone cannot establish details such as a phone number or birthday. A vocabulary
+match estimates support. The answering model must still check the evidence itself.
+
+Choose an embedding model under `milo setup` → **Memory**.
 
 - **On this machine.** Milo downloads its own Ollama build into `~/.milo/embed`, checked against the
   published sha256, and starts it on a private port with `embeddinggemma` (593 MB); it dies with the
