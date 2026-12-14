@@ -74,6 +74,11 @@ struct ChatView: View {
     @State private var atEnd = true
     @State private var following = true
     @State private var placed = true
+    /// Keeps `.defaultScrollAnchor(.bottom, for: .sizeChanges)` active briefly after
+    /// `turnEnd` so the newly added footer (actions, sources) and settled prose
+    /// scroll into view instead of landing behind the composer.
+    @State private var settlingEnd = false
+    @State private var settleTask: Task<Void, Never>?
     /// How wide the screen is, so the panel can take a share of it rather than a fixed number
     /// of points — the same column on a phone and on a tablet.
     @State private var screenWidth: CGFloat = 0
@@ -816,6 +821,9 @@ struct ChatView: View {
     /// clearing the previous turn's measurement so the room waits for this row's own.
     private func armSend(_ id: UUID) {
         guard sent != id else { return }
+        settleTask?.cancel()
+        settleTask = nil
+        settlingEnd = false
         // The first message in a session is already at the top of the thread; opening extra
         // room or calling scrollTo while the keyboard drops would only fight the scroll box.
         if model.messages.count == 1 {
@@ -1008,7 +1016,7 @@ struct ChatView: View {
             // Once the reply fills the room below a send, let the scroll view hold its
             // own bottom edge as content grows. A scrollTo from the size callback can
             // change the lazy stack's measured size and trigger that same callback.
-            .defaultScrollAnchor(following && model.busy && placed && room <= 1 ? .bottom : .top, for: .sizeChanges)
+            .defaultScrollAnchor(following && (model.busy || settlingEnd) && placed && room <= 1 ? .bottom : .top, for: .sizeChanges)
             .defaultScrollAnchor(.top, for: .alignment)
             .scrollDismissesKeyboard(.interactively)
             // Frozen the moment the card has claimed the drag: a sideways swipe that pulled the
@@ -1024,7 +1032,9 @@ struct ChatView: View {
             // bottom; otherwise a flick of the thumb reads as having left the thread
             // behind while every word of it is still on screen.
             .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.contentSize.height - room - geometry.contentOffset.y - geometry.containerSize.height < 120
+                // `contentOffset.y` starts at `-contentInsets.top`, while `containerSize.height`
+                // already excludes top/bottom insets; add `contentInsets.top` so 0 is the exact bottom.
+                geometry.contentSize.height - room - (geometry.contentOffset.y + geometry.contentInsets.top) - geometry.containerSize.height < 120
             } action: { _, atEnd in
                 self.atEnd = atEnd
                 // The end back in sight is the reply followed again — unless the person is
@@ -1079,6 +1089,9 @@ struct ChatView: View {
                     book.moving = true
                     following = false
                     placed = true
+                    settleTask?.cancel()
+                    settleTask = nil
+                    settlingEnd = false
                 case .idle:
                     book.moving = false
                     following = atEnd
@@ -1188,6 +1201,26 @@ struct ChatView: View {
                     await Task.yield()
                     guard following, !book.moving, !model.messages.isEmpty else { return }
                     proxy.scrollTo(Self.threadEnd, anchor: .bottom)
+                }
+            }
+            // When a turn finishes while following the bottom, the message footer
+            // (actions, sources) appears in the same update that clears `model.busy`.
+            // Hold bottom-anchoring through layout and scroll the footer into view.
+            .onChange(of: model.answerEnded) { _, _ in
+                guard following, !book.moving, placed, !model.messages.isEmpty else { return }
+                settlingEnd = true
+                settleTask?.cancel()
+                settleTask = Task { @MainActor in
+                    await Task.yield()
+                    if following, !book.moving, placed, room <= 1, !model.messages.isEmpty {
+                        withAnimation(.smooth(duration: 0.25)) {
+                            proxy.scrollTo(Self.threadEnd, anchor: .bottom)
+                        }
+                    }
+                    try? await Task.sleep(for: .milliseconds(350))
+                    if !Task.isCancelled {
+                        settlingEnd = false
+                    }
                 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
