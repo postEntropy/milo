@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api, uploadFile, withToken } from './lib/api.js'
 import { copyText } from './lib/clipboard.js'
 import { message } from './lib/format.js'
@@ -313,10 +313,16 @@ export default function App() {
   const [atEnd, setAtEnd] = useState(true)
   /** Whether the thread is following new output at its end; cleared only when the person scrolls up. */
   const stickToEnd = useRef(true)
+  /** Last observed `scrollTop` of the thread scroller, so content growth never masquerades as scrolling up. */
+  const lastScrollTop = useRef(0)
   /** What scrolls the thread: its own box on a wide screen, the page on a phone. */
   const threadScroller = useCallback((): HTMLElement | null => (
     isPhone() ? document.scrollingElement as HTMLElement | null : messagesRef.current
   ), [])
+  const scrollThreadToEnd = useCallback((el: HTMLElement): void => {
+    el.scrollTop = el.scrollHeight
+    lastScrollTop.current = el.scrollTop
+  }, [])
   const updateAtEnd = useCallback((): void => {
     const el = threadScroller()
     if (!el) return
@@ -325,8 +331,16 @@ export default function App() {
   const handleThreadScroll = useCallback((): void => {
     const el = threadScroller()
     if (!el) return
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-    stickToEnd.current = dist < 24
+    const top = el.scrollTop
+    const dist = el.scrollHeight - top - el.clientHeight
+    if (dist < 24) {
+      stickToEnd.current = true
+    } else if (top < lastScrollTop.current - 2) {
+      // Only break auto-follow when the scroll position actually moved upward;
+      // new tool lines or previews growing below the fold increase `dist` without scrolling up.
+      stickToEnd.current = false
+    }
+    lastScrollTop.current = top
     setAtEnd(dist < 120)
   }, [threadScroller])
   // biome-ignore lint/correctness/useExhaustiveDependencies: recomputes when messages or view change
@@ -401,7 +415,10 @@ export default function App() {
     stickToEnd.current = true
     setAtEnd(true)
     const el = threadScroller()
-    if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+    if (el) {
+      lastScrollTop.current = el.scrollTop
+      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+    }
   }, [threadScroller])
 
   /** Hands the words picked out of a reply to the composer, quoted. */
@@ -1004,18 +1021,24 @@ export default function App() {
 
   const newSessionHere = useCallback((): Promise<boolean> => newChat(), [newChat])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (view !== 'chat') return
     const container = threadScroller()
     if (!container) return
     // The empty state is a screen of its own: it stays at the top, so the hero
     // is never half-scrolled out of view when it is only slightly too tall.
-    if (messages.length === 0) { container.scrollTop = 0; stickToEnd.current = true; return }
+    if (messages.length === 0) {
+      container.scrollTop = 0
+      lastScrollTop.current = 0
+      stickToEnd.current = true
+      return
+    }
     // A session that just opened has no scroll position to respect: it lands at
     // its end, in one go, rather than at the top of however long it has grown.
     if (pinToEnd.current) {
       pinToEnd.current = false
       stickToEnd.current = true
-      container.scrollTop = container.scrollHeight
+      scrollThreadToEnd(container)
       setAtEnd(true)
       return
     }
@@ -1025,10 +1048,10 @@ export default function App() {
     if (stickToEnd.current || followSend.current) {
       followSend.current = false
       stickToEnd.current = true
-      container.scrollTop = container.scrollHeight
+      scrollThreadToEnd(container)
       setAtEnd(true)
     }
-  }, [messages, threadScroller])
+  }, [messages, view, threadScroller, scrollThreadToEnd])
 
   useEffect(() => {
     if (!pendingPermission) return
@@ -1045,22 +1068,27 @@ export default function App() {
 
   /**
    * The thread stays pinned to its own end. The effect above only runs when the
-   * messages change, and the height of the box changes after that — the keyboard
-   * settling, the composer growing with what is typed — which is what left the
-   * last message below the fold until the person scrolled it up themselves.
+   * messages change, and the height of the box or its inner thread changes after
+   * that — tool rows settling, previews loading, the keyboard settling, or the
+   * composer growing — which is what left new output below the fold.
    */
-  useEffect(() => {
+  const threadEmpty = messages.length === 0
+  useLayoutEffect(() => {
+    if (view !== 'chat') return
     const container = threadScroller()
     if (!container) return
+    const inner = threadEmpty ? null : messagesRef.current?.firstElementChild ?? null
     const observer = new ResizeObserver(() => {
       if (stickToEnd.current || followSend.current) {
-        container.scrollTop = container.scrollHeight
+        followSend.current = false
+        scrollThreadToEnd(container)
         setAtEnd(true)
       }
     })
     observer.observe(container)
+    if (inner && inner !== container) observer.observe(inner)
     return () => observer.disconnect()
-  }, [threadScroller])
+  }, [threadScroller, scrollThreadToEnd, view, threadEmpty])
 
   /**
    * How tall the composer is, for the thread to keep clear of it. A phone pins the
