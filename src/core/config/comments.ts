@@ -61,7 +61,7 @@ export const CONFIG_NOTES: Record<string, string> = {
   'palette.palette': 'The shared palette when sync is on: peach by default.',
 
   gateways: 'The chat surfaces. The browser chat is served by `milo serve` and lives under `web`.',
-  web: 'The browser chat: whether it is served, and where it listens.',
+  web: 'The browser chat: whether it is served, and where it listens. For a persistent token, set gateways.web in auth.json or MILO_WEB_TOKEN.',
   google: 'Google (Gmail and Drive): off unless asked for. Connect with `milo google connect`.',
   media: 'Optional model choices for incoming images, audio transcription, and documents.',
   'media.audio': 'Groq Whisper model for audio transcription. Requires GROQ_API_KEY.',
