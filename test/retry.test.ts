@@ -94,4 +94,34 @@ describe('fetchWithRetry', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('cancels the response body before sleeping and retrying', async () => {
+    const cancel = vi.fn(async () => undefined)
+    let calls = 0
+    const fetchMock = vi.fn(async () => {
+      calls += 1
+      if (calls === 1) {
+        return {
+          ok: false,
+          status: 503,
+          statusText: 'Service Unavailable',
+          headers: new Headers(),
+          body: { cancel },
+        } as unknown as Response
+      }
+      return new Response('ok', { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      const response = await fetchWithRetry(
+        'https://api.test',
+        { method: 'POST' },
+        { baseDelayMs: 1, maxRetries: 2 },
+      )
+      expect(response.status).toBe(200)
+      expect(cancel).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

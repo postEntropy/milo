@@ -91,6 +91,7 @@ export async function fetchWithRetry(
       const reason = `HTTP ${response.status} ${response.statusText}`
       logWarn(`provider request to ${url} failed with ${reason}, retrying in ${delayMs}ms (attempt ${attempt}/${maxRetries})`)
       options?.onRetry?.(attempt, delayMs, reason)
+      await response.body?.cancel().catch(() => undefined)
 
       await sleep(delayMs, signal)
     } catch (error) {

@@ -39,14 +39,16 @@ export async function* parseSSE(
       const { done, value } = await reader.read()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
-      let index = buffer.indexOf('\n')
+      let start = 0
+      let index = buffer.indexOf('\n', start)
       while (index !== -1) {
-        const line = buffer.slice(0, index)
-        buffer = buffer.slice(index + 1)
+        const line = buffer.slice(start, index)
+        start = index + 1
         const message = flushLine(line)
         if (message) yield message
-        index = buffer.indexOf('\n')
+        index = buffer.indexOf('\n', start)
       }
+      if (start > 0) buffer = buffer.slice(start)
     }
     buffer += decoder.decode()
     for (const line of buffer.split('\n')) {
