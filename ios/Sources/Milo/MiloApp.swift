@@ -79,7 +79,6 @@ struct RootView: View {
                 // Whatever was being waited for while the phone was away is on the screen
                 // now.
                 model.becameActive()
-                Task { await model.retryPendingRestoreIfNeeded() }
                 Task { await model.refreshSessions() }
                 // The routines too: what the daemon ran while the phone slept is on the
                 // list, and the reminders are re-scheduled from it for the next stretch.

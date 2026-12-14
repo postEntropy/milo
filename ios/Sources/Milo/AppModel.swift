@@ -145,7 +145,6 @@ final class AppModel {
             note = Note("Wait for the session to finish opening.")
             return false
         }
-        cancelPendingRestoration()
         let id = UUID().uuidString
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var message = Message(isUser: true, parts: trimmed.isEmpty ? [] : [.text(trimmed)], attachments: [], drafts: drafts, streaming: false)
@@ -260,8 +259,7 @@ final class AppModel {
         let wasVisible = threadOnScreen
         threadOnScreen = visible
         if visible, !wasVisible, !sessionId.isEmpty,
-           UIApplication.shared.applicationState == .active,
-           pendingRestoreSessionId == nil || sessionId == pendingRestoreSessionId {
+           UIApplication.shared.applicationState == .active {
             Task { await markSeen(sessionId) }
         }
     }
@@ -456,9 +454,6 @@ final class AppModel {
     private var sessionTransitionEpoch = 0
     private var preservedNoteOnNextReady: Note?
     private var started = false
-    private var pendingRestoreSessionId: String?
-    private var restoringSession = false
-    private var restorationEpoch = 0
     /// Whether the thread on screen is the one being left, kept until the socket hands
     /// over the session being opened. It tells the handshake's own "the person already
     /// spoke in this fresh session" rule that these words are not that session's.
@@ -525,9 +520,6 @@ final class AppModel {
         case .online:
             clearHold()
             onlineEpoch += 1
-            if pendingRestoreSessionId != nil {
-                Task { await retryPendingRestoreIfNeeded() }
-            }
             Task { await refreshSessions() }
             Task { await refreshTaskLists() }
             Task { await refreshProjects() }
@@ -589,26 +581,6 @@ final class AppModel {
         note = Note((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
     }
 
-    private enum RestoreOutcome {
-        case restored
-        case transientFailure
-        case confirmedMissing
-        case superseded
-    }
-
-    private static func isConfirmedMissingSession(_ error: Error) -> Bool {
-        guard case ApiError.httpStatus(let status, let message) = error,
-              let message, !message.isEmpty else {
-            return false
-        }
-        return status == 404 || status == 400
-    }
-
-    private func cancelPendingRestoration() {
-        restorationEpoch += 1
-        pendingRestoreSessionId = nil
-    }
-
     /// Runs the initial session bind once when the authenticated shell opens so switching
     /// tabs never restarts the open session.
     func start(at account: Account) async {
@@ -616,74 +588,9 @@ final class AppModel {
         started = true
         let opened = await openPendingSession()
         if !opened {
-            await begin(at: account)
-        }
-        await refreshSessions()
-    }
-
-    /// Reopens the last active session when one is remembered, or starts a fresh one
-    /// otherwise. Preserves the remembered session across transient failures (offline,
-    /// HTTP 502, invalid gateway responses) and only falls back to a new session when the
-    /// daemon confirms the saved one no longer exists.
-    func begin(at account: Account) async {
-        if let savedId = AccountStore.lastSessionId {
-            pendingRestoreSessionId = savedId
-            let outcome = await attemptRestore(savedId, at: account, epoch: restorationEpoch)
-            switch outcome {
-            case .restored, .superseded:
-                return
-            case .transientFailure:
-                connectionSaid = true
-                client.connect(to: account)
-                return
-            case .confirmedMissing:
-                AccountStore.lastSessionId = nil
-                pendingRestoreSessionId = nil
-            }
-        }
-        await openInitialFreshSession(at: account)
-    }
-
-    func retryPendingRestoreIfNeeded() async {
-        guard !restoringSession,
-              connection == .online,
-              let restoreId = pendingRestoreSessionId,
-              let account else { return }
-        let epoch = restorationEpoch
-        let outcome = await attemptRestore(restoreId, at: account, epoch: epoch)
-        switch outcome {
-        case .restored, .superseded, .transientFailure:
-            break
-        case .confirmedMissing:
-            AccountStore.lastSessionId = nil
-            pendingRestoreSessionId = nil
             await openInitialFreshSession(at: account)
         }
-    }
-
-    private func attemptRestore(_ id: String, at account: Account, epoch: Int) async -> RestoreOutcome {
-        restoringSession = true
-        defer { restoringSession = false }
-        var next = account
-        next.chatId = AccountStore.freshChatId()
-        do {
-            try await MiloApi.resumeSession(next, id: id)
-            guard epoch == restorationEpoch, pendingRestoreSessionId == id else { return .superseded }
-            sessionTransitionEpoch += 1
-            preservedNoteOnNextReady = nil
-            pendingRestoreSessionId = nil
-            AccountStore.save(next)
-            AccountStore.lastSessionId = id
-            phase = .chat(next)
-            await reopen(next)
-            return .restored
-        } catch {
-            guard epoch == restorationEpoch, pendingRestoreSessionId == id else { return .superseded }
-            if Self.isConfirmedMissingSession(error) {
-                return .confirmedMissing
-            }
-            return .transientFailure
-        }
+        await refreshSessions()
     }
 
     private func openInitialFreshSession(at account: Account) async {
@@ -777,8 +684,7 @@ final class AppModel {
         client.disconnect()
         AccountStore.clear()
         started = false
-        cancelPendingRestoration()
-        restoringSession = false
+        clearPendingFrames()
         messages = []
         threadKept = false
         sessions = []
@@ -830,7 +736,6 @@ final class AppModel {
         modelName = ""
         providerId = ""
         sessionTransitionEpoch += 1
-        pendingRestoreSessionId = nil
         preservedNoteOnNextReady = nil
         phase = .pairing
         // Nothing is running for this phone any more, so the system's hold on the turn goes
@@ -857,7 +762,6 @@ final class AppModel {
         // The chat exists only inside a bound install, so this is the account the upload
         // goes to rather than a second source for one.
         guard let account else { return }
-        cancelPendingRestoration()
         // Words typed into the session being opened are the first thing said there: the
         // thread kept from the one being left goes at once, and the empty id makes this
         // bubble the thing the handshake leaves alone — the fresh-session path exactly.
@@ -1252,7 +1156,6 @@ final class AppModel {
         guard let account, !creatingSession else { return false }
         creatingSession = true
         defer { creatingSession = false }
-        cancelPendingRestoration()
         // Clear the screen in the same frame the person pressed New session, so the old
         // thread does not linger while the drawer closes and the keyboard rises.
         reopening = true
@@ -1281,7 +1184,6 @@ final class AppModel {
 
     @discardableResult
     func resume(_ id: String) async -> Bool {
-        cancelPendingRestoration()
         // The selected row can still be tapped while its drawer is open. If it is already
         // this session, dismiss the drawer without rebinding the socket or replaying the
         // whole transcript under the person's finger.
@@ -1389,14 +1291,9 @@ final class AppModel {
             // to remove the session its conversation is bound to, and ending up on one
             // the delete removed is worse than not deleting at all — the browser's own
             // order, for the browser's own reason.
-            if id == pendingRestoreSessionId || id == AccountStore.lastSessionId {
-                cancelPendingRestoration()
-                AccountStore.lastSessionId = nil
-            }
             if id == sessionId {
                 sessionTransitionEpoch += 1
                 preservedNoteOnNextReady = nil
-                cancelPendingRestoration()
                 // Onto a fresh conversation, so the move lands even while a turn runs
                 // on the session being left.
                 var next = account
@@ -1511,7 +1408,6 @@ final class AppModel {
         sessionTransitionEpoch += 1
         let epoch = sessionTransitionEpoch
         preservedNoteOnNextReady = nil
-        cancelPendingRestoration()
         let from = sessionId
         clearOwed()
         owed = prompt
@@ -1540,6 +1436,7 @@ final class AppModel {
     /// once instead — there is nothing of it to wait for.
     private func resetSessionState(keepingThread: Bool = false) {
         client.disconnect()
+        clearPendingFrames()
         threadKept = keepingThread
         if !keepingThread {
             messages = []
@@ -1548,9 +1445,6 @@ final class AppModel {
             // until the handshake names the next, and an id going out and back in
             // would make the thread jump to its top under the card.
             sessionId = ""
-            if pendingRestoreSessionId == nil {
-                AccountStore.lastSessionId = nil
-            }
         }
         pending = nil
         began = false
@@ -1794,7 +1688,6 @@ final class AppModel {
             showNote("Wait for the Session to finish before changing its folder.")
             return false
         }
-        cancelPendingRestoration()
         do {
             try await MiloApi.setSessionFolder(account, id: sessionId, path: path)
             await reopen(account)
@@ -1955,14 +1848,12 @@ final class AppModel {
     @discardableResult
     func startWorkSession(project: String, plan: Bool = false) async -> Bool {
         guard let account else { return false }
-        cancelPendingRestoration()
         return await openFresh(account) { try await MiloApi.newSession($0, project: project, plan: plan) }
     }
 
     @discardableResult
     func startBotSession(botId: String) async -> Bool {
         guard let account else { return false }
-        cancelPendingRestoration()
         return await openFresh(account) { try await MiloApi.newSession($0, botId: botId) }
     }
 
@@ -2886,17 +2777,12 @@ final class AppModel {
      */
     private var backgroundHold: UIBackgroundTaskIdentifier = .invalid
 
-    /// Text deltas received while the app is off screen. The daemon keeps speaking, but
-    /// redrawing the whole observed thread for every piece of prose while nobody can see it
-    /// needlessly keeps SwiftUI's graph alive — especially the composer's glass controls.
-    /// Adjacent pieces of the same kind are joined and drawn together on the next meaningful
-    /// event or when the app comes back.
-    private struct PendingStreamDelta {
-        let reasoning: Bool
-        let replayed: Bool
-        var text: String
-    }
-    private var pendingStreamDeltas: [PendingStreamDelta] = []
+    /// Frames held while the app is off screen or during a wake/reconnect burst so
+    /// SwiftUI does not animate through every queued tool call and text delta one by one.
+    private var pendingFrames: [ServerFrame] = []
+    private var frameFlushTask: Task<Void, Never>?
+    private var coalesceFramesUntil: Date?
+    private var batchingFrames = false
 
     /// The app left the screen.
     func enteredBackground() {
@@ -2913,15 +2799,15 @@ final class AppModel {
 
     /// The app is in front again: whatever the hold was kept for is on the screen now.
     func becameActive() {
-        flushPendingStreamDeltas()
+        flushPendingFrames()
+        armFrameCoalescing(for: 0.35)
         releaseBackgroundHold()
         // The system's own device is the *background*, and a person standing in the app is
         // exactly when it takes its task back. Letting go here means that happens on the
         // app's own terms — reported as complete — rather than being surprised by a
         // cancellation, and the interface it draws goes away with it.
         continuedTurn.end()
-        if threadOnScreen, !sessionId.isEmpty,
-           pendingRestoreSessionId == nil || sessionId == pendingRestoreSessionId {
+        if threadOnScreen, !sessionId.isEmpty {
             Task { await markSeen(sessionId) }
         }
     }
@@ -2959,12 +2845,25 @@ final class AppModel {
     }
 
     private func received(_ frame: ServerFrame) {
-        if case .event(_, let event, _) = frame,
-           UIApplication.shared.applicationState != .active,
-           deferStreamDelta(event) {
+        if UIApplication.shared.applicationState != .active {
+            if Self.isCoalescible(frame) {
+                continuedTurn.advance()
+                enqueuePendingFrame(frame)
+                return
+            }
+        } else if let until = coalesceFramesUntil, Date() < until, Self.isCoalescible(frame) {
+            enqueuePendingFrame(frame)
+            schedulePendingFrameFlush()
             return
         }
-        flushPendingStreamDeltas()
+        flushPendingFrames()
+        process(frame)
+        if case .ready(let ready) = frame, ready.activeTurn != nil {
+            armFrameCoalescing(for: 0.35)
+        }
+    }
+
+    private func process(_ frame: ServerFrame) {
         switch frame {
         case .sendResult: break // The client resolves confirmations before dispatch.
         case .ready(let ready):
@@ -3022,21 +2921,8 @@ final class AppModel {
             // ever being read — which is where this was left at its own default.
             thinking = ready.thinking
             sessionId = ready.sessionId
-            if let pendingRestore = pendingRestoreSessionId {
-                if ready.sessionId == pendingRestore {
-                    pendingRestoreSessionId = nil
-                    AccountStore.lastSessionId = ready.sessionId
-                    if threadOnScreen, UIApplication.shared.applicationState == .active {
-                        Task { await markSeen(ready.sessionId) }
-                    }
-                } else {
-                    Task { await retryPendingRestoreIfNeeded() }
-                }
-            } else {
-                AccountStore.lastSessionId = ready.sessionId
-                if threadOnScreen, UIApplication.shared.applicationState == .active {
-                    Task { await markSeen(ready.sessionId) }
-                }
+            if threadOnScreen, UIApplication.shared.applicationState == .active {
+                Task { await markSeen(ready.sessionId) }
             }
             let preserved = preservedNoteOnNextReady
             preservedNoteOnNextReady = nil
@@ -3105,8 +2991,13 @@ final class AppModel {
             busy = true
             began = false
             turnSawBotStart = false
-            withAnimation(SettlesIn.motion) {
-                messages.append(Message(isUser: false, parts: [], attachments: [], streaming: true, thought: nil, waitPhase: .waitingResponse))
+            let row = Message(isUser: false, parts: [], attachments: [], streaming: true, thought: nil, waitPhase: .waitingResponse)
+            if batchingFrames {
+                messages.append(row)
+            } else {
+                withAnimation(SettlesIn.motion) {
+                    messages.append(row)
+                }
             }
         case .event(_, let event, let says):
             apply(event, says: says)
@@ -3174,9 +3065,6 @@ final class AppModel {
         case .commandResult(let result):
             if let nextSessionId = result.sessionId, nextSessionId != sessionId {
                 sessionId = nextSessionId
-                if pendingRestoreSessionId == nil {
-                    AccountStore.lastSessionId = nextSessionId
-                }
                 sessionBot = result.bot
             }
             // The reply as prose, preferring the markdown the daemon rendered beside the
@@ -3272,45 +3160,72 @@ final class AppModel {
         }
     }
 
-    /// Holds prose-only changes while the screen is away. State, tool and turn-boundary
-    /// frames still pass through immediately, flushing the words first so event order stays
-    /// exact. The daemon remains the source of truth if iOS suspends the app before a flush.
-    private func deferStreamDelta(_ event: AgentEvent) -> Bool {
-        let reasoning: Bool
-        let replayed: Bool
-        let text: String
-        switch event {
-        case .textDelta(let delta):
-            reasoning = false
-            replayed = false
-            text = delta
-        case .reasoningDelta(let delta, let isReplayed):
-            reasoning = true
-            replayed = isReplayed
-            text = delta
+    private static func isCoalescible(_ frame: ServerFrame) -> Bool {
+        switch frame {
+        case .event, .turnStart, .history:
+            return true
         default:
             return false
         }
-
-        continuedTurn.advance()
-        if let last = pendingStreamDeltas.last,
-           last.reasoning == reasoning,
-           last.replayed == replayed {
-            pendingStreamDeltas[pendingStreamDeltas.count - 1].text += text
-        } else {
-            pendingStreamDeltas.append(PendingStreamDelta(reasoning: reasoning, replayed: replayed, text: text))
-        }
-        return true
     }
 
-    /// Applies the accumulated prose in one main-actor turn, before the next non-text event
-    /// or as soon as the app becomes visible again.
-    private func flushPendingStreamDeltas() {
-        guard !pendingStreamDeltas.isEmpty else { return }
-        let pending = pendingStreamDeltas
-        pendingStreamDeltas.removeAll(keepingCapacity: true)
-        for delta in pending {
-            apply(delta.reasoning ? .reasoningDelta(delta.text, replayed: delta.replayed) : .textDelta(delta.text), says: nil)
+    private func armFrameCoalescing(for seconds: TimeInterval) {
+        let target = Date().addingTimeInterval(seconds)
+        if let existing = coalesceFramesUntil, existing > target { return }
+        coalesceFramesUntil = target
+    }
+
+    private func clearPendingFrames() {
+        frameFlushTask?.cancel()
+        frameFlushTask = nil
+        coalesceFramesUntil = nil
+        pendingFrames.removeAll(keepingCapacity: true)
+    }
+
+    /// Merges adjacent prose deltas inside the pending batch so a long backgrounded
+    /// stream collapses into minimal state updates on flush.
+    private func enqueuePendingFrame(_ frame: ServerFrame) {
+        if case .event(_, .textDelta(let delta), nil) = frame,
+           case .event(let prevId, .textDelta(let prevDelta), nil) = pendingFrames.last {
+            pendingFrames[pendingFrames.count - 1] = .event(turnId: prevId, event: .textDelta(prevDelta + delta), says: nil)
+            return
+        }
+        if case .event(_, .reasoningDelta(let delta, let replayed), nil) = frame,
+           case .event(let prevId, .reasoningDelta(let prevDelta, let prevReplayed), nil) = pendingFrames.last,
+           replayed == prevReplayed {
+            pendingFrames[pendingFrames.count - 1] = .event(turnId: prevId, event: .reasoningDelta(prevDelta + delta, replayed: replayed), says: nil)
+            return
+        }
+        pendingFrames.append(frame)
+    }
+
+    private func schedulePendingFrameFlush() {
+        frameFlushTask?.cancel()
+        let remaining = max(0, coalesceFramesUntil?.timeIntervalSinceNow ?? 0)
+        let delay = min(0.04, remaining)
+        if delay <= 0.005 {
+            flushPendingFrames()
+            return
+        }
+        frameFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.flushPendingFrames()
+        }
+    }
+
+    /// Applies all queued frames in one synchronous main-actor pass without per-frame
+    /// animations, so returning to the app settles the thread immediately.
+    private func flushPendingFrames() {
+        frameFlushTask?.cancel()
+        frameFlushTask = nil
+        guard !pendingFrames.isEmpty else { return }
+        let batch = pendingFrames
+        pendingFrames.removeAll(keepingCapacity: true)
+        batchingFrames = true
+        defer { batchingFrames = false }
+        for frame in batch {
+            process(frame)
         }
     }
 
@@ -3446,18 +3361,21 @@ final class AppModel {
                 }
                 turnSawBotStart = true
                 began = false
-                withAnimation(SettlesIn.motion) {
-                    messages.append(
-                        Message(
-                            isUser: false,
-                            parts: [],
-                            attachments: [],
-                            streaming: true,
-                            thought: nil,
-                            waitPhase: .waitingResponse,
-                            bot: bot
-                        )
-                    )
+                let row = Message(
+                    isUser: false,
+                    parts: [],
+                    attachments: [],
+                    streaming: true,
+                    thought: nil,
+                    waitPhase: .waitingResponse,
+                    bot: bot
+                )
+                if batchingFrames {
+                    messages.append(row)
+                } else {
+                    withAnimation(SettlesIn.motion) {
+                        messages.append(row)
+                    }
                 }
             }
         case .botEnd(let bot, let status, let error):
