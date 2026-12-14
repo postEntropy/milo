@@ -10,6 +10,7 @@ import UIKit
 struct ProviderMark: View {
     let id: String
     var size: CGFloat = 22
+    var tint: Color = MiloTheme.foreground
 
     var body: some View {
         Group {
@@ -25,7 +26,7 @@ struct ProviderMark: View {
                     .frame(width: size, height: size)
             }
         }
-        .foregroundStyle(MiloTheme.foreground)
+        .foregroundStyle(tint)
         .accessibilityHidden(true)
     }
 

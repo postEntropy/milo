@@ -15,118 +15,98 @@ struct ModelPickerSheet: View {
     @State private var query = ""
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section("Provider") {
-                    ForEach(model.providers) { entry in
-                        Button {
-                            provider = entry.id
-                            Task { await model.loadModels(from: entry.id) }
-                        } label: {
-                            HStack(spacing: MiloTheme.Space.two) {
-                                ProviderMark(id: entry.id, size: 20)
-                                Text(entry.name).foregroundStyle(MiloTheme.foreground)
-                                Spacer()
-                                if entry.id == provider {
-                                    Image(systemName: "checkmark").foregroundStyle(MiloTheme.accent)
-                                }
-                            }
-                        }
-                    }
-                }
+        VStack(spacing: MiloTheme.Space.three) {
+            header
+            providerStrip
+            filterField
+                .padding(.horizontal, MiloTheme.margin)
 
-                Section("Model") {
-                    if let error = model.modelApplyError {
-                        Text(error).foregroundStyle(MiloTheme.danger)
+            List {
+                if let error = model.modelApplyError {
+                    Text(error)
+                        .foregroundStyle(MiloTheme.danger)
+                        .listRowBackground(Color.clear)
+                }
+                if model.modelsLoading {
+                    HStack(spacing: MiloTheme.Space.two) {
+                        ProgressView().controlSize(.small)
+                        Text("Reading the catalog…").foregroundStyle(MiloTheme.muted)
                     }
-                    if model.modelsLoading {
+                    .listRowBackground(Color.clear)
+                }
+                if let manual = manualModelId {
+                    Button {
+                        Task {
+                            if await model.choose(manual, from: provider) { dismiss() }
+                        }
+                    } label: {
                         HStack(spacing: MiloTheme.Space.two) {
-                            ProgressView().controlSize(.small)
-                            Text("Reading the catalog…").foregroundStyle(MiloTheme.muted)
+                            Image(systemName: "plus.circle")
+                                .foregroundStyle(MiloTheme.accent)
+                            Text("Use “\(manual)”")
+                                .foregroundStyle(MiloTheme.foreground)
+                            Spacer()
                         }
                     }
-                    if let manual = manualModelId {
-                        Button {
-                            Task {
-                                if await model.choose(manual, from: provider) { dismiss() }
-                            }
-                        } label: {
-                            HStack(spacing: MiloTheme.Space.two) {
-                                Image(systemName: "plus.circle")
-                                    .foregroundStyle(MiloTheme.accent)
-                                Text("Use “\(manual)”")
+                    .listRowBackground(Color.clear)
+                }
+                ForEach(matches) { entry in
+                    Button {
+                        Task {
+                            if await model.choose(entry.id, from: provider) { dismiss() }
+                        }
+                    } label: {
+                        HStack(spacing: MiloTheme.Space.two) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(displayTitle(for: entry))
                                     .foregroundStyle(MiloTheme.foreground)
-                                Spacer()
-                            }
-                        }
-                    }
-                    ForEach(matches) { entry in
-                        Button {
-                            Task {
-                                if await model.choose(entry.id, from: provider) { dismiss() }
-                            }
-                        } label: {
-                            HStack(spacing: MiloTheme.Space.two) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    // Both lines come from the daemon, projected
-                                    // from the one shortening every surface shares.
-                                    Text(entry.title)
-                                        .foregroundStyle(MiloTheme.foreground)
+                                    .lineLimit(sizeCategory.isAccessibilityCategory ? 3 : 1)
+                                if let note = displayNote(for: entry) {
+                                    Text(note)
+                                        .font(MiloTheme.Text.meta)
+                                        .foregroundStyle(MiloTheme.muted)
                                         .lineLimit(sizeCategory.isAccessibilityCategory ? 3 : 1)
-                                    if let note = entry.note {
-                                        Text(note)
-                                            .font(MiloTheme.Text.meta)
-                                            .foregroundStyle(MiloTheme.muted)
-                                            .lineLimit(sizeCategory.isAccessibilityCategory ? 3 : 1)
-                                    }
                                 }
-                                Spacer(minLength: MiloTheme.Space.two)
-                                if entry.id == model.modelName && provider == model.providerId {
-                                    Image(systemName: "checkmark").foregroundStyle(MiloTheme.accent)
-                                }
+                            }
+                            Spacer(minLength: MiloTheme.Space.two)
+                            if entry.id == model.modelName && provider == model.providerId {
+                                Image(systemName: "checkmark").foregroundStyle(MiloTheme.accent)
                             }
                         }
                     }
-                    // A list that came back with nothing says which nothing it is, rather
-                    // than leaving the section blank under the field — and a refusal wears
-                    // the tone a failure wears.
-                    if matches.isEmpty && !model.modelsLoading && manualModelId == nil {
-                        Text(emptyLine)
-                            .font(MiloTheme.Text.small)
-                            .foregroundStyle(model.modelsError == nil ? MiloTheme.muted : MiloTheme.danger)
-                    }
+                    .listRowBackground(Color.clear)
+                }
+                // A list that came back with nothing says which nothing it is, rather
+                // than leaving the section blank under the field — and a refusal wears
+                // the tone a failure wears.
+                if matches.isEmpty && !model.modelsLoading && manualModelId == nil {
+                    Text(emptyLine)
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(model.modelsError == nil ? MiloTheme.muted : MiloTheme.danger)
+                        .listRowBackground(Color.clear)
                 }
             }
+            .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .miloWallpaperBackground()
-            // The platform's own search, over the list rather than in it: it filters the
-            // catalog below and nothing else, and it is the field this surface already has —
-            // in the material the platform draws it in.
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Filter models")
-            // How hard the model thinks, pinned under the catalog: the model and the effort
-            // it runs at are one choice, so the slider stays in reach while the list scrolls
-            // — the browser's own foot on its model panel.
-            .safeAreaInset(edge: .bottom) {
-                if !model.efforts.isEmpty {
-                    ReasoningSlider(efforts: model.efforts, value: model.effort) { level in
-                        Task { await model.setEffort(level) }
-                    }
-                    .padding(.horizontal, MiloTheme.margin)
-                    .padding(.vertical, MiloTheme.Space.four)
-                    .background(.bar)
+        }
+        .padding(.top, MiloTheme.Space.five)
+        // How hard the model thinks, pinned under the catalog: the model and the effort
+        // it runs at are one choice, so the slider stays in reach while the list scrolls
+        // — the browser's own foot on its model panel.
+        .safeAreaInset(edge: .bottom) {
+            if !model.efforts.isEmpty {
+                ReasoningSlider(efforts: model.efforts, value: model.effort) { level in
+                    Task { await model.setEffort(level) }
                 }
-            }
-            .disabled(model.modelApplying)
-            .interactiveDismissDisabled(model.modelApplying)
-            .navigationTitle("Model")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }.disabled(model.modelApplying)
-                }
+                .padding(.horizontal, MiloTheme.margin)
+                .padding(.vertical, MiloTheme.Space.three)
+                .background(.bar)
             }
         }
-        .presentationBackground(MiloTheme.background)
+        .disabled(model.modelApplying)
+        .interactiveDismissDisabled(model.modelApplying)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
         .task {
             await model.openPicker()
             provider = model.catalogProvider
@@ -134,6 +114,85 @@ struct ModelPickerSheet: View {
             // them here when the sheet is the first thing opened.
             if model.efforts.isEmpty { await model.loadSettings() }
         }
+    }
+
+    private var header: some View {
+        HStack {
+            Text("Model")
+                .font(MiloTheme.Text.body.weight(.semibold))
+                .foregroundStyle(MiloTheme.foreground)
+
+            Spacer(minLength: MiloTheme.Space.two)
+
+            MiloIconButton(
+                systemName: "xmark",
+                size: 14,
+                span: 34,
+                glass: true,
+                disabled: model.modelApplying,
+                action: { dismiss() }
+            )
+            .accessibilityLabel("Close")
+        }
+        .padding(.horizontal, MiloTheme.margin)
+    }
+
+    private var providerStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: MiloTheme.Space.two) {
+                ForEach(model.providers) { entry in
+                    let selected = entry.id == provider
+                    Button {
+                        provider = entry.id
+                        Task { await model.loadModels(from: entry.id) }
+                    } label: {
+                        HStack(spacing: MiloTheme.Space.two) {
+                            ProviderMark(id: entry.id, size: 16, tint: selected ? MiloTheme.accentOn : MiloTheme.foreground)
+                            Text(entry.name)
+                                .font(MiloTheme.Text.base.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(selected ? MiloTheme.accentOn : MiloTheme.foreground)
+                        .padding(.horizontal, MiloTheme.Space.three)
+                        .padding(.vertical, MiloTheme.Space.two)
+                        .background(
+                            selected ? MiloTheme.accent : Color(.secondarySystemFill),
+                            in: Capsule()
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(PressableStyle())
+                }
+            }
+            .padding(.horizontal, MiloTheme.margin)
+        }
+    }
+
+    private var filterField: some View {
+        HStack(spacing: MiloTheme.Space.two) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(MiloTheme.muted)
+            TextField("Filter models", text: $query)
+                .font(MiloTheme.Text.base)
+                .foregroundStyle(MiloTheme.foreground)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(MiloTheme.muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear filter")
+            }
+        }
+        .padding(.horizontal, MiloTheme.Space.three)
+        .frame(height: 38)
+        .background(Color(.secondarySystemFill), in: Capsule())
     }
 
     /// What the Model section draws: the whole catalog, or the part of it the field is
@@ -157,6 +216,33 @@ struct ModelPickerSheet: View {
     /// Why the section is empty: the reason the catalog never came, the field matching
     /// nothing in one that did, or a catalog that holds nothing at all — the browser's own
     /// words for the last.
+    private func displayTitle(for entry: ModelInfo) -> String {
+        guard let name = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else {
+            return entry.title
+        }
+        return name.replacingOccurrences(of: "-", with: " ")
+    }
+
+    private func displayNote(for entry: ModelInfo) -> String? {
+        guard let name = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else {
+            return entry.note
+        }
+        let slug = entry.title
+        guard let note = entry.note, !note.isEmpty else {
+            return slug == displayTitle(for: entry) ? nil : slug
+        }
+        if note == name {
+            return slug
+        }
+        let suffix = " · \(name)"
+        if note.hasSuffix(suffix) {
+            return String(note.dropLast(suffix.count)) + " · \(slug)"
+        }
+        return note
+    }
+
     private var emptyLine: String {
         if let reason = model.modelsError { return reason }
         return model.models.isEmpty ? "This provider reports no models. Type a model ID above to use it." : "No models match."
