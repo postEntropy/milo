@@ -9,7 +9,7 @@ export default defineConfig({
   format: ['esm'],
   target: 'node22',
   outDir: 'dist',
-  splitting: false,
+  splitting: true,
   sourcemap: true,
   clean: true,
   dts: false,

@@ -1,22 +1,14 @@
 #!/usr/bin/env node
 import process from 'node:process'
 import { statSync } from 'node:fs'
-import { createElement } from 'react'
-import { render } from 'ink'
-import { configExists, loadConfig, type LoadedConfig } from '../core/config/load.js'
+import type { LoadedConfig } from '../core/config/load.js'
 import { formatInstallVersion, readInstallVersion } from '../core/version.js'
 import { errorMessage } from '../util/errors.js'
-import { enterBracketedPaste, enterMouseTracking, enterTui, exitTui } from '../gateways/cli/ansi.js'
-import { mouseStdin } from '../gateways/cli/mouse.js'
-import { Shell } from '../gateways/cli/index.js'
 import type { PermissionMode } from '../core/tools/permission.js'
 import { DEFAULT_WORKING_DIRECTORY } from '../core/config/paths.js'
-import { resolveProjectRef } from '../core/projects.js'
-import { resolveToolPath } from '../core/tools/walk.js'
 
 import { parseArgs, type Args } from './args.js'
 import { isResourceCommand, resolveCommand, resolveInitialMode, SERVE_USAGE, validateArgs } from './dispatch.js'
-import { applyOverrides } from './overrides.js'
 
 function installVersionLine(): string {
   return formatInstallVersion(readInstallVersion())
@@ -76,6 +68,26 @@ async function runTui(
   initialMode?: PermissionMode,
   project?: string,
 ): Promise<void> {
+  const [
+    { createElement },
+    { render },
+    { configExists, loadConfig },
+    { applyOverrides },
+    { enterBracketedPaste, enterMouseTracking, enterTui, exitTui },
+    { mouseStdin },
+    { Shell },
+    { resolveToolPath },
+  ] = await Promise.all([
+    import('react'),
+    import('ink'),
+    import('../core/config/load.js'),
+    import('./overrides.js'),
+    import('../gateways/cli/ansi.js'),
+    import('../gateways/cli/mouse.js'),
+    import('../gateways/cli/index.js'),
+    import('../core/tools/walk.js'),
+  ])
+
   let loaded: LoadedConfig | null = null
   if (configExists()) {
     loaded = loadConfig()
@@ -272,6 +284,7 @@ async function main(): Promise<void> {
   // the TUI has taken the screen.
   let project: string | undefined
   if (args.project) {
+    const { resolveProjectRef } = await import('../core/projects.js')
     const found = resolveProjectRef(args.project)
     if (!found) {
       console.error(`No project "${args.project}" is registered. See \`milo projects list\`.`)
@@ -281,6 +294,7 @@ async function main(): Promise<void> {
     project = found.id
   }
   if (args.cwd) {
+    const { resolveToolPath } = await import('../core/tools/walk.js')
     const folder = resolveToolPath(process.cwd(), args.cwd)
     if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory()) {
       console.error(`--cwd "${args.cwd}" is not a folder.`)
