@@ -208,16 +208,21 @@ struct DraftStrip: View {
 /// never appears to have sent a file it did not.
 struct DraftAttachments: View {
     let items: [AttachmentDraft]
+    var alignment: HorizontalAlignment = .leading
 
     var body: some View {
-        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+        VStack(alignment: alignment, spacing: MiloTheme.Space.two) {
             ForEach(items) { item in
                 if item.image, let picture = UIImage(data: item.data) {
                     Image(uiImage: picture)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxWidth: 280, alignment: .leading)
                         .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                        .frame(
+                            maxWidth: Picture.chatMaxWidth,
+                            maxHeight: Picture.chatMaxHeight,
+                            alignment: alignment == .trailing ? .trailing : .leading
+                        )
                 } else {
                     HStack(spacing: MiloTheme.Space.two) {
                         Image(systemName: "doc")

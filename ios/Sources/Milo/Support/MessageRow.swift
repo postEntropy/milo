@@ -170,30 +170,47 @@ struct MessageRow: View, Equatable {
 
     var body: some View {
         if message.isUser {
+            let imageDrafts = message.drafts.filter(\.image)
+            let fileDrafts = message.drafts.filter { !$0.image }
+            let imageAttachments = message.attachments.filter(\.image)
+            let fileAttachments = message.attachments.filter { !$0.image }
+            let hasBubbleContent = !message.prose.isEmpty
+                || !fileDrafts.isEmpty
+                || !fileAttachments.isEmpty
+                || message.status != nil
+
             HStack {
                 Spacer(minLength: 48)
-                VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
-                    if !message.prose.isEmpty {
-                        Prose(text: message.prose, color: MiloTheme.userBubbleText)
+                VStack(alignment: .trailing, spacing: MiloTheme.Space.two) {
+                    // Images sit outside the user's bubble so they read cleanly without a
+                    // coloured frame around them, matching the composer's own preview.
+                    if !imageDrafts.isEmpty {
+                        DraftAttachments(items: imageDrafts, alignment: .trailing)
                     }
-                    // Guarded like the assistant side: an empty `Attachments` is still a
-                    // child, and the stack's spacing would show up as a chin under the text.
-                    // The files still in hand are drawn first, then whatever the daemon
-                    // delivered — a message carries one or the other.
-                    if !message.drafts.isEmpty {
-                        DraftAttachments(items: message.drafts)
+                    if !imageAttachments.isEmpty {
+                        Attachments(items: imageAttachments, alignment: .trailing)
                     }
-                    if !message.attachments.isEmpty {
-                        Attachments(items: message.attachments)
-                    }
-                    if let status = message.status {
-                        Text(status).font(MiloTheme.Text.small).foregroundStyle(MiloTheme.userBubbleText)
+                    if hasBubbleContent {
+                        VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
+                            if !message.prose.isEmpty {
+                                Prose(text: message.prose, color: MiloTheme.userBubbleText)
+                            }
+                            if !fileDrafts.isEmpty {
+                                DraftAttachments(items: fileDrafts)
+                            }
+                            if !fileAttachments.isEmpty {
+                                Attachments(items: fileAttachments)
+                            }
+                            if let status = message.status {
+                                Text(status).font(MiloTheme.Text.small).foregroundStyle(MiloTheme.userBubbleText)
+                            }
+                        }
+                        .padding(.horizontal, MiloTheme.Space.four)
+                        .padding(.vertical, MiloTheme.Space.three)
+                        .background(MiloTheme.accent, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
+                        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
                     }
                 }
-                .padding(.horizontal, MiloTheme.Space.four)
-                .padding(.vertical, MiloTheme.Space.three)
-                .background(MiloTheme.accent, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
-                .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
                 .contextMenu { menu }
             }
         } else {
@@ -814,14 +831,15 @@ struct ActionRows: View {
 /// browser makes.
 struct Attachments: View {
     let items: [FrameAttachment]
+    var alignment: HorizontalAlignment = .leading
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+        VStack(alignment: alignment, spacing: MiloTheme.Space.two) {
             ForEach(items) { item in
                 if let url = model.attachmentURL(item.id) {
                     if item.image {
-                        Picture(url: url, alt: item.name)
+                        Picture(url: url, alt: item.name, alignment: alignment == .trailing ? .trailing : .leading)
                     } else if item.isVideo {
                         VideoAttachment(url: url, name: item.name, size: item.size)
                     } else if item.isAudio {

@@ -12,13 +12,22 @@ import UIKit
  daemon being asked for the same file twice.
  */
 struct Picture: View {
+    /// Default inline size cap in chat threads so tall screenshots stay compact
+    /// until tapped open in `PictureViewer`.
+    static let chatMaxWidth: CGFloat = 240
+    static let chatMaxHeight: CGFloat = 220
+
     let url: URL
     /// The words that stand for the picture where it cannot be drawn, and what the
     /// accessible reading of it says.
     var alt: String = ""
     /// The widest it draws in place. The thread leaves it at the width of a message; the
     /// panel hands it the column.
-    var maxWidth: CGFloat? = 280
+    var maxWidth: CGFloat? = Picture.chatMaxWidth
+    /// The tallest it draws in place. The thread caps tall images so a screenshot does not
+    /// fill the screen; the panel leaves it uncapped.
+    var maxHeight: CGFloat? = Picture.chatMaxHeight
+    var alignment: Alignment = .leading
     /// The picture's own travel into the full screen: it grows out of where it stands
     /// rather than another screen sliding over it.
     @Namespace private var zoom
@@ -32,6 +41,7 @@ struct Picture: View {
                     image
                         .resizable()
                         .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
                 }
                 .buttonStyle(PressableStyle())
                 .matchedTransitionSource(id: "picture", in: zoom)
@@ -40,7 +50,7 @@ struct Picture: View {
             case .empty:
                 RoundedRectangle(cornerRadius: MiloTheme.Radius.md)
                     .fill(MiloTheme.surface)
-                    .frame(height: 160)
+                    .frame(height: min(160, maxHeight ?? 160))
                     .overlay { ProgressView().controlSize(.small) }
             case .failure:
                 // A picture that will not load says so, rather than leaving an empty box
@@ -52,8 +62,7 @@ struct Picture: View {
                 EmptyView()
             }
         }
-        .frame(maxWidth: maxWidth, alignment: .leading)
-        .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+        .frame(maxWidth: maxWidth, maxHeight: maxHeight, alignment: alignment)
         .fullScreenCover(isPresented: $open) {
             PictureViewer(url: url, alt: alt)
                 .navigationTransition(.zoom(sourceID: "picture", in: zoom))

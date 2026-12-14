@@ -109,7 +109,7 @@ struct PanelImage: View {
 
     var body: some View {
         if let url = tab.artifact.flatMap({ model.panelURL($0.id) }) {
-            Picture(url: url, alt: tab.artifact?.name ?? "", maxWidth: .infinity)
+            Picture(url: url, alt: tab.artifact?.name ?? "", maxWidth: .infinity, maxHeight: nil)
         } else {
             PanelLine(text: "That tab has no picture behind it.")
         }
