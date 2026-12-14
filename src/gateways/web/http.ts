@@ -170,7 +170,11 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
     const owner = matches(credential, token)
     const device = owner ? undefined : deviceForToken(credential)
     const principal = owner ? 'owner' : device ? `device:${device.id}` : ''
-    const stillAuthorized = () => owner || (device !== undefined && deviceForToken(credential)?.id === device.id)
+    let lastAuthCheck = Date.now()
+    const stillAuthorized = () => {
+      lastAuthCheck = Date.now()
+      return owner || (device !== undefined && deviceForToken(credential)?.id === device.id)
+    }
     if (!stillAuthorized()) {
       socket.terminate()
       return
@@ -186,7 +190,7 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
     const client = {
       principal,
       send(frame: ServerFrame): void {
-        if (!stillAuthorized()) {
+        if (!owner && Date.now() - lastAuthCheck >= 500 && !stillAuthorized()) {
           if (principal) hub.previews.revokePrincipal(principal)
           socket.terminate()
           return
