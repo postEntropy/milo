@@ -244,6 +244,10 @@ describe('SqliteMemory', () => {
     // The bad plan walks the table and probes the index once per row; the pinned
     // `cross join` is what keeps the index in front.
     expect(plan.join(' | ')).not.toMatch(/\bSCAN (m|memories)\b/)
+    // Reverse conflict resolution must hit the covering partial index instead of
+    // scanning every active note in the scope for each candidate row.
+    expect(plan.join(' | ')).toContain('memories_conflicts_active')
+    expect(plan.join(' | ')).not.toContain('memories_scope_created')
   })
 
   it('lists what it keeps, newest first', async () => {
@@ -538,5 +542,66 @@ describe('the sweep', () => {
     expect(status.scopes).toBe(2)
     expect(status.facts).toBe(3)
     expect(status.bytes).toBeGreaterThan(0)
+  })
+
+  it('resolves active forward and reverse conflicts within the same scope', async () => {
+    const dir = tempDir()
+    const memory = new SqliteMemory({ dir })
+    const { DatabaseSync } = loadSqlite()
+    const seed = new DatabaseSync(sqliteMemoryFile(dir))
+    seed.exec(`
+      insert into memories (uid, scope, text, tags, created_at, hash, conflicts_with, valid_until) values
+        ('base-1', 'cli:c1', 'Deploy runs on Friday', '[]', 100, 'h1', null, null),
+        ('rev-old', 'cli:c1', 'Deploy runs on Monday', '[]', 200, 'h2', 'base-1', null),
+        ('rev-new', 'cli:c1', 'Deploy runs on Wednesday', '[]', 300, 'h3', 'base-1', null),
+        ('rev-expired', 'cli:c1', 'Deploy runs on Sunday', '[]', 400, 'h4', 'base-1', 500),
+        ('rev-other-scope', 'cli:c2', 'Deploy runs on Tuesday', '[]', 500, 'h5', 'base-1', null);
+    `)
+    seed.close()
+
+    const notes = await memory.list({ gateway: 'cli', chatId: 'c1' })
+    const byId = new Map(notes.map((n) => [n.id, n]))
+    // Base note sees the newest active reverse conflict in its scope, ignoring expired and cross-scope rows.
+    expect(byId.get('base-1')?.conflictsWith).toBe('rev-new')
+    // Notes with a direct conflicts_with pointer resolve to the active target.
+    expect(byId.get('rev-old')?.conflictsWith).toBe('base-1')
+    expect(byId.get('rev-new')?.conflictsWith).toBe('base-1')
+    // Expired rows never report a conflict.
+    expect(byId.get('rev-expired')?.conflictsWith).toBeUndefined()
+    memory.close()
+  })
+
+  it('preserves ranking and conflict metadata in two-pass vector recall', async () => {
+    const dir = tempDir()
+    const embedder = {
+      model: 'stub',
+      async embed(texts: string[]) {
+        return texts.map((t) => {
+          if (t.includes('query')) return new Float32Array([1, 0, 0])
+          if (t.includes('Alpha')) return new Float32Array([0.9, 0.43588989, 0])
+          if (t.includes('Beta')) return new Float32Array([0.7, 0.71414284, 0])
+          return new Float32Array([0, 1, 0])
+        })
+      },
+    }
+    const memory = new SqliteMemory({ dir, embedder })
+    const { DatabaseSync } = loadSqlite()
+    const seed = new DatabaseSync(sqliteMemoryFile(dir))
+    const vecAlpha = Buffer.from(new Float32Array([0.9, 0.43588989, 0]).buffer)
+    const vecBeta = Buffer.from(new Float32Array([0.7, 0.71414284, 0]).buffer)
+    const vecGamma = Buffer.from(new Float32Array([0, 1, 0]).buffer)
+    const ins = seed.prepare(
+      'insert into memories (uid, scope, text, tags, created_at, hash, vector, conflicts_with) values (?, ?, ?, ?, ?, ?, ?, ?)',
+    )
+    ins.run('a', 'cli:vec', 'Alpha note', '[]', 1, 'ha', vecAlpha, null)
+    ins.run('b', 'cli:vec', 'Beta note', '[]', 2, 'hb', vecBeta, 'a')
+    ins.run('g', 'cli:vec', 'Gamma note', '[]', 3, 'hg', vecGamma, null)
+    seed.close()
+
+    const recalled = await memory.recall({ gateway: 'cli', chatId: 'vec' }, 'unrelated query terms', { limit: 2 })
+    expect(recalled.map((r) => r.id)).toEqual(['a', 'b'])
+    expect(recalled[0]?.conflictsWith).toBe('b')
+    expect(recalled[1]?.conflictsWith).toBe('a')
+    memory.close()
   })
 })

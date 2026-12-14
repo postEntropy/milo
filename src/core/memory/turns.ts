@@ -347,6 +347,7 @@ function openDatabase(location: string, DatabaseSync: typeof import('node:sqlite
   // WAL, because the CLI and `milo serve` both append to the log and both index
   // it; the default rollback journal would make one of them wait on the other.
   db.exec('pragma journal_mode = WAL')
+  db.exec('pragma synchronous = NORMAL')
   // And a busy timeout on top: WAL keeps readers off writers, but two writers —
   // the CLI and the daemon, both catching up the same log — still contend, and
   // without this the loser gets `SQLITE_BUSY` instantly instead of waiting.

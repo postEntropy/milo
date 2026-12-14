@@ -130,7 +130,8 @@ interface Row {
   sourceQuote?: string | null
 }
 
-interface VectorRow extends Row {
+interface VectorRow {
+  id: number
   vector: Uint8Array | null
 }
 
@@ -139,7 +140,7 @@ const fields = `m.uid, m.text, m.created_at as createdAt, m.tags, m.source_sessi
   coalesce(m.valid_from,m.created_at) as validFrom, m.valid_until as validUntil, m.supersedes,
   case when m.valid_until is null then coalesce(
     (select other.uid from memories other where other.uid = m.conflicts_with and other.valid_until is null),
-    (select other.uid from memories other where other.scope = m.scope and other.conflicts_with = m.uid and other.valid_until is null order by other.created_at desc, other.id desc limit 1)
+    (select other.uid from memories other where other.scope = m.scope and other.conflicts_with = m.uid and other.conflicts_with is not null and other.valid_until is null order by other.created_at desc, other.id desc limit 1)
   ) end as conflictsWith`
 
 function note(row: Row): MemoryItem {
@@ -230,6 +231,7 @@ export class SqliteMemory implements Memory {
     // WAL, because the CLI and `milo serve` are two processes on one store and
     // the default rollback journal would make one of them wait on the other.
     this.db.exec('pragma journal_mode = WAL')
+    this.db.exec('pragma synchronous = NORMAL')
     // And a busy timeout on top: two writers still contend, and without this the
     // loser gets `SQLITE_BUSY` instantly, which recall and the memory screen would
     // otherwise read as "nothing here".
@@ -250,6 +252,7 @@ export class SqliteMemory implements Memory {
       }
       this.db.exec('create index if not exists memories_previous on memories(scope, source_session) where valid_until is not null')
       this.db.exec('create index if not exists memories_conflicts on memories(scope, conflicts_with) where conflicts_with is not null')
+      this.db.exec('create index if not exists memories_conflicts_active on memories(scope, conflicts_with, created_at desc, id desc, uid) where conflicts_with is not null and valid_until is null')
     })
     tightenDb(this.location)
 
@@ -286,7 +289,7 @@ export class SqliteMemory implements Memory {
     // write. The day a store is big enough for that to be wrong, this is the one
     // statement that changes.
     this.vectorStmt = this.db.prepare(
-      `select ${fields}, vector from memories m where ${visible} and vector is not null`,
+      `select m.id, m.vector from memories m where ${visible} and m.vector is not null`,
     )
     this.setVectorStmt = this.db.prepare('update memories set vector = ? where uid = ? and text = ?')
     this.previousTurnStmt = this.db.prepare(`select 1 from memories where scope = ? and source_session = ?
@@ -413,6 +416,7 @@ export class SqliteMemory implements Memory {
 
   /** The notes closest to the query, by cosine, best first. */
   private nearest(key: string, query: Float32Array, limit: number, opts: RecallOptions): Row[] {
+    if (limit <= 0) return []
     let rows: VectorRow[]
     try {
       rows = this.vectorStmt.all(...bindings(key, opts)) as unknown as VectorRow[]
@@ -420,14 +424,38 @@ export class SqliteMemory implements Memory {
       logWarn(`Could not rank memory vectors: ${errorMessage(error)}`)
       return []
     }
-    return rows
-      .filter((row) => row.vector && row.vector.byteLength === query.length * 4)
-      .map((row) => ({ row, score: dot(query, toVector(row.vector!)) }))
-      .filter(entry => entry.score > 0)
-      .sort((a, b) => b.score - a.score)
-      .filter((entry, _, ranked) => !this.coverage || entry.score >= ranked[0]!.score * 0.5)
-      .slice(0, limit)
-      .map((entry) => entry.row)
+    const expectedBytes = query.length * 4
+    const scratch = new Float32Array(query.length)
+    const scratchBytes = new Uint8Array(scratch.buffer)
+    const scored: { id: number; score: number }[] = []
+    for (const row of rows) {
+      const blob = row.vector
+      if (!blob || blob.byteLength !== expectedBytes) continue
+      // Copied into a reusable aligned buffer: driver bytes belong to SQLite and may be unaligned.
+      scratchBytes.set(blob)
+      const score = dot(query, scratch)
+      if (score > 0) scored.push({ id: row.id, score })
+    }
+    if (scored.length === 0) return []
+    scored.sort((a, b) => b.score - a.score)
+    const floor = this.coverage ? scored[0]!.score * 0.5 : 0
+    const winners: number[] = []
+    for (const entry of scored) {
+      if (entry.score < floor) break
+      winners.push(entry.id)
+      if (winners.length >= limit) break
+    }
+    if (winners.length === 0) return []
+    const placeholders = winners.map(() => '?').join(', ')
+    const fetched = this.db
+      .prepare(`select m.id, ${fields} from memories m where m.id in (${placeholders})`)
+      .all(...winners) as unknown as (Row & { id: number })[]
+    const byId = new Map<number, Row>()
+    for (const row of fetched) byId.set(row.id, row)
+    return winners.flatMap((id) => {
+      const row = byId.get(id)
+      return row ? [row] : []
+    })
   }
 
   /** The question's own vector, or null with no embedder or no answer from it. */
@@ -682,7 +710,24 @@ export class SqliteMemory implements Memory {
 
         // What has survived so far, oldest first, so a duplicate folds into the
         // note that was already there rather than the other way round.
-        const kept: { uid: string; words: Set<string> }[] = []
+        interface KeptEntry {
+          index: number
+          uid: string
+          words: Set<string>
+        }
+        const kept: KeptEntry[] = []
+        const byWord = new Map<string, KeptEntry[]>()
+        const indexWords = (entry: KeptEntry, entryWords: Set<string>, previous?: Set<string>) => {
+          for (const word of entryWords) {
+            if (previous?.has(word)) continue
+            let bucket = byWord.get(word)
+            if (!bucket) {
+              bucket = []
+              byWord.set(word, bucket)
+            }
+            bucket.push(entry)
+          }
+        }
         let dropped = 0
         let folded = 0
         for (const row of rows) {
@@ -693,9 +738,27 @@ export class SqliteMemory implements Memory {
             continue
           }
 
-          const match = kept.find((held) => foldOf(held.words, words) !== 'none')
+          const candidates = new Set<KeptEntry>()
+          for (const word of words) {
+            const bucket = byWord.get(word)
+            if (!bucket) continue
+            for (const entry of bucket) candidates.add(entry)
+          }
+          const ordered = candidates.size > 1 ? [...candidates].sort((a, b) => a.index - b.index) : [...candidates]
+          let match: KeptEntry | undefined
+          let fold: 'none' | 'same' | 'keep-existing' | 'upgrade' = 'none'
+          for (const held of ordered) {
+            const candidateFold = foldOf(held.words, words)
+            if (candidateFold !== 'none') {
+              match = held
+              fold = candidateFold
+              break
+            }
+          }
           if (!match) {
-            kept.push({ uid: row.uid, words })
+            const entry: KeptEntry = { index: kept.length, uid: row.uid, words }
+            kept.push(entry)
+            indexWords(entry, words)
             continue
           }
 
@@ -703,12 +766,13 @@ export class SqliteMemory implements Memory {
           // upgrade writes the arriving row's hash, and the two would collide on
           // the `(scope, hash)` index while both are still there.
           this.forgetStmt.run(row.uid, key)
-          if (foldOf(match.words, words) === 'upgrade') {
+          if (fold === 'upgrade') {
             // The richer telling wins; the survivor's text is upgraded to it and
             // it is re-embedded below.
             this.retextStmt.run(row.text, hashOf(row.text), row.createdAt, match.uid, key)
             this.db.prepare('update memories set source_session = ?, source_quote = ? where uid = ?')
               .run(row.sourceSession, row.sourceQuote, match.uid)
+            indexWords(match, words, match.words)
             match.words = words
             upgraded.push({ uid: match.uid, text: row.text })
           }
@@ -1099,11 +1163,6 @@ function dot(a: Float32Array, b: Float32Array): number {
 
 function toBlob(vector: Float32Array): Uint8Array {
   return new Uint8Array(vector.buffer.slice(vector.byteOffset, vector.byteOffset + vector.byteLength))
-}
-
-function toVector(blob: Uint8Array): Float32Array {
-  // Copied, not a view: those bytes belong to the driver's own buffer.
-  return new Float32Array(new Uint8Array(blob).buffer)
 }
 
 /** The head of a note: what fits, and what a question refers to anyway. */
