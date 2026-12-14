@@ -851,4 +851,18 @@ describe('asking whether a session is running', () => {
     expect(await new FileSessionStore({ dir: tempDir() }).busy('calm-otter-9')).toBe(false)
     expect(await new MemorySessionStore().busy('calm-otter-9')).toBe(false)
   })
+
+  it('detects out-of-band file modifications even after caching version on save', async () => {
+    const dir = tempDir()
+    const store = new FileSessionStore({ dir })
+    const created = await store.create()
+    await store.save(created, created.version)
+
+    const other = new FileSessionStore({ dir })
+    const loaded = await other.load(created.id)
+    expect(loaded).not.toBeNull()
+    await other.save({ ...loaded!, title: 'updated externally' }, loaded!.version)
+
+    await expect(store.save({ ...created, title: 'stale writer' }, created.version + 1)).rejects.toThrow(/version/i)
+  })
 })

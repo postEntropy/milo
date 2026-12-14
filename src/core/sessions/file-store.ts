@@ -97,7 +97,8 @@ export interface FileSessionStoreOptions {
 export class FileSessionStore implements SessionStore {
   private readonly dir: string
   private readonly now: () => number
-  private queue: Promise<unknown> = Promise.resolve()
+  /** Serialize writes per session/binding key instead of blocking all sessions on one queue. */
+  private readonly writes = new KeyedMutex()
   /** Who holds a session in this process, so a turn waits on its own mutex. */
   private readonly leases = new KeyedMutex()
   /**
@@ -108,6 +109,8 @@ export class FileSessionStore implements SessionStore {
   private readonly pending = new Map<string, SessionRecord>()
   /** Reuse list rows until a session file changes; the stored transcript is much larger. */
   private readonly summaries = new Map<string, { fingerprint: string; summary: SessionSummary }>()
+  /** Reuse stored revision when the file fingerprint on disk has not changed. */
+  private readonly versions = new Map<string, { fingerprint: string; version: number }>()
 
   constructor(options: FileSessionStoreOptions) {
     this.dir = options.dir
@@ -139,7 +142,7 @@ export class FileSessionStore implements SessionStore {
     surface?: SessionSurface,
     botId?: string,
   ): Promise<SessionRecord> {
-    return this.run(() => {
+    return this.run('__create__', () => {
       const timestamp = this.now()
       const id = generateNickname(
         (candidate) => this.pending.has(candidate) || existsSync(this.fileFor(candidate)),
@@ -172,7 +175,10 @@ export class FileSessionStore implements SessionStore {
     const file = this.fileFor(id)
     if (!existsSync(file)) return null
     try {
-      return parseRecord(JSON.parse(readFileSync(file, 'utf8')))
+      const fingerprint = this.fingerprint(file)
+      const parsed = parseRecord(JSON.parse(readFileSync(file, 'utf8')))
+      if (parsed && fingerprint) this.versions.set(id, { fingerprint, version: parsed.version })
+      return parsed
     } catch (error) {
       logWarn(`dropping unreadable session ${id}: ${errorMessage(error)}`)
       return null
@@ -183,19 +189,20 @@ export class FileSessionStore implements SessionStore {
     if (!isValidSessionId(record.id)) {
       throw new Error(`Invalid session id: ${record.id}`)
     }
-    await this.run(async () => {
+    await this.run(`session:${record.id}`, async () => {
       ensurePrivateDir(this.dir)
       const file = this.fileFor(record.id)
       // The lock is what makes read-revision-then-rename one step across
       // processes; without it both writers could read the same revision and
       // both believe they were up to date.
       await this.withLock(file, async () => {
-        const actual = this.storedVersion(file)
+        const actual = this.storedVersion(record.id, file)
         if (actual !== expectedVersion) {
           throw new SessionConflictError(record.id, expectedVersion, actual)
         }
-        await writePrivateFile(file, `${JSON.stringify({ ...record, version: expectedVersion + 1 }, null, 2)}\n`)
-        this.cacheSummary(record.id, file, toSummary({ ...record, version: expectedVersion + 1 }))
+        const nextRecord = { ...record, version: expectedVersion + 1 }
+        await writePrivateFile(file, `${JSON.stringify(nextRecord, null, 2)}\n`)
+        this.cacheSummary(record.id, file, toSummary(nextRecord), nextRecord.version)
         // Materialized: from here the record is the file's, and a load reads it
         // from disk rather than from the in-memory copy.
         this.pending.delete(record.id)
@@ -204,8 +211,13 @@ export class FileSessionStore implements SessionStore {
   }
 
   /** The revision on disk; only a missing file is a new record. */
-  private storedVersion(file: string): number {
+  private storedVersion(id: string, file: string): number {
     if (!existsSync(file)) return INITIAL_SESSION_VERSION
+    const fingerprint = this.fingerprint(file)
+    if (fingerprint) {
+      const cached = this.versions.get(id)
+      if (cached && cached.fingerprint === fingerprint) return cached.version
+    }
     let record: SessionRecord | null
     try {
       record = parseRecord(JSON.parse(readFileSync(file, 'utf8')))
@@ -213,6 +225,7 @@ export class FileSessionStore implements SessionStore {
       throw new Error(`Cannot save over unreadable session file ${file}: ${errorMessage(error)}`)
     }
     if (!record) throw new Error(`Cannot save over invalid session file ${file}.`)
+    if (fingerprint) this.versions.set(id, { fingerprint, version: record.version })
     return record.version
   }
 
@@ -389,6 +402,7 @@ export class FileSessionStore implements SessionStore {
         this.pending.delete(id)
         rmSync(file, { force: true })
         this.summaries.delete(id)
+        this.versions.delete(id)
       } finally {
         await release()
       }
@@ -400,20 +414,22 @@ export class FileSessionStore implements SessionStore {
   private fingerprint(file: string): string | null {
     try {
       const info = statSync(file, { bigint: true })
-      return `${info.size}:${info.mtimeNs}:${info.ctimeNs}`
+      return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`
     } catch {
       return null
     }
   }
 
-  private cacheSummary(id: string, file: string, summary: SessionSummary): void {
+  private cacheSummary(id: string, file: string, summary: SessionSummary, version?: number): void {
     const fingerprint = this.fingerprint(file)
-    if (fingerprint) this.summaries.set(id, { fingerprint, summary })
+    if (!fingerprint) return
+    this.summaries.set(id, { fingerprint, summary })
+    if (version !== undefined) this.versions.set(id, { fingerprint, version })
   }
 
   async fork(sourceId: string, options?: { upToTurn?: number; title?: string; scope?: MemoryScope }): Promise<SessionRecord | null> {
     if (!isValidSessionId(sourceId)) return null
-    return this.run(async () => {
+    return this.run('__create__', async () => {
       const source = await this.load(sourceId)
       if (!source) return null
 
@@ -506,6 +522,7 @@ export class FileSessionStore implements SessionStore {
         this.pending.delete(summary.id)
         rmSync(this.fileFor(summary.id), { force: true })
         this.summaries.delete(summary.id)
+        this.versions.delete(summary.id)
         removed.push(summary.id)
       } finally {
         await lease.release()
@@ -539,7 +556,7 @@ export class FileSessionStore implements SessionStore {
 
   async setBinding(scopeKey: string, id: string): Promise<void> {
     if (!isValidSessionId(id)) return
-    await this.run(async () => {
+    await this.run(`binding:${scopeKey}`, async () => {
       const file = this.bindingFile(scopeKey)
       ensurePrivateDir(path.dirname(file))
       await writePrivateFile(file, `${JSON.stringify(id)}\n`)
@@ -591,14 +608,14 @@ export class FileSessionStore implements SessionStore {
     return path.join(this.dir, BINDINGS_DIR, `${safe}-${digest}.json`)
   }
 
-  /** Runs `work` after every previously queued write has finished. */
-  private run<T>(work: () => T): Promise<T> {
-    const next = this.queue.then(work)
-    this.queue = next.then(
-      () => undefined,
-      () => undefined,
-    )
-    return next
+  /** Runs `work` after any earlier write for the same key has finished. */
+  private async run<T>(key: string, work: () => T | Promise<T>): Promise<T> {
+    const release = await this.writes.acquire(key)
+    try {
+      return await work()
+    } finally {
+      release()
+    }
   }
 }
 
