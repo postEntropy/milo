@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   exportInstallation,
   formatBackupSummary,
@@ -14,7 +14,14 @@ import { loadSqlite } from '../src/core/memory/sql.js'
 import { formatInstallVersion, readInstallVersion } from '../src/core/version.js'
 import { runExport } from '../src/bin/export.js'
 import { runImport } from '../src/bin/import.js'
-import { runUpdate, type CommandOutcome } from '../src/bin/update.js'
+
+// Keep update tests isolated from any live systemd user service on the host.
+vi.mock('../src/bin/service.js', () => ({
+  restartInstalledServiceIfActive: () => ({ installed: false, restarted: false }),
+}))
+
+const { runUpdate } = await import('../src/bin/update.js')
+type CommandOutcome = import('../src/bin/update.js').CommandOutcome
 
 const dirs: string[] = []
 
