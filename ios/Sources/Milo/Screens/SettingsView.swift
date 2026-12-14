@@ -1828,7 +1828,7 @@ private enum KeyGroup: String, CaseIterable {
             return ids
         case .audio: return ["groq"]
         case .search: return ["tavily", "exa", "parallel"]
-        case .gateways: return ["telegram", "discord"]
+        case .gateways: return ["telegram", "discord", "web"]
         }
     }
 
@@ -2113,9 +2113,11 @@ private struct WebSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var host = ""
     @State private var port = ""
+    @State private var tokenDraft = ""
+    @State private var tokenBusy = false
     @FocusState private var field: Field?
 
-    private enum Field: Hashable { case host, port }
+    private enum Field: Hashable { case host, port, token }
 
     var body: some View {
         List {
@@ -2146,6 +2148,57 @@ private struct WebSettingsView: View {
                 Text("Address")
             } footer: {
                 Text("Read when milo serve starts. Anything but loopback is reachable from the network — the token is then the only thing between a stranger and this install.")
+            }
+
+            Section {
+                let state = model.auth?.gateways["web"]
+                let configured = state?.set == true
+                HStack {
+                    Text("Web token")
+                    Spacer()
+                    Text(configured ? (state?.masked ?? "Set") : "Random per run")
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(configured ? MiloTheme.foreground : MiloTheme.muted)
+                }
+                TextField("Paste or generate a token", text: $tokenDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($field, equals: .token)
+                HStack {
+                    Button("Generate") {
+                        tokenDraft = (0..<24).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+                    }
+                    .disabled(tokenBusy)
+                    Spacer()
+                    if configured {
+                        Button("Clear", role: .destructive) {
+                            Task {
+                                tokenBusy = true
+                                defer { tokenBusy = false }
+                                await model.removeSecret(group: "gateways", id: "web")
+                                tokenDraft = ""
+                            }
+                        }
+                        .disabled(tokenBusy)
+                    }
+                    Button("Save") {
+                        let value = tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !value.isEmpty else { return }
+                        Task {
+                            tokenBusy = true
+                            defer { tokenBusy = false }
+                            if await model.saveSecret(group: "gateways", id: "web", value: value) {
+                                tokenDraft = ""
+                                field = nil
+                            }
+                        }
+                    }
+                    .disabled(tokenBusy || tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            } header: {
+                Text("Persistent token")
+            } footer: {
+                Text("Stored in auth.json (gateways.web) or MILO_WEB_TOKEN. When unset, milo serve generates a fresh token on each run. Restart milo serve after changing.")
             }
 
             SettingsErrorSection()

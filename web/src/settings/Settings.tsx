@@ -1031,7 +1031,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                     ])].filter((id) => id !== 'groq' && id !== 'chatgpt' && !data.presets.some((item) => item.id === id && item.oauth))
                   : group === 'audio' ? ['groq']
                   : group === 'search' ? ['tavily', 'exa', 'parallel']
-                  : ['telegram', 'discord']
+                  : ['telegram', 'discord', 'web']
                 const label = group === 'providers' ? 'Providers' : group === 'audio' ? 'Audio' : group === 'search' ? 'Web search' : 'Gateways'
                 const orderedIds = [...ids].sort((a, b) => Number(Boolean(data.auth[group]?.[b]?.set)) - Number(Boolean(data.auth[group]?.[a]?.set)))
                 const configuredCount = orderedIds.filter((id) => data.auth[group]?.[id]?.set).length
@@ -2095,50 +2095,152 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
 
           {/* ── Web ──────────────────────────────────────────────────── */}
           <Section title="Web" description="Where this web interface listens when served by Milo." active={current === 'web'}>
-            <SettingsGroup
-              title="Server"
-              footer="Binding outside loopback (127.0.0.1) exposes Milo on your network, protected only by the URL token."
-            >
-              <SettingRow
-                label="Serve with milo serve"
-                badge={<span className="settings-tag" title="Requires restarting milo serve">Restart server</span>}
-                description="Start the web UI alongside your chat gateways."
+            <div className="settings-groups-stack">
+              <SettingsGroup
+                title="Server"
+                footer="Binding outside loopback (127.0.0.1) exposes Milo on your network, protected only by the URL token."
               >
-                <Switch
-                  label="Serve it with milo serve"
-                  checked={draft.web.enabled}
-                  onChange={(next) => update(['web', 'enabled'], next)}
-                />
-              </SettingRow>
-              <SettingRow
-                label="Bind address"
-                description="Network interface to listen on."
-                htmlFor="web-host"
-              >
-                <input
-                  id="web-host"
-                  className="settings-input settings-input-md"
-                  value={draft.web.host}
-                  onChange={(event) => update(['web', 'host'], event.target.value)}
-                  placeholder="127.0.0.1"
-                />
-              </SettingRow>
-              <SettingRow
-                label="Port"
-                description="TCP port (0–65535)."
-                htmlFor="web-port"
-              >
-                <input
-                  id="web-port"
-                  className="settings-input settings-input-num"
-                  type="number"
-                  min="0"
-                  max="65535"
-                  value={draft.web.port}
-                  onChange={(event) => update(['web', 'port'], Number(event.target.value))}
-                />
-              </SettingRow>
-            </SettingsGroup>
+                <SettingRow
+                  label="Serve with milo serve"
+                  badge={<span className="settings-tag" title="Requires restarting milo serve">Restart server</span>}
+                  description="Start the web UI alongside your chat gateways."
+                >
+                  <Switch
+                    label="Serve it with milo serve"
+                    checked={draft.web.enabled}
+                    onChange={(next) => update(['web', 'enabled'], next)}
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="Bind address"
+                  description="Network interface to listen on."
+                  htmlFor="web-host"
+                >
+                  <input
+                    id="web-host"
+                    className="settings-input settings-input-md"
+                    value={draft.web.host}
+                    onChange={(event) => update(['web', 'host'], event.target.value)}
+                    placeholder="127.0.0.1"
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="Port"
+                  description="TCP port (0–65535)."
+                  htmlFor="web-port"
+                >
+                  <input
+                    id="web-port"
+                    className="settings-input settings-input-num"
+                    type="number"
+                    min="0"
+                    max="65535"
+                    value={draft.web.port}
+                    onChange={(event) => update(['web', 'port'], Number(event.target.value))}
+                  />
+                </SettingRow>
+              </SettingsGroup>
+
+              {(() => {
+                const slot = 'gateways:web'
+                const configured = Boolean(data.auth.gateways?.web?.set)
+                const editing = editingSecret === slot
+                const draftToken = secrets[slot] ?? ''
+                return (
+                  <SettingsGroup
+                    title="Persistent token"
+                    meta={configured ? 'Set' : 'Random per run'}
+                    footer="Stored in auth.json (gateways.web) or MILO_WEB_TOKEN. When unset, milo serve generates a fresh token on each run. Restart milo serve after changing."
+                  >
+                    <div className={`settings-row settings-key-row${editing ? ' is-editing' : ''}`}>
+                      <div className="settings-key-main">
+                        <div className="settings-key-identity">
+                          <span className="settings-row-label">Web token</span>
+                          <span className={`settings-key-status${configured ? ' is-set' : ''}`}>
+                            {configured ? data.auth.gateways?.web?.masked : 'Not set'}
+                          </span>
+                        </div>
+                        <div className="settings-inline-actions">
+                          <button
+                            className="button settings-btn-sm"
+                            type="button"
+                            aria-expanded={editing}
+                            onClick={() => {
+                              if (editing) setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
+                              setEditingSecret(editing ? null : slot)
+                            }}
+                          >
+                            {editing ? 'Cancel' : configured ? 'Replace' : 'Set token'}
+                          </button>
+                          {configured && (
+                            <button
+                              className="button danger settings-btn-sm"
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await api('remove-secret', { group: 'gateways', id: 'web' })
+                                  setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
+                                  setEditingSecret(null)
+                                  await load()
+                                  setNotice({ text: 'Web token cleared. Restart milo serve to use a per-run token.', error: false })
+                                } catch (error) {
+                                  setNotice({ text: message(error), error: true })
+                                }
+                              }}
+                            >
+                              Clear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {editing && (
+                        <div className="settings-key-editor settings-input-action">
+                          <input
+                            className="settings-input"
+                            aria-label="Persistent web token"
+                            type="text"
+                            autoComplete="off"
+                            placeholder="Paste or generate a token…"
+                            value={draftToken}
+                            onChange={(event) => setSecrets((cur) => ({ ...cur, [slot]: event.target.value }))}
+                          />
+                          <button
+                            className="button settings-btn-sm"
+                            type="button"
+                            onClick={() => {
+                              const bytes = new Uint8Array(24)
+                              crypto.getRandomValues(bytes)
+                              const generated = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+                              setSecrets((cur) => ({ ...cur, [slot]: generated }))
+                            }}
+                          >
+                            Generate
+                          </button>
+                          <button
+                            className="button primary settings-btn-sm"
+                            type="button"
+                            disabled={!draftToken.trim()}
+                            onClick={async () => {
+                              try {
+                                await api('save-secret', { group: 'gateways', id: 'web', value: draftToken.trim() })
+                                setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
+                                setEditingSecret(null)
+                                await load()
+                                setNotice({ text: 'Web token saved. Restart milo serve to apply it.', error: false })
+                              } catch (error) {
+                                setNotice({ text: message(error), error: true })
+                              }
+                            }}
+                          >
+                            Save
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </SettingsGroup>
+                )
+              })()}
+            </div>
           </Section>
 
         </div>

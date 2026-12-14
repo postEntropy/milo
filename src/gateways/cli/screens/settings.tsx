@@ -100,6 +100,7 @@ const KEY_SLOTS: KeySlot[] = [
   { id: 'groq', label: 'Groq (audio transcription)', env: 'GROQ_API_KEY', kind: 'audio' },
   { id: 'telegram', label: 'Telegram bot', env: 'TELEGRAM_BOT_TOKEN', kind: 'gateway' },
   { id: 'discord', label: 'Discord bot', env: 'DISCORD_BOT_TOKEN', kind: 'gateway' },
+  { id: 'web', label: 'Web token', env: 'MILO_WEB_TOKEN', kind: 'gateway' },
 ]
 
 /**
@@ -233,7 +234,7 @@ type View =
   | { kind: 'gateways' }
   | { kind: 'gatewayFlow'; id: GatewayId; steps: FlowStep[]; step: FlowStep }
   | { kind: 'web' }
-  | { kind: 'webEdit'; field: 'host' | 'port' }
+  | { kind: 'webEdit'; field: 'host' | 'port' | 'token' }
   | { kind: 'memory' }
   | { kind: 'memoryConfirm' }
   | { kind: 'memoryKey' }
@@ -1060,6 +1061,7 @@ export function SettingsScreen({
     },
     { label: 'Address', hint: config.web.host },
     { label: 'Port', hint: String(config.web.port) },
+    { label: 'Token', hint: keyState(KEY_SLOTS.find((slot) => slot.id === 'web')!, auth) },
   ]
 
   /** Step-by-step, like the provider flow: token, access, then enable. */
@@ -1559,7 +1561,8 @@ export function SettingsScreen({
           setNotices([])
           if (index === 0) patchConfig({ web: { ...config.web, enabled: !config.web.enabled } })
           else if (index === 1) go({ kind: 'webEdit', field: 'host' }, config.web.host)
-          else go({ kind: 'webEdit', field: 'port' }, String(config.web.port))
+          else if (index === 2) go({ kind: 'webEdit', field: 'port' }, String(config.web.port))
+          else go({ kind: 'webEdit', field: 'token' }, '')
         } else if (key.escape) go({ kind: 'menu' })
         break
 
@@ -1808,7 +1811,7 @@ export function SettingsScreen({
                 tone: 'danger',
               },
         ])
-      } else {
+      } else if (view.field === 'port') {
         const port = Number(value.trim())
         if (Number.isInteger(port) && port >= 0 && port <= 65535) {
           updateConfig((current) => ({ ...current, web: { ...current.web, port } }))
@@ -1817,6 +1820,17 @@ export function SettingsScreen({
           // Kept, not saved as something the server cannot bind: a bad value here
           // would be a web UI that silently never starts.
           setNotices([{ text: `"${value.trim()}" is not a port — the previous one stands`, tone: 'danger' }])
+        }
+      } else {
+        const token = value.trim()
+        if (!token) {
+          if (patchAuth((current) => { delete current.gateways.web })) {
+            setNotices([{ text: 'Web token cleared — milo serve will mint a fresh token per run.', tone: 'success' }])
+          }
+        } else {
+          if (patchAuth((current) => { current.gateways.web = token })) {
+            setNotices([{ text: 'Persistent web token saved. Restart milo serve to apply it.', tone: 'success' }])
+          }
         }
       }
       go({ kind: 'web' })
@@ -2112,7 +2126,9 @@ export function SettingsScreen({
             <Text color={theme.accent}>
               {view.field === 'host'
                 ? 'The address the web UI binds to. 127.0.0.1 keeps it on this machine; 0.0.0.0 accepts every interface it is reached on.'
-                : 'The port the web UI listens on. 0 lets the system pick a free one.'}
+                : view.field === 'port'
+                  ? 'The port the web UI listens on. 0 lets the system pick a free one.'
+                  : 'Persistent web token (leave empty to clear and mint a fresh token per run).'}
             </Text>
             <Box>
               <Text color={theme.accent}>❯ </Text>
