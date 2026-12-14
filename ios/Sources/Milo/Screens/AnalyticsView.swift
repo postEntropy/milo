@@ -198,7 +198,7 @@ private enum AnalyticsViewMode: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .traces: return "Traces"
+        case .traces: return "Events"
         case .turns: return "Turns"
         }
     }
@@ -429,7 +429,7 @@ struct AnalyticsView: View {
     private enum Route: Hashable {
         case detail(String)
     }
-    @State private var viewMode: AnalyticsViewMode = .traces
+    @State private var viewMode: AnalyticsViewMode = .turns
     @State private var report: AnalyticsReport?
     @State private var turnsReport: AnalyticsTurnsReport?
     /// Full model breakdown for the active period/event filter, kept stable when a single
@@ -2621,6 +2621,15 @@ private struct TurnTimelineCard: View {
                                 .padding(.horizontal, MiloTheme.Space.two + 2)
                                 .padding(.vertical, 2)
                                 .background(MiloTheme.danger.opacity(0.16), in: Capsule())
+                        } else if turn.failures > 0 {
+                            Text("\(turn.failures) \(turn.failures == 1 ? "issue" : "issues")")
+                                .font(MiloTheme.Text.meta.weight(.semibold))
+                                .foregroundStyle(MiloTheme.muted)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .padding(.horizontal, MiloTheme.Space.two + 2)
+                                .padding(.vertical, 2)
+                                .background(MiloTheme.surfaceRaised, in: Capsule())
                         }
 
                         Spacer(minLength: MiloTheme.Space.two)
