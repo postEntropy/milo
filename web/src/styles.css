@@ -481,6 +481,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .welcome-description.is-path { font-family: var(--font-mono); font-size: var(--text-xs); }
 .welcome-description.is-error { color: var(--danger); font-size: var(--text-xs); }
 .suggestion-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: min(620px, 100%); gap: var(--space-6); margin-top: var(--space-9); }
+.suggestion-grid.is-single { grid-template-columns: minmax(0, 1fr); width: min(440px, 100%); }
+.suggestion-grid.is-single .suggestion { flex-direction: row; align-items: center; gap: var(--space-5); padding: var(--space-5) var(--space-6); }
 .suggestion { position: relative; display: flex; min-width: 0; flex-direction: column; align-items: flex-start; justify-content: space-between; gap: var(--space-6); border: 0; border-radius: var(--radius-lg); background: var(--surface); padding: var(--space-7); color: var(--fg-2); text-align: start; overflow-wrap: anywhere; transition: background var(--motion-fast), transform var(--motion-fast), box-shadow var(--motion-fast); }
 .suggestion:hover { background: var(--accent-wash); transform: translateY(-2px); box-shadow: var(--shadow-menu); }
 .suggestion:focus-visible { outline: 2px solid var(--fg); outline-offset: 3px; }
@@ -501,6 +503,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   .welcome-mark { width: 52px; height: 52px; margin-bottom: var(--space-5); }
   .welcome-mark.is-bot { width: 84px; height: 84px; }
   .suggestion-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-5); margin-top: var(--space-7); }
+  .suggestion-grid.is-single { grid-template-columns: minmax(0, 1fr); }
   .suggestion { padding: var(--space-6); gap: var(--space-5); }
 }
 .message { display: flex; max-width: 940px; gap: var(--space-7); margin: 0 auto; padding: var(--space-6) 0; }

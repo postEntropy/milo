@@ -530,7 +530,7 @@ export const MessageList = memo(function MessageList({
         <h1 id="welcome-title">What’s on your mind?</h1>
         <p className="welcome-description">Let’s make something of it.</p>
         {suggestions && suggestions.length > 0 && (
-          <div className="suggestion-grid">
+          <div className={`suggestion-grid${suggestions.length === 1 ? ' is-single' : ''}`}>
             {suggestions.map((item) => {
               const isResume = Boolean(item.action?.startsWith('resume:'))
               return (
