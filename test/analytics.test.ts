@@ -148,6 +148,39 @@ describe('analytics', () => {
     const byQuery = await analyticsTurns({ query: 'sess-2', days: 1 })
     expect(byQuery.total).toBe(2)
   })
+
+  it('hydrates compacted payloads when reading event details', async () => {
+    const at = new Date().toISOString()
+    const bigSystem = 'S'.repeat(600)
+    const bigMessage = { role: 'user', content: [{ type: 'text', text: 'M'.repeat(600) }] }
+    const bigTools = [{ name: 'read_file', description: 'T'.repeat(600) }]
+    fileTraces.record({
+      id: 'compacted-1',
+      at,
+      event: 'model.request',
+      ok: true,
+      ms: 50,
+      input: { system: bigSystem, messages: [bigMessage], tools: bigTools },
+    })
+
+    const detail = await analyticsDetail('compacted-1')
+    expect(detail.event.input).toEqual({
+      system: bigSystem,
+      messages: [bigMessage],
+      tools: bigTools,
+    })
+  })
+
+  it('keeps a recovered turn marked ok while still counting failed steps', async () => {
+    const t0 = Date.parse('2026-11-16T12:00:00.000Z')
+    const iso = (offsetMs: number) => new Date(t0 + offsetMs).toISOString()
+    fileTraces.record({ id: 'tool-miss', session: 'sess-rec', turn: 'turn-rec', event: 'tool.call', ok: false, startedAt: iso(10), at: iso(50), ms: 40, tool: 'read_file', error: 'ENOENT' })
+    fileTraces.record({ id: 'tool-hit', session: 'sess-rec', turn: 'turn-rec', event: 'tool.call', ok: true, startedAt: iso(60), at: iso(100), ms: 40, tool: 'read_file' })
+    fileTraces.record({ id: 'turn-rec-ev', session: 'sess-rec', turn: 'turn-rec', event: 'turn', ok: true, startedAt: iso(0), at: iso(200), ms: 200, model: 'model-a' })
+
+    const report = await sessionTraces('sess-rec')
+    expect(report.turns[0]).toMatchObject({ id: 'turn-rec', ok: true, failures: 1 })
+  })
 })
 
 it('serves full details only through the authenticated analytics API', async () => {

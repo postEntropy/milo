@@ -2,7 +2,7 @@ import { createReadStream } from 'node:fs'
 import { open, stat } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { tracesFile } from './config/paths.js'
-import type { TraceEvent } from './traces.js'
+import { hydrateTraceEvent, type TraceEvent } from './traces.js'
 
 export interface AnalyticsEvent {
   id: string
@@ -18,6 +18,7 @@ export interface AnalyticsEvent {
   session?: string
   turn?: string
   callId?: string
+  parentCallId?: string
   tool?: string
   inputTokens?: number
   outputTokens?: number
@@ -301,7 +302,7 @@ function groupTurns(events: AnalyticsEvent[]): SessionTraceTurn[] {
       endedAt: new Date(group.maxEnd).toISOString(),
       ms: group.turnEvent ? group.turnEvent.ms : group.spanMs,
       spanMs: Math.max(group.spanMs, group.turnEvent?.ms ?? 0),
-      ok: group.turnEvent ? group.turnEvent.ok && failures === 0 : failures === 0,
+      ok: group.turnEvent ? group.turnEvent.ok : failures === 0,
       ...(group.session ? { session: group.session } : {}),
       ...(model ? { model } : {}),
       ...(surface ? { surface } : {}),
@@ -455,10 +456,11 @@ export async function analyticsDetail(id: string): Promise<{ event: TraceEvent; 
   const entries = await readEvents(id)
   const found = entries.find((entry) => entry.id === id)
   if (!found?.full) throw new Error('This trace is no longer in the execution log. Refresh the list.')
+  const event = hydrateTraceEvent(found.full)
   const turn = found.event.turn
   if (typeof turn === 'string') {
     return {
-      event: found.full,
+      event,
       related: entries.filter((entry) => entry.event.turn === turn && entry.id !== id).map((entry) => ({ id: entry.id, event: entry.event })),
     }
   }
@@ -466,7 +468,7 @@ export async function analyticsDetail(id: string): Promise<{ event: TraceEvent; 
     const winStart = eventStartMs(found.event) - 1000
     const winEnd = eventEndMs(found.event) + 1000
     return {
-      event: found.full,
+      event,
       related: entries
         .filter((entry) =>
           entry.id !== id
@@ -478,5 +480,5 @@ export async function analyticsDetail(id: string): Promise<{ event: TraceEvent; 
         .map((entry) => ({ id: entry.id, event: entry.event })),
     }
   }
-  return { event: found.full, related: [] }
+  return { event, related: [] }
 }
