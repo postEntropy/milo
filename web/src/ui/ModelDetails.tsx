@@ -8,6 +8,12 @@ const MODALITIES: Array<{ id: InputModality; icon: IconName; label: string }> = 
   { id: 'file', icon: 'file', label: 'File input' },
 ]
 
+/** The model's display name with hyphens softened to spaces, falling back to its id. */
+export function modelDisplayName(model: Pick<ModelInfo, 'id' | 'name'>): string {
+  const name = model.name?.trim()
+  return name ? name.replace(/-/g, ' ') : model.id
+}
+
 /** The model's confirmed input types and context window, drawn the same everywhere. */
 export function ModelDetails({ model }: { model: ModelInfo }) {
   const modalities = model.inputModalities

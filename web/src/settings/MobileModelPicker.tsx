@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ModelInfo } from '../../../src/core/providers/models.js'
 import { Icon } from '../ui/Icons.js'
-import { ModelDetails } from '../ui/ModelDetails.js'
+import { ModelDetails, modelDisplayName } from '../ui/ModelDetails.js'
 import { ProviderMark } from '../ui/ProviderMark.js'
 
 type Preset = { id: string; name: string; models: string[] }
@@ -154,6 +154,7 @@ export function MobileModelSheet({
         ) : (
           shown.map((item) => {
             const isChosen = item.id === model && browsing === provider
+            const displayName = modelDisplayName(item)
             return (
               <button
                 key={item.id}
@@ -166,7 +167,8 @@ export function MobileModelSheet({
                 }}
               >
                 <div className="mobile-model-item-main">
-                  <span className="mobile-model-item-id">{item.id}</span>
+                  <span className="mobile-model-item-id">{displayName}</span>
+                  {displayName !== item.id && <span className="model-picker-id">{item.id}</span>}
                   <ModelDetails model={item} />
                 </div>
                 {isChosen && <Icon name="check" size={16} />}

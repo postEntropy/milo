@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { ModelInfo } from '../../../src/core/providers/models.js'
 import { Icon } from './Icons.js'
-import { ModelDetails } from './ModelDetails.js'
+import { ModelDetails, modelDisplayName } from './ModelDetails.js'
 import { ProviderMark } from './ProviderMark.js'
 
 type Preset = { id: string; name: string }
@@ -86,6 +86,7 @@ export function ModelPicker({ presets, provider, model, browsing, catalog, onBro
           : shown.length === 0 && !canUseManual ? <p className="model-picker-note">{catalog.length === 0 ? note ?? 'This provider reports no models. Type a model ID above to use it.' : 'No model matches that.'}</p>
             : shown.map((item) => {
               const isChosen = item.id === model && browsing === provider
+              const displayName = modelDisplayName(item)
               return <button
                 key={item.id}
                 type="button"
@@ -93,7 +94,10 @@ export function ModelPicker({ presets, provider, model, browsing, catalog, onBro
                 aria-current={isChosen ? 'true' : undefined}
                 onClick={() => onPick(item.id)}
               >
-                <span className="model-picker-name">{item.id}</span>
+                <span className="model-picker-text">
+                  <span className="model-picker-name">{displayName}</span>
+                  {displayName !== item.id && <span className="model-picker-id">{item.id}</span>}
+                </span>
                 <ModelDetails model={item} />
                 {isChosen && <Icon name="check" size={14} />}
               </button>
