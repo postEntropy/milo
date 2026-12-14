@@ -58,6 +58,7 @@ export function createGmailTools(account: GoogleAccount | null): Tool<unknown>[]
       `Search the connected Gmail account and list what matched. Read-only: Milo does not send, archive, label or delete mail. ${MAIL_IS_DATA}`,
     schema: searchSchema,
     readOnly: true,
+    concurrent: true,
     async execute(args) {
       const got = await token()
       if (!got.ok) return { content: got.error, isError: true }
@@ -83,6 +84,7 @@ export function createGmailTools(account: GoogleAccount | null): Tool<unknown>[]
     description: `Read one message in full, by the id gmail_search returned, or read on from an offset when a body was cut. Read-only. ${MAIL_IS_DATA}`,
     schema: readSchema,
     readOnly: true,
+    concurrent: true,
     async execute(args) {
       const got = await token()
       if (!got.ok) return { content: got.error, isError: true }

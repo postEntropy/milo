@@ -39,6 +39,7 @@ export function createDriveTools(account: GoogleAccount | null): Tool<unknown>[]
       'Search the connected Google Drive and list what matched. Read-only: Milo does not create, move, share or delete anything.',
     schema: searchSchema,
     readOnly: true,
+    concurrent: true,
     async execute(args) {
       const got = await token()
       if (!got.ok) return { content: got.error, isError: true }
@@ -68,6 +69,7 @@ export function createDriveTools(account: GoogleAccount | null): Tool<unknown>[]
       'Read one Drive file as text, by the id drive_search returned. Google Docs and Sheets come back exported; a folder says what it is. Read-only.',
     schema: readSchema,
     readOnly: true,
+    concurrent: true,
     async execute(args) {
       const got = await token()
       if (!got.ok) return { content: got.error, isError: true }

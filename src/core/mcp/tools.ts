@@ -87,6 +87,7 @@ export function createMcpTools(
       schema: z.record(z.string(), z.unknown()),
       parameters: inputSchema(definition),
       readOnly: source.readOnly.includes(definition.name),
+      concurrent: source.readOnly.includes(definition.name),
       async execute(args, ctx): Promise<ToolResult> {
         const result = await call(definition.name, args, ctx.signal)
         return mcpToolResult(source.server, definition.name, result)

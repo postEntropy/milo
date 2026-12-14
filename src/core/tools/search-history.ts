@@ -35,6 +35,7 @@ export const searchHistoryTool: Tool<SearchHistoryArgs> = {
     'Search your own past sessions: what was asked, what you answered, and which tools ran, across sessions and days. Use it when the user refers to something from an earlier session, or when you need to know what you already tried. Pass `session` to stay inside one session — `recall` tells you which one. It reads the log on this machine — the raw files are `~/.milo/history/*.jsonl` — in plain text; it does not search the web.',
   schema,
   readOnly: true,
+  concurrent: true,
   async execute(args) {
     const limit = args.limit ?? DEFAULT_LIMIT
     // One extra, so we can say whether there is more than we are showing.

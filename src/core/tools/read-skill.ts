@@ -30,6 +30,7 @@ export function createReadSkillTool(skills: SkillLibrary): Tool<SkillArgs> {
       'Read a skill\'s full instructions by name — the body behind the one-line index in your "## Skills" section. Call it when the task at hand matches a skill, to follow its procedure, and when the user asks what a skill says or contains. Load it before you start, not after.',
     schema,
     readOnly: true,
+    concurrent: true,
     async execute(args) {
       const skill = skills.find(args.name)
       if (!skill) {

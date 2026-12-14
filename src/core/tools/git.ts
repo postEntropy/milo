@@ -179,6 +179,7 @@ export const gitTool: Tool<GitArgs> = {
     'Read a git repository: the working tree (`status`), changes (`diff`), history (`log`, `show`) or who last changed a line (`blame`). Runs in `repo` (or the session directory when omitted). Read-only, so it never asks. Commits are made with `git_commit`.',
   schema: readSchema,
   readOnly: true,
+  concurrent: true,
   async execute(args, ctx) {
     const { action } = args
     const allowed = READ_ARGS[action]

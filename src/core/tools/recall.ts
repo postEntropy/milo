@@ -25,6 +25,7 @@ export const recallTool: Tool<RecallArgs> = {
     'Find an earlier session again: which one it was, when it happened and what it was about, in a few bullets. Use it when the user reaches for something from before — "that thing we did last week", "the session where we changed auth" — and you want the session back, not a quote. It ranks saved sessions by how well they match your words, so describe the topic rather than quoting it. It tells you which session: `search_history` with `session` gives the exact turns inside it, and `/resume <id>` opens it again. Each one also names what it is tied to — the routine whose run it was, the project it worked in, the jobs it started — by id, so the context can be followed from one object to the next instead of searched again. It reads this machine\'s own sessions; it does not search the web.',
   schema,
   readOnly: true,
+  concurrent: true,
   async execute(args, ctx) {
     if (!ctx.recall) {
       return { content: 'Past sessions are not available in this session.', isError: true }
