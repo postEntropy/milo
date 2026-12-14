@@ -86,3 +86,44 @@ export function appendDeltas(parts: TranscriptPart[], batch: readonly PendingDel
   }
   return next
 }
+
+/**
+ * Releases one animation frame's slice from buffered text/reasoning deltas so
+ * bursty server chunks glide onto the screen smoothly while staying caught up.
+ */
+export function takeSmoothDeltas(
+  batch: readonly PendingDelta[],
+): { emit: PendingDelta[]; rest: PendingDelta[] } {
+  if (batch.length === 0) return { emit: [], rest: [] }
+  let totalChars = 0
+  for (const item of batch) totalChars += item.delta.length
+  if (totalChars <= 6) return { emit: [...batch], rest: [] }
+
+  // Drain the current backlog over ~6 frames (~100ms at 60Hz) with a floor so
+  // small chunks still advance cleanly frame by frame.
+  let budget = Math.max(4, Math.ceil(totalChars / 6))
+  const emit: PendingDelta[] = []
+  const rest: PendingDelta[] = []
+
+  for (let index = 0; index < batch.length; index += 1) {
+    const item = batch[index]!
+    if (budget <= 0) {
+      rest.push(item)
+      continue
+    }
+    if (item.delta.length <= budget) {
+      emit.push(item)
+      budget -= item.delta.length
+      continue
+    }
+    let cut = budget
+    // Avoid splitting a UTF-16 surrogate pair across frames.
+    const code = item.delta.charCodeAt(cut - 1)
+    if (code >= 0xd800 && code <= 0xdbff && cut < item.delta.length) cut += 1
+    emit.push({ ...item, delta: item.delta.slice(0, cut) })
+    rest.push({ ...item, delta: item.delta.slice(cut) })
+    budget = 0
+  }
+
+  return { emit, rest }
+}

@@ -9,7 +9,7 @@ import { MiloSocket, type ConnectionStatus } from './lib/ws.js'
 import { Composer, type ComposerHandle } from './chat/Composer.js'
 import { MessageList } from './chat/MessageList.js'
 import type { ChatMessage } from './chat/message.js'
-import { withDelta, type PendingDelta } from './chat/parts.js'
+import { takeSmoothDeltas, withDelta, type PendingDelta } from './chat/parts.js'
 import { applyDeltas, applyEvent, finalizedThoughtMs, settled } from './chat/frames.js'
 import { buildSuggestions } from './chat/suggestions.js'
 import { Permissions } from './chat/Permissions.js'
@@ -699,20 +699,43 @@ export default function App() {
      * first time it arrives and closes the paragraph the tool line left open, so
      * those two moves happen here, once, when the batch lands.
      */
-    const drawDeltas = (): void => {
+    const drawDeltas = (flushAll = false): void => {
       drawFrame.current = null
       const buffer = pendingDeltas.current
       if (buffer.size === 0) return
-      pendingDeltas.current = new Map()
-      setMessages((current) => current.map((message) => {
-        const add = buffer.get(message.id)
-        if (!add) return message
-        return applyDeltas(message, add)
-      }))
+      const reducedMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      const emitBuffer = new Map<string, PendingDelta[]>()
+      const restBuffer = new Map<string, PendingDelta[]>()
+      if (flushAll || reducedMotion) {
+        for (const [id, batch] of buffer) emitBuffer.set(id, batch)
+      } else {
+        for (const [id, batch] of buffer) {
+          const { emit, rest } = takeSmoothDeltas(batch)
+          if (emit.length > 0) emitBuffer.set(id, emit)
+          if (rest.length > 0) restBuffer.set(id, rest)
+        }
+      }
+      pendingDeltas.current = restBuffer
+      if (emitBuffer.size > 0) {
+        setMessages((current) => current.map((message) => {
+          const add = emitBuffer.get(message.id)
+          if (!add) return message
+          return applyDeltas(message, add)
+        }))
+      }
+      if (restBuffer.size > 0 && drawFrame.current === null) {
+        drawFrame.current = requestAnimationFrame(() => drawDeltas(false))
+      }
     }
     // Anything that is not a token is drawn in order: the text that led to it
     // lands first, so a tool line never overtakes the words before it.
-    if (!(frame.type === 'event' && (frame.event.type === 'text-delta' || frame.event.type === 'reasoning-delta'))) drawDeltas()
+    if (frame.type !== 'ready' && !(frame.type === 'event' && (frame.event.type === 'text-delta' || frame.event.type === 'reasoning-delta'))) {
+      if (drawFrame.current !== null) {
+        cancelAnimationFrame(drawFrame.current)
+        drawFrame.current = null
+      }
+      drawDeltas(true)
+    }
 
     if (frame.type === 'ready') {
       // A reconnect starts fresh from the server's transcript. Deltas buffered
@@ -886,7 +909,7 @@ export default function App() {
         const kind = event.type === 'text-delta' ? 'text' : 'reasoning'
         const replayed = event.type === 'reasoning-delta' ? event.replayed : undefined
         pendingDeltas.current.set(targetId, withDelta(buffered, kind, event.delta, replayed))
-        if (drawFrame.current === null) drawFrame.current = requestAnimationFrame(drawDeltas)
+        if (drawFrame.current === null) drawFrame.current = requestAnimationFrame(() => drawDeltas(false))
         return
       }
       if (event.type === 'tool-start' && event.name === 'task') {

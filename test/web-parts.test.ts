@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { appendDeltas, withDelta, type PendingDelta } from '../web/src/chat/parts.js'
+import { appendDeltas, takeSmoothDeltas, withDelta, type PendingDelta } from '../web/src/chat/parts.js'
 
 describe('a frame of tokens', () => {
   it('gathers one channel into a single run', () => {
@@ -38,5 +38,25 @@ describe('a frame of tokens', () => {
       { kind: 'text', delta: 'Segundo.' },
     ])
     expect(parts.map((part) => part.kind)).toEqual(['text', 'reasoning', 'text'])
+  })
+
+  it('paces bursty delta batches across frames without losing order or surrogate pairs', () => {
+    const batch: PendingDelta[] = [
+      { kind: 'reasoning', delta: 'Thinking carefully about the layout. ' },
+      { kind: 'text', delta: 'Here is a fluid answer 🙂 with emojis and prose.' },
+    ]
+    const seen: PendingDelta[] = []
+    let remaining = batch
+    let frames = 0
+    while (remaining.length > 0) {
+      const step = takeSmoothDeltas(remaining)
+      expect(step.emit.length).toBeGreaterThan(0)
+      seen.push(...step.emit)
+      remaining = step.rest
+      frames += 1
+      expect(frames).toBeLessThan(40)
+    }
+    expect(frames).toBeGreaterThan(1)
+    expect(appendDeltas([], seen)).toEqual(appendDeltas([], batch))
   })
 })

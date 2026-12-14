@@ -760,7 +760,7 @@ const MessageRow = memo(function MessageRow({ message, thinking, sessionId, crew
         onSelect={(id) => onAction?.(`resume:${id}`, message.id)}
       />
     ) : (
-      toolRows(keyed).map((row) => {
+      toolRows(keyed).map((row, index, rows) => {
         if (row.kind === 'spine') return <ToolRun key={row.key} steps={row.steps} sessionId={sessionId} crewBots={crewBots} />
         const { part, key } = row
         if (part.kind === 'reasoning') {
@@ -768,7 +768,7 @@ const MessageRow = memo(function MessageRow({ message, thinking, sessionId, crew
           // arrives open or folded, both one press from the other.
           return <Reasoning key={key} text={part.text} thoughtMs={key === firstReasoning ? message.thoughtMs : undefined} open={thinking === 'expanded'} />
         }
-        if (part.kind === 'text') return <Markdown key={key} text={part.text} />
+        if (part.kind === 'text') return <Markdown key={key} text={part.text} streaming={running && index === rows.length - 1} />
         if (part.kind === 'tool') return <ToolRun key={key} steps={[{ tool: part.tool, key }]} sessionId={sessionId} crewBots={crewBots} />
         if (part.kind === 'ui') return <GenUi key={key} render={part.render} onSend={onSend} />
         if (part.kind === 'verification') return <Verification key={key} ok={part.ok} text={part.text} />
