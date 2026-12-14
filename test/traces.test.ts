@@ -330,4 +330,19 @@ describe('blob deduplication and compaction', () => {
     expect(JSON.parse(lines[0]!).input).toEqual({ system: bigSystem, messages: [] })
     expect(JSON.parse(lines[0]!).attachments).toEqual([{ path: '/tmp/pic.png', data: bigAttachment }])
   })
+
+  it('keeps events appended concurrently while compactTraces runs', async () => {
+    const bigSystem = 'X'.repeat(2000)
+    const rawLines = Array.from({ length: 20 }, (_, i) =>
+      JSON.stringify({ at: at('2026-06-01'), event: 'model.request', id: `pre-${i}`, ok: true, ms: 5, input: { system: bigSystem, messages: [] } }),
+    )
+    writeFileSync(file, `${rawLines.join('\n')}\n`)
+
+    const compactPromise = compactTraces()
+    fileTraces.record({ at: at('2026-06-02'), event: 'turn', id: 'concurrent-turn', ok: true, ms: 7 })
+    const result = await compactPromise
+
+    expect(result.events).toBe(21)
+    expect(readTraces().some((event) => event.id === 'concurrent-turn')).toBe(true)
+  })
 })

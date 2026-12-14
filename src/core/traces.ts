@@ -540,8 +540,15 @@ export function trimTraces(before: string, file: string = tracesFile()): number 
   const removed = events.length - kept.length
   if (removed === 0) return 0
   const text = kept.map((event) => `${JSON.stringify(event)}\n`).join('')
-  writeFileSync(file, text, { mode: PRIVATE_FILE_MODE })
-  tightenPrivateFile(file)
+  const tmpFile = `${file}.trim.tmp`
+  try {
+    writeFileSync(tmpFile, text, { mode: PRIVATE_FILE_MODE })
+    renameSync(tmpFile, file)
+    tightenPrivateFile(file)
+  } catch (error) {
+    rmSync(tmpFile, { force: true })
+    throw error
+  }
   if (file === tracesFile()) pruneUnreferencedBlobs(kept, traceBlobsDir())
   return removed
 }
@@ -571,29 +578,43 @@ export async function compactTraces(
   const beforeBytes = beforeJsonl + blobsDirSize(blobsDir)
   const tmpFile = `${file}.compact.tmp`
   const writer = createWriteStream(tmpFile, { mode: PRIVATE_FILE_MODE })
-  const rl = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity })
+  const rl = beforeJsonl > 0
+    ? createInterface({ input: createReadStream(file, { encoding: 'utf8', start: 0, end: beforeJsonl - 1 }), crlfDelay: Infinity })
+    : null
 
   let events = 0
   try {
-    for await (const line of rl) {
-      if (line.trim() === '') continue
-      let parsed: TraceEvent
-      try {
-        parsed = JSON.parse(line) as TraceEvent
-      } catch {
-        continue
+    if (rl) {
+      for await (const line of rl) {
+        if (line.trim() === '') continue
+        let parsed: TraceEvent
+        try {
+          parsed = JSON.parse(line) as TraceEvent
+        } catch {
+          continue
+        }
+        const compacted = compactTraceEvent(parsed, blobsDir)
+        const out = `${JSON.stringify(compacted)}\n`
+        if (!writer.write(out)) {
+          await new Promise<void>((resolve) => writer.once('drain', resolve))
+        }
+        events += 1
       }
-      const compacted = compactTraceEvent(parsed, blobsDir)
-      const out = `${JSON.stringify(compacted)}\n`
-      if (!writer.write(out)) {
-        await new Promise<void>((resolve) => writer.once('drain', resolve))
-      }
-      events += 1
     }
     await new Promise<void>((resolve, reject) => {
       writer.on('error', reject)
       writer.end(resolve)
     })
+    // Catch any events appended while streaming so the atomic rename never drops them.
+    const tail = readFrom(file, beforeJsonl)
+    if (tail.text) {
+      let extra = ''
+      for (const parsed of parseLines(tail.text)) {
+        extra += `${JSON.stringify(compactTraceEvent(parsed, blobsDir))}\n`
+        events += 1
+      }
+      if (extra) appendFileSync(tmpFile, extra, { mode: PRIVATE_FILE_MODE })
+    }
     renameSync(tmpFile, file)
     tightenPrivateFile(file)
   } catch (error) {
