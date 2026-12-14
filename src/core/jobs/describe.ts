@@ -17,8 +17,11 @@ export function jobSummary(job: JobInfo): string {
 /** A job with the tail of its output under it. */
 export function describeJob(job: JobInfo, maxLines = 8): string {
   const head = `${job.id} — ${jobStateLabel(job)}\n  ${job.command}`
-  const tail = job.lines.slice(-maxLines)
-  return tail.length > 0 ? `${head}\n${tail.join('\n')}` : head
+  const tail = [...job.lines.slice(-maxLines)]
+  if (job.state === 'running' && job.partial?.trim()) {
+    tail.push(job.partial.trimEnd())
+  }
+  return tail.length > 0 ? `${head}\n${tail.slice(-maxLines).join('\n')}` : head
 }
 
 /** A command as one line: whitespace flattened and clipped. */

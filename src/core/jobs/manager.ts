@@ -14,6 +14,7 @@ import { ensurePrivateDir, writePrivateFile } from '../../util/fs.js'
 import { jobDir, jobLogFile, jobMetaFile, jobsDir } from '../config/paths.js'
 import { readScope } from '../memory/types.js'
 import { windowsShellSpec } from '../tools/shell.js'
+import { spawnPty, stripAnsi, type PtyProcess } from './pty.js'
 import type {
   JobFacts,
   JobInfo,
@@ -40,6 +41,7 @@ interface JobRecord extends JobMeta {
   /** A line still arriving, before its newline. */
   partial: string
   child: ChildProcess | null
+  ptyChild: PtyProcess | null
   /** Resolves once the child has exited or failed; `close()` waits on it. */
   exited: Promise<void>
   /** A kill was asked for, so the exit is `killed` and not an error. */
@@ -72,6 +74,8 @@ export class JobManager {
   private readonly settledListeners = new Set<(job: JobInfo) => void>()
   /** Internal settlement listeners that always fire immediately (for `job_wait` and turn continuation). */
   private readonly waitListeners = new Set<(job: JobInfo) => void>()
+  /** Output listeners keyed by job id (for `waitForOutput`). */
+  private readonly outputListeners = new Map<string, Set<() => void>>()
   /** Active turns (`turnId -> sessionId`) so out-of-band announcements wait until the turn finishes or is bypassed if consumed. */
   private readonly activeTurns = new Map<string, string | undefined>()
   /** Count of active turns per session, preventing premature announcements across turns of the same session. */
@@ -115,12 +119,14 @@ export class JobManager {
       sessionId: input.sessionId,
       ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
       ...(input.detached ? { detached: true } : {}),
+      ...(input.pty ? { pty: true } : {}),
       state: 'running',
       startedAt: Date.now(),
       logPath: jobLogFile(id),
       lines: [],
       partial: '',
       child: null,
+      ptyChild: null,
       exited: Promise.resolve(),
       killing: false,
       spawned: false,
@@ -128,6 +134,39 @@ export class JobManager {
     this.jobs.set(id, job)
 
     const spec = jobSpawnSpec(input.command)
+    // Resolved when the child is gone, so `close()` can wait for it rather than
+    // let a state write race the process shutting down.
+    let markExited: () => void = () => undefined
+    job.exited = new Promise<void>((resolve) => {
+      markExited = resolve
+    })
+
+    if (input.pty) {
+      const ptyResult = spawnPty({
+        file: spec.file,
+        args: spec.args,
+        cwd: input.cwd,
+      })
+      if (!ptyResult.ok) {
+        this.jobs.delete(id)
+        return { ok: false, error: ptyResult.error }
+      }
+      const ptyChild = ptyResult.pty
+      job.ptyChild = ptyChild
+      job.spawned = true
+      this.trackMeta(job)
+      ptyChild.onData((data) => this.capture(job, data))
+      ptyChild.onExit(({ exitCode }) => {
+        const state: JobState = job.killing ? 'killed' : exitCode === 0 ? 'done' : 'error'
+        this.settle(job, state, exitCode)
+        markExited()
+      })
+
+      this.prune()
+      this.emitChange()
+      return { ok: true, job: this.info(job) }
+    }
+
     let child: ChildProcess
     try {
       child = spawn(spec.file, spec.args, {
@@ -142,13 +181,6 @@ export class JobManager {
       this.jobs.delete(id)
       return { ok: false, error: `Could not start the job: ${errorMessage(error)}` }
     }
-
-    // Resolved when the child is gone, so `close()` can wait for it rather than
-    // let a state write race the process shutting down.
-    let markExited: () => void = () => undefined
-    job.exited = new Promise<void>((resolve) => {
-      markExited = resolve
-    })
 
     job.child = child
     job.spawned = true
@@ -205,6 +237,85 @@ export class JobManager {
     job.killing = true
     this.terminate(job)
     return true
+  }
+
+  /**
+   * Sends input to a running interactive PTY job. Refuses non-PTY jobs, settled
+   * jobs, or jobs belonging to another session.
+   */
+  write(id: string, data: string, sessionId?: string): { ok: true } | { ok: false; error: string } {
+    const job = this.jobs.get(id)
+    if (!job || (sessionId !== undefined && job.sessionId !== sessionId)) {
+      return { ok: false, error: `No job "${id}".` }
+    }
+    if (job.state !== 'running') {
+      return { ok: false, error: `Job ${id} is already ${job.state}.` }
+    }
+    if (!job.pty || !job.ptyChild) {
+      return { ok: false, error: `Job ${id} is not an interactive PTY job.` }
+    }
+    try {
+      job.ptyChild.write(data)
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error: `Could not send input to job ${id}: ${errorMessage(error)}` }
+    }
+  }
+
+  /**
+   * Waits briefly for a job to produce output and go idle, or to settle. Used
+   * after starting a PTY job or sending `job_input` so interactive prompts are
+   * returned immediately without a separate `sleep` + `job_status` roundtrip.
+   */
+  waitForOutput(
+    id: string,
+    options: { idleMs?: number; timeoutMs?: number } = {},
+  ): Promise<void> {
+    const job = this.jobs.get(id)
+    if (job?.state !== 'running') return Promise.resolve()
+
+    const timeoutMs = Math.max(0, options.timeoutMs ?? 3000)
+    const idleMs = Math.max(0, options.idleMs ?? 350)
+    if (timeoutMs === 0) return Promise.resolve()
+
+    return new Promise<void>((resolve) => {
+      let done = false
+      let idleTimer: ReturnType<typeof setTimeout> | undefined
+      let maxTimer: ReturnType<typeof setTimeout> | undefined
+
+      const finish = () => {
+        if (done) return
+        done = true
+        if (idleTimer) clearTimeout(idleTimer)
+        if (maxTimer) clearTimeout(maxTimer)
+        unlistenOutput()
+        unlistenSettle()
+        resolve()
+      }
+
+      const scheduleIdle = () => {
+        if (idleTimer) clearTimeout(idleTimer)
+        idleTimer = setTimeout(finish, idleMs)
+        idleTimer.unref?.()
+      }
+
+      const listeners = this.outputListeners.get(id) ?? new Set<() => void>()
+      this.outputListeners.set(id, listeners)
+      listeners.add(scheduleIdle)
+      const unlistenOutput = () => {
+        listeners.delete(scheduleIdle)
+        if (listeners.size === 0) this.outputListeners.delete(id)
+      }
+
+      const unlistenSettle = this.onAnySettled((settled) => {
+        if (settled.id === id) finish()
+      })
+
+      maxTimer = setTimeout(finish, timeoutMs)
+      maxTimer.unref?.()
+
+      if (job.state !== 'running') finish()
+    })
   }
 
   /** Called when a job's state moves — for a surface's indicator. */
@@ -337,16 +448,17 @@ export class JobManager {
     return count
   }
 
-  private capture(job: JobRecord, chunk: Buffer): void {
-    const text = chunk.toString()
+  private capture(job: JobRecord, chunk: Buffer | string): void {
+    const raw = typeof chunk === 'string' ? chunk : chunk.toString()
     try {
-      appendFileSync(job.logPath, text)
+      appendFileSync(job.logPath, raw)
     } catch (error) {
       logWarn(`could not write the log of ${job.id}: ${errorMessage(error)}`)
     }
+    const text = job.pty ? stripAnsi(raw) : raw
     // A progress bar updates with `\r` and never a newline; both end a line for
     // the readout, so the tail shows progress instead of one endless line.
-    job.partial += text.replace(/\r/g, '\n')
+    job.partial += text.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
     let index = job.partial.indexOf('\n')
     while (index >= 0) {
       this.pushLine(job, job.partial.slice(0, index))
@@ -356,6 +468,10 @@ export class JobManager {
     if (job.partial.length >= MAX_LINE_LENGTH) {
       this.pushLine(job, job.partial)
       job.partial = ''
+    }
+    const listeners = this.outputListeners.get(job.id)
+    if (listeners) {
+      for (const listener of [...listeners]) listener()
     }
     this.emitChange()
   }
@@ -377,6 +493,7 @@ export class JobManager {
     job.exitCode = exitCode
     job.endedAt = Date.now()
     job.child = null
+    job.ptyChild = null
     this.trackMeta(job)
     this.emitChange()
     this.emitWaitSettled(job)
@@ -414,6 +531,24 @@ export class JobManager {
   }
 
   private terminate(job: JobRecord): void {
+    const ptyChild = job.ptyChild
+    if (ptyChild) {
+      try {
+        ptyChild.kill()
+      } catch {
+        // Process already exited.
+      }
+      const force = setTimeout(() => {
+        if (!job.killing || job.state !== 'running') return
+        try {
+          ptyChild.kill('SIGKILL')
+        } catch {
+          // Process already exited.
+        }
+      }, 5_000)
+      force.unref?.()
+      return
+    }
     const child = job.child
     if (!child) {
       this.settle(job, 'killed', undefined)
@@ -483,12 +618,14 @@ export class JobManager {
       sessionId: job.sessionId,
       ...(job.turnId !== undefined ? { turnId: job.turnId } : {}),
       ...(job.detached !== undefined ? { detached: job.detached } : {}),
+      ...(job.pty !== undefined ? { pty: job.pty } : {}),
       state: job.state,
       startedAt: job.startedAt,
       endedAt: job.endedAt,
       exitCode: job.exitCode,
       logPath: job.logPath,
       lines: [...job.lines],
+      ...(job.state === 'running' && job.partial.trim().length > 0 ? { partial: job.partial } : {}),
     }
   }
 
@@ -511,6 +648,7 @@ export class JobManager {
       sessionId: job.sessionId,
       ...(job.turnId !== undefined ? { turnId: job.turnId } : {}),
       ...(job.detached !== undefined ? { detached: job.detached } : {}),
+      ...(job.pty !== undefined ? { pty: job.pty } : {}),
       state: job.state,
       startedAt: job.startedAt,
       endedAt: job.endedAt,
@@ -557,6 +695,7 @@ export class JobManager {
         lines: this.readTail(jobLogFile(name)),
         partial: '',
         child: null,
+        ptyChild: null,
         exited: Promise.resolve(),
         killing: false,
         spawned: false,
@@ -580,6 +719,7 @@ export class JobManager {
         sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : undefined,
         ...(typeof parsed.turnId === 'string' ? { turnId: parsed.turnId } : {}),
         ...(typeof parsed.detached === 'boolean' ? { detached: parsed.detached } : {}),
+        ...(typeof parsed.pty === 'boolean' ? { pty: parsed.pty } : {}),
         state: (parsed.state as JobState) ?? 'error',
         startedAt: typeof parsed.startedAt === 'number' ? parsed.startedAt : 0,
         endedAt: typeof parsed.endedAt === 'number' ? parsed.endedAt : undefined,

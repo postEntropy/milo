@@ -519,7 +519,7 @@ function jobLine(facts: JobFacts): string | null {
   )
   return (
     `- Background jobs right now: ${described.join('; ')}. They keep running while you talk; ` +
-    '`job_wait` waits for one to finish, `job_status` reads the output, `job_kill` stops one.'
+    '`job_wait` waits for one to finish, `job_status` reads the output, `job_input` sends input to an interactive PTY job (started with `shell_command` `pty: true`), `job_kill` stops one.'
   )
 }
 

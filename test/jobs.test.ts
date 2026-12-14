@@ -12,10 +12,12 @@ import type { ToolContext } from '../src/core/tools/types.js'
 const home = mkdtempSync(path.join(tmpdir(), 'milo-jobs-'))
 process.env.MILO_HOME = home
 
-const { JobManager, announceJob, attachJobNotifier, jobPrompt, jobSpawnSpec } = await import('../src/core/jobs/index.js')
+const { JobManager, announceJob, attachJobNotifier, describeJob, jobPrompt, jobSpawnSpec } = await import('../src/core/jobs/index.js')
+const { stripAnsi } = await import('../src/core/jobs/pty.js')
 const { SILENT } = await import('../src/core/silent.js')
 const { buildSystemPrompt } = await import('../src/core/agent/system.js')
-const { createJobStatusTool, createJobWaitTool, createJobKillTool } = await import('../src/core/tools/jobs.js')
+const { createJobStatusTool, createJobWaitTool, createJobInputTool, createJobKillTool } = await import('../src/core/tools/jobs.js')
+const { approvalKey } = await import('../src/core/tools/permission.js')
 const { shellTool } = await import('../src/core/tools/shell.js')
 const { jobDir, jobMetaFile, jobsDir } = await import('../src/core/config/paths.js')
 
@@ -516,5 +518,79 @@ describe('job_wait and turn-scoped job coordination', () => {
     expect(all.some((j) => j.detached === undefined && j.notify === 'never')).toBe(true)
     expect(all.some((j) => j.detached === true && j.notify === 'never')).toBe(true)
     await jobs.close()
+  })
+
+  it('runs an interactive PTY job, surfaces unterminated prompts, and accepts job_input', async () => {
+    const jobs = new JobManager()
+    const jobInput = createJobInputTool(jobs)
+    const script =
+      "process.stdout.write('Code: '); " +
+      "process.stdin.setEncoding('utf8'); " +
+      "process.stdin.once('data', (d) => { console.log('Got:' + d.trim()); process.exit(0) })"
+    const startRes = await shellTool.execute(
+      { command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`, pty: true },
+      { ...ctx(jobs), sessionId: 's1', turnId: 't1' },
+    )
+    expect(startRes.isError).toBeUndefined()
+    expect(startRes.content).toContain('Code:')
+    expect(startRes.content).toContain('job_input')
+
+    const [running] = jobs.list('s1')
+    expect(running?.pty).toBe(true)
+    expect(running?.detached).toBe(true)
+    expect(describeJob(running!)).toContain('Code:')
+
+    const replyRes = await jobInput.execute(
+      { id: running!.id, input: '4242' },
+      { ...ctx(jobs), sessionId: 's1', turnId: 't2' },
+    )
+    expect(replyRes.isError).toBeUndefined()
+    expect(replyRes.content).toContain('Got:4242')
+    expect(jobs.get(running!.id)?.state).toBe('done')
+
+    // Sending input to a settled job fails clearly.
+    const afterRes = await jobInput.execute(
+      { id: running!.id, input: 'again' },
+      { ...ctx(jobs), sessionId: 's1', turnId: 't2' },
+    )
+    expect(afterRes.isError).toBe(true)
+    expect(afterRes.content).toContain('already done')
+
+    await jobs.close()
+  })
+
+  it('refuses job_input on non-PTY jobs and jobs from another session', async () => {
+    const jobs = new JobManager()
+    const jobInput = createJobInputTool(jobs)
+    const nonPty = jobs.start({
+      command: 'sleep 10',
+      cwd: process.cwd(),
+      origin,
+      sessionId: 's1',
+    })
+    expect(nonPty.ok).toBe(true)
+    if (!nonPty.ok) return
+
+    const wrongKind = await jobInput.execute(
+      { id: nonPty.job.id, input: 'hi' },
+      { ...ctx(jobs), sessionId: 's1' },
+    )
+    expect(wrongKind.isError).toBe(true)
+    expect(wrongKind.content).toContain('not an interactive PTY job')
+
+    const wrongSession = await jobInput.execute(
+      { id: nonPty.job.id, input: 'hi' },
+      { ...ctx(jobs), sessionId: 's2' },
+    )
+    expect(wrongSession.isError).toBe(true)
+    expect(wrongSession.content).toContain('No job')
+
+    await jobs.close()
+  })
+
+  it('scopes job_input approvals per job id and strips ANSI escape sequences', () => {
+    expect(approvalKey('job_input', { id: 'job_3', input: 'y' }, process.cwd())).toBe('job:job_3')
+    expect(approvalKey('job_input', { input: 'y' }, process.cwd())).toBeNull()
+    expect(stripAnsi('\u001b[32mOK\u001b[0m \u001b]0;title\u0007Code: ')).toBe('OK Code: ')
   })
 })

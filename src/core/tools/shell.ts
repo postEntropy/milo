@@ -4,6 +4,7 @@ import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { z } from 'zod'
 import type { Tool, ToolResult } from './types.js'
+import { describeJob } from '../jobs/index.js'
 import { clipMiddle } from './output.js'
 import { resolveScopedPath } from './walk.js'
 
@@ -39,6 +40,12 @@ const schema = z.object({
     .optional()
     .describe(
       'Run in the background and return a job id instead of waiting. For a long command; no timeout.',
+    ),
+  pty: z
+    .boolean()
+    .optional()
+    .describe(
+      'Run in an interactive pseudo-terminal (PTY) so prompts and TTY checks work. Implies `background: true` and `detach: true` so you can read prompts, reply with `job_input`, or ask the user across turns.',
     ),
   detach: z
     .boolean()
@@ -271,6 +278,8 @@ export const shellTool: Tool<ShellArgs> = {
 
     const canBackground = Boolean(ctx.jobs) && ctx.origin?.gateway !== ROUTINE_GATEWAY
     const sandboxed = ctx.sandbox === 'workspace'
+    const wantsPty = Boolean(args.pty)
+    const wantsBackground = Boolean(args.background) || wantsPty
     if (args.elevate) {
       if (process.platform !== 'win32') {
         return {
@@ -284,9 +293,9 @@ export const shellTool: Tool<ShellArgs> = {
           isError: true,
         }
       }
-      if (args.background) {
+      if (wantsBackground) {
         return {
-          content: 'Elevated commands cannot run as background jobs; omit `background`.',
+          content: 'Elevated commands cannot run as background/PTY jobs; omit `background` and `pty`.',
           isError: true,
         }
       }
@@ -295,16 +304,16 @@ export const shellTool: Tool<ShellArgs> = {
     // A job is started by the manager from a command string, so there is no place
     // to put the box around it. Saying so is better than starting something the
     // person believed was contained.
-    if (args.background && canBackground && sandboxed) {
+    if (wantsBackground && canBackground && sandboxed) {
       return {
         content:
-          'The shell sandbox is on (sandbox: workspace), and a background job would run outside it. ' +
+          'The shell sandbox is on (sandbox: workspace), and a background or PTY job would run outside it. ' +
           'Run the command in the foreground, or turn the sandbox off.',
         isError: true,
       }
     }
-    if (args.background && canBackground) {
-      const detached = Boolean(args.detach)
+    if (wantsBackground && canBackground) {
+      const detached = wantsPty ? true : Boolean(args.detach)
       const started = ctx.jobs!.start({
         command: args.command,
         cwd,
@@ -313,8 +322,22 @@ export const shellTool: Tool<ShellArgs> = {
         turnId: ctx.turnId,
         notify: args.notify,
         detached,
+        pty: wantsPty,
       })
       if (!started.ok) return { content: started.error, isError: true }
+      if (wantsPty) {
+        await ctx.jobs!.waitForOutput(started.job.id, { idleMs: 350, timeoutMs: 3000 })
+        const latest = ctx.jobs!.get(started.job.id) ?? started.job
+        if (latest.state !== 'running') {
+          ctx.jobs!.consume(latest.id)
+          return { content: describeJob(latest, 40).trimEnd() }
+        }
+        return {
+          content:
+            `${describeJob(latest, 40).trimEnd()}\n\n` +
+            'Interactive PTY job is running — send input with `job_input`, check output with `job_status`, or stop it with `job_kill`.',
+        }
+      }
       return {
         content: detached
           ? `Started independent background job ${started.job.id}: ${args.command}\n` +
@@ -326,10 +349,10 @@ export const shellTool: Tool<ShellArgs> = {
       }
     }
 
-    const note = args.background
+    const note = wantsBackground
       ? ctx.jobs
-        ? 'Background is not available inside a routine, so the command ran in the foreground.\n'
-        : 'Background jobs are not available here, so the command ran in the foreground.\n'
+        ? 'Background/PTY is not available inside a routine, so the command ran in the foreground.\n'
+        : 'Background/PTY jobs are not available here, so the command ran in the foreground.\n'
       : ''
 
     const timeout = Math.min(args.timeoutMs ?? DEFAULT_TIMEOUT, MAX_TIMEOUT)

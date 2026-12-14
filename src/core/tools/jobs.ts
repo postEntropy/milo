@@ -154,6 +154,53 @@ export function createJobKillTool(jobs: JobManager): Tool<z.infer<typeof killSch
   }
 }
 
+const inputSchema = z.object({
+  id: z.string().describe('The running PTY job id, e.g. `job_3`.'),
+  input: z
+    .string()
+    .describe('Text or control characters to send to the PTY (e.g. a verification code, `y`, or `\\u0003` for Ctrl+C).'),
+  appendNewline: z
+    .boolean()
+    .optional()
+    .describe('Append Enter (`\\r`) after `input` (default true). Set false when sending raw control characters.'),
+  waitMs: z
+    .number()
+    .int()
+    .min(0)
+    .max(10_000)
+    .optional()
+    .describe('How long in ms to wait for output or exit after sending input (default 3000).'),
+})
+
+/** Sends input to a running interactive PTY job and returns its updated output. */
+export function createJobInputTool(jobs: JobManager): Tool<z.infer<typeof inputSchema>> {
+  return {
+    name: 'job_input',
+    description:
+      'Send input to a running interactive PTY job (started with `shell_command` `pty: true`), wait briefly for its response, and return the updated output.',
+    schema: inputSchema,
+    readOnly: false,
+    async execute(args, ctx): Promise<ToolResult> {
+      const payload = args.appendNewline === false ? args.input : `${args.input}\r`
+      const sent = jobs.write(args.id, payload, ctx.sessionId)
+      if (!sent.ok) return { content: sent.error, isError: true }
+
+      await jobs.waitForOutput(args.id, { idleMs: 350, timeoutMs: args.waitMs ?? 3000 })
+      const job = jobs.get(args.id)
+      if (!job) return { content: `No job "${args.id}".`, isError: true }
+      if (job.state !== 'running') {
+        jobs.consume(job.id)
+      }
+      return { content: describeJob(job, 40).trimEnd() }
+    },
+  }
+}
+
 export function createJobTools(jobs: JobManager): Tool<unknown>[] {
-  return [createJobStatusTool(jobs), createJobWaitTool(jobs), createJobKillTool(jobs)]
+  return [
+    createJobStatusTool(jobs),
+    createJobWaitTool(jobs),
+    createJobInputTool(jobs),
+    createJobKillTool(jobs),
+  ]
 }

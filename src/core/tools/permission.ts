@@ -311,6 +311,11 @@ export function approvalKey(tool: string, args: unknown, cwd: string): string | 
     return dirs.length > 0 ? `dirs:${dirs.join(',')}` : null
   }
 
+  if (tool === 'job_input') {
+    const id = typeof record.id === 'string' ? record.id.trim() : ''
+    return id ? `job:${id}` : null
+  }
+
   return `tool:${tool}`
 }
 

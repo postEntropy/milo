@@ -37,6 +37,8 @@ export interface JobStartInput {
    * turn ends (e.g. a server or user-requested background download).
    */
   detached?: boolean
+  /** Whether the job runs attached to an interactive pseudo-terminal (PTY). */
+  pty?: boolean
   notify?: JobNotify
 }
 
@@ -53,6 +55,8 @@ export interface JobMeta {
   turnId?: string
   /** Whether the job was started as independent/detached from the turn. */
   detached?: boolean
+  /** Whether the job runs attached to an interactive pseudo-terminal (PTY). */
+  pty?: boolean
   state: JobState
   startedAt: number
   endedAt?: number
@@ -65,6 +69,8 @@ export interface JobInfo extends JobMeta {
   logPath: string
   /** The tail of the output, oldest first. */
   lines: string[]
+  /** Unterminated current line while running (for example an interactive prompt). */
+  partial?: string
 }
 
 /** The jobs as the system prompt describes them: the live state of what is running. */
