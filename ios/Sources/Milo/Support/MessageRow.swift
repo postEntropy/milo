@@ -820,6 +820,10 @@ struct Attachments: View {
                 if let url = model.attachmentURL(item.id) {
                     if item.image {
                         Picture(url: url, alt: item.name)
+                    } else if item.isVideo {
+                        VideoAttachment(url: url, name: item.name, size: item.size)
+                    } else if item.isAudio {
+                        AudioAttachment(url: url, name: item.name, size: item.size)
                     } else {
                         Link(destination: url) {
                             HStack(spacing: MiloTheme.Space.two) {

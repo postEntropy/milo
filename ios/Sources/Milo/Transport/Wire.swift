@@ -188,6 +188,39 @@ struct FrameAttachment: Decodable, Identifiable, Hashable {
     let mimeType: String
     let size: Int
     let image: Bool
+
+    private var baseMimeType: String {
+        mimeType
+            .split(separator: ";", maxSplits: 1)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+    }
+
+    var isVideo: Bool {
+        Self.videoMimeTypes.contains(baseMimeType)
+    }
+
+    var isAudio: Bool {
+        Self.audioMimeTypes.contains(baseMimeType)
+    }
+
+    private static let videoMimeTypes: Set<String> = [
+        "video/mp4",
+        "video/webm",
+        "video/ogg",
+        "video/quicktime",
+    ]
+
+    private static let audioMimeTypes: Set<String> = [
+        "audio/mpeg",
+        "audio/mp4",
+        "audio/aac",
+        "audio/flac",
+        "audio/wav",
+        "audio/ogg",
+        "audio/webm",
+    ]
 }
 
 /// One piece of a turn, in the order it happened. A kind this build has never heard of
