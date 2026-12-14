@@ -24,7 +24,7 @@ import type {
   TraceTag,
 } from '../providers/types.js'
 import type { TraceWriter } from '../traces.js'
-import { withTraceContext } from '../trace-context.js'
+import { currentTraceContext, withTraceContext } from '../trace-context.js'
 import type { ToolContext, ToolEffect, ToolImage, ToolRegistry, ToolResult } from '../tools/index.js'
 import {
   actsOnSomething,
@@ -500,10 +500,12 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
       index += run.length
       const executeTraced = async (call: (typeof run)[number]): Promise<ToolResult> => {
         const started = Date.now()
+        const parentCallId = currentTraceContext()?.callId
         const record = (ok: boolean, extra: { output?: ToolResult; error?: string }): void => {
           options.trace?.traces.record({
             at: new Date().toISOString(), startedAt: new Date(started).toISOString(), event: 'tool.call', ok, ms: Date.now() - started,
             purpose: tag?.purpose ?? 'chat', tool: call.name, callId: call.id, input: redactSecretsInValue(sanitizeToolArgsForPersistence(call.name, call.args)),
+            ...(parentCallId ? { parentCallId } : {}),
             ...(tag?.surface ? { surface: tag.surface } : {}),
             ...(tag?.session ? { session: tag.session } : {}),
             ...(tag?.turn ? { turn: tag.turn } : {}),
@@ -513,7 +515,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
         }
         try {
           const result = tag
-            ? await withTraceContext({ turn: tag.turn, session: tag.session, surface: tag.surface, callId: call.id }, () => executeCall(options.permission, registry, call, toolContext))
+            ? await withTraceContext({ turn: tag.turn, session: tag.session, surface: tag.surface, callId: call.id, ...(parentCallId ? { parentCallId } : {}) }, () => executeCall(options.permission, registry, call, toolContext))
             : await executeCall(options.permission, registry, call, toolContext)
           const tracedOutput: ToolResult =
             result.persistedContent !== undefined || result.ephemeralImages || result.previewImage

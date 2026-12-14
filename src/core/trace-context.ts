@@ -6,6 +6,7 @@ export interface TraceContext {
   session?: string
   surface?: string
   callId?: string
+  parentCallId?: string
 }
 
 const context = new AsyncLocalStorage<TraceContext>()
