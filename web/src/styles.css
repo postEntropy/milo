@@ -1114,6 +1114,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .settings-key-status { flex: none; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--fg) 6%, transparent); padding: 1px var(--space-4); color: var(--muted); font: var(--text-2xs) var(--font-mono); white-space: nowrap; }
 .settings-key-status.is-set { background: color-mix(in oklab, var(--success) 14%, transparent); color: var(--success); }
 .settings-key-editor { width: 100%; }
+.settings-token-reveal { border-radius: var(--radius-md); background: var(--surface-warm); padding: var(--space-4) var(--space-5); }
+.settings-token-value { display: block; color: var(--fg); font: 500 var(--text-xs)/1.45 var(--font-mono); overflow-wrap: anywhere; user-select: all; }
 
 /* Selectable choice rows (Recall by meaning). */
 .settings-choice-row-btn { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: var(--space-6); border: 0; background: transparent; padding: var(--space-5) var(--space-6); color: var(--fg); text-align: start; transition: background var(--motion-fast); }

@@ -45,6 +45,16 @@ export class WebGateway implements Gateway {
         port: this.options.port,
         token: this.options.token,
         onWebhook: this.options.onWebhook,
+        onTokenChange: ({ url, urls }) => {
+          const boundPort = Number(new URL(url).port) || this.options.port
+          writeLiveWebState({
+            pid: process.pid,
+            host: this.options.host,
+            port: boundPort,
+            url,
+            urls,
+          })
+        },
       })
     } catch (error) {
       // A port someone else holds must not take the daemon down with it: the bots

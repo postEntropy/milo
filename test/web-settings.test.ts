@@ -14,6 +14,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import WebSocket from 'ws'
 
 const home = mkdtempSync(path.join(os.tmpdir(), 'milo-web-settings-'))
 process.env.MILO_HOME = home
@@ -44,7 +45,9 @@ const { placeProject } = await import('../src/core/projects.js')
 const { CrewStore } = await import('../src/core/crew.js')
 const { saveAuth, readConfig, readPalette } = await import('../src/core/config/load.js')
 const { fileHistory } = await import('../src/core/history.js')
-const { CLASSIFIER_BACKENDS, COLOR_PALETTES, resolveColorPaletteId } = await import('../src/gateways/web/protocol.js')
+const { startWebServer } = await import('../src/gateways/web/http.js')
+const { addDevice } = await import('../src/gateways/web/devices.js')
+const { CLASSIFIER_BACKENDS, COLOR_PALETTES, PROTOCOL_VERSION, resolveColorPaletteId } = await import('../src/gateways/web/protocol.js')
 const {
   applyColorPalette,
   effectivePaletteId,
@@ -1940,5 +1943,145 @@ describe('web custom providers', () => {
     const removed = await settings.handle('remove-provider', { id: 'together-ai' })
     expect(removed).toEqual({ removed: true, id: 'together-ai' })
     expect(readConfig()?.providers['together-ai']).toBeUndefined()
+  })
+})
+
+describe('web token reveal and live rotation', () => {
+  it('masks the web token in overview, reveals it on demand, and rejects multiline tokens', async () => {
+    writeConfig()
+    let activeToken = 'initial-live-token'
+    const settings = new WebSettings(build({}), home, undefined, {
+      current: () => activeToken,
+      apply: (next) => { activeToken = next },
+    })
+
+    const overview = await settings.handle('overview') as {
+      webToken: { source: string; masked: string }
+    }
+    expect(overview.webToken).toEqual({ source: 'ephemeral', masked: '••••••••••••••••' })
+    expect(JSON.stringify(overview)).not.toContain('initial-live-token')
+
+    expect(await settings.handle('web-token')).toEqual({ token: 'initial-live-token', source: 'ephemeral' })
+
+    await expect(
+      settings.handle('save-secret', { group: 'gateways', id: 'web', value: 'line-one\nline-two' }),
+    ).rejects.toThrow('Web token must fit on one line.')
+  })
+
+  it('rotates the live server token immediately on save and clear while keeping paired devices valid', async () => {
+    writeConfig()
+    const { token: deviceToken } = addDevice({ name: 'Test iPhone', platform: 'ios' })
+    const rotations: Array<{ token: string; url: string; urls: string[] }> = []
+    const server = await startWebServer({
+      runtime: build({}),
+      cwd: home,
+      host: '127.0.0.1',
+      port: 0,
+      token: 'initial-owner-token',
+      onTokenChange: (info) => rotations.push(info),
+    })
+
+    try {
+      const port = Number(new URL(server.url).port)
+      const base = `http://127.0.0.1:${port}`
+
+      // Open an owner WebSocket with the initial token.
+      const ownerWs = new WebSocket(`ws://127.0.0.1:${port}/ws?t=initial-owner-token`)
+      await new Promise<void>((resolve, reject) => {
+        ownerWs.on('error', reject)
+        ownerWs.on('open', () => {
+          ownerWs.send(JSON.stringify({ type: 'hello', version: PROTOCOL_VERSION, chatId: CHAT }))
+        })
+        ownerWs.on('message', (raw) => {
+          const frame = JSON.parse(raw.toString()) as { type: string }
+          if (frame.type === 'ready') resolve()
+        })
+      })
+      const ownerClosed = new Promise<void>((resolve) => ownerWs.once('close', () => resolve()))
+
+      // Reveal endpoint returns the active token with no-store.
+      const revealRes = await fetch(`${base}/api/web-token`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer initial-owner-token', 'content-type': 'application/json' },
+        body: '{}',
+      })
+      expect(revealRes.status).toBe(200)
+      expect(revealRes.headers.get('cache-control')).toBe('no-store')
+      expect(await revealRes.json()).toEqual({ token: 'initial-owner-token', source: 'ephemeral' })
+
+      // Saving a new web token as owner rotates immediately, terminates the old owner socket,
+      // updates server.token / server.url, and notifies onTokenChange.
+      const saveRes = await fetch(`${base}/api/save-secret`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer initial-owner-token', 'content-type': 'application/json' },
+        body: JSON.stringify({ group: 'gateways', id: 'web', value: 'rotated-owner-token' }),
+      })
+      expect(saveRes.status).toBe(200)
+      expect(await saveRes.json()).toEqual({
+        saved: true,
+        token: 'rotated-owner-token',
+        source: 'saved',
+        applyToClient: true,
+      })
+
+      await ownerClosed
+      expect(server.token).toBe('rotated-owner-token')
+      expect(server.url).toContain('?t=rotated-owner-token')
+      expect(rotations).toHaveLength(1)
+      expect(rotations[0]?.token).toBe('rotated-owner-token')
+
+      // Old owner token is rejected; new owner token works; paired device token still works.
+      expect((await fetch(`${base}/api/overview`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer initial-owner-token', 'content-type': 'application/json' },
+        body: '{}',
+      })).status).toBe(401)
+      expect((await fetch(`${base}/api/overview`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer rotated-owner-token', 'content-type': 'application/json' },
+        body: '{}',
+      })).status).toBe(200)
+      expect((await fetch(`${base}/api/overview`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${deviceToken}`, 'content-type': 'application/json' },
+        body: '{}',
+      })).status).toBe(200)
+
+      // Saving from a paired device returns applyToClient: false so the device keeps its own token.
+      const deviceSaveRes = await fetch(`${base}/api/save-secret`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${deviceToken}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ group: 'gateways', id: 'web', value: 'device-set-token' }),
+      })
+      expect(deviceSaveRes.status).toBe(200)
+      expect(await deviceSaveRes.json()).toEqual({
+        saved: true,
+        token: 'device-set-token',
+        source: 'saved',
+        applyToClient: false,
+      })
+      expect(server.token).toBe('device-set-token')
+
+      // Clearing the saved web token rotates away immediately and rejects the cleared token.
+      const clearRes = await fetch(`${base}/api/remove-secret`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer device-set-token', 'content-type': 'application/json' },
+        body: JSON.stringify({ group: 'gateways', id: 'web' }),
+      })
+      expect(clearRes.status).toBe(200)
+      const clearBody = await clearRes.json() as { removed: boolean; token: string; source: string; applyToClient: boolean }
+      expect(clearBody.removed).toBe(true)
+      expect(clearBody.source).toBe('ephemeral')
+      expect(clearBody.token).not.toBe('device-set-token')
+      expect(clearBody.applyToClient).toBe(true)
+      expect(server.token).toBe(clearBody.token)
+      expect((await fetch(`${base}/api/overview`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer device-set-token', 'content-type': 'application/json' },
+        body: '{}',
+      })).status).toBe(401)
+    } finally {
+      await server.stop()
+    }
   })
 })

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { api } from '../lib/api.js'
+import { api, setApiToken } from '../lib/api.js'
 import { copyText } from '../lib/clipboard.js'
 import { message, splitNames } from '../lib/format.js'
 import { formatWhen } from '../../../src/core/time.js'
@@ -141,9 +141,18 @@ function withKeys(target: SettingsConfig, source: SettingsConfig, keys: Readonly
   return next as unknown as SettingsConfig
 }
 
+type WebTokenSource = 'saved' | 'env' | 'ephemeral'
+type SecretMutationResult = {
+  saved?: boolean
+  removed?: boolean
+  token?: string
+  source?: WebTokenSource
+  applyToClient?: boolean
+}
 type SettingsData = {
   config: SettingsConfig
   auth: Record<string, Record<string, { set: boolean; masked?: string }>>
+  webToken?: { source: WebTokenSource; masked: string }
   presets: ProviderPreset[]
   chatgpt?: ChatGptStatus
   skills: Skill[]
@@ -290,7 +299,7 @@ function ChatGptAccount({ status, onChanged }: { status?: ChatGptStatus; onChang
   )
 }
 
-export function Settings({ section, onSection, chatId, sessionId, onClose, onSessionChange, onOpenSession, onStartSession, theme, onThemeChange, palette = DEFAULT_COLOR_PALETTE, paletteSync = false, onPaletteChange, onPaletteSyncChange, onPaletteStateLoaded, onDirtyChange }: {
+export function Settings({ section, onSection, chatId, sessionId, onClose, onSessionChange, onOpenSession, onStartSession, theme, onThemeChange, palette = DEFAULT_COLOR_PALETTE, paletteSync = false, onPaletteChange, onPaletteSyncChange, onPaletteStateLoaded, onDirtyChange, onWebTokenChange }: {
   section: string | null
   onSection(section: string | null): void
   chatId: string
@@ -307,6 +316,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   onPaletteSyncChange?(sync: boolean): Promise<void> | void
   onPaletteStateLoaded?(state: PaletteState): void
   onDirtyChange?(dirty: boolean): void
+  onWebTokenChange?(): void
 }) {
   const [data, setData] = useState<SettingsData | null>(null)
   const [draft, setDraft] = useState<SettingsConfig | null>(null)
@@ -323,6 +333,8 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   const [catalog, setCatalog] = useState<ModelInfo[] | null>(null)
   const [browsing, setBrowsing] = useState<string | null>(null)
   const [editingSecret, setEditingSecret] = useState<string | null>(null)
+  const [revealedWebToken, setRevealedWebToken] = useState<string | null>(null)
+  const [webTokenBusy, setWebTokenBusy] = useState(false)
   const noteRequest = useRef(0)
   const [notes, setNotes] = useState<Note[] | null>(null)
   const [notesError, setNotesError] = useState<string | null>(null)
@@ -363,6 +375,17 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   }, [onPaletteStateLoaded])
 
   useEffect(() => { void load() }, [load])
+
+  useEffect(() => {
+    if (current !== 'web') setRevealedWebToken(null)
+  }, [current])
+
+  const applyRotatedToken = useCallback((result: SecretMutationResult): void => {
+    if (result.applyToClient && result.token) {
+      setApiToken(result.token)
+      onWebTokenChange?.()
+    }
+  }, [onWebTokenChange])
 
   const selectPalette = useCallback(async (next: ColorPaletteId): Promise<void> => {
     if (!onPaletteChange) return
@@ -512,7 +535,8 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
       if (current === 'keys') {
         for (const [slot, value] of Object.entries(secrets)) {
           const [group, id] = slot.split(':')
-          await api('save-secret', { group, id, value })
+          const res = await api<SecretMutationResult>('save-secret', { group, id, value })
+          applyRotatedToken(res)
         }
         setSecrets({})
         setEditingSecret(null)
@@ -1071,7 +1095,8 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                                   className="button danger settings-btn-sm"
                                   type="button"
                                   onClick={async () => {
-                                    await api('remove-secret', { group, id })
+                                    const res = await api<SecretMutationResult>('remove-secret', { group, id })
+                                    applyRotatedToken(res)
                                     setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
                                     setEditingSecret(null)
                                     await load()
@@ -2144,26 +2169,80 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
               {(() => {
                 const slot = 'gateways:web'
                 const configured = Boolean(data.auth.gateways?.web?.set)
+                const tokenSource = data.webToken?.source ?? (configured ? 'saved' : 'ephemeral')
+                const tokenMeta = tokenSource === 'saved'
+                  ? 'Saved'
+                  : tokenSource === 'env'
+                    ? 'MILO_WEB_TOKEN'
+                    : 'Random per run'
+                const tokenStatus = data.webToken?.masked || (configured ? data.auth.gateways?.web?.masked : 'Not set')
+                const hasActiveToken = Boolean(data.webToken?.masked || configured)
                 const editing = editingSecret === slot
                 const draftToken = secrets[slot] ?? ''
                 return (
                   <SettingsGroup
                     title="Persistent token"
-                    meta={configured ? 'Set' : 'Random per run'}
-                    footer="Stored in auth.json (gateways.web) or MILO_WEB_TOKEN. When unset, milo serve generates a fresh token on each run. Restart milo serve after changing."
+                    meta={tokenMeta}
+                    footer="Stored in auth.json (gateways.web) or MILO_WEB_TOKEN. Changes take effect immediately; when unset, milo serve generates a fresh token on each run."
                   >
-                    <div className={`settings-row settings-key-row${editing ? ' is-editing' : ''}`}>
+                    <div className={`settings-row settings-key-row${editing || revealedWebToken !== null ? ' is-editing' : ''}`}>
                       <div className="settings-key-main">
                         <div className="settings-key-identity">
                           <span className="settings-row-label">Web token</span>
                           <span className={`settings-key-status${configured ? ' is-set' : ''}`}>
-                            {configured ? data.auth.gateways?.web?.masked : 'Not set'}
+                            {tokenStatus}
                           </span>
                         </div>
                         <div className="settings-inline-actions">
+                          {hasActiveToken && (
+                            <>
+                              <button
+                                className="button settings-btn-sm"
+                                type="button"
+                                disabled={webTokenBusy}
+                                onClick={async () => {
+                                  if (revealedWebToken !== null) {
+                                    setRevealedWebToken(null)
+                                    return
+                                  }
+                                  setWebTokenBusy(true)
+                                  try {
+                                    const res = await api<{ token: string }>('web-token')
+                                    setRevealedWebToken(res.token)
+                                  } catch (error) {
+                                    setNotice({ text: message(error), error: true })
+                                  } finally {
+                                    setWebTokenBusy(false)
+                                  }
+                                }}
+                              >
+                                {revealedWebToken !== null ? 'Hide' : 'Show'}
+                              </button>
+                              <button
+                                className="button settings-btn-sm"
+                                type="button"
+                                disabled={webTokenBusy}
+                                onClick={async () => {
+                                  setWebTokenBusy(true)
+                                  try {
+                                    const token = revealedWebToken ?? (await api<{ token: string }>('web-token')).token
+                                    const ok = await copyText(token)
+                                    setNotice(ok ? { text: 'Web token copied.', error: false } : { text: 'Could not copy web token.', error: true })
+                                  } catch (error) {
+                                    setNotice({ text: message(error), error: true })
+                                  } finally {
+                                    setWebTokenBusy(false)
+                                  }
+                                }}
+                              >
+                                Copy
+                              </button>
+                            </>
+                          )}
                           <button
                             className="button settings-btn-sm"
                             type="button"
+                            disabled={webTokenBusy}
                             aria-expanded={editing}
                             onClick={() => {
                               if (editing) setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
@@ -2176,15 +2255,26 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                             <button
                               className="button danger settings-btn-sm"
                               type="button"
+                              disabled={webTokenBusy}
                               onClick={async () => {
+                                setWebTokenBusy(true)
                                 try {
-                                  await api('remove-secret', { group: 'gateways', id: 'web' })
+                                  const res = await api<SecretMutationResult>('remove-secret', { group: 'gateways', id: 'web' })
+                                  applyRotatedToken(res)
+                                  setRevealedWebToken(null)
                                   setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
                                   setEditingSecret(null)
                                   await load()
-                                  setNotice({ text: 'Web token cleared. Restart milo serve to use a per-run token.', error: false })
+                                  setNotice({
+                                    text: res.source === 'env'
+                                      ? 'Web token cleared. Now using MILO_WEB_TOKEN.'
+                                      : 'Web token cleared. Switched to a fresh per-run token.',
+                                    error: false,
+                                  })
                                 } catch (error) {
                                   setNotice({ text: message(error), error: true })
+                                } finally {
+                                  setWebTokenBusy(false)
                                 }
                               }}
                             >
@@ -2193,6 +2283,11 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                           )}
                         </div>
                       </div>
+                      {revealedWebToken !== null && (
+                        <div className="settings-token-reveal">
+                          <code className="settings-token-value">{revealedWebToken}</code>
+                        </div>
+                      )}
                       {editing && (
                         <div className="settings-key-editor settings-input-action">
                           <input
@@ -2207,6 +2302,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                           <button
                             className="button settings-btn-sm"
                             type="button"
+                            disabled={webTokenBusy}
                             onClick={() => {
                               const bytes = new Uint8Array(24)
                               crypto.getRandomValues(bytes)
@@ -2219,16 +2315,23 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                           <button
                             className="button primary settings-btn-sm"
                             type="button"
-                            disabled={!draftToken.trim()}
+                            disabled={webTokenBusy || !draftToken.trim()}
                             onClick={async () => {
+                              const value = draftToken.trim()
+                              if (!value) return
+                              setWebTokenBusy(true)
                               try {
-                                await api('save-secret', { group: 'gateways', id: 'web', value: draftToken.trim() })
+                                const res = await api<SecretMutationResult>('save-secret', { group: 'gateways', id: 'web', value })
+                                applyRotatedToken(res)
+                                setRevealedWebToken(res.token ?? value)
                                 setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
                                 setEditingSecret(null)
                                 await load()
-                                setNotice({ text: 'Web token saved. Restart milo serve to apply it.', error: false })
+                                setNotice({ text: 'Web token saved and applied.', error: false })
                               } catch (error) {
                                 setNotice({ text: message(error), error: true })
+                              } finally {
+                                setWebTokenBusy(false)
                               }
                             }}
                           >

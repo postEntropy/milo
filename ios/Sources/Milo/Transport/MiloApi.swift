@@ -432,6 +432,10 @@ enum MiloApi {
         _ = try await call("remove-secret", ["group": group, "id": id], account: account, as: Ack.self)
     }
 
+    static func webToken(_ account: Account) async throws -> SettingsOverview.WebTokenValue {
+        try await call("web-token", [:], account: account, as: SettingsOverview.WebTokenValue.self)
+    }
+
     static func saveProvider(
         _ account: Account,
         id: String?,
@@ -884,8 +888,19 @@ struct SettingsOverview: Decodable {
         let permissionMode: String?
     }
 
+    struct WebToken: Decodable, Equatable {
+        let source: String
+        let masked: String
+    }
+
+    struct WebTokenValue: Decodable, Equatable {
+        let token: String
+        let source: String
+    }
+
     let config: Config?
     let auth: Auth?
+    let webToken: WebToken?
     let presets: [Preset]?
     let chatgpt: ChatGpt?
     let live: Live?

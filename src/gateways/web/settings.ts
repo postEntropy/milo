@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { analyticsDetail, analyticsReport, analyticsSeries, analyticsTurns, sessionTraces } from '../../core/analytics.js'
 import path from 'node:path'
 import { readFile } from 'node:fs/promises'
@@ -37,6 +38,7 @@ import {
   listProviderModels,
   readAuth,
   readConfig,
+  resolveGatewayToken,
   resolveProvider,
   setProvider as persistProvider,
   setReasoningEffort,
@@ -57,6 +59,7 @@ import {
 } from './protocol.js'
 import {
   DEFAULT_LOCAL_EMBED_MODEL,
+  type Auth,
   type Config,
   type WireInput,
 } from '../../core/config/schema.js'
@@ -89,6 +92,13 @@ import { optionalText, sessionId } from './settings/input.js'
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
+export type WebTokenSource = 'saved' | 'env' | 'ephemeral'
+
+export interface WebTokenControl {
+  current(): string
+  apply(next: string): void
+}
+
 export class WebSettings {
   private writeTail: Promise<unknown> = Promise.resolve()
   private readonly jobs = new JobRegistry()
@@ -118,6 +128,7 @@ export class WebSettings {
       crewChanged?: () => void
       triggersChanged?: () => void
     },
+    private readonly webToken?: WebTokenControl,
   ) {
     this.email = new WebEmailSettings(runtime)
     this.work = new WebWorkSettings(runtime, cwd)
@@ -125,9 +136,10 @@ export class WebSettings {
     this.triggers = new WebTriggerSettings(runtime, cwd)
   }
 
-  async handle(action: string, body: Record<string, unknown> = {}): Promise<unknown> {
+  async handle(action: string, body: Record<string, unknown> = {}, context?: { principal?: string }): Promise<unknown> {
     switch (action) {
       case 'overview': return this.overview()
+      case 'web-token': return this.readWebToken()
       case 'save-config': return this.saveConfig(body)
       case 'set-model': return this.setModel(body)
       case 'set-effort': return this.setEffort(body)
@@ -135,8 +147,8 @@ export class WebSettings {
       case 'set-provider': return this.setProvider(body)
       case 'save-provider': return this.saveProvider(body)
       case 'remove-provider': return this.removeProvider(body)
-      case 'save-secret': return this.saveSecret(body)
-      case 'remove-secret': return this.removeSecret(body)
+      case 'save-secret': return this.saveSecret(body, context)
+      case 'remove-secret': return this.removeSecret(body, context)
       case 'chatgpt-login': return this.chatGptLogin(body)
       case 'chatgpt-status': return this.chatGptReport()
       case 'chatgpt-logout': return this.chatGptSignOut()
@@ -419,6 +431,7 @@ export class WebSettings {
     const config = readConfig()
     if (!config) throw new Error('Milo is not configured. Run `milo` in a terminal first.')
     const auth = readAuth()
+    const activeWebToken = this.webToken?.current() ?? resolveGatewayToken('web', auth) ?? ''
     return {
       chatgpt: chatGptStatus(),
       config: sanitizeConfig(config),
@@ -429,6 +442,10 @@ export class WebSettings {
         audio: maskRecord({ groq: auth.providers.groq ?? '' }),
         search: maskRecord(auth.search),
         gateways: maskRecord(auth.gateways),
+      },
+      webToken: {
+        source: webTokenSource(auth),
+        masked: activeWebToken ? '••••••••••••••••' : '',
       },
       presets: PRESETS.map(({ id, name, baseURL, wire, keyless, oauth, models, keyURL }) => ({ id, name, baseURL, wire, keyless, oauth, models, keyURL })),
       skills: this.skills(),
@@ -581,11 +598,20 @@ export class WebSettings {
     return { signedIn: false }
   }
 
-  private async saveSecret(body: Record<string, unknown>): Promise<unknown> {
+  private readWebToken(): { token: string; source: WebTokenSource } {
+    const auth = readAuth()
+    const token = this.webToken?.current() ?? resolveGatewayToken('web', auth) ?? ''
+    return { token, source: webTokenSource(auth) }
+  }
+
+  private async saveSecret(body: Record<string, unknown>, context?: { principal?: string }): Promise<unknown> {
     return this.serialize(async () => {
       const group = typeof body.group === 'string' ? body.group : ''
       const id = typeof body.id === 'string' ? body.id : ''
       const value = typeof body.value === 'string' ? body.value : ''
+      if (group === 'gateways' && id === 'web' && /[\r\n]/.test(value)) {
+        throw new Error('Web token must fit on one line.')
+      }
       // Audio is the Groq transcription key: it is stored where `media.ts` reads
       // it, under providers, and only the heading it is listed under differs.
       const res = group === 'audio'
@@ -596,6 +622,16 @@ export class WebSettings {
         const config = readConfig()
         if (config && resolveProvider(config, readAuth(), id)?.apiKey !== undefined) {
           this.runtime.setDefaultProvider(id, this.runtime.model)
+        }
+      }
+      if (res.value && group === 'gateways' && id === 'web' && this.webToken) {
+        const applied = value.trim()
+        this.webToken.apply(applied)
+        return {
+          saved: true,
+          token: applied,
+          source: 'saved' as const,
+          applyToClient: context?.principal === 'owner',
         }
       }
       return { saved: res.value }
@@ -628,14 +664,35 @@ export class WebSettings {
     })
   }
 
-  private async removeSecret(body: Record<string, unknown>): Promise<unknown> {
+  private async removeSecret(body: Record<string, unknown>, context?: { principal?: string }): Promise<unknown> {
     return this.serialize(() => {
       const group = typeof body.group === 'string' ? body.group : ''
       const id = typeof body.id === 'string' ? body.id : ''
+      const hadSavedWebToken = group === 'gateways' && id === 'web' && Boolean(readAuth().gateways.web?.trim())
       const res = group === 'audio'
         ? coreRemoveSecret('providers', 'groq')
         : coreRemoveSecret(group as SecretGroup, id)
       if (!res.ok) throw new Error(res.error)
+      if (group === 'gateways' && id === 'web' && this.webToken) {
+        if (hadSavedWebToken) {
+          const envToken = process.env.MILO_WEB_TOKEN?.trim()
+          const next = envToken || randomBytes(32).toString('base64url')
+          const source: WebTokenSource = envToken ? 'env' : 'ephemeral'
+          this.webToken.apply(next)
+          return {
+            removed: res.value,
+            token: next,
+            source,
+            applyToClient: context?.principal === 'owner',
+          }
+        }
+        return {
+          removed: res.value,
+          token: this.webToken.current(),
+          source: webTokenSource(readAuth()),
+          applyToClient: false,
+        }
+      }
       return { removed: res.value }
     })
   }
@@ -1029,6 +1086,12 @@ function chatGptPayload(pending: ChatGptLogin | ChatGptDeviceLogin): Record<stri
     return { url: pending.verificationUrl, userCode: pending.userCode, device: true }
   }
   return { url: pending.url }
+}
+
+function webTokenSource(auth: Auth): WebTokenSource {
+  if (auth.gateways.web?.trim()) return 'saved'
+  if (process.env.MILO_WEB_TOKEN?.trim()) return 'env'
+  return 'ephemeral'
 }
 
 function maskRecord(record: Record<string, string>): Record<string, { set: boolean; masked?: string }> {

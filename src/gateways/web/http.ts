@@ -83,6 +83,7 @@ export interface WebServerOptions {
   port: number
   token?: string
   onWebhook?: WebhookHandler
+  onTokenChange?: (info: { token: string; url: string; urls: string[] }) => void
 }
 
 export interface RunningWebServer {
@@ -139,23 +140,42 @@ class PanelTickets {
 }
 
 export async function startWebServer(options: WebServerOptions): Promise<RunningWebServer> {
-  const token = options.token ?? randomBytes(32).toString('base64url')
+  let currentToken = options.token ?? randomBytes(32).toString('base64url')
+  let boundPort = options.port
+  const wildcard = isWildcardHost(options.host)
+  const hostname = options.host.includes(':') ? `[${options.host}]` : options.host
+  const reachable = (host: string, value: string): string => `http://${host}:${boundPort}/?t=${encodeURIComponent(value)}`
+  const buildUrl = (value: string): string => reachable(wildcard ? '127.0.0.1' : hostname, value)
+  const buildUrls = (value: string): string[] => wildcard ? reachableHosts().map((host) => reachable(host, value)) : []
+
   const hub = new WebHub(options.runtime, options.cwd)
-  const settings = new WebSettings(options.runtime, options.cwd, hub)
+  const ownerSockets = new Set<{ socket: WebSocket; credential: string }>()
+  const applyWebToken = (next: string): void => {
+    if (next === currentToken) return
+    currentToken = next
+    for (const entry of ownerSockets) {
+      if (!matches(entry.credential, currentToken)) entry.socket.terminate()
+    }
+    options.onTokenChange?.({ token: currentToken, url: buildUrl(currentToken), urls: buildUrls(currentToken) })
+  }
+  const settings = new WebSettings(options.runtime, options.cwd, hub, {
+    current: () => currentToken,
+    apply: applyWebToken,
+  })
   const webSocketServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 })
   const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024
 // Per server, so one daemon's failed pairings do not slow another's down.
   const claims = new ClaimLimiter()
   const panelTickets = new PanelTickets()
   const server = createServer((request, response) => {
-    void handleHttp(request, response, token, settings, hub, claims, panelTickets, options.onWebhook).catch((error: unknown) => {
+    void handleHttp(request, response, currentToken, settings, hub, claims, panelTickets, options.onWebhook).catch((error: unknown) => {
       if (!response.headersSent) json(response, 500, { error: error instanceof Error ? error.message : String(error) })
       else response.destroy()
     })
   })
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
-    if (isOpaqueOrigin(request) || url.pathname !== '/ws' || !authorized(request, token, url.searchParams.get('t'))) {
+    if (isOpaqueOrigin(request) || url.pathname !== '/ws' || !authorized(request, currentToken, url.searchParams.get('t'))) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
       socket.destroy()
       return
@@ -167,15 +187,18 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
   webSocketServer.on('connection', (socket: WebSocket, request: IncomingMessage) => {
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
     const credential = suppliedToken(request, url.searchParams.get('t'))
-    const owner = matches(credential, token)
+    const owner = matches(credential, currentToken)
     const device = owner ? undefined : deviceForToken(credential)
     const principal = owner ? 'owner' : device ? `device:${device.id}` : ''
+    const ownerEntry = owner ? { socket, credential } : null
+    if (ownerEntry) ownerSockets.add(ownerEntry)
     let lastAuthCheck = Date.now()
     const stillAuthorized = () => {
       lastAuthCheck = Date.now()
-      return owner || (device !== undefined && deviceForToken(credential)?.id === device.id)
+      return (owner && matches(credential, currentToken)) || (device !== undefined && deviceForToken(credential)?.id === device.id)
     }
     if (!stillAuthorized()) {
+      if (ownerEntry) ownerSockets.delete(ownerEntry)
       socket.terminate()
       return
     }
@@ -190,6 +213,10 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
     const client = {
       principal,
       send(frame: ServerFrame): void {
+        if (owner && !matches(credential, currentToken)) {
+          socket.terminate()
+          return
+        }
         if (!owner && Date.now() - lastAuthCheck >= 500 && !stillAuthorized()) {
           if (principal) hub.previews.revokePrincipal(principal)
           socket.terminate()
@@ -257,6 +284,7 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
       hub.handle(client, frame, chatId)
     })
     socket.on('close', () => {
+      if (ownerEntry) ownerSockets.delete(ownerEntry)
       if (check) clearInterval(check)
       hub.disconnect(client)
     })
@@ -270,23 +298,18 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
     })
   })
   const address = server.address()
-  const port = typeof address === 'object' && address ? address.port : options.port
+  boundPort = typeof address === 'object' && address ? address.port : options.port
   // `0.0.0.0` is what you bind, not what you open: it names no machine, so a URL
   // built from it opens nothing on any device — the phone on the same tailnet
   // included, which is what "I set it to 0.0.0.0 and cannot reach it" turns out
   // to be. Bound to every interface, the URL printed (and opened by `milo web`)
   // is loopback, and the names the machine actually answers on are listed with it.
-  const wildcard = isWildcardHost(options.host)
-  const hostname = options.host.includes(':') ? `[${options.host}]` : options.host
-  const reachable = (host: string): string => `http://${host}:${port}/?t=${encodeURIComponent(token)}`
-  const url = reachable(wildcard ? '127.0.0.1' : hostname)
-  const urls = wildcard ? reachableHosts().map(reachable) : []
 
   return {
     server,
-    token,
-    url,
-    urls,
+    get token() { return currentToken },
+    get url() { return buildUrl(currentToken) },
+    get urls() { return buildUrls(currentToken) },
     deliver: (chatId, message) => hub.deliver(chatId, message),
     showNotice: (chatId, message) => hub.showNotice(chatId, message),
     routinesChanged: () => hub.routinesChanged(),
@@ -451,7 +474,8 @@ async function handleHttp(
     })
   }
   if (url.pathname.startsWith('/api/')) {
-    if (isOpaqueOrigin(request) || !authorized(request, token, url.searchParams.get('t'))) return json(response, 401, { error: 'Unauthorized.' })
+    const principal = resolvePrincipal(request, token, url.searchParams.get('t'))
+    if (isOpaqueOrigin(request) || !principal) return json(response, 401, { error: 'Unauthorized.' })
     if (request.method !== 'POST') return json(response, 405, { error: 'Use POST.' })
     try {
       const body = await readBody(request)
@@ -462,7 +486,7 @@ async function handleHttp(
         if (!known) return json(response, 404, { error: 'Not found.' })
         return json(response, 200, { ticket: panelTickets.issue(id) })
       }
-      const result = await settings.handle(action, body)
+      const result = await settings.handle(action, body, { principal })
       return json(response, 200, result)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)

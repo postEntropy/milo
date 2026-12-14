@@ -21,6 +21,20 @@ export function apiToken(): string {
 }
 
 /**
+ * Replaces the stored token and the `?t=` query parameter in the address bar so
+ * subsequent API/WebSocket/attachment requests and reloads use the rotated token.
+ */
+export function setApiToken(token: string): void {
+  const trimmed = token.trim()
+  if (trimmed) localStorage.setItem(TOKEN_KEY, trimmed)
+  else localStorage.removeItem(TOKEN_KEY)
+  const url = new URL(location.href)
+  if (trimmed) url.searchParams.set('t', trimmed)
+  else url.searchParams.delete('t')
+  window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+}
+
+/**
  * A screen's address with the token still on it, for the paths the app writes to
  * the address bar. Without it, navigating away drops the token and an icon added
  * from that screen would open with nothing to present.

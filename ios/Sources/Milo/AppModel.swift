@@ -2122,6 +2122,7 @@ final class AppModel {
 
     // Keys, and the edges of the install
     private(set) var auth: SettingsOverview.Auth?
+    private(set) var webToken: SettingsOverview.WebToken?
     private(set) var presets: [SettingsOverview.Preset] = []
     private(set) var chatGpt: SettingsOverview.ChatGpt?
     /** The one-time code while a sign-in is waiting, so the screen can draw it. */
@@ -2225,6 +2226,7 @@ final class AppModel {
             }
 
             auth = overview.auth
+            webToken = overview.webToken
             presets = overview.presets ?? []
             chatGpt = overview.chatgpt
             providerEntries = overview.config?.providers ?? [:]
@@ -2378,6 +2380,16 @@ final class AppModel {
     func removeSecret(group: String, id: String) async {
         guard await write({ try await MiloApi.removeSecret($0, group: group, id: id) }) else { return }
         await loadSettings()
+    }
+
+    func readWebToken() async -> String? {
+        guard let account else { return nil }
+        do {
+            return try await MiloApi.webToken(account).token
+        } catch {
+            settingsError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
     }
 
     func saveCustomProvider(

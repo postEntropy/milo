@@ -2115,6 +2115,8 @@ private struct WebSettingsView: View {
     @State private var port = ""
     @State private var tokenDraft = ""
     @State private var tokenBusy = false
+    @State private var revealedToken: String?
+    @State private var copiedToken = false
     @FocusState private var field: Field?
 
     private enum Field: Hashable { case host, port, token }
@@ -2153,12 +2155,60 @@ private struct WebSettingsView: View {
             Section {
                 let state = model.auth?.gateways["web"]
                 let configured = state?.set == true
+                let sourceLabel: String = switch model.webToken?.source {
+                case "saved": model.webToken?.masked ?? state?.masked ?? "Saved"
+                case "env": "MILO_WEB_TOKEN"
+                default: configured ? (state?.masked ?? "Saved") : "Random per run"
+                }
+                let hasActiveToken = !(model.webToken?.masked.isEmpty ?? true) || configured
                 HStack {
                     Text("Web token")
                     Spacer()
-                    Text(configured ? (state?.masked ?? "Set") : "Random per run")
+                    Text(sourceLabel)
                         .font(MiloTheme.Text.small)
                         .foregroundStyle(configured ? MiloTheme.foreground : MiloTheme.muted)
+                }
+                if let revealedToken {
+                    Text(revealedToken)
+                        .font(MiloTheme.Text.mono)
+                        .foregroundStyle(MiloTheme.foreground)
+                        .textSelection(.enabled)
+                }
+                if hasActiveToken {
+                    HStack {
+                        Button(revealedToken == nil ? "Show" : "Hide") {
+                            if revealedToken != nil {
+                                revealedToken = nil
+                            } else {
+                                Task {
+                                    tokenBusy = true
+                                    defer { tokenBusy = false }
+                                    revealedToken = await model.readWebToken()
+                                }
+                            }
+                        }
+                        .disabled(tokenBusy)
+                        Spacer()
+                        Button(copiedToken ? "Copied" : "Copy") {
+                            Task {
+                                tokenBusy = true
+                                defer { tokenBusy = false }
+                                let value: String?
+                                if let revealedToken {
+                                    value = revealedToken
+                                } else {
+                                    value = await model.readWebToken()
+                                }
+                                if let value, !value.isEmpty {
+                                    UIPasteboard.general.string = value
+                                    copiedToken = true
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    copiedToken = false
+                                }
+                            }
+                        }
+                        .disabled(tokenBusy)
+                    }
                 }
                 TextField("Paste or generate a token", text: $tokenDraft)
                     .textInputAutocapitalization(.never)
@@ -2176,6 +2226,7 @@ private struct WebSettingsView: View {
                                 tokenBusy = true
                                 defer { tokenBusy = false }
                                 await model.removeSecret(group: "gateways", id: "web")
+                                revealedToken = nil
                                 tokenDraft = ""
                             }
                         }
@@ -2188,6 +2239,7 @@ private struct WebSettingsView: View {
                             tokenBusy = true
                             defer { tokenBusy = false }
                             if await model.saveSecret(group: "gateways", id: "web", value: value) {
+                                revealedToken = value
                                 tokenDraft = ""
                                 field = nil
                             }
@@ -2198,7 +2250,7 @@ private struct WebSettingsView: View {
             } header: {
                 Text("Persistent token")
             } footer: {
-                Text("Stored in auth.json (gateways.web) or MILO_WEB_TOKEN. When unset, milo serve generates a fresh token on each run. Restart milo serve after changing.")
+                Text("Stored in auth.json (gateways.web) or MILO_WEB_TOKEN. Changes take effect immediately; when unset, milo serve generates a fresh token on each run.")
             }
 
             SettingsErrorSection()

@@ -67,6 +67,16 @@ export async function runWeb(args = process.argv.slice(2), deps: WebCommandDeps 
       // Stored once (`auth.json` → `gateways.web`, or MILO_WEB_TOKEN), the URL
       // outlives the process; without one it is minted per run.
       token: resolveGatewayToken('web', readAuth()),
+      onTokenChange: ({ url, urls }) => {
+        const livePort = Number(new URL(url).port) || port
+        writeLiveWebState({
+          pid: process.pid,
+          host,
+          port: livePort,
+          url,
+          urls,
+        })
+      },
     })
   } catch (error) {
     await runtime.close()
