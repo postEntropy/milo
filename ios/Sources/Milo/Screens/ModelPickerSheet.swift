@@ -88,21 +88,16 @@ struct ModelPickerSheet: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-        }
-        .padding(.top, MiloTheme.Space.five)
-        // How hard the model thinks, pinned under the catalog: the model and the effort
-        // it runs at are one choice, so the slider stays in reach while the list scrolls
-        // — the browser's own foot on its model panel.
-        .safeAreaInset(edge: .bottom) {
+
             if !model.efforts.isEmpty {
                 ReasoningSlider(efforts: model.efforts, value: model.effort) { level in
                     Task { await model.setEffort(level) }
                 }
                 .padding(.horizontal, MiloTheme.margin)
-                .padding(.vertical, MiloTheme.Space.three)
-                .background(.bar)
+                .padding(.bottom, MiloTheme.Space.three)
             }
         }
+        .padding(.top, MiloTheme.Space.five)
         .disabled(model.modelApplying)
         .interactiveDismissDisabled(model.modelApplying)
         .presentationDetents([.medium, .large])
@@ -140,7 +135,7 @@ struct ModelPickerSheet: View {
     private var providerStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: MiloTheme.Space.two) {
-                ForEach(model.providers) { entry in
+                ForEach(orderedProviders) { entry in
                     let selected = entry.id == provider
                     Button {
                         provider = entry.id
@@ -197,13 +192,30 @@ struct ModelPickerSheet: View {
 
     /// What the Model section draws: the whole catalog, or the part of it the field is
     /// asking for — the same three words the browser filters on.
+    private var orderedProviders: [ProviderInfo] {
+        guard let activeIndex = model.providers.firstIndex(where: { $0.id == model.providerId }) else {
+            return model.providers
+        }
+        var list = model.providers
+        let active = list.remove(at: activeIndex)
+        list.insert(active, at: 0)
+        return list
+    }
+
     private var matches: [ModelInfo] {
         guard !model.modelsLoading, provider == model.catalogProvider else { return [] }
         let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !needle.isEmpty else { return model.models }
-        return model.models.filter {
-            "\($0.id) \($0.name ?? "") \($0.label ?? "")".lowercased().contains(needle)
+        var list = needle.isEmpty
+            ? model.models
+            : model.models.filter {
+                "\($0.id) \($0.name ?? "") \($0.label ?? "")".lowercased().contains(needle)
+            }
+        if provider == model.providerId,
+           let selectedIndex = list.firstIndex(where: { $0.id == model.modelName }) {
+            let selected = list.remove(at: selectedIndex)
+            list.insert(selected, at: 0)
         }
+        return list
     }
 
     private var manualModelId: String? {
