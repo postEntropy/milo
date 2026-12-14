@@ -496,14 +496,22 @@ export function ChatScreen({
   // is inset by (and two more when a scrollbar sits on the right edge), so a
   // line never runs past the edge and gets clipped.
   const baseWidth = Math.max(8, columns - 4)
-  const initialLines = useMemo(
-    () => buildLines(displayItems, baseWidth, activeTheme),
-    [displayItems, baseWidth, activeTheme],
+  // Settled items rarely change during streaming; if they already overflow the
+  // viewport at `baseWidth`, `scrollable` is guaranteed true and the live tail
+  // only needs to be laid out once at the scrollbar-adjusted width.
+  const settledLinesAtBase = useMemo(
+    () => buildLines(items, baseWidth, activeTheme),
+    [items, baseWidth, activeTheme],
   )
-  const scrollable = initialLines.length > chatHeight
+  const settledScrollable = settledLinesAtBase.length > chatHeight
+  const initialLines = useMemo(
+    () => (settledScrollable ? null : buildLines(displayItems, baseWidth, activeTheme)),
+    [settledScrollable, displayItems, baseWidth, activeTheme],
+  )
+  const scrollable = settledScrollable || (initialLines?.length ?? 0) > chatHeight
   const width = scrollable ? Math.max(8, columns - 6) : baseWidth
   const allLines = useMemo(
-    () => (scrollable ? buildLines(displayItems, width, activeTheme) : initialLines),
+    () => (scrollable ? buildLines(displayItems, width, activeTheme) : initialLines ?? []),
     [scrollable, initialLines, displayItems, width, activeTheme],
   )
   const maxOffset = Math.max(0, allLines.length - chatHeight)
