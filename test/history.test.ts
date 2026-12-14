@@ -126,6 +126,19 @@ describe('searchHistory', () => {
     expect(searchHistory('anything', { dir: path.join(home, 'nowhere') })).toEqual([])
     expect(searchHistory('  ')).toEqual([])
   })
+
+  it('matches accented and JSON-escaped terms even when raw lines use escapes', () => {
+    const file = path.join(historyDir, `${new Date().toISOString().slice(0, 10)}.jsonl`)
+    mkdirSync(historyDir, { recursive: true })
+    // Simulate a line with \u00e9 escape for accented text and escaped quotes.
+    writeFileSync(
+      file,
+      `${JSON.stringify({ at: '2026-09-22T20:00:00.000Z', session: 'esc-1', scope: 'cli:main', kind: 'user', text: 'café "espresso"' }).replace('é', '\\u00e9')}\n`,
+    )
+
+    expect(searchHistory('café')).toHaveLength(1)
+    expect(searchHistory('"espresso"')).toHaveLength(1)
+  })
 })
 
 describe('peekSession', () => {

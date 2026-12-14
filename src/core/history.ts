@@ -89,9 +89,25 @@ export function searchHistory(query: string, options: HistorySearchOptions = {})
 
   const limit = options.limit ?? DEFAULT_LIMIT
   const hits: HistoryEntry[] = []
+  const asciiTerms = terms.filter(isPlainAsciiTerm)
+  const sessionNeedle = options.session ? JSON.stringify(options.session) : undefined
 
   for (const file of historyFiles(options.dir ?? historyDir(), options.days ?? DEFAULT_DAYS)) {
-    for (const entry of readEntries(file)) {
+    const lines = readRawLines(file)
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]!
+      if (line.trim() === '') continue
+      if (sessionNeedle && !line.includes(sessionNeedle)) continue
+      if (asciiTerms.length > 0) {
+        const lower = line.toLowerCase()
+        if (!asciiTerms.every((term) => lower.includes(term))) continue
+      }
+      let entry: HistoryEntry
+      try {
+        entry = JSON.parse(line) as HistoryEntry
+      } catch {
+        continue
+      }
       if (options.session && entry.session !== options.session) continue
       if (!matches(entry, terms)) continue
       hits.push(entry)
@@ -114,9 +130,16 @@ export function readSession(id: string, options: { dir?: string } = {}): History
   const dir = options.dir ?? historyDir()
   const files = historyFiles(dir, Number.POSITIVE_INFINITY).reverse()
   const entries: HistoryEntry[] = []
+  const needle = JSON.stringify(id)
   for (const file of files) {
-    for (const entry of readEntries(file).reverse()) {
-      if (entry.session === id) entries.push(entry)
+    for (const line of readRawLines(file)) {
+      if (line.trim() === '' || !line.includes(needle)) continue
+      try {
+        const entry = JSON.parse(line) as HistoryEntry
+        if (entry.session === id) entries.push(entry)
+      } catch {
+        // A torn last line — the process died mid-append — is not worth failing over.
+      }
     }
   }
   return entries
@@ -149,8 +172,18 @@ const PEEK_CHARS = 240
 export function peekSession(id: string, options: { dir?: string } = {}): PeekLine[] {
   const dir = options.dir ?? historyDir()
   const lines: PeekLine[] = []
+  const needle = JSON.stringify(id)
   for (const file of historyFiles(dir, Number.POSITIVE_INFINITY)) {
-    for (const entry of readEntries(file)) {
+    const rawLines = readRawLines(file)
+    for (let i = rawLines.length - 1; i >= 0; i -= 1) {
+      const line = rawLines[i]!
+      if (line.trim() === '' || !line.includes(needle)) continue
+      let entry: HistoryEntry
+      try {
+        entry = JSON.parse(line) as HistoryEntry
+      } catch {
+        continue
+      }
       if (entry.session !== id) continue
       const who = entry.kind === 'user' ? 'you' : entry.kind === 'assistant' ? 'milo' : undefined
       if (who === undefined) continue
@@ -242,25 +275,21 @@ function historyFiles(dir: string, days: number): string[] {
   }
 }
 
-/** The entries of one file, newest first, skipping lines a crash left half-written. */
-function readEntries(file: string): HistoryEntry[] {
-  let raw: string
+/** Raw lines of a JSONL file, oldest first. Empty when unreadable. */
+function readRawLines(file: string): string[] {
   try {
-    raw = readFileSync(file, 'utf8')
+    return readFileSync(file, 'utf8').split('\n')
   } catch {
     return []
   }
+}
 
-  const entries: HistoryEntry[] = []
-  for (const line of raw.split('\n')) {
-    if (line.trim() === '') continue
-    try {
-      entries.push(JSON.parse(line) as HistoryEntry)
-    } catch {
-      // A torn last line — the process died mid-append — is not worth failing over.
-    }
-  }
-  return entries.reverse()
+/**
+ * Terms that cannot be JSON-escaped differently can pre-filter raw JSONL lines
+ * before `JSON.parse`; non-ASCII or quote/backslash terms fall through to parse.
+ */
+function isPlainAsciiTerm(term: string): boolean {
+  return /^[\x20-\x21\x23-\x5b\x5d-\x7e]+$/.test(term)
 }
 
 function matches(entry: HistoryEntry, terms: string[]): boolean {
