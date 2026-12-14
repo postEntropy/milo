@@ -78,6 +78,8 @@ export interface RunAgentOptions {
   provider: Provider
   model: string
   system?: string
+  systemDynamic?: string
+  cacheKey?: string
   tools: ToolSpec[]
   registry: ToolRegistry
   messages: Message[]
@@ -275,6 +277,8 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
           model: options.model,
           messages,
           system: options.system,
+          systemDynamic: options.systemDynamic,
+          cacheKey: options.cacheKey,
           tools: options.tools.length > 0 ? options.tools : undefined,
           temperature: options.temperature,
           maxTokens: options.maxTokens,

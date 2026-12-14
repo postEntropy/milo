@@ -50,7 +50,7 @@ class PanelProvider implements Provider {
   constructor(private readonly args: Array<Record<string, unknown>>) {}
 
   async *stream(request: ChatRequest): AsyncGenerator<StreamEvent> {
-    this.systems.push(request.system ?? '')
+    this.systems.push([request.system, request.systemDynamic].filter(Boolean).join('\n\n'))
     const args = this.args[this.step]
     this.step += 1
     if (!args) {

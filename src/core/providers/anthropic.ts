@@ -91,6 +91,21 @@ export class AnthropicProvider implements Provider {
       }
     }
 
+    const systemBlocks: Array<Record<string, unknown>> = []
+    if (req.system) {
+      systemBlocks.push({
+        type: 'text',
+        text: req.system,
+        cache_control: { type: 'ephemeral' },
+      })
+    }
+    if (req.systemDynamic) {
+      systemBlocks.push({
+        type: 'text',
+        text: req.systemDynamic,
+      })
+    }
+
     /**
      * The body this wire sends for a wanted ceiling. A thinking budget has to sit
      * strictly below `max_tokens`, so asking to think raises the ceiling enough to
@@ -105,17 +120,7 @@ export class AnthropicProvider implements Provider {
         max_tokens: maxTokens,
         stream: true,
         messages,
-        ...(req.system
-          ? {
-              system: [
-                {
-                  type: 'text',
-                  text: req.system,
-                  cache_control: { type: 'ephemeral' },
-                },
-              ],
-            }
-          : {}),
+        ...(systemBlocks.length > 0 ? { system: systemBlocks } : {}),
         ...(tools?.length ? { tools } : {}),
         // Thinking is only compatible with the default temperature, so a configured
         // one is left off rather than sent to be rejected.

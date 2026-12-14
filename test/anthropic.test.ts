@@ -310,4 +310,23 @@ describe('AnthropicProvider', () => {
     const forcedClose = await collect(new AnthropicProvider({ id: 'test', baseURL: 'https://a.test/v1', apiKey: 'k' }))
     expect(forcedClose).toContainEqual({ type: 'reasoning-end' })
   })
+
+  it('sends stable system with cache_control and systemDynamic without it', async () => {
+    const fetchMock = stubFetch([frame({ type: 'message_delta', delta: { stop_reason: 'end_turn' } })])
+    const provider = new AnthropicProvider({ id: 'test', baseURL: 'https://a.test/v1', apiKey: 'k' })
+    for await (const _ of provider.stream({
+      model: 'claude-test',
+      system: 'STABLE_PREFIX',
+      systemDynamic: 'VOLATILE_TAIL',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })) {
+      // drain
+    }
+    const [, init] = fetchMock.mock.calls[0]!
+    const body = JSON.parse(String(init?.body)) as { system: Array<Record<string, unknown>> }
+    expect(body.system).toEqual([
+      { type: 'text', text: 'STABLE_PREFIX', cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: 'VOLATILE_TAIL' },
+    ])
+  })
 })

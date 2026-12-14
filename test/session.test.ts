@@ -39,7 +39,7 @@ class CapturingProvider implements Provider {
   lastModel?: string
 
   async *stream(req: ChatRequest): AsyncGenerator<StreamEvent> {
-    this.lastSystem = req.system
+    this.lastSystem = [req.system, req.systemDynamic].filter(Boolean).join('\n\n') || undefined
     this.lastMaxTokens = req.maxTokens
     this.lastEffort = req.reasoningEffort
     this.lastTools = req.tools

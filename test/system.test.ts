@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_SYSTEM_PROMPT,
   buildSystemPrompt,
+  buildSystemPromptParts,
   formatHostLines,
   formatToolSignature,
   type PanelFacts,
@@ -687,5 +688,32 @@ describe('what Milo knows about its own setup', () => {
       shell: 'bash',
     }).join('\n')
     expect(linuxLines).not.toContain('elevate: true')
+  })
+
+  it('keeps the stable prefix identical across turns when memories and live jobs change', () => {
+    const now = new Date(2026, 11, 14)
+    const base = {
+      base: 'BASE',
+      cwd: '/tmp/x',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4',
+      tools: [tool],
+      now,
+      host: { platform: 'linux' as const, arch: 'x64', shell: 'bash' },
+    }
+    const turn1 = buildSystemPromptParts({
+      ...base,
+      jobs: { jobs: [{ id: 'j1', command: 'npm test', state: 'running', startedAt: 1000, logPath: '/tmp/j1.log', lines: [], cwd: '/tmp/x', notify: 'never', origin: { gateway: 'cli', chatId: 't' } }] },
+      memories: [{ id: 'm1', text: 'prefers tabs', createdAt: 1 }],
+    })
+    const turn2 = buildSystemPromptParts({
+      ...base,
+      jobs: { jobs: [{ id: 'j1', command: 'npm test', state: 'running', startedAt: 1, logPath: '/tmp/j1.log', lines: [], cwd: '/tmp/x', notify: 'never', origin: { gateway: 'cli', chatId: 't' } }] },
+      memories: [{ id: 'm2', text: 'uses neovim', createdAt: 2 }],
+    })
+    expect(turn1.stable).toBe(turn2.stable)
+    expect(turn1.dynamic).toContain('Background jobs right now')
+    expect(turn1.dynamic).toContain('prefers tabs')
+    expect(turn2.dynamic).toContain('uses neovim')
   })
 })

@@ -41,12 +41,13 @@ class NoteReadingProvider implements Provider {
 
   async *stream(req: ChatRequest): AsyncGenerator<StreamEvent> {
     this.calls += 1
-    this.systems.push(req.system ?? '')
+    const fullSystem = [req.system, req.systemDynamic].filter(Boolean).join('\n\n')
+    this.systems.push(fullSystem)
     if (this.calls === 1 && this.script.length > 0) {
       for (const event of this.script) yield event
       return
     }
-    const note = remembered(req.system ?? '')[0]
+    const note = remembered(fullSystem)[0]
     yield { type: 'text', delta: note ?? 'I do not know' }
     yield { type: 'done', finishReason: 'stop' }
   }

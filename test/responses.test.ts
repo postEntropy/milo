@@ -214,4 +214,26 @@ describe('ResponsesProvider', () => {
       { type: 'done', finishReason: 'stop' },
     ])
   })
+
+  it('joins system and systemDynamic into instructions and forwards cacheKey as prompt_cache_key', async () => {
+    const fetchMock = stubFetch([
+      frame({ type: 'response.completed', response: { status: 'completed', output: [] } }),
+    ])
+    const provider = new ResponsesProvider({
+      id: 'chatgpt',
+      baseURL: 'https://chatgpt.com/backend-api/codex',
+      apiKey: 'token',
+    })
+    await collect(provider, {
+      model: 'test-model',
+      system: 'STABLE',
+      systemDynamic: 'DYNAMIC',
+      cacheKey: 'session-123',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })
+    const [, init] = fetchMock.mock.calls[0]!
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+    expect(body.instructions).toBe('STABLE\n\nDYNAMIC')
+    expect(body.prompt_cache_key).toBe('session-123')
+  })
 })

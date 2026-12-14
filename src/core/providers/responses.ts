@@ -325,7 +325,8 @@ export class ResponsesProvider implements Provider {
   }
 
   private async buildBody(req: ChatRequest): Promise<Record<string, unknown>> {
-    const { instructions, input } = await toResponsesInput(req.system, req.messages, req.nativePdf === true)
+    const system = [req.system, req.systemDynamic].filter(Boolean).join('\n\n') || undefined
+    const { instructions, input } = await toResponsesInput(system, req.messages, req.nativePdf === true)
     const maxTokens = clampOutput(req.maxTokens, this.maxTokensCap)
     const body: Record<string, unknown> = {
       model: req.model,
@@ -337,6 +338,7 @@ export class ResponsesProvider implements Provider {
       include: ['reasoning.encrypted_content'],
     }
     if (instructions) body.instructions = instructions
+    if (req.cacheKey) body.prompt_cache_key = req.cacheKey
     if (req.tools?.length) {
       body.tools = req.tools.map(toResponsesTool)
       body.tool_choice = 'auto'

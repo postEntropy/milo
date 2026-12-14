@@ -18,7 +18,7 @@ class StubProvider implements Provider {
   lastSystem = ''
   async *stream(req: ChatRequest): AsyncGenerator<StreamEvent> {
     this.calls += 1
-    this.lastSystem = req.system ?? ''
+    this.lastSystem = [req.system, req.systemDynamic].filter(Boolean).join('\n\n')
     yield { type: 'text', delta: 'ok' }
     yield { type: 'done', finishReason: 'stop' }
   }

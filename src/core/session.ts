@@ -48,7 +48,7 @@ import {
 } from './crew-mentions.js'
 import type { BackgroundTaskStore } from './background-tasks.js'
 import type { NewTriggerSource, SensorOutcome, TriggerSource, TriggerStore } from './triggers/index.js'
-import { buildSystemPrompt, type PanelFacts, type SurfaceKind, type SystemPromptInput } from './agent/system.js'
+import { buildSystemPrompt, buildSystemPromptParts, type PanelFacts, type SurfaceKind, type SystemPromptInput } from './agent/system.js'
 import type { Project, ProjectPlacement } from './projects.js'
 import { verificationText, type VerificationResult } from './verification.js'
 import { readProjectInstructions, type ProjectInstructions } from './agent/instructions.js'
@@ -1142,7 +1142,7 @@ export class Session {
       : [{ role: 'user', content: [{ type: 'text', text: input }, ...(opts?.images ?? []), ...(opts?.audio ?? []), ...(opts?.documents ?? [])] }]
     yield* this.compactIfNeeded(prompt, signal, provider, chosenProvider, model, incoming, turnId)
 
-    const systemPrompt = buildSystemPrompt({
+    const promptParts = buildSystemPromptParts({
       ...prompt,
       summary: this.summary,
       browser: this.browserFacts(),
@@ -1151,13 +1151,14 @@ export class Session {
       google: this.options.google ?? null,
     })
     // An instruction a turn is given rather than said — a notice with no message
-    // behind it, or an aside beside one — rides the system prompt, so the
-    // transcript never carries words nobody said.
+    // behind it, or an aside beside one — rides the volatile system tail, so the
+    // cached static prefix never busts on a one-off notice.
     const instruction =
       [opts?.notice ?? opts?.aside, secretRedacted ? SECRET_REDACTED_INSTRUCTION : undefined]
         .filter(Boolean)
         .join('\n\n') || undefined
-    const turnSystem = instruction ? `${systemPrompt}\n\n${instruction}` : systemPrompt
+    const turnDynamic = [promptParts.dynamic, instruction].filter(Boolean).join('\n\n') || undefined
+    const turnSystem = turnDynamic ? `${promptParts.stable}\n\n${turnDynamic}` : promptParts.stable
     // What every request carries besides the transcript: the prompt, and the tool
     // schemas the wire sends beside it. The transcript count is measured against
     // this, so leaving the catalog out said a request fitted while it did not.
@@ -1305,10 +1306,12 @@ export class Session {
       // caller's event loop.
       await this.persist()
       const baseMessages = targetBots.length > 0 ? [...this.messages] : undefined
-      const runAgentWith = (runProvider: Provider, runSystem: string, runMessages: Message[]) => runAgent({
+      const runAgentWith = (runProvider: Provider, runSystem: { stable: string; dynamic?: string }, runMessages: Message[]) => runAgent({
         provider: runProvider,
         model,
-        system: runSystem,
+        system: runSystem.stable,
+        systemDynamic: runSystem.dynamic,
+        cacheKey: this.id,
         tools,
         registry,
         messages: runMessages,
@@ -1583,8 +1586,8 @@ export class Session {
         const runProvider = targetBot
           ? this.wrapProviderForModel(chosenProvider, model, profile, displayOnly, targetBot.id).provider
           : provider
-        const botSystemPrompt = targetBot
-          ? buildSystemPrompt({
+        const botParts = targetBot
+          ? buildSystemPromptParts({
               ...prompt,
               bot: {
                 id: targetBot.id,
@@ -1597,8 +1600,11 @@ export class Session {
               mcp: this.mcpFacts(),
               google: this.options.google ?? null,
             })
-          : systemPrompt
-        const runSystem = instruction ? `${botSystemPrompt}\n\n${instruction}` : botSystemPrompt
+          : promptParts
+        const botDynamic = targetBot
+          ? ([botParts.dynamic, instruction].filter(Boolean).join('\n\n') || undefined)
+          : turnDynamic
+        const runSystem = { stable: botParts.stable, ...(botDynamic ? { dynamic: botDynamic } : {}) }
         const runMessages = targetBot ? [...baseMessages!] : this.messages
         const runStartIndex = targetBot ? runMessages.length : firstNew
         let runAnswer = ''

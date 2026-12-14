@@ -71,11 +71,12 @@ export class OpenAIProvider implements Provider {
 
   async *stream(req: ChatRequest): AsyncGenerator<StreamEvent> {
     const maxTokens = clampOutput(req.maxTokens, this.maxTokensCap)
+    const system = [req.system, req.systemDynamic].filter(Boolean).join('\n\n') || undefined
     const body: Record<string, unknown> = {
       model: req.model,
       stream: true,
       stream_options: { include_usage: true },
-      messages: await toOpenAIMessages(req.system, req.messages, req.nativePdf === true),
+      messages: await toOpenAIMessages(system, req.messages, req.nativePdf === true),
     }
     if (req.tools?.length) {
       body.tools = req.tools.map(toOpenAITool)

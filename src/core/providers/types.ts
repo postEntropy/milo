@@ -223,6 +223,10 @@ export interface ChatRequest {
   messages: Message[]
   tools?: ToolSpec[]
   system?: string
+  /** Per-turn volatile system sections sent after the cached `system` prefix. */
+  systemDynamic?: string
+  /** Stable session key for provider prompt-cache routing affinity. */
+  cacheKey?: string
   temperature?: number
   maxTokens?: number
   signal?: AbortSignal
