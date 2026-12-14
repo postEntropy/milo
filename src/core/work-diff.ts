@@ -117,14 +117,15 @@ export async function workDiff(id: string): Promise<WorkDiffOutcome> {
 
   // `--untracked-files=all` because the read is about files: git collapses a wholly
   // untracked directory to `dir/`, which is not a file anyone can open or diff.
-  const status = await runGit(repo, ['status', '--porcelain', '-z', '--untracked-files=all', ...paths], undefined, { raw: true })
-  if ('failed' in status) return { ok: false, error: status.failed }
-  if (status.code !== 0) return { ok: false, error: gitReason(status.body) }
-
   // `--no-prefix` because a path in this read is a path: the `a/`/`b/` prefixes are the
   // machine's own setting (`diff.mnemonicprefix` makes them `c/` and `w/`, one per
   // source), and a parser that assumed them would stop matching the working tree's list.
-  const diff = await runGit(repo, ['diff', 'HEAD', '-U3', '--no-prefix', '--no-color', ...paths], undefined, { raw: true })
+  const [status, diff] = await Promise.all([
+    runGit(repo, ['status', '--porcelain', '-z', '--untracked-files=all', ...paths], undefined, { raw: true }),
+    runGit(repo, ['diff', 'HEAD', '-U3', '--no-prefix', '--no-color', ...paths], undefined, { raw: true }),
+  ])
+  if ('failed' in status) return { ok: false, error: status.failed }
+  if (status.code !== 0) return { ok: false, error: gitReason(status.body) }
   if ('failed' in diff) return { ok: false, error: diff.failed }
   if (diff.code !== 0) return { ok: false, error: gitReason(diff.body) }
 
