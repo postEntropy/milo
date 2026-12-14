@@ -39,7 +39,7 @@ it('recalls current and historical choices across six months and over two hundre
     const provider: Provider = {
       id: 'timeline',
       async *stream(request): AsyncGenerator<StreamEvent> {
-        const system = request.system ?? ''
+        const system = [request.system, request.systemDynamic].filter(Boolean).join('\n\n')
         let delta = 'Recorded.'
         if (system.startsWith('You read one exchange')) {
           delta = category ? `${input}\t${input}` : 'NONE'
