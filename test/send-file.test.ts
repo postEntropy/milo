@@ -4,8 +4,10 @@ import path from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
   describeOutgoing,
+  isAudio,
   isImage,
   isTelegramPhoto,
+  isVideo,
   MAX_OUTGOING_BYTES,
   mimeFor,
 } from '../src/core/outgoing.js'
@@ -58,6 +60,16 @@ describe('file kinds', () => {
     // Telegram takes only PNG and JPEG as a photo; a GIF goes as a document.
     expect(isTelegramPhoto('image/jpeg')).toBe(true)
     expect(isTelegramPhoto('image/gif')).toBe(false)
+    expect(mimeFor('clip.mp4')).toBe('video/mp4')
+    expect(mimeFor('clip.webm')).toBe('video/webm')
+    expect(mimeFor('clip.mov')).toBe('video/quicktime')
+    expect(mimeFor('voice.m4a')).toBe('audio/mp4')
+    expect(isVideo('video/mp4')).toBe(true)
+    expect(isVideo('video/webm')).toBe(true)
+    expect(isVideo('image/png')).toBe(false)
+    expect(isAudio('audio/mpeg')).toBe(true)
+    expect(isAudio('audio/ogg; codecs=opus')).toBe(true)
+    expect(isAudio('video/mp4')).toBe(false)
   })
 })
 

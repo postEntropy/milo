@@ -334,6 +334,73 @@ describe('web server panel artifacts', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('serves video attachments inline and honours byte-range requests', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'milo-http-video-'))
+    const clip = path.join(dir, 'clip.mp4')
+    writeFileSync(clip, '0123456789abcdef')
+    const stubSession = {
+      id: 'sess-video',
+      backend: { kind: 'milo' as const },
+      backendView: { kind: 'milo' as const },
+      planMode: false,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      project: null,
+      appendNotice: async () => undefined,
+      refreshFolder: () => {},
+      setPlan: () => {},
+    }
+    const stubRuntime = {
+      ...(runtime as Record<string, unknown>),
+      provider: { id: 'test' },
+      providerName: 'Test',
+      model: 'test-model',
+      sessionFor: async () => stubSession,
+      getSession: async () => stubSession,
+    } as never
+    try {
+      const server = await startWebServer({ runtime: stubRuntime, cwd: dir, host: '127.0.0.1', port: 0, token: 'test-token' })
+      running.push(server)
+      const base = `http://127.0.0.1:${portOf(server.url)}`
+
+      const ws = new WebSocket(`ws://127.0.0.1:${portOf(server.url)}/ws?t=test-token`)
+      const id = await new Promise<string>((resolve, reject) => {
+        ws.on('error', reject)
+        ws.on('open', () => {
+          ws.send(JSON.stringify({ type: 'hello', version: PROTOCOL_VERSION, chatId: '11111111-2222-3333-4444-555555555555' }))
+        })
+        ws.on('message', async (raw) => {
+          const frame = JSON.parse(raw.toString()) as { type: string; attachments?: Array<{ id: string }> }
+          if (frame.type === 'ready') {
+            await server.deliver('11111111-2222-3333-4444-555555555555', {
+              files: [{ path: clip, name: 'clip.mp4', mimeType: 'video/mp4' }],
+            })
+          } else if (frame.type === 'command-result' && frame.attachments?.[0]?.id) {
+            resolve(frame.attachments[0].id)
+          }
+        })
+      })
+      ws.close()
+
+      const whole = await fetch(`${base}/attachment/${id}?t=test-token`)
+      expect(whole.status).toBe(200)
+      expect(whole.headers.get('content-disposition')).toBe('inline; filename="clip.mp4"')
+      expect(whole.headers.get('accept-ranges')).toBe('bytes')
+      expect(await whole.text()).toBe('0123456789abcdef')
+
+      const partial = await fetch(`${base}/attachment/${id}?t=test-token`, { headers: { range: 'bytes=4-7' } })
+      expect(partial.status).toBe(206)
+      expect(partial.headers.get('content-range')).toBe('bytes 4-7/16')
+      expect(partial.headers.get('content-length')).toBe('4')
+      expect(await partial.text()).toBe('4567')
+
+      const outOfBounds = await fetch(`${base}/attachment/${id}?t=test-token`, { headers: { range: 'bytes=99-' } })
+      expect(outOfBounds.status).toBe(416)
+      expect(outOfBounds.headers.get('content-range')).toBe('bytes */16')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('the upload body reader', () => {

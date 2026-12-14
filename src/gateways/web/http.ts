@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { WebSocketServer, type WebSocket } from 'ws'
 import type { AgentRuntime } from '../../core/runtime.js'
 import type { WebhookResult } from '../../core/triggers/index.js'
-import { isImage, type OutgoingMessage } from '../../core/outgoing.js'
+import { isAudio, isImage, isVideo, type OutgoingMessage } from '../../core/outgoing.js'
 import { MAX_INCOMING_BYTES } from '../../core/media.js'
 import { errorMessage } from '../../util/errors.js'
 import { logWarn } from '../../util/log.js'
@@ -476,14 +476,41 @@ async function handleHttp(
     const known = hub.attachment(url.pathname.slice('/attachment/'.length))
     const stats = known ? statSync(known.path, { throwIfNoEntry: false }) : undefined
     if (!known || !stats?.isFile()) return json(response, 404, { error: 'Not found.' })
-    response.writeHead(200, {
+    const baseHeaders = {
       'content-type': known.mimeType,
-      'content-length': String(stats.size),
-      // A picture shows in the chat; anything else downloads, under the name it
-      // was delivered with.
-      'content-disposition': `${isImage(known.mimeType) ? 'inline' : 'attachment'}; filename="${headerName(known.name)}"`,
+      // Media previews show inline in the chat; anything else downloads, under
+      // the name it was delivered with.
+      'content-disposition': `${isInlineMedia(known.mimeType) ? 'inline' : 'attachment'}; filename="${headerName(known.name)}"`,
+      'accept-ranges': 'bytes',
       'cache-control': 'private, max-age=3600',
       'x-content-type-options': 'nosniff',
+    }
+    const rangeHeader = typeof request.headers.range === 'string' ? request.headers.range : null
+    if (rangeHeader) {
+      const parsed = parseByteRange(rangeHeader, stats.size)
+      if (!parsed.ok) {
+        if (parsed.unsatisfiable) {
+          response.writeHead(416, { ...baseHeaders, 'content-range': `bytes */${stats.size}` })
+          response.end()
+          return
+        }
+      } else {
+        response.writeHead(206, {
+          ...baseHeaders,
+          'content-length': String(parsed.end - parsed.start + 1),
+          'content-range': `bytes ${parsed.start}-${parsed.end}/${stats.size}`,
+        })
+        if (request.method === 'HEAD') {
+          response.end()
+          return
+        }
+        streamFile(known.path, response, { start: parsed.start, end: parsed.end })
+        return
+      }
+    }
+    response.writeHead(200, {
+      ...baseHeaders,
+      'content-length': String(stats.size),
     })
     if (request.method === 'HEAD') {
       response.end()
@@ -619,8 +646,41 @@ async function handleHttp(
   streamFile(file, response)
 }
 
-function streamFile(filePath: string, response: ServerResponse): void {
-  const source = createReadStream(filePath)
+function isInlineMedia(mimeType: string): boolean {
+  return isImage(mimeType) || isVideo(mimeType) || isAudio(mimeType)
+}
+
+function parseByteRange(
+  header: string,
+  size: number,
+): { ok: true; start: number; end: number } | { ok: false; unsatisfiable: boolean } {
+  if (!header.toLowerCase().startsWith('bytes=') || header.includes(',')) {
+    return { ok: false, unsatisfiable: false }
+  }
+  const spec = header.slice(6).trim()
+  const dash = spec.indexOf('-')
+  if (dash === -1) return { ok: false, unsatisfiable: false }
+  const left = spec.slice(0, dash).trim()
+  const right = spec.slice(dash + 1).trim()
+  if (left === '' && right === '') return { ok: false, unsatisfiable: false }
+  if (size === 0) return { ok: false, unsatisfiable: true }
+  if (left === '') {
+    const suffix = Number(right)
+    if (!Number.isInteger(suffix) || suffix < 0) return { ok: false, unsatisfiable: false }
+    if (suffix === 0) return { ok: false, unsatisfiable: true }
+    return { ok: true, start: Math.max(0, size - suffix), end: size - 1 }
+  }
+  const start = Number(left)
+  if (!Number.isInteger(start) || start < 0) return { ok: false, unsatisfiable: false }
+  if (start >= size) return { ok: false, unsatisfiable: true }
+  const end = right === '' ? size - 1 : Number(right)
+  if (!Number.isInteger(end) || end < 0) return { ok: false, unsatisfiable: false }
+  if (end < start) return { ok: false, unsatisfiable: true }
+  return { ok: true, start, end: Math.min(end, size - 1) }
+}
+
+function streamFile(filePath: string, response: ServerResponse, range?: { start: number; end: number }): void {
+  const source = range ? createReadStream(filePath, range) : createReadStream(filePath)
   pipeline(source, response, (error) => {
     if (!error) return
     const code = (error as { code?: string }).code

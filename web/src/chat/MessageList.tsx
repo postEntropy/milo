@@ -21,15 +21,34 @@ import { ImageViewer } from '../ui/ImageViewer.js'
 import { WaitLine } from '../ui/WaitLine.js'
 import { extractToolBot } from '../../../src/core/crew-avatars.js'
 import { extractCreatedRoutine } from '../../../src/core/routine-card.js'
+import { isAudio, isVideo } from '../../../src/core/media-kinds.js'
 import { BotAvatar, botAvatarOf, botToneOf, type CrewAvatar } from '../crew/BotAvatar.js'
 import type { Suggestion } from './suggestions.js'
 import type { ChatMessage } from './message.js'
 
+function AttachmentMeta({ item }: { item: FrameAttachment }) {
+  return (
+    <div className="attachment-meta">
+      <span className="attachment-name" title={item.name}>{item.name}</span>
+      <small className="attachment-size">{humanSize(item.size)}</small>
+      <a
+        className="attachment-download"
+        href={attachmentUrl(item.id)}
+        download={item.name}
+        title={`Download ${item.name}`}
+        aria-label={`Download ${item.name}`}
+      >
+        <Icon name="download" size={14} />
+      </a>
+    </div>
+  )
+}
+
 /**
- * The files delivered into this conversation. A picture shows itself, opening
- * full size when clicked; anything else is a row to download.
+ * The files delivered into this conversation. Pictures, videos, and audio show
+ * an inline preview; anything else is a row to download.
  *
- * The picture opens over the app, not at its own address: a link would take the
+ * A picture opens over the app, not at its own address: a link would take the
  * person out of the conversation and into the browser's own picture, with no way
  * back to the thread but the browser's own history.
  */
@@ -37,10 +56,32 @@ function Attachments({ items }: { items: FrameAttachment[] }) {
   const [open, setOpen] = useState<FrameAttachment | null>(null)
   const close = useCallback((): void => setOpen(null), [])
   return <>
-    <div className="attachments">{items.map((item) => item.image
-      ? <button className="attachment-image" key={item.id} type="button" title={`Open ${item.name}`} onClick={() => setOpen(item)}><img src={attachmentUrl(item.id)} alt={item.name} loading="lazy" /></button>
-      : <a className="attachment-file" key={item.id} href={attachmentUrl(item.id)} download={item.name}><Icon name="file" size={16} /><span className="attachment-name">{item.name}</span><small className="attachment-size">{humanSize(item.size)}</small></a>,
-    )}</div>
+    <div className="attachments">{items.map((item) => {
+      if (item.image) {
+        return <button className="attachment-image" key={item.id} type="button" title={`Open ${item.name}`} onClick={() => setOpen(item)}><img src={attachmentUrl(item.id)} alt={item.name} loading="lazy" /></button>
+      }
+      if (isVideo(item.mimeType)) {
+        return (
+          <div className="attachment-video" key={item.id}>
+            <video src={attachmentUrl(item.id)} controls preload="metadata" playsInline>
+              <track kind="captions" />
+            </video>
+            <AttachmentMeta item={item} />
+          </div>
+        )
+      }
+      if (isAudio(item.mimeType)) {
+        return (
+          <div className="attachment-audio" key={item.id}>
+            <audio src={attachmentUrl(item.id)} controls preload="metadata">
+              <track kind="captions" />
+            </audio>
+            <AttachmentMeta item={item} />
+          </div>
+        )
+      }
+      return <a className="attachment-file" key={item.id} href={attachmentUrl(item.id)} download={item.name}><Icon name="file" size={16} /><span className="attachment-name">{item.name}</span><small className="attachment-size">{humanSize(item.size)}</small></a>
+    })}</div>
     {open && <ImageViewer src={attachmentUrl(open.id)} name={open.name} onClose={close} />}
   </>
 }

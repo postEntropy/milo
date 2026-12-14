@@ -79,20 +79,22 @@ const MIME: Record<string, string> = {
   '.log': 'text/plain; charset=utf-8',
   '.zip': 'application/zip',
   '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
   '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
   '.wav': 'audio/wav',
   '.ogg': 'audio/ogg',
+  '.opus': 'audio/ogg',
 }
 
-/** What every surface here can show as a picture inline. */
-const IMAGES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+export { isAudio, isImage, isVideo } from './media-kinds.js'
 
 export function mimeFor(path: string): string {
   return MIME[extname(path).toLowerCase()] ?? 'application/octet-stream'
-}
-
-export function isImage(mimeType: string): boolean {
-  return IMAGES.has(mimeType)
 }
 
 /**
