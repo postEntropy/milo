@@ -71,62 +71,110 @@ export interface WalkOptions {
   /** Stop after this many files; guards against walking a huge tree. */
   maxEntries?: number
   signal?: AbortSignal
+  /** Set to false when callers only need relative paths and not size/mtime. */
+  stat?: boolean
+  /** Optional relative-path predicate applied before stat'ing files. */
+  filter?: (rel: string) => boolean
 }
 
 const MAX_ENTRIES = 20_000
+const DIR_BATCH = 32
+const STAT_BATCH = 64
 
 /** Breadth-first, so a cap keeps the shallow files rather than one deep corner. */
 export async function walk(options: WalkOptions): Promise<WalkResult> {
   const ignore = options.ignore ?? DEFAULT_IGNORES
   const maxEntries = options.maxEntries ?? MAX_ENTRIES
+  const needStat = options.stat !== false
+  const filter = options.filter
   const entries: WalkEntry[] = []
   const folders: string[] = []
   const warnings: string[] = []
   const queue = [options.root]
+  let index = 0
 
-  for (let index = 0; index < queue.length; index += 1) {
+  while (index < queue.length) {
     // A cancelled walk is reported as cancelled, never as a complete one.
     if (options.signal?.aborted) return { entries, folders, truncated: false, aborted: true, warnings }
     if (entries.length >= maxEntries) return { entries, folders, truncated: true, warnings }
 
-    const dir = queue[index]!
-    let dirents: Dirent[]
-    try {
-      dirents = await readdir(dir, { withFileTypes: true })
-    } catch (error) {
-      warnings.push(`could not read ${dir}: ${errorMessage(error)}`)
-      continue
+    const batch = queue.slice(index, index + DIR_BATCH)
+    index += batch.length
+    const dirResults = await Promise.all(
+      batch.map((dir) =>
+        readdir(dir, { withFileTypes: true }).then(
+          (dirents) => ({ dir, dirents, error: null as unknown }),
+          (error) => ({ dir, dirents: null as Dirent[] | null, error }),
+        ),
+      ),
+    )
+
+    const fileCandidates: { full: string; rel: string }[] = []
+    let truncated = false
+
+    for (const res of dirResults) {
+      if (options.signal?.aborted) return { entries, folders, truncated: false, aborted: true, warnings }
+      if (!res.dirents) {
+        warnings.push(`could not read ${res.dir}: ${errorMessage(res.error)}`)
+        continue
+      }
+
+      for (const dirent of res.dirents) {
+        const full = path.join(res.dir, dirent.name)
+        if (dirent.isDirectory()) {
+          if (!ignore.has(dirent.name)) {
+            folders.push(toPosix(path.relative(options.root, full)))
+            queue.push(full)
+          }
+          continue
+        }
+        // Symlinks are skipped rather than followed: a link pointing back up the
+        // tree would otherwise walk forever.
+        if (!dirent.isFile()) continue
+
+        const rel = toPosix(path.relative(options.root, full))
+        if (filter && !filter(rel)) continue
+        fileCandidates.push({ full, rel })
+      }
     }
 
-    for (const dirent of dirents) {
-      if (options.signal?.aborted) return { entries, folders, truncated: false, aborted: true, warnings }
-      if (entries.length >= maxEntries) return { entries, folders, truncated: true, warnings }
+    const remaining = maxEntries - entries.length
+    const toProcess = fileCandidates.length > remaining ? fileCandidates.slice(0, remaining) : fileCandidates
+    if (fileCandidates.length > remaining) truncated = true
 
-      const full = path.join(dir, dirent.name)
-      if (dirent.isDirectory()) {
-        if (!ignore.has(dirent.name)) {
-          folders.push(toPosix(path.relative(options.root, full)))
-          queue.push(full)
+    if (!needStat) {
+      for (const candidate of toProcess) {
+        entries.push({ path: candidate.full, rel: candidate.rel, size: 0, mtimeMs: 0 })
+      }
+    } else {
+      for (let i = 0; i < toProcess.length; i += STAT_BATCH) {
+        if (options.signal?.aborted) return { entries, folders, truncated: false, aborted: true, warnings }
+        const chunk = toProcess.slice(i, i + STAT_BATCH)
+        const stats = await Promise.all(
+          chunk.map((candidate) =>
+            stat(candidate.full).then(
+              (info) => ({ candidate, info, error: null as unknown }),
+              (error) => ({ candidate, info: null as Stats | null, error }),
+            ),
+          ),
+        )
+        for (const item of stats) {
+          if (!item.info) {
+            warnings.push(`could not read ${item.candidate.full}: ${errorMessage(item.error)}`)
+            continue
+          }
+          entries.push({
+            path: item.candidate.full,
+            rel: item.candidate.rel,
+            size: item.info.size,
+            mtimeMs: item.info.mtimeMs,
+          })
         }
-        continue
       }
-      // Symlinks are skipped rather than followed: a link pointing back up the
-      // tree would otherwise walk forever.
-      if (!dirent.isFile()) continue
+    }
 
-      let info: Stats
-      try {
-        info = await stat(full)
-      } catch (error) {
-        warnings.push(`could not read ${full}: ${errorMessage(error)}`)
-        continue
-      }
-      entries.push({
-        path: full,
-        rel: toPosix(path.relative(options.root, full)),
-        size: info.size,
-        mtimeMs: info.mtimeMs,
-      })
+    if (truncated || entries.length >= maxEntries) {
+      return { entries, folders, truncated: true, warnings }
     }
   }
 

@@ -567,7 +567,7 @@ export function ChatScreen({
           ? fileCacheRef.current.entries
           : null
       if (!entries) {
-        const walked = await walk({ root, maxEntries: 1500 })
+        const walked = await walk({ root, maxEntries: 1500, stat: false })
         entries = walked.entries.map((entry) => entry.rel)
         fileCacheRef.current = { root, entries, loadedAt: now }
       }

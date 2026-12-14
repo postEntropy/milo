@@ -68,26 +68,29 @@ export const grepTool: Tool<GrepArgs> = {
     const info = await stat(target).catch(() => null)
     if (!info) return { content: `No such file or directory: ${label}`, isError: true }
 
-    const files: { path: string; rel: string }[] = []
+    const files: { path: string; rel: string; size: number }[] = []
     let truncated = false
     let aborted = false
     let unread = 0
 
     if (info.isDirectory()) {
-      const result = await walk({ root: target, signal: ctx.signal })
+      const result = await walk({
+        root: target,
+        signal: ctx.signal,
+        filter: fileFilter ? (rel) => fileFilter.test(rel) : undefined,
+      })
       truncated = result.truncated
       aborted = result.aborted === true
       unread = result.warnings.length
       for (const entry of result.entries) {
-        if (fileFilter && !fileFilter.test(entry.rel)) continue
-        files.push({ path: entry.path, rel: entry.rel })
+        files.push({ path: entry.path, rel: entry.rel, size: entry.size })
       }
       // Read directory order varies by filesystem, so sort it: the output (and
       // which matches a `limit` cuts) should not depend on where the run happens.
       files.sort((a, b) => a.rel.localeCompare(b.rel))
     } else {
       const rel = toPosix(path.relative(ctx.cwd, target)) || path.basename(target)
-      if (!fileFilter || fileFilter.test(rel)) files.push({ path: target, rel })
+      if (!fileFilter || fileFilter.test(rel)) files.push({ path: target, rel, size: info.size })
     }
 
     const limit = Math.min(args.limit ?? DEFAULT_LIMIT, MAX_LIMIT)
@@ -96,50 +99,58 @@ export const grepTool: Tool<GrepArgs> = {
     let matchCount = 0
     let skipped = 0
     let stopped = false
+    const wholeFileMatcher = new RegExp(args.pattern, args.ignoreCase ? 'im' : 'm')
+    const READ_BATCH = 32
 
-    for (const file of files) {
+    for (let offset = 0; offset < files.length; offset += READ_BATCH) {
       if (ctx.signal?.aborted || stopped) break
+      const batch = files.slice(offset, offset + READ_BATCH)
+      const buffers = await Promise.all(
+        batch.map((file) =>
+          file.size > MAX_FILE_BYTES ? Promise.resolve(null) : readFile(file.path).catch(() => null),
+        ),
+      )
 
-      const fileInfo = await stat(file.path).catch(() => null)
-      if (!fileInfo || fileInfo.size > MAX_FILE_BYTES) {
-        skipped += 1
-        continue
-      }
-
-      const buffer = await readFile(file.path).catch(() => null)
-      // A NUL byte in the first bytes is the usual "this is not text" tell.
-      if (!buffer || buffer.includes(0)) {
-        skipped += 1
-        continue
-      }
-
-      const lines = buffer
-        .toString('utf8')
-        .split('\n')
-        .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
-
-      const hits: number[] = []
-      for (let index = 0; index < lines.length; index += 1) {
-        if (matcher.test(lines[index]!)) hits.push(index)
-      }
-      if (hits.length === 0) continue
-
-      for (const hit of hits) {
-        if (matchCount >= limit) {
-          stopped = true
-          break
-        }
-        matchCount += 1
-
-        const start = Math.max(0, hit - context)
-        const end = Math.min(lines.length - 1, hit + context)
-        const previous = groups[groups.length - 1]
-        if (previous && previous.file === file.rel && start <= previous.end + 1) {
-          previous.end = Math.max(previous.end, end)
-          previous.matches.add(hit)
+      for (let i = 0; i < batch.length; i += 1) {
+        if (ctx.signal?.aborted || stopped) break
+        const file = batch[i]!
+        const buffer = buffers[i]
+        // A NUL byte in the first bytes is the usual "this is not text" tell.
+        if (!buffer || buffer.subarray(0, 8192).includes(0)) {
+          skipped += 1
           continue
         }
-        groups.push({ file: file.rel, start, end, matches: new Set([hit]), lines })
+
+        const text = buffer.toString('utf8')
+        if (!text.includes('\r') && !wholeFileMatcher.test(text)) continue
+
+        const lines = text
+          .split('\n')
+          .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+
+        const hits: number[] = []
+        for (let index = 0; index < lines.length; index += 1) {
+          if (matcher.test(lines[index]!)) hits.push(index)
+        }
+        if (hits.length === 0) continue
+
+        for (const hit of hits) {
+          if (matchCount >= limit) {
+            stopped = true
+            break
+          }
+          matchCount += 1
+
+          const start = Math.max(0, hit - context)
+          const end = Math.min(lines.length - 1, hit + context)
+          const previous = groups[groups.length - 1]
+          if (previous && previous.file === file.rel && start <= previous.end + 1) {
+            previous.end = Math.max(previous.end, end)
+            previous.matches.add(hit)
+            continue
+          }
+          groups.push({ file: file.rel, start, end, matches: new Set([hit]), lines })
+        }
       }
     }
 

@@ -176,4 +176,16 @@ describe('walk', () => {
     expect(result.warnings).toHaveLength(1)
     expect(result.warnings[0]).toContain('could not read')
   })
+
+  it('skips stat calls when stat is false and applies filter before collecting entries', async () => {
+    tree = makeTree({ 'src/a.ts': 'hello', 'src/b.js': 'world', 'README.md': 'doc' })
+
+    const noStat = await walk({ root: tree.root, stat: false })
+    expect(noStat.entries.map((e) => e.rel).sort()).toEqual(['README.md', 'src/a.ts', 'src/b.js'])
+    expect(noStat.entries.every((e) => e.size === 0 && e.mtimeMs === 0)).toBe(true)
+
+    const filtered = await walk({ root: tree.root, filter: (rel) => rel.endsWith('.ts') })
+    expect(filtered.entries.map((e) => e.rel)).toEqual(['src/a.ts'])
+    expect(filtered.entries[0]?.size).toBe(5)
+  })
 })
