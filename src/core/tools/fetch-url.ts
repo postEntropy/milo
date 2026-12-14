@@ -5,7 +5,7 @@ import { Agent, fetch, type RequestInit, type Response } from 'undici'
 import { errorMessage } from '../../util/errors.js'
 import { MAX_PAGE_CHARS, readPage, savePage } from '../fetched.js'
 import { readCappedText, scrapeWithFirecrawl } from './firecrawl.js'
-import { htmlToText } from './html.js'
+import { htmlTitle, htmlToText } from './html.js'
 import type { Tool, ToolResult } from './types.js'
 
 const schema = z.object({
@@ -36,10 +36,11 @@ const CACHE_PAGES = 2
 /** Content types worth handing to the model as they came. */
 const TEXTUAL = /^text\/|^application\/(json|xml|xhtml\+xml|javascript|ecmascript)|[+]json$|[+]xml$/i
 
-/** A page as it came off the wire: the text, and whether it was cut short. */
+/** A page as it came off the wire: the text, whether it was cut short, and its title. */
 interface Page {
   text: string
   truncated: boolean
+  title?: string
 }
 
 /**
@@ -130,6 +131,7 @@ export const fetchUrlTool: Tool<FetchUrlArgs> = {
 
       let text: string | null = null
       let truncated = false
+      let title: string | undefined
 
       if (type === 'text/html' || type === 'application/xhtml+xml') {
         const scraped = await scrapeWithFirecrawl(finalUrl.href, {
@@ -148,6 +150,7 @@ export const fetchUrlTool: Tool<FetchUrlArgs> = {
           const capped = truncateUtf8(scraped.markdown, MAX_BYTES)
           text = capped.text
           truncated = capped.truncated
+          title = scraped.title
         }
       }
 
@@ -160,11 +163,12 @@ export const fetchUrlTool: Tool<FetchUrlArgs> = {
         }
         text = readableBody(type, read.text)
         truncated = read.truncated
+        title = readableTitle(type, read.text)
       }
 
       if (!text.trim()) return { content: `(${finalUrl.href} returned no text)` }
 
-      const page: Page = { text, truncated }
+      const page: Page = { text, truncated, ...(title ? { title } : {}) }
       if (text.length <= MAX_PAGE_CHARS) keep(url.href, page)
       await savePage(url.href, text)
       return cut(page, url.href, offset, limit)
@@ -286,7 +290,10 @@ function cut(page: Page, href: string, offset: number, limit: number): ToolResul
   if (page.truncated) {
     notes.push(`(cut off at ${MAX_MB} MB — the response is larger than Milo reads)`)
   }
-  return { content: notes.length > 0 ? `${slice}\n${notes.join('\n')}` : slice }
+  return {
+    content: notes.length > 0 ? `${slice}\n${notes.join('\n')}` : slice,
+    ...(page.title ? { title: page.title } : {}),
+  }
 }
 
 /** The kept page for `href`, kept hot by being the one asked for again. */
@@ -336,8 +343,32 @@ function truncateUtf8(text: string, maxBytes: number): Page {
 
 /** The body as text, sniffing HTML when the server sent no type or text/plain. */
 function readableBody(type: string, body: string): string {
-  if (type === 'text/html' || type === 'application/xhtml+xml') return htmlToText(body)
+  if (isHtml(type, body)) return htmlToText(body)
+  return body
+}
+
+/** The page title when the fetched resource is HTML or Markdown. */
+function readableTitle(type: string, body: string): string | undefined {
+  if (isHtml(type, body)) return htmlTitle(body)
+  if (type === 'text/markdown' || type === 'text/x-markdown') return markdownTitle(body)
+  return undefined
+}
+
+function isHtml(type: string, body: string): boolean {
+  if (type === 'text/html' || type === 'application/xhtml+xml') return true
   // A server that said nothing — or said text/plain and sent a page anyway —
   // is worth sniffing: the doctype is the honest signal.
-  return /^\s*(<!doctype html|<html)/i.test(body) ? htmlToText(body) : body
+  return /^\s*(<!doctype html|<html)/i.test(body)
+}
+
+function markdownTitle(markdown: string): string | undefined {
+  for (const line of markdown.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const match = /^#\s+(.+?)\s*#*$/.exec(trimmed)
+    if (!match) return undefined
+    const text = match[1]!.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\s+/g, ' ').trim()
+    return text || undefined
+  }
+  return undefined
 }

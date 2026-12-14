@@ -248,6 +248,28 @@ describe('fetch_url with Firecrawl Local', () => {
     expect((reqBody.headers as Record<string, string>).Accept).toContain('text/html')
   })
 
+  it('carries metadata.title from Firecrawl Local on the tool result', async () => {
+    const { mkdirSync } = await import('node:fs')
+    mkdirSync(binDir, { recursive: true })
+    writeFakeBinary(binDir)
+    setScrapeResponse({
+      body: {
+        success: true,
+        data: {
+          markdown: '# Rendered\n\nClean markdown from Firecrawl.',
+          metadata: { statusCode: 200, title: '  Example App  ', engine: 'local-browser' },
+          source: 'local',
+        },
+      },
+    })
+    stubOrigin('<html><body><div id="app"></div></body></html>')
+
+    const result = await fetchUrlTool.execute({ url: 'https://example.test/titled' }, ctx)
+
+    expect(result.isError).toBeUndefined()
+    expect(result.title).toBe('Example App')
+  })
+
   it('discovers firecrawl-local in ~/.cargo/bin even when it is not on PATH', async () => {
     const { mkdirSync } = await import('node:fs')
     mkdirSync(cargoBinDir, { recursive: true })

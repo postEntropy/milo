@@ -250,6 +250,8 @@ export interface ToolResult {
    * recover that from the arguments. It never goes back to the model.
    */
   change?: FileChange[]
+  /** Page title of the fetched resource, when one exists. Display-only; never sent to the model. */
+  title?: string
   /**
    * A plan the turn is keeping, when the tool is one that sets one. Not written
    * into the transcript by the loop — it is display state, turned into an event

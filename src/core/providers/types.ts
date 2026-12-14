@@ -101,6 +101,11 @@ export interface ToolResultPart {
    * `content` to the model and ignore this.
    */
   change?: FileChange[]
+  /**
+   * Page title of a fetched resource, kept with the tool result so Sources
+   * still shows the page title when a session is read back from disk.
+   */
+  title?: string
 }
 
 /**

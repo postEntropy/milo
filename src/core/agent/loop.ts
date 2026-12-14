@@ -589,6 +589,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
                 ...(images.length > 0 ? { images } : {}),
                 ...(result.persistedContent !== undefined ? { persistedContent: result.persistedContent } : {}),
                 ...(result.change && result.change.length > 0 ? { change: result.change } : {}),
+                ...(result.title ? { title: result.title } : {}),
               },
             ],
           })

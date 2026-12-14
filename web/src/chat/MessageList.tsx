@@ -1027,23 +1027,27 @@ function SourcesButton({ sources }: { sources: TurnSource[] }): ReactNode {
           aria-label="Sources"
           style={spot ? { left: spot.left, top: spot.top } : { left: 0, top: 0 }}
         >
-          {sources.map((source) => (
-            <a
-              key={source.url}
-              className="sources-item"
-              href={source.url}
-              target="_blank"
-              rel="noreferrer noopener"
-              role="menuitem"
-              onClick={() => setOpen(false)}
-            >
-              <SourceFavicon domain={source.domain} />
-              <span className="sources-item-copy">
-                <span className="sources-item-title">{source.title ?? source.domain}</span>
-                <span className="sources-item-domain">{source.domain}</span>
-              </span>
-            </a>
-          ))}
+          {sources.map((source) => {
+            const title = source.title?.trim()
+            const hasTitle = Boolean(title && title.toLowerCase() !== source.domain.toLowerCase())
+            return (
+              <a
+                key={source.url}
+                className="sources-item"
+                href={source.url}
+                target="_blank"
+                rel="noreferrer noopener"
+                role="menuitem"
+                onClick={() => setOpen(false)}
+              >
+                <SourceFavicon domain={source.domain} />
+                <span className="sources-item-copy">
+                  <span className="sources-item-title">{hasTitle ? title : source.domain}</span>
+                  {hasTitle && <span className="sources-item-domain">{source.domain}</span>}
+                </span>
+              </a>
+            )
+          })}
         </div>,
         document.body,
       )}

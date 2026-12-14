@@ -76,6 +76,51 @@ describe('sourcesOfTurn', () => {
       { url: 'https://milo.dev/', domain: 'milo.dev', title: 'real' },
     ])
   })
+
+  it('uses the fetched page title from fetch_url tool results and drops domain-only titles', () => {
+    const messages: Message[] = [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool-call', id: 'fu1', name: 'fetch_url', args: { url: 'https://github.com/pingdotgg/t3code' } },
+          { type: 'tool-call', id: 'fu2', name: 'fetch_url', args: { url: 'https://api.github.com/repos/pingdotgg/t3code' } },
+        ],
+      },
+      {
+        role: 'tool',
+        content: [
+          {
+            type: 'tool-result',
+            id: 'fu1',
+            name: 'fetch_url',
+            content: 'Repo page',
+            title: 'GitHub - pingdotgg/t3code',
+          },
+          {
+            type: 'tool-result',
+            id: 'fu2',
+            name: 'fetch_url',
+            content: '{"ok":true}',
+          },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'text',
+            text: 'Also check [example.com](https://www.example.com/about).',
+          },
+        ],
+      },
+    ]
+
+    expect(sourcesOfTurn(messages)).toEqual([
+      { url: 'https://www.example.com/about', domain: 'example.com' },
+      { url: 'https://github.com/pingdotgg/t3code', domain: 'github.com', title: 'GitHub - pingdotgg/t3code' },
+      { url: 'https://api.github.com/repos/pingdotgg/t3code', domain: 'api.github.com' },
+    ])
+  })
 })
 
 describe('formatSourcesFooter', () => {

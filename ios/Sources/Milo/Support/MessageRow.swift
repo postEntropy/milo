@@ -647,15 +647,17 @@ private struct SourcesSheet: View {
                             HStack(alignment: .center, spacing: MiloTheme.Space.three) {
                                 SourceFavicon(domain: source.domain, size: 22)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(source.title ?? source.domain)
+                                    Text(source.displayTitle ?? source.domain)
                                         .font(MiloTheme.Text.body.weight(.medium))
                                         .foregroundStyle(MiloTheme.foreground)
                                         .multilineTextAlignment(.leading)
                                         .lineLimit(2)
-                                    Text(source.domain)
-                                        .font(MiloTheme.Text.meta)
-                                        .foregroundStyle(MiloTheme.muted)
-                                        .lineLimit(1)
+                                    if source.displayTitle != nil {
+                                        Text(source.domain)
+                                            .font(MiloTheme.Text.meta)
+                                            .foregroundStyle(MiloTheme.muted)
+                                            .lineLimit(1)
+                                    }
                                 }
                                 Spacer(minLength: MiloTheme.Space.two)
                                 Image(systemName: "arrow.up.right")

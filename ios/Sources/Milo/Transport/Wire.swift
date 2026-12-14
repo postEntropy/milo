@@ -296,6 +296,16 @@ struct TurnSource: Decodable, Hashable, Identifiable {
     let title: String?
     let domain: String
     var id: String { url }
+
+    /// Page title when one exists and differs from the host domain.
+    var displayTitle: String? {
+        guard let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.caseInsensitiveCompare(domain) != .orderedSame else {
+            return nil
+        }
+        return trimmed
+    }
 }
 
 struct WireMessage: Decodable {

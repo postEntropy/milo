@@ -14,7 +14,7 @@ const HTML_ACCEPT = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q
 /** Outcome of attempting to scrape an HTML page with Firecrawl Local. */
 export type FirecrawlResult =
   | { available: false }
-  | { available: true; ok: true; markdown: string }
+  | { available: true; ok: true; markdown: string; title?: string }
   | { available: true; ok: false; error: string }
 
 export interface CappedText {
@@ -201,7 +201,13 @@ function parseScrapePayload(ok: boolean, httpStatus: number, raw: unknown): Fire
     return { available: true, ok: false, error: warningText }
   }
 
-  return { available: true, ok: true, markdown }
+  const rawTitle =
+    (typeof metadata?.title === 'string' && metadata.title) ||
+    (typeof metadata?.ogTitle === 'string' && metadata.ogTitle) ||
+    undefined
+  const title = rawTitle ? rawTitle.replace(/\s+/g, ' ').trim() || undefined : undefined
+
+  return { available: true, ok: true, markdown, ...(title ? { title } : {}) }
 }
 
 function findFirecrawlBinary(): string | null {

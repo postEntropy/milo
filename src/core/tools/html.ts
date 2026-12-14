@@ -17,6 +17,16 @@ const NAMED_ENTITIES: Record<string, string> = {
   quot: '"',
 }
 
+/** Strips comments and non-content elements before reading text or metadata. */
+function stripNonContent(html: string): string {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '')
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript\s*>/gi, '')
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg\s*>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+}
+
 /** A page as text: no tags, no scripts, no stylesheets, paragraph breaks kept. */
 export function htmlToText(html: string): string {
   const body = html
@@ -33,6 +43,29 @@ export function htmlToText(html: string): string {
     .replace(new RegExp(`<(?:${BLOCK})\\b[^>]*>`, 'gi'), '\n')
 
   return tidy(decodeEntities(spaced.replace(/<[^>]*>/g, '')))
+}
+
+/** Extracts the document `<title>` (or `og:title` / `twitter:title` meta tag) from HTML. */
+export function htmlTitle(html: string): string | undefined {
+  const clean = stripNonContent(html)
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title\s*>/i.exec(clean)
+  if (titleMatch) {
+    const text = decodeEntities(titleMatch[1]!.replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim()
+    if (text) return text
+  }
+
+  for (const match of clean.matchAll(/<meta\b([^>]*)>/gi)) {
+    const attrs = match[1]!
+    const nameMatch = /\b(?:property|name)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs)
+    const key = (nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3] ?? '').trim().toLowerCase()
+    if (key !== 'og:title' && key !== 'twitter:title') continue
+    const contentMatch = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs)
+    const raw = contentMatch?.[1] ?? contentMatch?.[2] ?? contentMatch?.[3]
+    if (!raw) continue
+    const text = decodeEntities(raw).replace(/\s+/g, ' ').trim()
+    if (text) return text
+  }
+  return undefined
 }
 
 function decodeEntities(text: string): string {

@@ -90,6 +90,33 @@ describe('fetch_url', () => {
     const result = await fetchUrlTool.execute({ url: 'https://example.test/api' }, ctx)
 
     expect(result.content).toBe('{"ok":true}')
+    expect(result.title).toBeUndefined()
+  })
+
+  it('extracts the HTML document title while ignoring inline SVG titles', async () => {
+    stubFetch(
+      '<html><head><title>Repo &amp; Issues</title></head><body><svg><title>Icon</title></svg><p>Body</p></body></html>',
+    )
+
+    const result = await fetchUrlTool.execute({ url: 'https://example.test/page' }, ctx)
+
+    expect(result.title).toBe('Repo & Issues')
+  })
+
+  it('falls back to og:title when an HTML page has no <title> tag', async () => {
+    stubFetch('<html><head><meta property="og:title" content="Shared Card"></head><body><p>Body</p></body></html>')
+
+    const result = await fetchUrlTool.execute({ url: 'https://example.test/og' }, ctx)
+
+    expect(result.title).toBe('Shared Card')
+  })
+
+  it('extracts the leading heading from a markdown page', async () => {
+    stubFetch('\n# [Spec](https://example.test/spec) Guide\n\nDetails.', { type: 'text/markdown' })
+
+    const result = await fetchUrlTool.execute({ url: 'https://example.test/readme.md' }, ctx)
+
+    expect(result.title).toBe('Spec Guide')
   })
 
   it('refuses a protocol that is not http(s)', async () => {

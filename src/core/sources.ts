@@ -63,6 +63,15 @@ function parseWebSearchBlocks(content: string): Array<{ url: string; title?: str
   return out
 }
 
+function isRedundantTitle(text: string, parsed: { url: string; domain: string }, rawUrl: string): boolean {
+  const lower = text.toLowerCase()
+  const domain = parsed.domain.toLowerCase()
+  if (text === parsed.url || text === rawUrl.trim()) return true
+  if (lower === domain || lower === `www.${domain}`) return true
+  if (/^https?:\/\//i.test(text) && parseWebSourceUrl(text)?.url === parsed.url) return true
+  return false
+}
+
 function addCandidate(
   byUrl: Map<string, Candidate>,
   rawUrl: string,
@@ -72,9 +81,9 @@ function addCandidate(
 ): void {
   const parsed = parseWebSourceUrl(rawUrl)
   if (!parsed) return
-  const cleanTitle = title?.trim()
+  const cleanTitle = title?.replace(/\s+/g, ' ').trim()
   const usableTitle =
-    cleanTitle && cleanTitle !== parsed.url && cleanTitle !== rawUrl.trim() ? cleanTitle : undefined
+    cleanTitle && !isRedundantTitle(cleanTitle, parsed, rawUrl) ? cleanTitle : undefined
   const existing = byUrl.get(parsed.url)
   if (existing) {
     if (priority > existing.priority) existing.priority = priority
@@ -98,12 +107,16 @@ function addCandidate(
  * each tier.
  */
 export function sourcesOfTurn(messages: Message[]): TurnSource[] {
-  const outcomes = new Map<string, { failed: boolean; content: string }>()
+  const outcomes = new Map<string, { failed: boolean; content: string; title?: string }>()
   for (const message of messages) {
     if (message.role !== 'tool') continue
     for (const part of message.content) {
       if (part.type === 'tool-result') {
-        outcomes.set(part.id, { failed: part.isError === true, content: part.content })
+        outcomes.set(part.id, {
+          failed: part.isError === true,
+          content: part.content,
+          ...(part.title ? { title: part.title } : {}),
+        })
       }
     }
   }
@@ -121,7 +134,7 @@ export function sourcesOfTurn(messages: Message[]): TurnSource[] {
         if (part.name === 'fetch_url' && part.args && typeof part.args === 'object') {
           const rawUrl = (part.args as { url?: unknown }).url
           if (typeof rawUrl === 'string') {
-            addCandidate(byUrl, rawUrl, undefined, 2, nextOrder)
+            addCandidate(byUrl, rawUrl, outcome?.title, 2, nextOrder)
           }
         } else if (part.name === 'web_search' && outcome?.content) {
           for (const item of parseWebSearchBlocks(outcome.content)) {
