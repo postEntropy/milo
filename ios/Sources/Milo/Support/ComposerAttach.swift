@@ -25,14 +25,12 @@ extension View {
     func attachmentPickers(
         drafts: Binding<[AttachmentDraft]>,
         menu: Binding<ComposerMenu?>,
-        onModel: (() -> Void)? = nil,
         onProblem: @escaping (String) -> Void
     ) -> some View {
         modifier(
             AttachmentPicker(
                 drafts: drafts,
                 menu: menu,
-                onModel: onModel,
                 onProblem: onProblem
             )
         )
@@ -42,16 +40,10 @@ extension View {
 private struct AttachmentPicker: ViewModifier {
     @Binding var drafts: [AttachmentDraft]
     @Binding var menu: ComposerMenu?
-    let onModel: (() -> Void)?
     let onProblem: (String) -> Void
 
-    private enum PendingAction {
-        case attach(AttachKind)
-        case model
-    }
-
     @State private var asked: AttachKind?
-    @State private var pending: PendingAction?
+    @State private var pending: AttachKind?
 
     /// What the Files picker offers: the kinds Milo reads, and the office documents the
     /// daemon has a reader for.
@@ -63,14 +55,9 @@ private struct AttachmentPicker: ViewModifier {
             .sheet(isPresented: showingMenu, onDismiss: runPending) {
                 AttachmentSheet(
                     drafts: $drafts,
-                    hasModelRow: onModel != nil,
                     onClose: { menu = nil },
                     onAsk: { kind in
-                        pending = .attach(kind)
-                        menu = nil
-                    },
-                    onModel: {
-                        pending = .model
+                        pending = kind
                         menu = nil
                     },
                     onToggleRecent: { draft in
@@ -125,18 +112,11 @@ private struct AttachmentPicker: ViewModifier {
     private func runPending() {
         guard let next = pending else { return }
         pending = nil
-        switch next {
-        case .attach(.camera):
-            guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
-                onProblem("Camera is unavailable on this device.")
-                return
-            }
-            asked = .camera
-        case .attach(let kind):
-            asked = kind
-        case .model:
-            onModel?()
+        if next == .camera, !UIImagePickerController.isSourceTypeAvailable(.camera) {
+            onProblem("Camera is unavailable on this device.")
+            return
         }
+        asked = next
     }
 
     /// One chooser at a time, raised by what the sheet asked for and put away with it.
@@ -208,32 +188,119 @@ private struct AttachmentPicker: ViewModifier {
     }
 }
 
-/// The bottom sheet raised by the composer's `+`: a camera tile and recent photos across the
-/// top, followed by the grouped card for files and (in an ordinary chat) the model picker.
+/// The bottom sheet raised by the composer's `+`: primary source tiles across the top,
+/// recent photos when available, and clipboard paste when available.
 private struct AttachmentSheet: View {
     @Binding var drafts: [AttachmentDraft]
-    let hasModelRow: Bool
     let onClose: () -> Void
     let onAsk: (AttachKind) -> Void
-    let onModel: () -> Void
     let onToggleRecent: (AttachmentDraft) -> Void
     let onProblem: (String) -> Void
 
-    @Environment(AppModel.self) private var model
     @State private var assets: [PHAsset] = []
     @State private var loadingAssetIds: Set<String> = []
-    @State private var sheetHeight: CGFloat = 320
+    @State private var sheetHeight: CGFloat = 240
 
-    private static let tileSpan: CGFloat = 108
-    private static let rowIconWidth: CGFloat = 28
+    private static let tileSpan: CGFloat = 88
+    private static let rowBadgeSpan: CGFloat = 36
 
     var body: some View {
-        VStack(alignment: .leading, spacing: MiloTheme.Space.five) {
+        VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
             header
 
+            actionTiles
+                .padding(.horizontal, MiloTheme.margin)
+
+            if !assets.isEmpty {
+                recentStrip
+            }
+
+            if ClipboardAttachmentReader.hasAttachableContent {
+                clipboardCard
+                    .padding(.horizontal, MiloTheme.margin)
+            }
+        }
+        .padding(.top, MiloTheme.Space.five)
+        .padding(.bottom, MiloTheme.Space.five)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { _, height in
+            if height > 0 { sheetHeight = height }
+        }
+        .presentationDetents([.height(sheetHeight)])
+        .presentationDragIndicator(.visible)
+        .task { await loadRecentPhotos() }
+    }
+
+    private var header: some View {
+        let hasSelection = !drafts.isEmpty
+
+        return HStack {
+            Text("Add to session")
+                .font(MiloTheme.Text.body.weight(.semibold))
+                .foregroundStyle(MiloTheme.foreground)
+
+            Spacer(minLength: MiloTheme.Space.two)
+
+            MiloIconButton(
+                systemName: hasSelection ? "checkmark" : "xmark",
+                size: 14,
+                span: 34,
+                primary: hasSelection,
+                glass: !hasSelection,
+                action: onClose
+            )
+            .contentTransition(.symbolEffect(.replace))
+            .animation(.snappy(duration: 0.2), value: hasSelection)
+            .accessibilityLabel(hasSelection ? "Done" : "Close")
+        }
+        .padding(.horizontal, MiloTheme.margin)
+    }
+
+    private var actionTiles: some View {
+        HStack(spacing: MiloTheme.Space.three) {
+            actionTile(title: "Camera", symbol: "camera.fill") {
+                onAsk(.camera)
+            }
+            actionTile(title: "Photos", symbol: "photo.on.rectangle.angled") {
+                onAsk(.photo)
+            }
+            actionTile(title: "Files", symbol: "folder.fill") {
+                onAsk(.file)
+            }
+        }
+    }
+
+    private func actionTile(title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: MiloTheme.Space.two) {
+                Image(systemName: symbol)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(MiloTheme.foreground)
+                    .frame(width: 40, height: 40)
+                    .background(Color(.tertiarySystemFill), in: Circle())
+                Text(title)
+                    .font(MiloTheme.Text.base.weight(.medium))
+                    .foregroundStyle(MiloTheme.foreground)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, MiloTheme.Space.three)
+            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
+            .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
+        }
+        .buttonStyle(PressableStyle())
+    }
+
+    private var recentStrip: some View {
+        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+            Text("Recent photos")
+                .font(MiloTheme.Text.small.weight(.medium))
+                .foregroundStyle(MiloTheme.muted)
+                .padding(.horizontal, MiloTheme.margin)
+
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: MiloTheme.Space.three) {
-                    cameraTile
+                HStack(spacing: MiloTheme.Space.two) {
                     ForEach(assets, id: \.localIdentifier) { asset in
                         let id = asset.localIdentifier
                         let selected = drafts.contains { $0.assetId == id }
@@ -249,169 +316,40 @@ private struct AttachmentSheet: View {
                 }
                 .padding(.horizontal, MiloTheme.margin)
             }
-
-            groupedCard
-                .padding(.horizontal, MiloTheme.margin)
         }
-        .padding(.top, MiloTheme.Space.four)
-        .padding(.bottom, MiloTheme.Space.five)
-        .fixedSize(horizontal: false, vertical: true)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.height
-        } action: { _, height in
-            if height > 0 { sheetHeight = height }
-        }
-        .presentationDetents([.height(sheetHeight)])
-        .presentationDragIndicator(.hidden)
-        .miloWallpaperBackground()
-        .presentationBackground(MiloTheme.background)
-        .task { await loadRecentPhotos() }
     }
 
-    private var header: some View {
-        ZStack {
-            Text("Add to session")
-                .font(MiloTheme.Text.body.weight(.semibold))
-                .foregroundStyle(MiloTheme.foreground)
-
-            HStack {
-                MiloIconButton(
-                    systemName: "xmark",
-                    size: 16,
-                    span: 40,
-                    glass: true,
-                    action: onClose
-                )
-                .accessibilityLabel("Close")
-
-                Spacer(minLength: MiloTheme.Space.two)
-
-                Button {
-                    onAsk(.photo)
-                } label: {
-                    Text("Photos")
-                        .font(MiloTheme.Text.body.weight(.medium))
-                        .foregroundStyle(MiloTheme.muted)
-                        .padding(.vertical, MiloTheme.Space.two)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PressableStyle())
-            }
-        }
-        .padding(.horizontal, MiloTheme.margin)
-    }
-
-    private var cameraTile: some View {
+    private var clipboardCard: some View {
         Button {
-            onAsk(.camera)
-        } label: {
-            VStack(spacing: MiloTheme.Space.two) {
-                Image(systemName: "camera")
-                    .font(.system(size: 24, weight: .regular))
-                Text("Camera")
-                    .font(MiloTheme.Text.base.weight(.medium))
+            Task { @MainActor in
+                let result = await ClipboardAttachmentReader.read()
+                for item in result.drafts {
+                    drafts.append(item)
+                }
+                if let problem = result.problems.first {
+                    onProblem(problem)
+                } else {
+                    onClose()
+                }
             }
-            .foregroundStyle(MiloTheme.foreground)
-            .frame(width: Self.tileSpan, height: Self.tileSpan)
-            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
-            .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
+        } label: {
+            HStack(spacing: MiloTheme.Space.three) {
+                Image(systemName: "doc.on.clipboard")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(MiloTheme.foreground2)
+                    .frame(width: Self.rowBadgeSpan, height: Self.rowBadgeSpan)
+                    .background(Color(.tertiarySystemFill), in: Circle())
+                Text("Paste from clipboard")
+                    .font(MiloTheme.Text.body)
+                    .foregroundStyle(MiloTheme.foreground)
+                Spacer(minLength: MiloTheme.Space.two)
+            }
+            .padding(.horizontal, MiloTheme.Space.four)
+            .frame(minHeight: 54)
+            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
+            .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
         }
         .buttonStyle(PressableStyle())
-    }
-
-    private var groupedCard: some View {
-        VStack(spacing: 0) {
-                    Button {
-                        onAsk(.file)
-                    } label: {
-                        HStack(spacing: MiloTheme.Space.four) {
-                            Image(systemName: "doc.badge.arrow.up")
-                                .font(.system(size: 20, weight: .regular))
-                                .foregroundStyle(MiloTheme.foreground2)
-                                .frame(width: Self.rowIconWidth, alignment: .center)
-                            Text("Add files")
-                                .font(MiloTheme.Text.body)
-                                .foregroundStyle(MiloTheme.foreground)
-                            Spacer(minLength: MiloTheme.Space.two)
-                        }
-                        .padding(.horizontal, MiloTheme.Space.four)
-                        .frame(minHeight: 56)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressableStyle())
-
-                    if ClipboardAttachmentReader.hasAttachableContent {
-                        Rectangle()
-                            .fill(MiloTheme.borderSoft)
-                            .frame(height: 1)
-                            .padding(.leading, MiloTheme.Space.four + Self.rowIconWidth + MiloTheme.Space.four)
-                            .padding(.trailing, MiloTheme.Space.four)
-
-                        Button {
-                            Task { @MainActor in
-                                let result = await ClipboardAttachmentReader.read()
-                                for item in result.drafts {
-                                    drafts.append(item)
-                                }
-                                if let problem = result.problems.first {
-                                    onProblem(problem)
-                                } else {
-                                    onClose()
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: MiloTheme.Space.four) {
-                                Image(systemName: "doc.on.clipboard")
-                                    .font(.system(size: 20, weight: .regular))
-                                    .foregroundStyle(MiloTheme.foreground2)
-                                    .frame(width: Self.rowIconWidth, alignment: .center)
-                                Text("Paste from clipboard")
-                                    .font(MiloTheme.Text.body)
-                                    .foregroundStyle(MiloTheme.foreground)
-                                Spacer(minLength: MiloTheme.Space.two)
-                            }
-                            .padding(.horizontal, MiloTheme.Space.four)
-                            .frame(minHeight: 56)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(PressableStyle())
-                    }
-
-            if hasModelRow {
-                Rectangle()
-                    .fill(MiloTheme.borderSoft)
-                    .frame(height: 1)
-                    .padding(.leading, MiloTheme.Space.four + Self.rowIconWidth + MiloTheme.Space.four)
-                    .padding(.trailing, MiloTheme.Space.four)
-
-                Button(action: onModel) {
-                    HStack(spacing: MiloTheme.Space.four) {
-                        Image(systemName: "cpu")
-                            .font(.system(size: 20, weight: .regular))
-                            .foregroundStyle(MiloTheme.foreground2)
-                            .frame(width: Self.rowIconWidth, alignment: .center)
-                        Text("Model")
-                            .font(MiloTheme.Text.body)
-                            .foregroundStyle(MiloTheme.foreground)
-                        Spacer(minLength: MiloTheme.Space.two)
-                        if !model.modelLabel.isEmpty {
-                            Text(model.modelLabel)
-                                .font(MiloTheme.Text.body)
-                                .foregroundStyle(MiloTheme.muted)
-                                .lineLimit(1)
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(MiloTheme.muted)
-                    }
-                    .padding(.horizontal, MiloTheme.Space.four)
-                    .frame(minHeight: 56)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PressableStyle())
-            }
-        }
-        .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
     }
 
     private func loadRecentPhotos() async {
@@ -513,8 +451,8 @@ private struct RecentPhotoTile: View {
                 }
             }
             .frame(width: span, height: span)
-            .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
-            .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
+            .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+            .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
             .animation(.snappy(duration: 0.18), value: selected)
         }
         .buttonStyle(PressableStyle())

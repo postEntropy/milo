@@ -181,8 +181,8 @@ struct Composer: View {
             // A work session gives the field a line of its own and drops the controls under
             // it, the chosen model among them — read there without opening anything, which is
             // what the model is on a surface meant for looking at the work. An ordinary chat
-            // keeps the controls on the field's own line, where the model is a line of the
-            // `+` panel instead. One composer, placed two ways.
+            // keeps the controls on the field's own line, with the provider mark beside send
+            // to open the model picker. One composer, placed two ways.
             VStack(spacing: MiloTheme.Space.one) {
                 if work {
                     field
@@ -195,6 +195,7 @@ struct Composer: View {
                     HStack(alignment: .center, spacing: MiloTheme.Space.one) {
                         actionsButton
                         field
+                        modelButton
                         sendControl
                     }
                     .padding(.horizontal, MiloTheme.Space.two)
@@ -430,6 +431,27 @@ struct Composer: View {
         .padding(.horizontal, MiloTheme.margin)
     }
 
+    private var modelButton: some View {
+        Button {
+            focused = false
+            onModel()
+        } label: {
+            HStack(spacing: MiloTheme.Space.one) {
+                ProviderMark(id: model.providerId, size: 21)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(MiloTheme.muted)
+            }
+            .foregroundStyle(MiloTheme.foreground)
+            .padding(.horizontal, MiloTheme.Space.two)
+            .frame(height: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableStyle())
+        .accessibilityLabel("Model")
+        .accessibilityValue(model.modelLabel)
+    }
+
     /// The `+`, raising the panel of what belongs to the message.
     ///
     /// It raises the panel rather than opening a menu of the platform's: a platform menu
@@ -473,12 +495,13 @@ struct Composer: View {
         } else {
             MiloIconButton(
                 systemName: "paperplane.fill",
-                size: 17,
-                span: 36,
+                size: 15,
+                span: 32,
                 primary: true,
                 disabled: !canSend,
                 action: { send(.queue) }
             )
+            .padding(.trailing, MiloTheme.Space.one)
             .accessibilityLabel("Send")
         }
     }
@@ -650,21 +673,23 @@ struct Composer: View {
     /// turn rather than opening a new one — the same mark the panel names that line with.
     private var steerGlyph: some View {
         Image(systemName: "arrow.turn.down.right")
-            .font(.system(size: 17, weight: .semibold))
+            .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(MiloTheme.accentOn)
-            .frame(width: 36, height: 36)
+            .frame(width: 32, height: 32)
             .background(Circle().fill(MiloTheme.accent))
+            .padding(.trailing, MiloTheme.Space.one)
     }
 
     /// A quiet translucent fill — blends with the composer's glass without cutting an
     /// opaque disc out of it, keeping the accent on the idle send.
     private var stopGlyph: some View {
         Image(systemName: "stop.fill")
-            .font(.system(size: 15, weight: .semibold))
+            .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(MiloTheme.foreground)
-            .frame(width: 36, height: 36)
+            .frame(width: 32, height: 32)
             .background(Circle().fill(MiloTheme.foreground.opacity(0.14)))
             .contentShape(Circle())
+            .padding(.trailing, MiloTheme.Space.one)
     }
 }
 

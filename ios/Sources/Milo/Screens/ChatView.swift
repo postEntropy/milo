@@ -518,8 +518,7 @@ struct ChatView: View {
         // shared with a project's own page through `ComposerAttach`.
         .attachmentPickers(
             drafts: $drafts,
-            menu: $menu,
-            onModel: { picker = true }
+            menu: $menu
         ) { message in
             model.showNote(message)
         }
