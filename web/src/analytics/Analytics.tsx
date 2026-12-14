@@ -91,29 +91,185 @@ function formatTime(iso: string): string {
   return Number.isFinite(parsed) ? formatWhen(parsed) : iso
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isStreamOutput(value: unknown): value is Array<Record<string, unknown>> {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => isRecord(item) && typeof item.type === 'string')
+}
+
+function isEmbeddingVectors(value: unknown): value is number[][] {
+  return Array.isArray(value) && value.length > 0 && Array.isArray(value[0]) && typeof value[0][0] === 'number'
+}
+
+function MessagePartView({ part }: { part: unknown }) {
+  if (!isRecord(part)) return <pre>{pretty(part)}</pre>
+  const kind = part.type
+  if (kind === 'text' && typeof part.text === 'string') {
+    return <p className="an-msg-text">{part.text}</p>
+  }
+  if (kind === 'reasoning' && typeof part.text === 'string') {
+    return (
+      <details className="settings-disclosure an-msg-disclosure">
+        <summary className="settings-disclosure-summary">
+          <span className="settings-disclosure-label">Reasoning</span>
+          <span className="an-payload-meta">{number(part.text.length)} chars</span>
+        </summary>
+        <div className="settings-disclosure-body"><p className="an-msg-text muted">{part.text}</p></div>
+      </details>
+    )
+  }
+  if (kind === 'tool-call') {
+    return (
+      <div className="an-msg-tool">
+        <span className="an-msg-tool-name">{String(part.name ?? 'tool')}</span>
+        {part.args !== undefined && <pre>{pretty(part.args)}</pre>}
+      </div>
+    )
+  }
+  if (kind === 'tool-result') {
+    const content = typeof part.content === 'string' ? part.content : pretty(part.content)
+    return (
+      <div className="an-msg-tool">
+        <span className="an-msg-tool-name">{part.isError ? 'Tool error' : 'Tool result'}{typeof part.name === 'string' ? ` · ${part.name}` : ''}</span>
+        <pre>{content}</pre>
+      </div>
+    )
+  }
+  if (kind === 'image' || kind === 'document' || kind === 'audio') {
+    return <span className="an-msg-attachment">{String(kind)}{typeof part.path === 'string' ? `: ${part.path}` : ''}</span>
+  }
+  return <pre>{pretty(part)}</pre>
+}
+
+function StructuredPayload({ value }: { value: unknown }) {
+  if (isRecord(value) && (Array.isArray(value.messages) || typeof value.system === 'string')) {
+    const system = typeof value.system === 'string' ? value.system : ''
+    const messages = Array.isArray(value.messages) ? value.messages : []
+    const tools = Array.isArray(value.tools) ? value.tools : []
+    const toolNames = tools.map((t) => (isRecord(t) && typeof t.name === 'string' ? t.name : null)).filter(Boolean)
+    return (
+      <div className="an-structured">
+        {system && (
+          <details className="settings-disclosure an-msg-disclosure">
+            <summary className="settings-disclosure-summary">
+              <span className="settings-disclosure-label">System</span>
+              <span className="an-payload-meta">{number(system.length)} chars</span>
+            </summary>
+            <div className="settings-disclosure-body"><p className="an-msg-text">{system}</p></div>
+          </details>
+        )}
+        {messages.map((msg, idx) => {
+          const role = isRecord(msg) && typeof msg.role === 'string' ? msg.role : 'message'
+          const roleLabel = role.charAt(0).toUpperCase() + role.slice(1)
+          const content = isRecord(msg) ? msg.content : msg
+          const msgKey = `${role}-${idx}-${Array.isArray(content) ? content.length : String(content).slice(0, 16)}`
+          let partSeq = 0
+          return (
+            <div key={msgKey} className="an-msg-card">
+              <span className="an-msg-role">{roleLabel}</span>
+              {Array.isArray(content)
+                ? content.map((part) => {
+                    const partKey = `${msgKey}-${isRecord(part) ? String(part.type ?? 'part') : 'raw'}-${partSeq++}`
+                    return <MessagePartView key={partKey} part={part} />
+                  })
+                : <p className="an-msg-text">{pretty(content)}</p>}
+            </div>
+          )
+        })}
+        {tools.length > 0 && (
+          <details className="settings-disclosure an-msg-disclosure">
+            <summary className="settings-disclosure-summary">
+              <span className="settings-disclosure-label">Tools</span>
+              <span className="an-payload-meta">{number(tools.length)}</span>
+            </summary>
+            <div className="settings-disclosure-body">
+              <p className="an-msg-text muted">{toolNames.length > 0 ? toolNames.join(', ') : pretty(tools)}</p>
+            </div>
+          </details>
+        )}
+      </div>
+    )
+  }
+  if (isStreamOutput(value)) {
+    const reasoning = value.filter((e) => e.type === 'reasoning' && typeof e.delta === 'string').map((e) => String(e.delta)).join('')
+    const text = value.filter((e) => e.type === 'text' && typeof e.delta === 'string').map((e) => String(e.delta)).join('')
+    const calls = value.filter((e) => e.type === 'tool-call')
+    const done = value.find((e) => e.type === 'done')
+    return (
+      <div className="an-structured">
+        {reasoning && (
+          <details className="settings-disclosure an-msg-disclosure">
+            <summary className="settings-disclosure-summary">
+              <span className="settings-disclosure-label">Reasoning</span>
+              <span className="an-payload-meta">{number(reasoning.length)} chars</span>
+            </summary>
+            <div className="settings-disclosure-body"><p className="an-msg-text muted">{reasoning}</p></div>
+          </details>
+        )}
+        {text && (
+          <div className="an-msg-card">
+            <span className="an-msg-role">Assistant</span>
+            <p className="an-msg-text">{text}</p>
+          </div>
+        )}
+        {calls.map((call, idx) => (
+          <div key={typeof call.id === 'string' ? call.id : `${String(call.name ?? 'tool')}-${idx}`} className="an-msg-card">
+            <span className="an-msg-role">Tool call · {String(call.name ?? 'tool')}</span>
+            {call.args !== undefined && <pre>{pretty(call.args)}</pre>}
+          </div>
+        ))}
+        {done && typeof done.finishReason === 'string' && (
+          <p className="an-payload-note">Finish: {done.finishReason}</p>
+        )}
+      </div>
+    )
+  }
+  if (isEmbeddingVectors(value)) {
+    return (
+      <div className="an-msg-card">
+        <p className="an-msg-text muted">{number(value.length)} {value.length === 1 ? 'vector' : 'vectors'} · {number(value[0]!.length)} dimensions</p>
+      </div>
+    )
+  }
+  return <pre>{pretty(value)}</pre>
+}
+
 function PayloadBlock({ label, value }: { label: string; value: unknown }) {
   const [copied, setCopied] = useState(false)
+  const [raw, setRaw] = useState(false)
   const text = pretty(value)
+  const structured = isRecord(value) && (Array.isArray(value.messages) || typeof value.system === 'string')
+    || isStreamOutput(value)
+    || isEmbeddingVectors(value)
   return (
     <div className="an-payload">
       <div className="an-payload-head">
         <h4>{label}</h4>
-        <button
-          type="button"
-          className="an-copy-btn"
-          onClick={() => {
-            void copyText(text).then((ok) => {
-              if (!ok) return
-              setCopied(true)
-              window.setTimeout(() => setCopied(false), 1500)
-            })
-          }}
-        >
-          <Icon name={copied ? 'check' : 'copy'} size={13} />
-          <span>{copied ? 'Copied' : 'Copy'}</span>
-        </button>
+        <div className="an-payload-actions">
+          {structured && (
+            <button type="button" className="an-copy-btn" aria-pressed={raw} onClick={() => setRaw(!raw)}>
+              <span>{raw ? 'Formatted' : 'JSON'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="an-copy-btn"
+            onClick={() => {
+              void copyText(text).then((ok) => {
+                if (!ok) return
+                setCopied(true)
+                window.setTimeout(() => setCopied(false), 1500)
+              })
+            }}
+          >
+            <Icon name={copied ? 'check' : 'copy'} size={13} />
+            <span>{copied ? 'Copied' : 'Copy'}</span>
+          </button>
+        </div>
       </div>
-      <pre>{text}</pre>
+      {raw || !structured ? <pre>{text}</pre> : <StructuredPayload value={value} />}
     </div>
   )
 }
@@ -429,6 +585,7 @@ function TurnCard({ turn, showSession = false, onOpenSession }: {
             {!turn.ok && <Dot ok={false} />}
             Turn {turn.index}
             {!turn.ok && <span className="an-fail-note">Failed</span>}
+            {turn.ok && turn.failures > 0 && <span className="an-warn-note">{turn.failures} {turn.failures === 1 ? 'issue' : 'issues'}</span>}
           </span>
           <span className="an-card-sub" title={new Date(turn.startedAt).toLocaleString()}>{sub}</span>
         </span>
@@ -449,7 +606,7 @@ function TurnCard({ turn, showSession = false, onOpenSession }: {
                 index={idx + 1}
                 span={span}
                 offsetMs={Math.max(0, eventStart(item) - origin)}
-                nested={item.event !== 'tool.call' && Boolean(item.callId && toolCalls.has(item.callId))}
+                nested={(item.parentCallId ? toolCalls.has(item.parentCallId) : false) || (item.event !== 'tool.call' && Boolean(item.callId && toolCalls.has(item.callId)))}
               />
             ))}
           </ol>
