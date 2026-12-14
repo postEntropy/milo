@@ -42,46 +42,55 @@ function trimFenceEdges(text: string): string {
   return lines.slice(start, end).join('\n')
 }
 
-/**
- * The answer as it renders in the browser. Parsed from Markdown and sanitized
- * before it reaches the DOM, so no script or event handler from a model reply
- * survives — and memoized per text, because a streaming turn re-renders the
- * whole thread on every token and re-parsing every earlier message each time
- * is quadratic work for a screen that is only growing at the end.
- */
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
-  const html = useMemo(() => {
-    // A link in an answer leads away from the conversation, so it opens in its own
-    // tab instead of navigating the app out from under itself. Added and taken back
-    // around this one call, as the mail body's own hardening is.
-    const away = (node: Element): void => {
-      const href = node.tagName === 'A' ? node.getAttribute('href') : null
-      if (href === null || href.startsWith('#')) return
-      node.setAttribute('target', '_blank')
-      node.setAttribute('rel', 'noreferrer noopener')
-    }
-    DOMPurify.addHook('afterSanitizeAttributes', away)
-    let clean: string
-    try {
-      clean = DOMPurify.sanitize(marked.parse(text) as string, {
-        USE_PROFILES: { html: true },
-        ADD_ATTR: ['target', 'rel', 'data-lang'],
-      })
-    } finally {
-      DOMPurify.removeHook('afterSanitizeAttributes', away)
-    }
-    // A fence the model closes with nothing inside it would draw as an empty box, since
-    // the block carries its own padding — drop it instead of painting the gap.
-    return clean
-      .replace(/<pre[^>]*><code[^>]*>\s*<\/code><\/pre>/g, '')
-      .replace(/<table>/g, '<div class="prose-table"><table>')
-      .replace(/<\/table>/g, '</table></div>')
-  }, [text])
+function renderMarkdownHtml(text: string): string {
+  // A link in an answer leads away from the conversation, so it opens in its own
+  // tab instead of navigating the app out from under itself. Added and taken back
+  // around this one call, as the mail body's own hardening is.
+  const away = (node: Element): void => {
+    const href = node.tagName === 'A' ? node.getAttribute('href') : null
+    if (href === null || href.startsWith('#')) return
+    node.setAttribute('target', '_blank')
+    node.setAttribute('rel', 'noreferrer noopener')
+  }
+  DOMPurify.addHook('afterSanitizeAttributes', away)
+  let clean: string
+  try {
+    clean = DOMPurify.sanitize(marked.parse(text) as string, {
+      USE_PROFILES: { html: true },
+      ADD_ATTR: ['target', 'rel', 'data-lang'],
+    })
+  } finally {
+    DOMPurify.removeHook('afterSanitizeAttributes', away)
+  }
+  // A fence the model closes with nothing inside it would draw as an empty box, since
+  // the block carries its own padding — drop it instead of painting the gap.
+  return clean
+    .replace(/<pre[^>]*><code[^>]*>\s*<\/code><\/pre>/g, '')
+    .replace(/<table>/g, '<div class="prose-table"><table>')
+    .replace(/<\/table>/g, '</table></div>')
+}
+
+function splitMarkdownBlocks(text: string): Array<{ key: number; raw: string }> {
+  if (text.trim() === '') return []
+  const tokens = marked.lexer(text)
+  // Reference-style links can span blocks, so keep the whole message together when present.
+  if (Object.keys(tokens.links).length > 0) return [{ key: 0, raw: text }]
+  const blocks: Array<{ key: number; raw: string }> = []
+  let offset = 0
+  for (const token of tokens) {
+    if (token.type !== 'space') blocks.push({ key: offset, raw: token.raw })
+    offset += token.raw.length
+  }
+  return blocks.length > 1 ? blocks : [{ key: 0, raw: text }]
+}
+
+const MarkdownBlock = memo(function MarkdownBlock({ raw }: { raw: string }) {
+  const html = useMemo(() => renderMarkdownHtml(raw), [raw])
   const container = useRef<HTMLDivElement>(null)
   const [blocks, setBlocks] = useState<HTMLElement[]>([])
   useLayoutEffect(() => {
     // React has written `html` into the container by the time this runs; skip
-    // DOM queries and extra state churn for answers without fenced code blocks.
+    // DOM queries and extra state churn for blocks without fenced code.
     if (!html.includes('<pre')) {
       setBlocks((current) => (current.length === 0 ? current : []))
       return
@@ -89,15 +98,30 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
     setBlocks(Array.from(container.current?.querySelectorAll<HTMLElement>('pre') ?? []))
   }, [html])
 
+  if (html.trim() === '') return null
+
   return <>
     {/* biome-ignore lint/security/noDangerouslySetInnerHtml: the HTML is produced by marked and sanitized with DOMPurify above. */}
-    <div ref={container} className="message-prose" dangerouslySetInnerHTML={{ __html: html }} />
+    <div ref={container} className="message-prose-block" dangerouslySetInnerHTML={{ __html: html }} />
     {blocks.map((block, index) => createPortal(
       <CodeHead lang={block.dataset.lang} code={block.querySelector('code')?.textContent ?? ''} />,
       block,
       index,
     ))}
   </>
+})
+
+/**
+ * The answer as it renders in the browser. Split into top-level blocks and
+ * memoized per block so a streaming reply only re-parses and re-sanitizes the
+ * trailing block instead of tearing down completed paragraphs and code blocks
+ * on every frame.
+ */
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
+  const blocks = useMemo(() => splitMarkdownBlocks(text), [text])
+  return <div className="message-prose">
+    {blocks.map((block) => <MarkdownBlock key={block.key} raw={block.raw} />)}
+  </div>
 })
 
 function CodeHead({ lang, code }: { lang?: string; code: string }) {

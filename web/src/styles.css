@@ -523,6 +523,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-prose { max-width: 100%; color: var(--fg-2); font-size: var(--text-md); line-height: 1.65; overflow-wrap: anywhere; }
 .message-prose p { margin: 0; }
 .message-prose :where(p) + p { margin-top: var(--space-6); }
+.message-prose-block:has(> p:last-child) + .message-prose-block:has(> p:first-child) { margin-top: var(--space-6); }
 .message-prose strong { color: var(--fg); font-weight: 600; }
 .message-prose code, .message-prose pre { font-family: var(--font-mono); }
 .message-prose code { border: 1px solid var(--border-soft); border-radius: var(--radius-xs); background: var(--surface-warm); padding: 1px var(--space-3); font-size: .86em; }
