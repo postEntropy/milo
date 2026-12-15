@@ -75,13 +75,13 @@ struct HubView: View {
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
-            .toolbarVisibility(.visible, for: .tabBar)
             .navigationDestination(for: HubItem.self) { item in
                 destination(for: item)
             }
             .navigationDestination(for: RoutinesView.Route.self) { route in
                 RoutinesView.destination(for: route)
             }
+            .miloTabBarHidden(!path.isEmpty)
             .sheet(isPresented: $reordering) {
                 ReorderPinnedTabsSheet(pinnedStore: pinnedStore)
             }

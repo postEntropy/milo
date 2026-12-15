@@ -664,7 +664,6 @@ struct CrewView: View {
                 }
             }
         )
-        .toolbarVisibility(.visible, for: .tabBar)
         .toolbar(externalPath != nil ? .visible : .hidden, for: .navigationBar)
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(for: CrewPage.self) { page in
@@ -677,7 +676,7 @@ struct CrewView: View {
                         missingPage("Bot not found.")
                     }
                 }
-                .toolbarVisibility(.hidden, for: .tabBar)
+                .miloTabBarHidden(true)
                 .onAppear { activeBotPageId = id }
                 .onDisappear {
                     if activeBotPageId == id { activeBotPageId = nil }

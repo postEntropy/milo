@@ -10,6 +10,7 @@ struct TaskListsView: View {
     var externalPath: Binding<NavigationPath>? = nil
 
     @Environment(AppModel.self) private var model
+    @Environment(\.miloTabBarInset) private var tabBarInset
     @State private var localPath = NavigationPath()
 
     private enum Route: Hashable {
@@ -49,7 +50,7 @@ struct TaskListsView: View {
             switch route {
             case .detail(let listId):
                 TaskListDetail(listId: listId)
-                    .toolbarVisibility(.hidden, for: .tabBar)
+                    .miloTabBarHidden(true)
             }
         }
     }
@@ -61,6 +62,7 @@ private struct TaskListIndex: View {
     let onSelect: (String) -> Void
 
     @Environment(AppModel.self) private var model
+    @Environment(\.miloTabBarInset) private var tabBarInset
     @State private var newName = ""
     @State private var renaming: TaskList?
     @State private var renameDraft = ""
@@ -230,7 +232,7 @@ private struct TaskListIndex: View {
         .padding(.vertical, MiloTheme.Space.one)
         .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 26))
         .padding(.horizontal, MiloTheme.margin)
-        .padding(.bottom, MiloTheme.Space.two)
+        .padding(.bottom, MiloTheme.Space.two + tabBarInset)
         .padding(.top, MiloTheme.Space.one)
     }
 
@@ -308,6 +310,7 @@ private struct TaskListDetail: View {
     let listId: String
 
     @Environment(AppModel.self) private var model
+    @Environment(\.miloTabBarInset) private var tabBarInset
     @Environment(\.dismiss) private var dismiss
     @State private var newTask = ""
     @State private var renaming = false
@@ -518,7 +521,7 @@ private struct TaskListDetail: View {
         .padding(.vertical, MiloTheme.Space.one)
         .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 26))
         .padding(.horizontal, MiloTheme.margin)
-        .padding(.bottom, MiloTheme.Space.two)
+        .padding(.bottom, MiloTheme.Space.two + tabBarInset)
         .padding(.top, MiloTheme.Space.one)
     }
 

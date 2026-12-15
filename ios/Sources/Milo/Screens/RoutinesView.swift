@@ -27,7 +27,7 @@ struct RoutinesView: View {
         switch route {
         case .detail(let routine):
             RoutineDetail(routineId: routine)
-                .toolbarVisibility(.hidden, for: .tabBar)
+                .miloTabBarHidden(true)
         }
     }
 

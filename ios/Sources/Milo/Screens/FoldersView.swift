@@ -75,7 +75,7 @@ struct FoldersView: View {
             switch route {
             case .detail(let id):
                 FolderDetailView(projectId: id, onOpenChat: onOpenChat)
-                    .toolbarVisibility(.hidden, for: .tabBar)
+                    .miloTabBarHidden(true)
             }
         }
         .sheet(isPresented: $picking) {

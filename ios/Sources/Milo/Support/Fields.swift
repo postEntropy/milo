@@ -136,6 +136,7 @@ struct MiloCornerActionButton: View {
     var systemImage: String = "plus"
     var disabled = false
     let action: () -> Void
+    @Environment(\.miloTabBarInset) private var tabBarInset
 
     var body: some View {
         HStack {
@@ -155,6 +156,6 @@ struct MiloCornerActionButton: View {
         }
         .padding(.horizontal, MiloTheme.margin)
         .padding(.top, MiloTheme.Space.two)
-        .padding(.bottom, MiloTheme.Space.two)
+        .padding(.bottom, MiloTheme.Space.two + tabBarInset)
     }
 }

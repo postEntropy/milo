@@ -11,46 +11,75 @@ struct MainTabView: View {
     @State private var hubPath = NavigationPath()
     @State private var pinnedRoutinesPath = NavigationPath()
     @State private var settings = false
+    @State private var hiddenByTab: [AppTab: Bool] = [:]
+    @State private var keyboardVisible = false
+    @Namespace private var tabPillNamespace
+
+    private var showsTabBar: Bool {
+        if keyboardVisible { return false }
+        if selectedTab == .hub && !hubPath.isEmpty { return false }
+        if selectedTab == .pinned(.routines) && !pinnedRoutinesPath.isEmpty { return false }
+        return !(hiddenByTab[selectedTab] ?? false)
+    }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            Tab(value: AppTab.chat) {
+        ZStack(alignment: .bottom) {
+            ZStack {
                 ChatView(
                     account: account,
                     isActiveTab: selectedTab == .chat,
                     settingsOpen: settings,
                     onOpenSettings: { settings = true }
                 )
-            } label: {
-                tabIcon(systemName: "bubble.left.and.bubble.right", label: "Chat", filled: selectedTab == .chat)
-            }
+                .onPreferenceChange(TabBarHiddenKey.self) { hiddenByTab[.chat] = $0 }
+                .opacity(selectedTab == .chat ? 1 : 0)
+                .allowsHitTesting(selectedTab == .chat)
+                .accessibilityHidden(selectedTab != .chat)
+                .zIndex(selectedTab == .chat ? 1 : 0)
 
-            ForEach(pinnedStore.items) { item in
-                Tab(value: AppTab.pinned(item)) {
+                ForEach(pinnedStore.items) { item in
+                    let tab = AppTab.pinned(item)
+                    let active = selectedTab == tab
                     pinnedTabView(for: item)
-                } label: {
-                    if item == .crew {
-                        Image(uiImage: TabIconCache.crewImage(filled: selectedTab == .pinned(item)))
-                            .accessibilityLabel(item.title)
-                    } else {
-                        tabIcon(systemName: item.symbol, label: item.title, filled: selectedTab == .pinned(item))
-                    }
+                        .onPreferenceChange(TabBarHiddenKey.self) { hiddenByTab[tab] = $0 }
+                        .opacity(active ? 1 : 0)
+                        .allowsHitTesting(active)
+                        .accessibilityHidden(!active)
+                        .zIndex(active ? 1 : 0)
                 }
-            }
 
-            Tab(value: AppTab.hub) {
                 HubView(
                     account: account,
                     pinnedStore: pinnedStore,
                     path: $hubPath,
                     onOpenChat: { selectedTab = .chat }
                 )
-            } label: {
-                tabIcon(systemName: "square.grid.2x2", label: "Hub", filled: selectedTab == .hub)
+                .onPreferenceChange(TabBarHiddenKey.self) { hiddenByTab[.hub] = $0 }
+                .opacity(selectedTab == .hub ? 1 : 0)
+                .allowsHitTesting(selectedTab == .hub)
+                .accessibilityHidden(selectedTab != .hub)
+                .zIndex(selectedTab == .hub ? 1 : 0)
+            }
+            .safeAreaPadding(.bottom, showsTabBar ? 50 : 0)
+
+            if showsTabBar {
+                minimalTabBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(10)
             }
         }
+        .miloWallpaperBackground()
         .environment(\.symbolVariants, .none)
+        .environment(\.miloTabBarInset, showsTabBar ? 50 : 0)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: showsTabBar)
+        .sensoryFeedback(.selection, trigger: selectedTab)
         .task { await model.start(at: account) }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardVisible = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardVisible = false
+        }
         .overlay(alignment: .top) {
             if selectedTab != .chat, !settings {
                 MiloNoteToast(topPadding: 52)
@@ -84,6 +113,63 @@ struct MainTabView: View {
             routePendingRoutine()
             if model.pendingShare != nil { selectedTab = .chat }
         }
+    }
+
+    private var minimalTabBar: some View {
+        HStack(spacing: 0) {
+            tabBarButton(tab: .chat, label: "Chat") { active in
+                tabIcon(systemName: "bubble.left.and.bubble.right", label: "Chat", filled: active)
+            }
+
+            ForEach(pinnedStore.items) { item in
+                let tab = AppTab.pinned(item)
+                tabBarButton(tab: tab, label: item.title) { active in
+                    if item == .crew {
+                        Image(uiImage: TabIconCache.crewImage(filled: active))
+                    } else {
+                        tabIcon(systemName: item.symbol, label: item.title, filled: active)
+                    }
+                }
+            }
+
+            tabBarButton(tab: .hub, label: "Hub") { active in
+                tabIcon(systemName: "square.grid.2x2", label: "Hub", filled: active)
+            }
+        }
+        .padding(.horizontal, MiloTheme.Space.four)
+        .padding(.top, 2)
+        .padding(.bottom, 2)
+    }
+
+    private func tabBarButton<Icon: View>(
+        tab: AppTab,
+        label: String,
+        @ViewBuilder icon: (Bool) -> Icon
+    ) -> some View {
+        let active = selectedTab == tab
+        return Button {
+            guard selectedTab != tab else { return }
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                selectedTab = tab
+            }
+        } label: {
+            ZStack {
+                if active {
+                    Capsule()
+                        .fill(MiloTheme.accent.opacity(0.15))
+                        .frame(width: 68, height: 42)
+                        .matchedGeometryEffect(id: "activeTabPill", in: tabPillNamespace)
+                }
+                icon(active)
+                    .foregroundStyle(active ? MiloTheme.accent : MiloTheme.muted)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(active ? [.isSelected] : [])
     }
 
     private func tabIcon(systemName: String, label: String, filled: Bool) -> some View {
@@ -285,5 +371,23 @@ private enum TabIconCache {
             width: CGFloat(maxX - minX + 1) / scale,
             height: CGFloat(maxY - minY + 1) / scale
         )
+    }
+}
+
+private struct TabBarHiddenKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var miloTabBarInset: CGFloat = 0
+}
+
+extension View {
+    /// Hides the custom root tab bar while this view is visible in the active tab.
+    func miloTabBarHidden(_ hidden: Bool) -> some View {
+        preference(key: TabBarHiddenKey.self, value: hidden)
     }
 }

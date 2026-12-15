@@ -590,7 +590,7 @@ struct AnalyticsView: View {
                 switch route {
                 case .detail(let id):
                     AnalyticsDetailView(account: account, id: id)
-                        .toolbarVisibility(.hidden, for: .tabBar)
+                        .miloTabBarHidden(true)
                 }
             }
             .sheet(item: $inspectedSession) { target in
@@ -2405,6 +2405,7 @@ struct SessionTracesSheet: View {
             }
             .navigationDestination(for: String.self) { id in
                 AnalyticsDetailView(account: account, id: id)
+                    .miloTabBarHidden(true)
             }
             .task(id: sessionId) {
                 await load()

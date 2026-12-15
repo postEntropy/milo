@@ -457,7 +457,7 @@ struct ChatView: View {
         } action: { _, width in
             screenWidth = width
         }
-        .toolbarVisibility(drawer || panelShown ? .hidden : .visible, for: .tabBar)
+        .miloTabBarHidden(drawer || panelShown)
         // The strip answers words picked out of the thread on screen. When the session
         // changes — a new one started, another resumed — that passage is no longer there
         // to answer, so the strip goes with it instead of following into a session it was

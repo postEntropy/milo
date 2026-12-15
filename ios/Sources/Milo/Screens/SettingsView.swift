@@ -147,6 +147,7 @@ struct SettingsView: View {
                 switch route {
                 case .providers:
                     ProviderSettingsView()
+                        .miloTabBarHidden(true)
                 }
             }
             .onChange(of: model.requestedSettingsRoute) { _, route in
@@ -168,6 +169,7 @@ struct SettingsView: View {
     ) -> some View {
         NavigationLink {
             destination()
+                .miloTabBarHidden(true)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: icon)
