@@ -304,8 +304,8 @@ export default function App() {
    */
   const pendingDeltas = useRef(new Map<string, PendingDelta[]>())
   const drawFrame = useRef<number | null>(null)
-  /** Active per-bot message row ids during a turn (keyed by turnId). */
-  const activeBotMessageIds = useRef(new Map<string, { messageId: string; index: number }>())
+  /** Active per-segment message row ids during a turn (keyed by turnId). */
+  const activeBotMessageIds = useRef(new Map<string, { messageId: string; index: number; hasBot?: boolean; justSteeredText?: string }>())
 
   /** Whether what is showing is a phone's layout; the composer's dock reads it. */
   const phone = usePhone()
@@ -867,18 +867,24 @@ export default function App() {
       const event = frame.event
       if (event.type === 'bot-start') {
         const currentBot = activeBotMessageIds.current.get(frame.turnId)
-        if (!currentBot) {
-          activeBotMessageIds.current.set(frame.turnId, { messageId: frame.turnId, index: 1 })
+        if (!currentBot || !currentBot.hasBot) {
+          const botTargetId = currentBot?.messageId ?? frame.turnId
+          activeBotMessageIds.current.set(frame.turnId, {
+            messageId: botTargetId,
+            index: currentBot?.index ?? 1,
+            hasBot: true,
+            justSteeredText: currentBot?.justSteeredText,
+          })
           setMessages((current) =>
             current.map((message) =>
-              message.id === frame.turnId
+              message.id === botTargetId
                 ? { ...message, bot: event.bot, waitPhase: 'waiting-response' }
                 : message,
             ),
           )
         } else {
           const nextId = `${frame.turnId}:bot:${currentBot.index}`
-          activeBotMessageIds.current.set(frame.turnId, { messageId: nextId, index: currentBot.index + 1 })
+          activeBotMessageIds.current.set(frame.turnId, { messageId: nextId, index: currentBot.index + 1, hasBot: true })
           const startedAt = Date.now()
           setMessages((current) => [
             ...current,
@@ -887,7 +893,50 @@ export default function App() {
         }
         return
       }
-      const targetId = activeBotMessageIds.current.get(frame.turnId)?.messageId ?? frame.turnId
+      if (event.type === 'steer') {
+        const currentTarget = activeBotMessageIds.current.get(frame.turnId)
+        const prevId = currentTarget?.messageId ?? frame.turnId
+        if (currentTarget?.justSteeredText === event.text) {
+          activeBotMessageIds.current.set(frame.turnId, { ...currentTarget, justSteeredText: undefined })
+          setMessages((current) => current.map((message) => message.id === prevId
+            ? applyEvent(message, event, frame.says)
+            : message))
+          return
+        }
+        const index = currentTarget?.index ?? 1
+        const nextId = `${frame.turnId}:steer:${index}`
+        activeBotMessageIds.current.set(frame.turnId, {
+          messageId: nextId,
+          index: index + 1,
+          ...(currentTarget?.hasBot ? { hasBot: true } : {}),
+          justSteeredText: event.text,
+        })
+        const now = Date.now()
+        setMessages((current) => {
+          let bot: BotAuthor | undefined
+          const closed = current.map((message) => {
+            if (message.id !== prevId) return message
+            bot = message.bot
+            return {
+              ...message,
+              waitPhase: undefined,
+              thoughtMs: finalizedThoughtMs(message),
+              status: undefined,
+            }
+          })
+          return [
+            ...closed,
+            { id: `user-${frame.turnId}-steer-${index}`, role: 'user', parts: event.text ? [{ kind: 'text', text: event.text }] : [], at: now },
+            { id: nextId, role: 'assistant', ...(bot ? { bot } : {}), parts: [], waitPhase: 'waiting-response', at: now },
+          ]
+        })
+        return
+      }
+      const activeTarget = activeBotMessageIds.current.get(frame.turnId)
+      if (activeTarget?.justSteeredText !== undefined && (event.type === 'text-delta' || event.type === 'reasoning-delta' || event.type === 'reasoning-start' || event.type === 'tool-start' || event.type === 'ui')) {
+        activeBotMessageIds.current.set(frame.turnId, { ...activeTarget, justSteeredText: undefined })
+      }
+      const targetId = activeTarget?.messageId ?? frame.turnId
       if (event.type === 'bot-end') {
         setMessages((current) =>
           current.map((message) =>
@@ -918,6 +967,29 @@ export default function App() {
       if (event.type === 'tool-end' && event.name === 'task') {
         void refreshCrewBots()
       }
+      if (event.type === 'tool-end') {
+        setMessages((current) => {
+          const hasRunningInTarget = current.some((message) =>
+            message.id === targetId &&
+            message.parts.some((part) => part.kind === 'tool' && part.tool.state === 'running' && part.tool.name === event.name))
+          const toolMessageId = hasRunningInTarget
+            ? targetId
+            : [...current].reverse().find((message) =>
+                (message.id === frame.turnId || message.id.startsWith(`${frame.turnId}:`)) &&
+                message.parts.some((part) => part.kind === 'tool' && part.tool.state === 'running' && part.tool.name === event.name))?.id ?? targetId
+          return current.map((message) => {
+            if (message.id === toolMessageId) return applyEvent(message, event, frame.says)
+            if (message.id === targetId) {
+              return {
+                ...message,
+                waitPhase: message.waitPhase === 'thinking' ? 'waiting-response' : (message.waitPhase ?? 'waiting-response'),
+              }
+            }
+            return message
+          })
+        })
+        return
+      }
       setMessages((current) => current.map((message) => message.id === targetId
         ? applyEvent(message, event, frame.says)
         : message))
@@ -928,7 +1000,7 @@ export default function App() {
     if (frame.type === 'turn-end') {
       const targetId = activeBotMessageIds.current.get(frame.id)?.messageId ?? frame.id
       activeBotMessageIds.current.delete(frame.id)
-      setMessages((current) => current.map((message) => message.id === frame.id || message.id === targetId
+      setMessages((current) => current.map((message) => message.id === frame.id || message.id.startsWith(`${frame.id}:`) || message.id === targetId
         ? {
             ...message,
             parts: settled(message.parts),
@@ -1254,7 +1326,6 @@ export default function App() {
         const steered = await socket.sendConfirmed(sendingChat, { type: 'send', text, intent, ...(target ? { target } : {}), ...(uploadIds.length ? { uploadIds } : {}), ...(mentions?.length ? { mentions } : {}) }, requestId)
         if (steered) {
           changePending((items) => items.filter((item) => item.id !== requestId))
-          if (sessionIdRef.current === session) setMessages((current) => [...current, { id: `user-${requestId}`, role: 'user', parts: [{ kind: 'text', text }], at: Date.now() }])
         } else changePending((items) => items.map((item) => item.id === requestId ? { ...item, state: 'queued' } : item))
       }
       setNotice(null)

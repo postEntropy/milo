@@ -250,6 +250,7 @@ final class AppModel {
     private(set) var crewBots: [BotAuthor] = []
     private(set) var crewTick = 0
     private var turnSawBotStart = false
+    private var justSteeredText: String?
     /// Whether the thread is the screen in front — kept by `ChatView`, which knows when a
     /// page is over it or the sessions are up. A reply that lands while this is false is
     /// unread: it arrived after the person left the chat.
@@ -1480,6 +1481,7 @@ final class AppModel {
         sessionProject = nil
         sessionBot = nil
         turnSawBotStart = false
+        justSteeredText = nil
     }
 
     /// After the bound session changes, the socket is reopened so the daemon
@@ -2893,6 +2895,7 @@ final class AppModel {
             sessionProject = ready.project
             sessionBot = ready.bot
             turnSawBotStart = false
+            justSteeredText = nil
             planMode = ready.plan ?? false
             // A reload joins the plan where it stands; a new proposal is what earns approval.
             planProposed = false
@@ -3002,6 +3005,7 @@ final class AppModel {
             busy = true
             began = false
             turnSawBotStart = false
+            justSteeredText = nil
             let row = Message(isUser: false, parts: [], attachments: [], streaming: true, thought: nil, waitPhase: .waitingResponse)
             if batchingFrames {
                 messages.append(row)
@@ -3018,6 +3022,7 @@ final class AppModel {
             if pending?.id == id { pending = nil }
         case .turnEnd(_, let status, let raw, let rawNoOutput, let sources, let says):
             busy = false
+            justSteeredText = nil
             // A plan turn has something to approve only when it actually put words on
             // the screen: a turn that ended in tool calls alone proposed nothing.
             if planMode, messages.last(where: { !$0.isUser })?.parts.contains(where: {
@@ -3276,6 +3281,7 @@ final class AppModel {
                 $0.status = nil
             }
         case .reasoningStart:
+            justSteeredText = nil
             beganSpeaking()
             mutatingLast {
                 $0.waitPhase = .thinking
@@ -3296,12 +3302,15 @@ final class AppModel {
                 }
             }
         case .textDelta(let delta):
+            justSteeredText = nil
             beganSpeaking()
             append(delta, reasoning: false)
         case .reasoningDelta(let delta, let replayed):
+            justSteeredText = nil
             if !replayed { beganSpeaking() }
             append(delta, reasoning: true, replayed: replayed)
         case .toolStart(_, let name, let text, let input):
+            justSteeredText = nil
             beganSpeaking()
             // `text` is the server's own line (name and the one value worth showing),
             // the same the read-back transcript carries; the name alone is the fallback.
@@ -3319,27 +3328,33 @@ final class AppModel {
                 }
             }
         case .toolEnd(let id, let name, let isError, let drawFailure, let result, let change, let preview):
-            mutateLast { parts in
+            let targetIndex = messages.lastIndex { message in
+                !message.isUser && message.parts.contains { part in
+                    if case .tool(let tool) = part { return tool.state == "running" && tool.name == name }
+                    return false
+                }
+            } ?? messages.lastIndex(where: { $0.streaming })
+            if let targetIndex {
+                var parts = messages[targetIndex].parts
                 let index = parts.lastIndex { part in
                     if case .tool(let tool) = part { return tool.state == "running" && tool.name == name }
                     return false
                 }
-                guard let index, case .tool(var tool) = parts[index] else {
-                    if isError && drawFailure {
-                        parts.append(.tool(ToolMark(name: name, text: name, state: "failed", preview: preview, callId: id)))
+                if let index, case .tool(var tool) = parts[index] {
+                    tool.state = isError ? "failed" : "done"
+                    // Empty below `full`, where the server withholds it: an empty result draws
+                    // nothing, so only a real one is kept.
+                    if let result, !result.isEmpty { tool.result = result }
+                    if let change, !change.isEmpty { tool.change = change }
+                    if let preview {
+                        tool.preview = preview
+                        tool.callId = id
                     }
-                    return
+                    parts[index] = .tool(tool)
+                } else if isError && drawFailure {
+                    parts.append(.tool(ToolMark(name: name, text: name, state: "failed", preview: preview, callId: id)))
                 }
-                tool.state = isError ? "failed" : "done"
-                // Empty below `full`, where the server withholds it: an empty result draws
-                // nothing, so only a real one is kept.
-                if let result, !result.isEmpty { tool.result = result }
-                if let change, !change.isEmpty { tool.change = change }
-                if let preview {
-                    tool.preview = preview
-                    tool.callId = id
-                }
-                parts[index] = .tool(tool)
+                messages[targetIndex].parts = parts
             }
             if name == "task" {
                 Task { await refreshCrewBots() }
@@ -3403,6 +3418,7 @@ final class AppModel {
                 }
             }
         case .ui(let widget, let draft):
+            justSteeredText = nil
             beganSpeaking()
             // A widget arrives many times over as the model writes it: each draft takes
             // the place of the one before it, and the closed block takes the last draft's.
@@ -3434,10 +3450,66 @@ final class AppModel {
                 AppModel.transitionNonThinking(&$0, to: .waitingJob)
                 if let says { $0.status = says }
             }
-        case .waited, .compacted, .jobWaited, .steer:
+        case .waited, .compacted, .jobWaited:
             mutatingLast {
                 AppModel.transitionNonThinking(&$0, to: .waitingResponse)
                 $0.status = nil
+            }
+        case .steer(let text):
+            if justSteeredText == text {
+                justSteeredText = nil
+                mutatingLast {
+                    AppModel.transitionNonThinking(&$0, to: .waitingResponse)
+                    $0.status = nil
+                }
+                return
+            }
+            justSteeredText = text
+            let streamingIndex = messages.lastIndex(where: { $0.streaming })
+            let inheritedBot = streamingIndex.flatMap { messages[$0].bot }
+            let hasUserAfterStreaming = streamingIndex.map { idx in
+                messages[(idx + 1)...].contains(where: { $0.isUser })
+            } ?? false
+            if let streamingIndex {
+                messages[streamingIndex].streaming = false
+                if messages[streamingIndex].waitPhase == .thinking {
+                    AppModel.invalidateDuration(&messages[streamingIndex], nextPhase: nil)
+                } else {
+                    messages[streamingIndex].waitPhase = nil
+                }
+                messages[streamingIndex].thought = AppModel.finalizedThought(messages[streamingIndex])
+                messages[streamingIndex].status = nil
+            }
+            if !hasUserAfterStreaming, !text.isEmpty {
+                let userRow = Message(
+                    isUser: true,
+                    parts: [.text(text)],
+                    attachments: [],
+                    streaming: false
+                )
+                if batchingFrames {
+                    messages.append(userRow)
+                } else {
+                    withAnimation(SettlesIn.motion) {
+                        messages.append(userRow)
+                    }
+                }
+            }
+            let assistantRow = Message(
+                isUser: false,
+                parts: [],
+                attachments: [],
+                streaming: true,
+                thought: nil,
+                waitPhase: .waitingResponse,
+                bot: inheritedBot
+            )
+            if batchingFrames {
+                messages.append(assistantRow)
+            } else {
+                withAnimation(SettlesIn.motion) {
+                    messages.append(assistantRow)
+                }
             }
         case .rebased:
             if let says { mutatingLast { $0.status = says } }
