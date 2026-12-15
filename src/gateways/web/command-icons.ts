@@ -8,6 +8,7 @@ import { MILO_HOME } from '../../core/config/paths.js'
 const execFileAsync = promisify(execFile)
 
 const SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
+const CACHE_VERSION = 2
 const MISS_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const FETCH_TIMEOUT_MS = 4000
 const MAX_ICON_BYTES = 256 * 1024
@@ -19,6 +20,7 @@ const MAX_ICON_BYTES = 256 * 1024
  */
 const COMMAND_ALIASES: Record<string, string[]> = {
   agy: ['agy', 'omarchy-agent-agy', 'antigravity'],
+  aws: ['amazonwebservices', 'amazonaws', 'aws'],
   claude: ['claude', 'anthropic'],
   codex: ['codex', 'openai'],
   gh: ['gh', 'github'],
@@ -42,9 +44,11 @@ export interface ResolvedCommandIcon {
 }
 
 interface CachedMeta {
+  version: number
   ext: 'svg' | 'png'
   mimeType: string
   monochrome: boolean
+  needsTrim?: boolean
 }
 
 export interface CommandIconResolverOptions {
@@ -81,38 +85,59 @@ function candidatesFor(slug: string): string[] {
   return COMMAND_ALIASES[slug] ?? [slug]
 }
 
-function isPureBlackOrCurrentColorSvg(svgText: string): boolean {
-  if (/<linearGradient|<radialGradient/i.test(svgText)) return false
-  const fills = [...svgText.matchAll(/\bfill\s*=\s*["']([^"']+)["']/gi)]
-    .map((m) => m[1]!.trim().toLowerCase())
-    .filter((v) => v !== 'none')
-  if (fills.length === 0) return true
-  return fills.every((v) => v === 'currentcolor' || v === '#000' || v === '#000000' || v === 'black')
-}
-
 function normalizeMonochromeSvg(svgText: string): string {
   return svgText.replace(/\bfill\s*=\s*["']currentColor["']/gi, 'fill="#000000"')
 }
 
+function needsSvgTrim(svgText: string): boolean {
+  return !/viewBox\s*=\s*["']0\s+0\s+24\s+24["']/i.test(svgText)
+}
+
+async function isOpaquePng(pngPath: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('magick', ['identify', '-format', '%[opaque]', pngPath], { timeout: 3000 })
+    return stdout.trim().toLowerCase() === 'true'
+  } catch {
+    return false
+  }
+}
+
+async function trimAndFitPng(rawPngPath: string, outPngPath: string): Promise<boolean> {
+  try {
+    await execFileAsync(
+      'magick',
+      [rawPngPath, '-trim', '+repage', '-resize', '88x88', '-gravity', 'center', '-background', 'none', '-extent', '96x96', outPngPath],
+      { timeout: 4000 },
+    )
+    return existsSync(outPngPath)
+  } catch {
+    return false
+  }
+}
+
 async function defaultRasterizeSvg(svgBytes: Buffer): Promise<Buffer | null> {
   const normalized = Buffer.from(normalizeMonochromeSvg(svgBytes.toString('utf8')), 'utf8')
+  const tmpDir = path.join(os.tmpdir(), 'milo-icon-raster')
+  mkdirSync(tmpDir, { recursive: true })
+  const base = path.join(tmpDir, `icon-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+  const inFile = `${base}.svg`
+  const rawPng = `${base}.raw.png`
+  const trimmedPng = `${base}.png`
   try {
-    const tmpDir = path.join(os.tmpdir(), 'milo-icon-raster')
-    mkdirSync(tmpDir, { recursive: true })
-    const inFile = path.join(tmpDir, `in-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.svg`)
-    const outFile = `${inFile}.png`
     writeFileSync(inFile, normalized)
-    try {
-      await execFileAsync('rsvg-convert', ['-w', '64', '-h', '64', '-f', 'png', '-o', outFile, inFile], {
-        timeout: 4000,
-      })
-      return readFileSync(outFile)
-    } finally {
-      try { unlinkSync(inFile) } catch {}
-      try { unlinkSync(outFile) } catch {}
+    await execFileAsync('rsvg-convert', ['-w', '128', '-h', '128', '-a', '-f', 'png', '-o', rawPng, inFile], {
+      timeout: 4000,
+    })
+    if (await trimAndFitPng(rawPng, trimmedPng)) {
+      return readFileSync(trimmedPng)
     }
+    return readFileSync(rawPng)
   } catch {
     return null
+  } finally {
+    try { unlinkSync(inFile) } catch {}
+    try { unlinkSync(rawPng) } catch {}
+    try { unlinkSync(trimmedPng) } catch {}
   }
 }
 
@@ -173,14 +198,21 @@ function desktopMatchesCandidate(fileName: string, content: string, candidate: s
   return false
 }
 
-function findLocalDesktopIcon(candidates: string[], appDirs: string[], iconDirs: string[]): { bytes: Buffer; ext: 'svg' | 'png'; monochrome: boolean } | null {
+interface FoundIcon {
+  bytes: Buffer
+  ext: 'svg' | 'png'
+  monochrome: boolean
+  needsTrim: boolean
+}
+
+function findLocalDesktopIcon(candidates: string[], appDirs: string[], iconDirs: string[]): FoundIcon | null {
   for (const candidate of candidates) {
     const direct = findIconFileByName(candidate, iconDirs)
     if (direct) {
       const ext = direct.endsWith('.svg') ? 'svg' : 'png'
       const bytes = readFileSync(direct)
-      const monochrome = ext === 'svg' ? isPureBlackOrCurrentColorSvg(bytes.toString('utf8')) : false
-      return { bytes, ext, monochrome }
+      const needsTrim = ext === 'svg' ? needsSvgTrim(bytes.toString('utf8')) : true
+      return { bytes, ext, monochrome: true, needsTrim }
     }
     for (const dir of appDirs) {
       if (!existsSync(dir)) continue
@@ -201,8 +233,8 @@ function findLocalDesktopIcon(candidates: string[], appDirs: string[], iconDirs:
           if (!resolved) continue
           const ext = resolved.endsWith('.svg') ? 'svg' : 'png'
           const bytes = readFileSync(resolved)
-          const monochrome = ext === 'svg' ? isPureBlackOrCurrentColorSvg(bytes.toString('utf8')) : false
-          return { bytes, ext, monochrome }
+          const needsTrim = ext === 'svg' ? needsSvgTrim(bytes.toString('utf8')) : true
+          return { bytes, ext, monochrome: true, needsTrim }
         } catch {}
       }
     }
@@ -228,7 +260,7 @@ async function fetchSvg(url: string, fetchImpl: typeof fetch): Promise<string | 
   }
 }
 
-async function findRemoteIcon(candidates: string[], fetchImpl: typeof fetch): Promise<{ bytes: Buffer; ext: 'svg'; monochrome: boolean } | null> {
+async function findSimpleIconsRemote(candidates: string[], fetchImpl: typeof fetch): Promise<FoundIcon | null> {
   for (const candidate of candidates) {
     const slug = encodeURIComponent(candidate)
     const simple = await fetchSvg(`https://cdn.simpleicons.org/${slug}`, fetchImpl)
@@ -236,15 +268,8 @@ async function findRemoteIcon(candidates: string[], fetchImpl: typeof fetch): Pr
       return {
         bytes: Buffer.from(simple, 'utf8'),
         ext: 'svg',
-        monochrome: isPureBlackOrCurrentColorSvg(simple),
-      }
-    }
-    const iconifyColor = await fetchSvg(`https://api.iconify.design/logos/${slug}.svg`, fetchImpl)
-    if (iconifyColor) {
-      return {
-        bytes: Buffer.from(iconifyColor, 'utf8'),
-        ext: 'svg',
-        monochrome: isPureBlackOrCurrentColorSvg(iconifyColor),
+        monochrome: true,
+        needsTrim: needsSvgTrim(simple),
       }
     }
     const iconifySimple = await fetchSvg(`https://api.iconify.design/simple-icons/${slug}.svg`, fetchImpl)
@@ -252,7 +277,24 @@ async function findRemoteIcon(candidates: string[], fetchImpl: typeof fetch): Pr
       return {
         bytes: Buffer.from(iconifySimple, 'utf8'),
         ext: 'svg',
-        monochrome: isPureBlackOrCurrentColorSvg(iconifySimple),
+        monochrome: true,
+        needsTrim: needsSvgTrim(iconifySimple),
+      }
+    }
+  }
+  return null
+}
+
+async function findFallbackRemoteLogos(candidates: string[], fetchImpl: typeof fetch): Promise<FoundIcon | null> {
+  for (const candidate of candidates) {
+    const slug = encodeURIComponent(candidate)
+    const iconifyColor = await fetchSvg(`https://api.iconify.design/logos/${slug}.svg`, fetchImpl)
+    if (iconifyColor) {
+      return {
+        bytes: Buffer.from(iconifyColor, 'utf8'),
+        ext: 'svg',
+        monochrome: true,
+        needsTrim: needsSvgTrim(iconifyColor),
       }
     }
   }
@@ -297,16 +339,31 @@ export class CommandIconResolver {
     const rawPath = path.join(this.cacheDir, `${slug}.${meta.ext}`)
     if (!existsSync(rawPath)) return null
 
-    if (format === 'png' && meta.ext === 'svg') {
+    if ((format === 'png' || meta.needsTrim) && meta.ext === 'svg') {
       const rasterPath = path.join(this.cacheDir, `${slug}.raster.png`)
       if (existsSync(rasterPath)) {
         return { bytes: readFileSync(rasterPath), mimeType: 'image/png', monochrome: meta.monochrome }
       }
       const png = await this.rasterizeSvg(readFileSync(rawPath))
-      if (!png) return null
-      mkdirSync(this.cacheDir, { recursive: true })
-      writeFileSync(rasterPath, png)
-      return { bytes: png, mimeType: 'image/png', monochrome: meta.monochrome }
+      if (png) {
+        mkdirSync(this.cacheDir, { recursive: true })
+        writeFileSync(rasterPath, png)
+        return { bytes: png, mimeType: 'image/png', monochrome: meta.monochrome }
+      }
+      if (format === 'png') return null
+    }
+
+    if (meta.ext === 'png' && meta.needsTrim) {
+      const rasterPath = path.join(this.cacheDir, `${slug}.raster.png`)
+      if (existsSync(rasterPath)) {
+        const opaque = await isOpaquePng(rasterPath)
+        return { bytes: readFileSync(rasterPath), mimeType: 'image/png', monochrome: !opaque }
+      }
+      const trimmed = await trimAndFitPng(rawPath, rasterPath)
+      if (trimmed) {
+        const opaque = await isOpaquePng(rasterPath)
+        return { bytes: readFileSync(rasterPath), mimeType: 'image/png', monochrome: !opaque }
+      }
     }
 
     return {
@@ -321,11 +378,17 @@ export class CommandIconResolver {
     if (existsSync(metaPath)) {
       try {
         const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as Partial<CachedMeta>
-        if ((parsed.ext === 'svg' || parsed.ext === 'png') && typeof parsed.mimeType === 'string') {
+        if (
+          parsed.version === CACHE_VERSION &&
+          (parsed.ext === 'svg' || parsed.ext === 'png') &&
+          typeof parsed.mimeType === 'string'
+        ) {
           return {
+            version: CACHE_VERSION,
             ext: parsed.ext,
             mimeType: parsed.mimeType,
             monochrome: Boolean(parsed.monochrome),
+            needsTrim: Boolean(parsed.needsTrim),
           }
         }
       } catch {}
@@ -344,7 +407,8 @@ export class CommandIconResolver {
     const candidates = candidatesFor(slug)
     const found =
       findLocalDesktopIcon(candidates, this.appDirs, this.iconDirs) ??
-      (await findRemoteIcon(candidates, this.fetchImpl))
+      (await findSimpleIconsRemote(candidates, this.fetchImpl)) ??
+      (await findFallbackRemoteLogos(candidates, this.fetchImpl))
 
     mkdirSync(this.cacheDir, { recursive: true })
     if (!found) {
@@ -353,7 +417,13 @@ export class CommandIconResolver {
     }
 
     const mimeType = found.ext === 'svg' ? 'image/svg+xml' : 'image/png'
-    const meta: CachedMeta = { ext: found.ext, mimeType, monochrome: found.monochrome }
+    const meta: CachedMeta = {
+      version: CACHE_VERSION,
+      ext: found.ext,
+      mimeType,
+      monochrome: found.monochrome,
+      needsTrim: found.needsTrim,
+    }
     writeFileSync(path.join(this.cacheDir, `${slug}.${found.ext}`), found.bytes)
     writeFileSync(path.join(this.cacheDir, `${slug}.json`), JSON.stringify(meta))
     return meta

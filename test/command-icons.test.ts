@@ -50,12 +50,12 @@ describe('CommandIconResolver', () => {
     const resolved = await resolver.resolve('agy')
     expect(resolved).not.toBeNull()
     expect(resolved?.mimeType).toBe('image/svg+xml')
-    expect(resolved?.monochrome).toBe(false)
+    expect(resolved?.monochrome).toBe(true)
     expect(resolved?.bytes.toString('utf8')).toContain('#22aa66')
     expect(fetched).toBe(0)
   })
 
-  it('fetches official colored SVGs remotely, caches them on disk, and marks pure-black marks monochrome', async () => {
+  it('fetches official SVGs remotely, caches them on disk, and keeps them monochrome', async () => {
     const root = makeTempDir()
     const calls: string[] = []
     const resolver = new CommandIconResolver({
@@ -77,7 +77,7 @@ describe('CommandIconResolver', () => {
 
     const ffmpeg1 = await resolver.resolve('ffmpeg')
     const ffmpeg2 = await resolver.resolve('ffmpeg')
-    expect(ffmpeg1?.monochrome).toBe(false)
+    expect(ffmpeg1?.monochrome).toBe(true)
     expect(ffmpeg2?.bytes.toString('utf8')).toContain('#007808')
     expect(calls.filter((u) => u.includes('ffmpeg'))).toHaveLength(1)
 

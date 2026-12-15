@@ -236,6 +236,9 @@ const SHELL_LAUNCHERS = new Set(['gtk-launch', 'xdg-open', 'open', 'gio'])
 const SHELL_NON_APP_COMMANDS = new Set([
   // Existence / shell lookup builtins — checking if a binary exists is not running it.
   'command', 'which', 'type', 'whereis', 'hash',
+  // Shell control-flow keywords and common non-app system commands.
+  'if', 'then', 'else', 'elif', 'fi', 'for', 'in', 'do', 'done', 'while', 'until', 'case', 'esac', 'function', '{', '}',
+  'cmd', 'net',
   // Standard POSIX / coreutils / shell builtins that have no app logo.
   'cd', 'pwd', 'pushd', 'popd', 'echo', 'printf', 'read', 'export', 'set', 'unset', 'local',
   'source', '.', 'eval', 'exec', 'exit', 'return', 'true', 'false', 'test', '[', '[[',
