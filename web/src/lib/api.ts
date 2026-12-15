@@ -72,7 +72,7 @@ export function toolPreviewUrl(id: string, callId: string, sessionId: string): s
 
 /** Where a resolved shell command icon is fetched via authenticated `fetch()`. */
 export function commandIconUrl(app: string): string {
-  return `/api/command-icon/${encodeURIComponent(app)}`
+  return `/api/command-icon/${encodeURIComponent(app)}?v=2`
 }
 
 /** Where a panel artifact (`<img>` or `<iframe>`) is fetched via an artifact-scoped ticket. */
