@@ -285,6 +285,8 @@ enum ToolIcons {
     private static let shellLaunchers: Set<String> = ["gtk-launch", "xdg-open", "open", "gio"]
     private static let shellNonAppCommands: Set<String> = [
         "command", "which", "type", "whereis", "hash",
+        "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case", "esac", "function", "{", "}",
+        "cmd", "net",
         "cd", "pwd", "pushd", "popd", "echo", "printf", "read", "export", "set", "unset", "local",
         "source", ".", "eval", "exec", "exit", "return", "true", "false", "test", "[", "[[",
         "ls", "dir", "vdir", "cat", "tac", "head", "tail", "less", "more", "tee",
