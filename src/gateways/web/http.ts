@@ -18,7 +18,6 @@ import { WebHub } from './hub.js'
 import { WebSettings } from './settings.js'
 import { addDevice, deviceForToken } from './devices.js'
 import { ClaimLimiter, redeemPairing } from './pair.js'
-import { CommandIconResolver } from './command-icons.js'
 
 const MAX_BODY = 1024 * 1024
 
@@ -168,9 +167,8 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
 // Per server, so one daemon's failed pairings do not slow another's down.
   const claims = new ClaimLimiter()
   const panelTickets = new PanelTickets()
-  const commandIcons = new CommandIconResolver()
   const server = createServer((request, response) => {
-    void handleHttp(request, response, currentToken, settings, hub, claims, panelTickets, commandIcons, options.onWebhook).catch((error: unknown) => {
+    void handleHttp(request, response, currentToken, settings, hub, claims, panelTickets, options.onWebhook).catch((error: unknown) => {
       if (!response.headersSent) json(response, 500, { error: error instanceof Error ? error.message : String(error) })
       else response.destroy()
     })
@@ -355,7 +353,6 @@ async function handleHttp(
   hub: WebHub,
   claims: ClaimLimiter,
   panelTickets: PanelTickets,
-  commandIcons: CommandIconResolver,
   onWebhook?: WebhookHandler,
 ): Promise<void> {
   const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
@@ -438,45 +435,6 @@ async function handleHttp(
       return
     }
     response.end(looked.entry.bytes)
-    return
-  }
-  if (url.pathname.startsWith('/api/command-icon/')) {
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
-      return json(response, 405, { error: 'Use GET.' })
-    }
-    const principal = resolvePrincipal(request, token, null)
-    if (isOpaqueOrigin(request) || !principal) {
-      response.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-      response.end(JSON.stringify({ error: 'Unauthorized.' }))
-      return
-    }
-    const rawName = url.pathname.slice('/api/command-icon/'.length)
-    let name: string
-    try {
-      name = decodeURIComponent(rawName)
-    } catch {
-      return json(response, 400, { error: 'Invalid command name.' })
-    }
-    const format = url.searchParams.get('format') === 'png' ? 'png' : 'auto'
-    const icon = await commandIcons.resolve(name, format)
-    if (!icon) {
-      response.writeHead(404, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'private, max-age=3600' })
-      response.end(JSON.stringify({ error: 'Not found.' }))
-      return
-    }
-    response.writeHead(200, {
-      'content-type': icon.mimeType,
-      'content-length': String(icon.bytes.length),
-      'cache-control': 'private, max-age=86400',
-      'x-content-type-options': 'nosniff',
-      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'",
-      'x-milo-icon-mono': icon.monochrome ? '1' : '0',
-    })
-    if (request.method === 'HEAD') {
-      response.end()
-      return
-    }
-    response.end(icon.bytes)
     return
   }
   if (url.pathname.startsWith('/api/hooks/')) {

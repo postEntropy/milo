@@ -1243,9 +1243,6 @@ struct ToolRow: View {
             } else if tool.name == "crew" {
                 CrewDrawerMark()
                     .foregroundStyle(state)
-            } else if tool.name == "shell_command",
-                      let app = ToolIcons.shellCommandApp((tool.input?.isEmpty == false) ? tool.input : tool.text) {
-                ShellCommandMark(app: app, state: state)
             } else {
                 Image(systemName: ToolIcons.symbol(tool.name))
                     .font(.system(size: 14, weight: .medium))
@@ -2224,37 +2221,6 @@ struct TodoRow: View {
 }
 
 /// Fetches an ephemeral desktop screenshot thumbnail only while its tool row is expanded.
-private struct ShellCommandMark: View {
-    let app: String
-    let state: Color
-
-    @Environment(AppModel.self) private var model
-    @State private var loaded: UIImage?
-
-    var body: some View {
-        let image = loaded ?? model.cachedCommandIcon(app: app)
-        Group {
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 16, height: 16)
-                    .foregroundStyle(state)
-            } else {
-                Image(systemName: ToolIcons.symbol("shell_command"))
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(state)
-            }
-        }
-        .task(id: app) {
-            if model.cachedCommandIcon(app: app) == nil {
-                loaded = await model.loadCommandIcon(app: app)
-            }
-        }
-    }
-}
-
 private struct ToolPreviewView: View {
     let preview: ToolPreviewRef
     let callId: String?

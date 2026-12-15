@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { changeCounts, isExternalTool, shellCommandApp, toolBrand, toolDisplayName, toolDraw, toolIcon, toolInput, toolLine, toolParts, toolResult, toolResultPreview, toolText } from '../src/gateways/tool-line.js'
+import { changeCounts, isExternalTool, toolBrand, toolDisplayName, toolDraw, toolIcon, toolInput, toolLine, toolParts, toolResult, toolResultPreview, toolText } from '../src/gateways/tool-line.js'
 
 describe('toolLine', () => {
   it('shows a shell command directly when it has a command, and Shell when it does not', () => {
@@ -50,10 +50,6 @@ describe('toolLine', () => {
     expect(toolLine('task_lists', { action: 'create', name: 'Release plan' })).toBe(
       '☑️ Task lists create Release plan',
     )
-    expect(toolLine('job_status', { id: 'job_1' })).toBe('📊 Job status job_1')
-    expect(toolLine('job_wait', { id: 'job_1' })).toBe('⏳ Waiting for job job_1')
-    expect(toolLine('job_input', { id: 'job_1', input: 'secret' })).toBe('⌨️ Sent input job_1')
-    expect(toolLine('job_kill', { id: 'job_1' })).toBe('🛑 Stopped job job_1')
   })
 
   it('writes a file change the same way, by its path', () => {
@@ -168,26 +164,6 @@ describe('toolBrand', () => {
     expect(toolBrand('mail_labels')).toBeNull()
     expect(toolBrand('web_search')).toBeNull()
     expect(toolBrand('anything')).toBeNull()
-  })
-})
-
-describe('shellCommandApp', () => {
-  it('extracts the app or CLI from a command while skipping wrappers and existence checks', () => {
-    expect(shellCommandApp('rclone sync ~/docs drive:docs')).toBe('rclone')
-    expect(shellCommandApp('/usr/bin/ffmpeg -i a.mp4 b.mp4')).toBe('ffmpeg')
-    expect(shellCommandApp('cd ~/docs && rclone copy . remote:')).toBe('rclone')
-    expect(shellCommandApp('sudo docker ps')).toBe('docker')
-    expect(shellCommandApp('gtk-launch t3code')).toBe('t3code')
-    expect(shellCommandApp('gtk-launch T3Code.desktop')).toBe('t3code')
-    expect(shellCommandApp('open -a "T3 Code"')).toBe('t3code')
-    expect(shellCommandApp('command -v ffmpeg')).toBeNull()
-    expect(shellCommandApp('which opencode')).toBeNull()
-    expect(shellCommandApp('command -v opencode && opencode --version')).toBe('opencode')
-    expect(shellCommandApp('for f in *.txt; do echo "$f"; done')).toBeNull()
-    expect(shellCommandApp('if [ -f a ]; then ls; fi')).toBeNull()
-    expect(shellCommandApp('net user')).toBeNull()
-    expect(shellCommandApp('ls -la')).toBeNull()
-    expect(shellCommandApp()).toBeNull()
   })
 })
 

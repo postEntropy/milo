@@ -132,8 +132,6 @@ enum ToolIcons {
         "settings": "gearshape",
         "task_lists": "checklist",
         "job_status": "clock",
-        "job_wait": "clock",
-        "job_input": "keyboard",
         "job_kill": "stop.fill",
         "git": "point.3.connected.trianglepath.dotted",
         "git_commit": "point.3.connected.trianglepath.dotted",
@@ -191,8 +189,6 @@ enum ToolIcons {
         "settings": "Settings",
         "task_lists": "Task lists",
         "job_status": "Job status",
-        "job_wait": "Waiting for job",
-        "job_input": "Sent input",
         "job_kill": "Stopped job",
         "task": "Task",
         "crew": "Crew",
@@ -251,7 +247,6 @@ enum ToolIcons {
         "sessions": "Allow session change",
         "instructions": "Allow instruction change",
         "memories": "Allow memory change",
-        "job_input": "Allow sending job input",
         "job_kill": "Allow stopping job",
         "send_file": "Allow sending file",
     ]
@@ -277,164 +272,5 @@ enum ToolIcons {
             return "Allow sensitive browser input"
         }
         return approvalTitles[name] ?? "Allow \(label(name))"
-    }
-
-    private static let shellWrappers: Set<String> = [
-        "sudo", "env", "nohup", "time", "nice", "ionice", "setsid", "strace", "dbus-run-session",
-    ]
-    private static let shellLaunchers: Set<String> = ["gtk-launch", "xdg-open", "open", "gio"]
-    private static let shellNonAppCommands: Set<String> = [
-        "command", "which", "type", "whereis", "hash",
-        "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case", "esac", "function", "{", "}",
-        "cmd", "net",
-        "cd", "pwd", "pushd", "popd", "echo", "printf", "read", "export", "set", "unset", "local",
-        "source", ".", "eval", "exec", "exit", "return", "true", "false", "test", "[", "[[",
-        "ls", "dir", "vdir", "cat", "tac", "head", "tail", "less", "more", "tee",
-        "grep", "egrep", "fgrep", "find", "locate", "xargs", "sed", "awk", "gawk", "cut", "paste",
-        "sort", "uniq", "wc", "tr", "fold", "fmt", "nl", "od", "hexdump", "strings", "diff", "cmp", "comm",
-        "mkdir", "rmdir", "rm", "cp", "mv", "ln", "touch", "chmod", "chown", "chgrp", "stat", "file",
-        "readlink", "realpath", "dirname", "basename", "mktemp", "du", "df", "mount", "umount",
-        "ps", "pgrep", "pkill", "kill", "killall", "top", "htop", "sleep", "wait", "watch",
-        "uname", "id", "whoami", "groups", "hostname", "uptime", "date", "cal", "printenv",
-        "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish",
-        "tar", "gzip", "gunzip", "bzip2", "xz", "zip", "unzip", "dd", "yes", "seq", "expr", "bc",
-    ]
-
-    /// Primary app or CLI name from a `shell_command`, matching `shellCommandApp` in `tool-line.ts`.
-    static func shellCommandApp(_ command: String?) -> String? {
-        guard let command, !command.isEmpty else { return nil }
-        for segment in splitShellSegments(command) {
-            if let app = shellSegmentApp(segment) {
-                return app
-            }
-        }
-        return nil
-    }
-
-    private static func splitShellSegments(_ command: String) -> [String] {
-        var segments: [String] = []
-        var current = ""
-        var quote: Character?
-        let chars = Array(command)
-        var i = 0
-        while i < chars.count {
-            let ch = chars[i]
-            if let q = quote {
-                if ch == q { quote = nil }
-                current.append(ch)
-                i += 1
-                continue
-            }
-            if ch == "\"" || ch == "'" {
-                quote = ch
-                current.append(ch)
-                i += 1
-                continue
-            }
-            if ch == ";" || ch == "\n" {
-                segments.append(current)
-                current = ""
-                i += 1
-                continue
-            }
-            if (ch == "&" || ch == "|"), i + 1 < chars.count, chars[i + 1] == ch {
-                segments.append(current)
-                current = ""
-                i += 2
-                continue
-            }
-            current.append(ch)
-            i += 1
-        }
-        if !current.isEmpty { segments.append(current) }
-        return segments
-    }
-
-    private static func tokenizeShellSegment(_ segment: String) -> [String] {
-        var tokens: [String] = []
-        var current = ""
-        var quote: Character?
-        for ch in segment {
-            if let q = quote {
-                if ch == q { quote = nil } else { current.append(ch) }
-                continue
-            }
-            if ch == "\"" || ch == "'" {
-                quote = ch
-                continue
-            }
-            if ch.isWhitespace {
-                if !current.isEmpty {
-                    tokens.append(current)
-                    current = ""
-                }
-                continue
-            }
-            current.append(ch)
-        }
-        if !current.isEmpty { tokens.append(current) }
-        return tokens
-    }
-
-    private static func normalizeShellTarget(_ raw: String) -> String {
-        let lastSlash = raw.split(separator: "/").last.map(String.init) ?? raw
-        let base = lastSlash.split(separator: "\\").last.map(String.init) ?? lastSlash
-        var lower = base.lowercased()
-        for suffix in [".desktop", ".exe", ".app"] where lower.hasSuffix(suffix) {
-            lower = String(lower.dropLast(suffix.count))
-            break
-        }
-        return lower.filter { !$0.isWhitespace }
-    }
-
-    private static func sanitizeShellSlug(_ slug: String) -> String? {
-        guard !slug.isEmpty, !shellNonAppCommands.contains(slug), slug.count <= 64 else { return nil }
-        let scalars = Array(slug.unicodeScalars)
-        guard let first = scalars.first,
-              (first.value >= 97 && first.value <= 122) || (first.value >= 48 && first.value <= 57) else {
-            return nil
-        }
-        let valid = scalars.allSatisfy { s in
-            (s.value >= 97 && s.value <= 122) ||
-            (s.value >= 48 && s.value <= 57) ||
-            s == "." || s == "_" || s == "-"
-        }
-        return valid ? slug : nil
-    }
-
-    private static func isEnvAssignment(_ token: String) -> Bool {
-        guard let eq = token.firstIndex(of: "="), eq > token.startIndex else { return false }
-        let name = token[..<eq]
-        guard let first = name.first, first.isLetter || first == "_" else { return false }
-        return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
-    }
-
-    private static func shellSegmentApp(_ segment: String) -> String? {
-        let tokens = tokenizeShellSegment(segment)
-        var i = 0
-        while i < tokens.count {
-            let token = tokens[i]
-            if isEnvAssignment(token) {
-                i += 1
-                continue
-            }
-            let name = normalizeShellTarget(token)
-            if shellWrappers.contains(name) {
-                i += 1
-                while i < tokens.count, tokens[i].hasPrefix("-") { i += 1 }
-                continue
-            }
-            if shellLaunchers.contains(name) {
-                i += 1
-                if name == "gio", i < tokens.count, tokens[i] == "launch" { i += 1 }
-                while i < tokens.count, tokens[i].hasPrefix("-") { i += 1 }
-                if i < tokens.count {
-                    return sanitizeShellSlug(normalizeShellTarget(tokens[i]))
-                }
-                return nil
-            }
-            return sanitizeShellSlug(name)
-        }
-        return nil
     }
 }

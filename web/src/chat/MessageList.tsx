@@ -7,11 +7,11 @@ import { formatTokens, humanSize } from '../../../src/util/format.ts'
 import type { BotAuthor, FrameAttachment, SessionCardItem, ThinkingDisplay, ToolMark, TranscriptPart, TurnSource } from '@protocol'
 import { proseOf, waitIndicator } from '../../../src/gateways/web/protocol.ts'
 import type { RoutineDelivery } from '../../../src/core/outgoing.ts'
-import { shellCommandApp, toolBrand, toolParts, changeTotals } from '../../../src/gateways/tool-line.ts'
+import { toolBrand, toolParts, changeTotals } from '../../../src/gateways/tool-line.ts'
 import type { FileChange } from '../../../src/core/change.ts'
 import { toolRows } from './tool-runs.js'
 import type { TodoItem, TodoStatus } from '../../../src/core/todos.ts'
-import { attachmentUrl, authHeaders, commandIconUrl, toolPreviewUrl } from '../lib/api.js'
+import { attachmentUrl, authHeaders, toolPreviewUrl } from '../lib/api.js'
 import { Markdown } from './Markdown.js'
 import { GenUi } from './genui/GenUi.js'
 import { Icon, type IconName } from '../ui/Icons.js'
@@ -86,69 +86,6 @@ function Attachments({ items }: { items: FrameAttachment[] }) {
   </>
 }
 
-interface CachedCommandIcon {
-  url: string
-  monochrome: boolean
-}
-
-const commandIconCache = new Map<string, CachedCommandIcon | null>()
-const commandIconPending = new Map<string, Promise<CachedCommandIcon | null>>()
-
-async function loadCommandIcon(app: string): Promise<CachedCommandIcon | null> {
-  if (commandIconCache.has(app)) return commandIconCache.get(app) ?? null
-  const existing = commandIconPending.get(app)
-  if (existing) return existing
-  if (typeof fetch !== 'function' || typeof URL.createObjectURL !== 'function') return null
-  const promise = (async (): Promise<CachedCommandIcon | null> => {
-    try {
-      const response = await fetch(commandIconUrl(app), { headers: authHeaders() })
-      if (!response.ok) {
-        commandIconCache.set(app, null)
-        return null
-      }
-      const blob = await response.blob()
-      if (!blob.size) {
-        commandIconCache.set(app, null)
-        return null
-      }
-      const entry: CachedCommandIcon = {
-        url: URL.createObjectURL(blob),
-        monochrome: response.headers.get('x-milo-icon-mono') === '1',
-      }
-      commandIconCache.set(app, entry)
-      return entry
-    } catch {
-      return null
-    } finally {
-      commandIconPending.delete(app)
-    }
-  })()
-  commandIconPending.set(app, promise)
-  return promise
-}
-
-function useCommandIcon(app: string | null): CachedCommandIcon | null {
-  const [icon, setIcon] = useState<CachedCommandIcon | null>(() => (app ? (commandIconCache.get(app) ?? null) : null))
-  useEffect(() => {
-    if (!app) {
-      setIcon(null)
-      return
-    }
-    if (commandIconCache.has(app)) {
-      setIcon(commandIconCache.get(app) ?? null)
-      return
-    }
-    let cancelled = false
-    void loadCommandIcon(app).then((loaded) => {
-      if (!cancelled) setIcon(loaded)
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [app])
-  return icon
-}
-
 /**
  * One call, as a line: the mark, the tool's name, and the one value worth showing.
  */
@@ -157,8 +94,6 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
   const { state: copied, copy } = useCopy(tool.text)
   const label = copyLabel(copied)
   const brand = toolBrand(tool.name)
-  const shellApp = tool.name === 'shell_command' ? shellCommandApp(tool.input || tool.text) : null
-  const commandIcon = useCommandIcon(shellApp)
   const { label: toolName, value } = toolParts(tool.name, tool.text)
   const sole = !toolName && value !== ''
   const totals = changeTotals(tool.change)
@@ -169,15 +104,10 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
   const canOpen = hasDetail || tool.state === 'running'
   const bot = extractToolBot(tool, crewBots)
   const routine = bot ? null : extractCreatedRoutine(tool, { sessionId })
-  const mark = bot
-    ? <BotAvatar avatar={bot.avatar} state={tool.state} size={26} className="tool-bot-avatar" />
-    : commandIcon
-      ? commandIcon.monochrome
-        ? <span className="tool-mark tool-brand-mono" aria-hidden="true" style={{ WebkitMaskImage: `url("${commandIcon.url}")`, maskImage: `url("${commandIcon.url}")` }} />
-        : <img className="tool-mark tool-brand-img" src={commandIcon.url} alt="" />
-      : <Icon className="tool-mark" name={brand ?? toolIconName(tool.name)} size={14} />
   const line = <code>
-    {mark}{' '}
+    {bot
+      ? <BotAvatar avatar={bot.avatar} state={tool.state} size={26} className="tool-bot-avatar" />
+      : <Icon className="tool-mark" name={brand ?? toolIconName(tool.name)} size={14} />}{' '}
     {bot ? (
       <>
         <span className="tool-name">{bot.name}</span>

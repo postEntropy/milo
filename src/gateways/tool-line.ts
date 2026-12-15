@@ -61,7 +61,6 @@ const TOOLS: Record<string, { icon: string; label: string; brand?: ToolBrand }> 
   task_lists: { icon: '☑️', label: 'Task lists' },
   job_status: { icon: '📊', label: 'Job status' },
   job_wait: { icon: '⏳', label: 'Waiting for job' },
-  job_input: { icon: '⌨️', label: 'Sent input' },
   job_kill: { icon: '🛑', label: 'Stopped job' },
   task: { icon: '🤖', label: 'Task' },
   crew: { icon: '🤖', label: 'Crew' },
@@ -138,7 +137,6 @@ const APPROVAL_TITLES: Record<string, string> = {
   sessions: 'Allow session change',
   instructions: 'Allow instruction change',
   memories: 'Allow memory change',
-  job_input: 'Allow sending job input',
   job_kill: 'Allow stopping job',
   send_file: 'Allow sending file',
 }
@@ -231,109 +229,6 @@ export function toolIcon(name: string): string {
   return TOOLS[name]?.icon ?? (isExternalTool(name) ? '🔌' : FALLBACK)
 }
 
-const SHELL_WRAPPERS = new Set(['sudo', 'env', 'nohup', 'time', 'nice', 'ionice', 'setsid', 'strace', 'dbus-run-session'])
-const SHELL_LAUNCHERS = new Set(['gtk-launch', 'xdg-open', 'open', 'gio'])
-const SHELL_NON_APP_COMMANDS = new Set([
-  // Existence / shell lookup builtins — checking if a binary exists is not running it.
-  'command', 'which', 'type', 'whereis', 'hash',
-  // Shell control-flow keywords and common non-app system commands.
-  'if', 'then', 'else', 'elif', 'fi', 'for', 'in', 'do', 'done', 'while', 'until', 'case', 'esac', 'function', '{', '}',
-  'cmd', 'net',
-  // Standard POSIX / coreutils / shell builtins that have no app logo.
-  'cd', 'pwd', 'pushd', 'popd', 'echo', 'printf', 'read', 'export', 'set', 'unset', 'local',
-  'source', '.', 'eval', 'exec', 'exit', 'return', 'true', 'false', 'test', '[', '[[',
-  'ls', 'dir', 'vdir', 'cat', 'tac', 'head', 'tail', 'less', 'more', 'tee',
-  'grep', 'egrep', 'fgrep', 'find', 'locate', 'xargs', 'sed', 'awk', 'gawk', 'cut', 'paste',
-  'sort', 'uniq', 'wc', 'tr', 'fold', 'fmt', 'nl', 'od', 'hexdump', 'strings', 'diff', 'cmp', 'comm',
-  'mkdir', 'rmdir', 'rm', 'cp', 'mv', 'ln', 'touch', 'chmod', 'chown', 'chgrp', 'stat', 'file',
-  'readlink', 'realpath', 'dirname', 'basename', 'mktemp', 'du', 'df', 'mount', 'umount',
-  'ps', 'pgrep', 'pkill', 'kill', 'killall', 'top', 'htop', 'sleep', 'wait', 'watch',
-  'uname', 'id', 'whoami', 'groups', 'hostname', 'uptime', 'date', 'cal', 'printenv',
-  'sh', 'bash', 'zsh', 'dash', 'ksh', 'csh', 'tcsh', 'fish',
-  'tar', 'gzip', 'gunzip', 'bzip2', 'xz', 'zip', 'unzip', 'dd', 'yes', 'seq', 'expr', 'bc',
-])
-
-function tokenizeShellSegment(segment: string): string[] {
-  const tokens: string[] = []
-  let current = ''
-  let quote: '"' | "'" | null = null
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]!
-    if (quote) {
-      if (ch === quote) quote = null
-      else current += ch
-      continue
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch
-      continue
-    }
-    if (/\s/.test(ch)) {
-      if (current) {
-        tokens.push(current)
-        current = ''
-      }
-      continue
-    }
-    current += ch
-  }
-  if (current) tokens.push(current)
-  return tokens
-}
-
-function normalizeShellTarget(raw: string): string {
-  const base = raw.split('/').pop()?.split('\\').pop() ?? raw
-  return base.toLowerCase().replace(/\.(desktop|exe|app)$/i, '').replace(/\s+/g, '')
-}
-
-function sanitizeShellSlug(slug: string): string | null {
-  if (!slug || SHELL_NON_APP_COMMANDS.has(slug)) return null
-  return /^[a-z0-9][a-z0-9._-]{0,63}$/.test(slug) ? slug : null
-}
-
-function shellSegmentApp(segment: string): string | null {
-  const tokens = tokenizeShellSegment(segment)
-  let i = 0
-  while (i < tokens.length) {
-    const token = tokens[i]!
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
-      i += 1
-      continue
-    }
-    const name = normalizeShellTarget(token)
-    if (SHELL_WRAPPERS.has(name)) {
-      i += 1
-      while (i < tokens.length && tokens[i]!.startsWith('-')) i += 1
-      continue
-    }
-    if (SHELL_LAUNCHERS.has(name)) {
-      i += 1
-      if (name === 'gio' && tokens[i] === 'launch') i += 1
-      while (i < tokens.length && tokens[i]!.startsWith('-')) i += 1
-      if (i < tokens.length) {
-        return sanitizeShellSlug(normalizeShellTarget(tokens[i]!))
-      }
-      return null
-    }
-    return sanitizeShellSlug(name)
-  }
-  return null
-}
-
-/**
- * Extracts the primary app or CLI name from a `shell_command` string so a
- * drawable surface can look up its icon dynamically. Returns null for shell
- * builtins, existence checks (`command -v`), and standard coreutils.
- */
-export function shellCommandApp(command?: string): string | null {
-  if (!command) return null
-  for (const segment of command.split(/&&|\|\||;|\n/)) {
-    const app = shellSegmentApp(segment)
-    if (app) return app
-  }
-  return null
-}
-
 /**
  * The mark a tool's service owns, for the surface that can draw one. Null for
  * every tool that has none, which is every tool whose emoji is already the whole
@@ -357,7 +252,7 @@ export function toolText(
   args?: unknown,
   options: { markdown?: boolean } = {},
 ): string {
-  const summary = toolDetail(args, name)
+  const summary = toolDetail(args)
   if (name === 'shell_command' && summary) return summary
   const label = toolLabel(name, options.markdown ?? false)
   return summary ? `${label} ${summary}` : label
@@ -556,7 +451,7 @@ function gist(value: string): string {
  * as `read_skill deploy` in the terminal and in Telegram alike, not as the
  * argument dump on one and the useful value on the other.
  */
-export function toolDetail(args: unknown, name?: string): string {
+export function toolDetail(args: unknown): string {
   if (!args || typeof args !== 'object') return ''
   const record = args as Record<string, unknown>
   // A verb-plus-target tool — the git reads, a browser action, `sessions remove` —
@@ -606,9 +501,6 @@ export function toolDetail(args: unknown, name?: string): string {
   for (const key of ['command', 'query', 'pattern', 'path', 'url', 'description', 'name', 'to', 'app', 'windowId', 'message', 'mode']) {
     const value = record[key]
     if (typeof value === 'string' && value.trim()) return gist(value)
-  }
-  if (name?.startsWith('job_') && typeof record.id === 'string' && record.id.trim()) {
-    return gist(record.id)
   }
   return ''
 }
