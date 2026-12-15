@@ -284,7 +284,10 @@ enum MiloApi {
               var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
             return nil
         }
-        components.queryItems = [URLQueryItem(name: "format", value: "png")]
+        components.queryItems = [
+            URLQueryItem(name: "format", value: "png"),
+            URLQueryItem(name: "v", value: "2"),
+        ]
         guard let url = components.url else { return nil }
         var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
         request.setValue("Bearer \(account.token)", forHTTPHeaderField: "authorization")
