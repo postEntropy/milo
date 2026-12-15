@@ -343,6 +343,21 @@ export class AgentRuntime {
   }
 
   /**
+   * Rewinds an existing session in place up to `upToTurn` and keeps `scope`
+   * bound to it. Returns null when `sourceId` was not found.
+   */
+  async rewindSession(
+    scope: MemoryScope,
+    sourceId: string,
+    upToTurn: number,
+  ): Promise<Session | null> {
+    const session = await this.resumeSession(scope, sourceId)
+    if (!session) return null
+    await session.rewind(upToTurn)
+    return session
+  }
+
+  /**
    * Told when a session in this install began or ended a turn — the news the web's
    * `sessions-changed` frame carries, from the one place every turn goes through. A
    * turn nobody's screen asked for, a gateway's or a routine's, is announced the same

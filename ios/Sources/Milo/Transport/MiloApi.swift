@@ -346,6 +346,16 @@ enum MiloApi {
         )
     }
 
+    /// Rewinds the session in place to `upToTurn` so regeneration stays in the same chat.
+    static func rewindSession(_ account: Account, id: String, upToTurn: Int) async throws {
+        _ = try await call(
+            "rewind-session",
+            ["chatId": account.chatId, "sessionId": id, "upToTurn": upToTurn],
+            account: account,
+            as: Ack.self
+        )
+    }
+
     static func renameSession(_ account: Account, id: String, title: String) async throws {
         _ = try await call("session-rename", ["id": id, "title": title], account: account, as: Ack.self)
     }
@@ -916,12 +926,19 @@ struct SettingsOverview: Decodable {
      */
     let options: Options?
 
+    struct SearchProviderOption: Decodable, Equatable, Identifiable {
+        let id: String
+        let label: String
+        let note: String
+    }
+
     struct Options: Decodable {
         let permissionModes: [String]?
         let toolLevels: [String]?
         let thinkingLevels: [String]?
         let efforts: [String]?
         let searchProviders: [String]?
+        let searchProviderOptions: [SearchProviderOption]?
         let classifierBackends: [String]?
     }
 }

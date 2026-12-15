@@ -668,15 +668,15 @@ export default function App() {
   }, [])
 
   /**
-   * Asks again from an earlier point: the session is forked up to the turn before
-   * the prompt, and the prompt goes out once the new session is the one the socket
-   * speaks to — so the answer is written afresh with the old one gone.
+   * Asks again from an earlier point: the session is rewound in place to the
+   * turn before the prompt, and the prompt goes out once the socket reconnects
+   * — so the answer is written afresh in the same chat.
    */
   const redo = useCallback(async (text: string, upToTurn: number, mentions?: MessageMentionRef[]): Promise<boolean> => {
     if (!sessionId) return false
     const nextChatId = randomUUID()
     try {
-      const res = await api<{ id: string }>('fork-session', { chatId: nextChatId, sessionId, upToTurn })
+      const res = await api<{ id: string }>('rewind-session', { chatId: nextChatId, sessionId, upToTurn })
       pendingSend.current = { sessionId: res.id, text, mentions }
       socket.close()
       setMessages([])

@@ -1011,7 +1011,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .settings-group-title { margin: 0; color: var(--fg-2); font-size: var(--text-xs); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
 .settings-group-meta { color: var(--muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .settings-group-action { flex: none; }
-.settings-group-body { display: flex; flex-direction: column; overflow: hidden; border-radius: var(--radius-lg); background: var(--surface); }
+.settings-group-body { display: flex; flex-direction: column; overflow: visible; border-radius: var(--radius-lg); background: var(--surface); }
+.settings-group-body > :first-child { border-top-left-radius: var(--radius-lg); border-top-right-radius: var(--radius-lg); }
+.settings-group-body > :last-child { border-bottom-left-radius: var(--radius-lg); border-bottom-right-radius: var(--radius-lg); }
 .settings-group-footer { padding: var(--space-1) var(--space-2) 0; color: var(--muted); font-size: var(--text-xs); line-height: 1.5; }
 
 /* Individual rows inside a grouped surface. */
@@ -1038,6 +1040,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .settings-select-wrap { min-width: 176px; }
 .settings-select-wrap .select-trigger { min-height: var(--control-md); border-radius: var(--radius-sm); background: var(--bg); padding: var(--space-2) var(--space-5); }
 .settings-select-wrap .select-trigger:hover { background: var(--surface-raised); }
+.settings-select-wrap .select-trigger .settings-select-note { display: none; }
+.settings-select-wrap .select-menu { inset-inline: auto 0; min-width: 100%; width: max-content; max-width: min(380px, 85vw); }
+.settings-select-note { color: var(--muted); font-size: var(--text-xs); font-weight: 400; margin-inline-start: auto; white-space: nowrap; }
 
 /* Compact filled buttons inside setting rows. */
 .button.settings-btn-sm { min-height: var(--control-sm); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-5); font-size: var(--text-xs); background: var(--surface-raised); box-shadow: var(--shadow-sm); }

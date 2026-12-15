@@ -53,6 +53,7 @@ import {
   EFFORT_LEVELS,
   PERMISSION_MODES,
   SEARCH_PROVIDERS,
+  SEARCH_PROVIDER_OPTIONS,
   THINKING_LEVELS,
   TOOL_LEVELS,
   type PaletteState,
@@ -162,6 +163,7 @@ export class WebSettings {
       }
       case 'resume-session': return this.resumeSession(body)
       case 'fork-session': return this.forkSession(body)
+      case 'rewind-session': return this.rewindSession(body)
       case 'clear-session': return this.clearSession(body)
       case 'session-delete': return this.deleteSession(body)
       case 'session-rename': return this.renameSession(body)
@@ -482,6 +484,7 @@ export class WebSettings {
         thinkingLevels: THINKING_LEVELS,
         efforts: EFFORT_LEVELS,
         searchProviders: SEARCH_PROVIDERS,
+        searchProviderOptions: SEARCH_PROVIDER_OPTIONS,
         classifierBackends: CLASSIFIER_BACKENDS,
         colorPalettes: COLOR_PALETTES,
         wires: PROVIDER_WIRES,
@@ -860,6 +863,20 @@ export class WebSettings {
     const upToTurn = typeof body.upToTurn === 'number' ? body.upToTurn : undefined
     const title = typeof body.title === 'string' ? body.title : undefined
     const session = await this.runtime.forkSession({ gateway: 'web', chatId }, sourceId, { upToTurn, title })
+    if (!session) throw new Error('Session not found.')
+    return { id: session.id }
+  }
+
+  private async rewindSession(body: Record<string, unknown>): Promise<unknown> {
+    const chatId = validChatId(body.chatId)
+    const rawId = body.sessionId ?? body.id
+    if (typeof rawId !== 'string') throw new Error('Invalid session id.')
+    const sourceId = sessionId(rawId)
+    const upToTurn = typeof body.upToTurn === 'number' ? body.upToTurn : undefined
+    if (upToTurn === undefined || !Number.isInteger(upToTurn) || upToTurn < 0) {
+      throw new Error('Invalid turn.')
+    }
+    const session = await this.runtime.rewindSession({ gateway: 'web', chatId }, sourceId, upToTurn)
     if (!session) throw new Error('Session not found.')
     return { id: session.id }
   }

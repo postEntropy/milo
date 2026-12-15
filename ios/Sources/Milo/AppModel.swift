@@ -1392,18 +1392,23 @@ final class AppModel {
      cut from keeps its place in the drawer — and nothing is deleted.
      */
     func fork(from turn: Int) async {
-        await fork(from: turn, then: nil)
+        await transitionTurn(from: turn, then: nil, rewind: false)
     }
 
-    /// Asking again from an earlier point: the fork, and the words that asked the
-    /// first time sent into it.
+    /// Asking again from an earlier point: rewinds the same session in place
+    /// and sends the prompt again into it.
     @discardableResult
     func regenerate(prompt: String, upToTurn: Int, mentions: [MessageMentionRef] = []) async -> Bool {
-        await fork(from: upToTurn, then: prompt, mentions: mentions)
+        await transitionTurn(from: upToTurn, then: prompt, mentions: mentions, rewind: true)
     }
 
     @discardableResult
-    private func fork(from turn: Int, then prompt: String?, mentions: [MessageMentionRef] = []) async -> Bool {
+    private func transitionTurn(
+        from turn: Int,
+        then prompt: String?,
+        mentions: [MessageMentionRef] = [],
+        rewind: Bool
+    ) async -> Bool {
         guard let account, !sessionId.isEmpty else { return false }
         sessionTransitionEpoch += 1
         let epoch = sessionTransitionEpoch
@@ -1415,7 +1420,11 @@ final class AppModel {
         var next = account
         next.chatId = AccountStore.freshChatId()
         do {
-            try await MiloApi.forkSession(next, id: from, upToTurn: turn)
+            if rewind {
+                try await MiloApi.rewindSession(next, id: from, upToTurn: turn)
+            } else {
+                try await MiloApi.forkSession(next, id: from, upToTurn: turn)
+            }
             guard epoch == sessionTransitionEpoch else { return false }
             AccountStore.save(next)
             phase = .chat(next)
@@ -2083,6 +2092,7 @@ final class AppModel {
     private(set) var thinkingLevels: [String] = []
     private(set) var efforts: [String] = []
     private(set) var searchProviders: [String] = []
+    private(set) var searchProviderOptions: [SettingsOverview.SearchProviderOption] = []
 
     func ensureSettingsLoaded() async {
         guard let account else { return }
@@ -2192,6 +2202,7 @@ final class AppModel {
             thinkingLevels = overview.options?.thinkingLevels ?? [thinking]
             efforts = overview.options?.efforts ?? [effort]
             searchProviders = overview.options?.searchProviders ?? [searchProvider]
+            searchProviderOptions = overview.options?.searchProviderOptions ?? []
         } catch is CancellationError {
             return
         } catch {

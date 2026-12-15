@@ -126,6 +126,11 @@ export const THINKING_LEVELS = ['expanded', 'collapsed'] as const
 export type ThinkingDisplay = (typeof THINKING_LEVELS)[number]
 export const EFFORT_LEVELS = ['low', 'medium', 'high'] as const
 export const SEARCH_PROVIDERS = ['off', 'tavily', 'exa', 'parallel'] as const
+export {
+  SEARCH_PROVIDER_OPTIONS,
+  searchProviderOption,
+  type SearchProviderOption,
+} from '../../core/search/types.js'
 
 export interface ToolPreviewRef {
   id: string

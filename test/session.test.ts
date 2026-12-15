@@ -432,6 +432,17 @@ describe('Session', () => {
     expect((await store.load(session.id))?.attachments).toEqual([])
   })
 
+  it('rewinds a session in place to an earlier turn without changing its id', async () => {
+    const provider = new CapturingProvider()
+    const { session, store } = await sessionWith(provider)
+    for await (const _event of session.send('First question')) { /* drain */ }
+    for await (const _event of session.send('Second question')) { /* drain */ }
+    expect((await store.load(session.id))?.messages.filter((message) => message.role === 'user')).toHaveLength(2)
+
+    await session.rewind(1)
+    expect((await store.load(session.id))?.messages.filter((message) => message.role === 'user')).toHaveLength(1)
+  })
+
   it('enables native PDF only when both the model and provider support it', async () => {
     class PdfProvider extends CapturingProvider { readonly nativePdf = 'openai' as const }
     const provider = new PdfProvider()

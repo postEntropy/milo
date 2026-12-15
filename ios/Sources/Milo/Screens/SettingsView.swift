@@ -494,10 +494,10 @@ private struct ToolsSettingsView: View {
     var body: some View {
         List {
             Section {
-                Picker("Web search", selection: searchProvider) {
-                    ForEach(model.searchProviders, id: \.self) { value in
-                        Text(SettingsWording.searchProvider(value)).tag(value)
-                    }
+                NavigationLink {
+                    WebSearchSettingsView()
+                } label: {
+                    LabeledContent("Web search", value: SettingsWording.searchProvider(model.searchProvider))
                 }
                 NavigationLink {
                     GoogleSettingsView()
@@ -528,12 +528,75 @@ private struct ToolsSettingsView: View {
         default: return model.googleEnabled ? "On" : "Off"
         }
     }
+}
 
-    private var searchProvider: Binding<String> {
-        Binding(
-            get: { model.searchProvider },
-            set: { value in Task { await model.setSearchProvider(value) } }
-        )
+private struct WebSearchSettingsView: View {
+    @Environment(AppModel.self) private var model
+
+    private var options: [SettingsOverview.SearchProviderOption] {
+        if !model.searchProviderOptions.isEmpty {
+            return model.searchProviderOptions
+        }
+        return model.searchProviders.map { id in
+            SettingsOverview.SearchProviderOption(
+                id: id,
+                label: SettingsWording.searchProvider(id),
+                note: ""
+            )
+        }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(options) { option in
+                    optionRow(option)
+                }
+            }
+            if model.searchProvider != "off",
+               model.auth?.search[model.searchProvider]?.set != true {
+                Section {
+                    NavigationLink {
+                        ApiKeysSettingsView()
+                    } label: {
+                        Text("Add \(SettingsWording.searchProvider(model.searchProvider)) API key")
+                    }
+                } footer: {
+                    Text("Web search needs an API key before Milo can call it.")
+                }
+            }
+            SettingsErrorSection()
+        }
+        .navigationTitle("Web search")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func optionRow(_ option: SettingsOverview.SearchProviderOption) -> some View {
+        let selected = model.searchProvider == option.id
+        return Button {
+            Task { await model.setSearchProvider(option.id) }
+        } label: {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.label)
+                        .font(MiloTheme.Text.body)
+                        .foregroundStyle(MiloTheme.foreground)
+                    if !option.note.isEmpty {
+                        Text(option.note)
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(MiloTheme.accent)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -1927,6 +1990,13 @@ private struct ApiKeysSettingsView: View {
                     Text(configured ? (state?.masked ?? "Set") : "Not set")
                         .font(MiloTheme.Text.small)
                         .foregroundStyle(MiloTheme.muted)
+                    if group == .search,
+                       let note = model.searchProviderOptions.first(where: { $0.id == id })?.note,
+                       !note.isEmpty {
+                        Text(note)
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.muted)
+                    }
                 }
                 Spacer()
                 keyActions(group: group, id: id, configured: configured, open: open)

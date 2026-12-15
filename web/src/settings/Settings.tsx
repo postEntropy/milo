@@ -26,7 +26,7 @@ import {
   type ColorPaletteId,
   type PaletteState,
 } from '../theme/palettes.js'
-import { CLASSIFIER_BACKENDS, PERMISSION_MODES, SEARCH_PROVIDERS, THINKING_LEVELS, TOOL_LEVELS, type ThinkingDisplay } from '@protocol'
+import { CLASSIFIER_BACKENDS, PERMISSION_MODES, SEARCH_PROVIDERS, THINKING_LEVELS, TOOL_LEVELS, searchProviderOption, type ThinkingDisplay } from '@protocol'
 import { GOOGLE_SHORTCUT, GOOGLE_STEPS } from '../../../src/core/google/walkthrough.ts'
 import { chatGptPlanName } from '../../../src/core/chatgpt/plan.ts'
 import { computerSetupHelp, type ComputerStatusWithHelp } from '../../../src/core/computer/setup-help.ts'
@@ -1068,6 +1068,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                       const serviceName = group === 'providers'
                         ? data.config.providers[id]?.name ?? data.presets.find((preset) => preset.id === id)?.name ?? id
                         : id === 'exa' ? 'Exa' : id.charAt(0).toUpperCase() + id.slice(1)
+                      const note = group === 'search' ? searchProviderOption(id)?.note : undefined
                       return (
                         <div className={`settings-row settings-key-row${editing ? ' is-editing' : ''}`} key={slot}>
                           <div className="settings-key-main">
@@ -1107,6 +1108,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                               )}
                             </div>
                           </div>
+                          {note && <p className="settings-row-desc">{note}</p>}
                           {editing && (
                             <div className="settings-key-editor">
                               <input
@@ -1221,13 +1223,20 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
               <SettingsGroup title="Web search">
                 <SettingRow
                   label="Search provider"
-                  description="Off removes the web search tool from Milo’s catalog."
+                  description={searchProviderOption(draft.search?.provider ?? 'off')?.note ?? 'Off removes the web search tool from Milo’s catalog.'}
                 >
                   <div className="settings-select-wrap">
                     <Select
                       label="Web search"
                       value={draft.search?.provider ?? 'off'}
-                      choices={SEARCH_PROVIDERS.map((value) => ({ value, label: SEARCH_LABELS[value] }))}
+                      choices={SEARCH_PROVIDERS.map((value) => {
+                        const note = value === 'off' ? undefined : searchProviderOption(value)?.note
+                        return {
+                          value,
+                          label: SEARCH_LABELS[value],
+                          meta: note ? <span className="settings-select-note">{note}</span> : undefined,
+                        }
+                      })}
                       onChange={(next) => update(['search'], next === 'off' ? undefined : { provider: next })}
                     />
                   </div>

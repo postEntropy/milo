@@ -42,6 +42,7 @@ import { googleStepsInWords } from '../../../core/google/walkthrough.js'
 import { historyStatus } from '../../../core/history.js'
 import { DEFAULT_RECALL_LIMIT, memoryStatus } from '../../../core/memory/index.js'
 import { provisionEmbedding } from '../../../core/memory/provision.js'
+import { SEARCH_PROVIDER_OPTIONS, searchProviderOption } from '../../../core/search/types.js'
 import {
   CLASSIFIER_BACKENDS,
   DEFAULT_CLOUD_EMBED_MODEL,
@@ -1909,11 +1910,14 @@ export function SettingsScreen({
         )}
         {view.kind === 'search' && (
           <Menu
-            items={SEARCH_CHOICES.map((choice) => {
-              const current = choice === (config.search?.provider ?? 'off')
+            items={SEARCH_PROVIDER_OPTIONS.map((option) => {
+              const current = option.id === (config.search?.provider ?? 'off')
+              const hint = option.id === 'off'
+                ? (current ? 'current' : option.note)
+                : [option.note, current ? 'current' : ''].filter(Boolean).join(' · ')
               return {
-                label: choice,
-                hint: current ? 'current' : '',
+                label: option.label,
+                hint,
                 hintColor: current ? theme.success : undefined,
               }
             })}
@@ -2454,6 +2458,9 @@ export function SettingsScreen({
                     ? 'jev threshold (0..1)'
                     : `${view.field === 'allow' ? 'Always allow' : 'Never allow'} (comma-separated tool names)`}
             </Text>
+            {view.kind === 'keyEdit' && view.slot.kind === 'search' && (
+              <Text color={theme.muted}>{searchProviderOption(view.slot.id)?.note}</Text>
+            )}
             <Box>
               <Text color={theme.accent}>❯ </Text>
               <TextInput
@@ -2609,11 +2616,12 @@ function keyLayout(auth: Auth, config: Config): { items: MenuItem[]; order: KeyS
     }
     for (const slot of slots) {
       const state = keyState(slot, auth)
+      const note = slot.kind === 'search' ? searchProviderOption(slot.id)?.note : undefined
       positions.push(items.length)
       order.push(slot)
       items.push({
         label: slot.label,
-        hint: slot.env ? `${state} · ${slot.env}` : state,
+        hint: [state, note, slot.env].filter(Boolean).join(' · '),
         hintColor: state === 'not set' ? theme.danger : theme.success,
       })
     }

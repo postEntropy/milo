@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isAttachmentPart } from './providers/types.js'
+import { sliceMessagesUpToTurn } from './sessions/compact.js'
 import { errorMessage, isAbort } from '../util/errors.js'
 import { closeParagraph } from '../util/format.js'
 import { logDebug, logWarn } from '../util/log.js'
@@ -2086,6 +2087,31 @@ export class Session {
       // The plan belonged to the conversation that just went away.
       this.plan = false
       await this.recaps.remove(this.id) // the recap describes what just went away
+      await this.persist()
+    } finally {
+      await lease.release()
+    }
+  }
+
+  /**
+   * Rewinds the session in place to `upToTurn` (1-indexed), keeping its id and
+   * scope while discarding turns after that point so a regeneration stays in
+   * the same chat.
+   */
+  async rewind(upToTurn: number): Promise<void> {
+    const lease = await this.store.acquire(this.id)
+    try {
+      this.discardPreparedCompaction()
+      if (lease.latest) this.adoptLatest(lease.latest)
+      const sliced = sliceMessagesUpToTurn(this.messages, upToTurn)
+      if (sliced.length === this.messages.length) return
+      this.messages.length = 0
+      this.messages.push(...sliced)
+      this.summary = undefined
+      this.record.droppedTokens = undefined
+      this.record.attachments = sliced.flatMap((message) => message.content.filter(isAttachmentPart))
+      this.plan = false
+      await this.recaps.remove(this.id)
       await this.persist()
     } finally {
       await lease.release()
