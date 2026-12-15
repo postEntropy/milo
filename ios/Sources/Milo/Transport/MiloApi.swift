@@ -276,6 +276,31 @@ enum MiloApi {
         }
     }
 
+    /// Authenticated fetch for a dynamically resolved shell command icon (PNG).
+    static func fetchCommandIcon(_ account: Account, app: String) async -> (data: Data, monochrome: Bool)? {
+        guard !app.isEmpty else { return nil }
+        let encodedApp = app.addingPercentEncoding(withAllowedCharacters: Self.unreserved) ?? app
+        guard let base = account.url("/api/command-icon/\(encodedApp)"),
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        components.queryItems = [URLQueryItem(name: "format", value: "png")]
+        guard let url = components.url else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
+        request.setValue("Bearer \(account.token)", forHTTPHeaderField: "authorization")
+        request.timeoutInterval = 8
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200, !data.isEmpty else {
+                return nil
+            }
+            let mono = http.value(forHTTPHeaderField: "x-milo-icon-mono") == "1"
+            return (data, mono)
+        } catch {
+            return nil
+        }
+    }
+
     /// RFC 3986's unreserved set — the characters a header can carry bare.
     private static let unreserved = CharacterSet(
         charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"

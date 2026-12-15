@@ -468,9 +468,44 @@ final class AppModel {
         account?.display ?? ""
     }
 
+    private var commandIconCache: [String: UIImage] = [:]
+    private var commandIconMisses: Set<String> = []
+    private var commandIconTasks: [String: Task<UIImage?, Never>] = [:]
+
     func fetchToolPreview(id: String, callId: String) async -> ToolPreviewResult {
         guard let account, !callId.isEmpty, !sessionId.isEmpty else { return .unavailable }
         return await MiloApi.fetchToolPreview(account, id: id, callId: callId, sessionId: sessionId)
+    }
+
+    func cachedCommandIcon(app: String) -> UIImage? {
+        guard let account else { return nil }
+        return commandIconCache["\(account.display)|\(app)"]
+    }
+
+    func loadCommandIcon(app: String) async -> UIImage? {
+        guard let account else { return nil }
+        let key = "\(account.display)|\(app)"
+        if let hit = commandIconCache[key] { return hit }
+        if commandIconMisses.contains(key) { return nil }
+        if let existing = commandIconTasks[key] {
+            return await existing.value
+        }
+        let task = Task<UIImage?, Never> {
+            guard let fetched = await MiloApi.fetchCommandIcon(account, app: app),
+                  let image = UIImage(data: fetched.data) else {
+                return nil
+            }
+            return image.withRenderingMode(fetched.monochrome ? .alwaysTemplate : .alwaysOriginal)
+        }
+        commandIconTasks[key] = task
+        let image = await task.value
+        commandIconTasks.removeValue(forKey: key)
+        if let image {
+            commandIconCache[key] = image
+        } else {
+            commandIconMisses.insert(key)
+        }
+        return image
     }
 
     func reconnect() {
