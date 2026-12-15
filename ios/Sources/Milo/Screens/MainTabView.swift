@@ -23,7 +23,7 @@ struct MainTabView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        VStack(spacing: 0) {
             ZStack {
                 ChatView(
                     account: account,
@@ -60,17 +60,30 @@ struct MainTabView: View {
                 .accessibilityHidden(selectedTab != .hub)
                 .zIndex(selectedTab == .hub ? 1 : 0)
             }
-            .safeAreaPadding(.bottom, showsTabBar ? 50 : 0)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .mask {
+                VStack(spacing: 0) {
+                    Color.black
+                    if showsTabBar && selectedTab != .chat {
+                        LinearGradient(
+                            colors: [.black, .clear],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 20)
+                    }
+                }
+                .ignoresSafeArea(edges: .top)
+            }
 
             if showsTabBar {
                 minimalTabBar
                     .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .zIndex(10)
             }
         }
         .miloWallpaperBackground()
         .environment(\.symbolVariants, .none)
-        .environment(\.miloTabBarInset, showsTabBar ? 50 : 0)
         .animation(.spring(response: 0.28, dampingFraction: 0.88), value: showsTabBar)
         .sensoryFeedback(.selection, trigger: selectedTab)
         .task { await model.start(at: account) }
