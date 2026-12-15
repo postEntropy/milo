@@ -610,8 +610,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-content .tool-line .tool-value { overflow: hidden; flex: 0 1 auto; min-width: 0; color: var(--muted); text-overflow: ellipsis; }
 .message-content .tool-line .tool-failed { flex: none; color: var(--danger); font-family: var(--font-body); }
 .tool-line code .tool-mark { flex: none; align-self: center; }
-.tool-line code .tool-brand-img { width: 14px; height: 14px; object-fit: contain; }
-.tool-line code .tool-brand-mono { display: inline-block; width: 14px; height: 14px; background-color: var(--muted); -webkit-mask-size: contain; mask-size: contain; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center; }
+.tool-line code .tool-brand-img { width: 15px; height: 15px; object-fit: contain; }
+.tool-line code .tool-brand-mono { display: inline-block; width: 15px; height: 15px; background-color: var(--muted); -webkit-mask-size: contain; mask-size: contain; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center; }
 :where(.message-content .tool-line).running code { --glare-dim: var(--muted); }
 .message-content .tool-line.running .tool-name,
 .message-content .tool-line.running .tool-value { color: transparent; }
