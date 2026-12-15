@@ -113,6 +113,7 @@ export async function runSubagent(options: SubagentRun): Promise<ToolResult> {
         tool.name !== 'job_wait' &&
         tool.name !== 'job_input' &&
         tool.name !== 'job_kill' &&
+        (tool.name !== 'read_skill' || (options.skills?.length ?? 0) > 0) &&
         !isComputerToolName(tool.name),
     )
     .filter((tool) => !options.plan || isPlanTool(options.registry.get(tool.name)))

@@ -1068,7 +1068,9 @@ export class Session {
     }
 
     const inProject = turnProject?.ok === true
+    const skills = this.options.skills?.()
     const tools = registry.specs().filter((tool) => tool.name !== 'send_file' || canSendFiles)
+      .filter((tool) => tool.name !== 'read_skill' || (skills?.length ?? 0) > 0)
       .filter((tool) => tool.name !== 'panel' || canPanel(surface))
       .filter((tool) => tool.name !== 'read_attachment' || Boolean(this.record.attachments?.length || opts?.documents?.length || opts?.images?.some((image) => !image.derivedFromDocument)))
       .filter((tool) => tool.name !== 'sessions' || sessionAdmin !== undefined)
@@ -1118,7 +1120,7 @@ export class Session {
       // going to read the sessions directory.
       sessionId: this.id,
       tools,
-      skills: this.options.skills?.(),
+      skills,
       // How this turn draws, when it draws: `block` is taught the block here,
       // because a transport told only in prose has nowhere else to be taught.
       genui: draws,

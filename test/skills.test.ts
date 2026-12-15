@@ -2,6 +2,10 @@ import path from 'node:path'
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { afterEach, describe, expect, it } from 'vitest'
 import { buildSystemPrompt } from '../src/core/agent/system.js'
+import { SqliteMemory } from '../src/core/memory/sqlite.js'
+import type { ChatRequest, Provider, StreamEvent, ToolSpec } from '../src/core/providers/types.js'
+import { Session } from '../src/core/session.js'
+import { MemorySessionStore } from '../src/core/sessions/memory-store.js'
 import {
   discoverSkills,
   formatSkillList,
@@ -215,17 +219,61 @@ describe('system prompt', () => {
 })
 
 describe('createToolRegistry', () => {
-  it('registers `read_skill` only when a skill is installed', () => {
+  it('registers `read_skill` whenever a skill library is wired in', () => {
     tree = makeTree({ 'global/.keep': '' })
     const dir = path.join(tree.root, 'global')
 
     expect(createToolRegistry().has('read_skill')).toBe(false)
-    expect(createToolRegistry({ skills: new SkillLibrary(dir) }).has('read_skill')).toBe(false)
-
-    mkdirSync(path.join(dir, 'deploy'), { recursive: true })
-    writeFileSync(path.join(dir, 'deploy', 'SKILL.md'), skillFile('deploy', 'How to deploy'))
-
     expect(createToolRegistry({ skills: new SkillLibrary(dir) }).has('read_skill')).toBe(true)
+  })
+})
+
+describe('Session skills lifecycle', () => {
+  it('offers `read_skill` on the next turn after the first skill is installed without restarting', async () => {
+    tree = makeTree({ 'skills/.keep': '', 'mem/.keep': '' })
+    const skillsDir = path.join(tree.root, 'skills')
+    const skills = new SkillLibrary(skillsDir)
+    const registry = createToolRegistry({ skills })
+    const memory = new SqliteMemory({ dir: path.join(tree.root, 'mem') })
+    const store = new MemorySessionStore()
+    const record = await store.create()
+
+    const seenTools: string[][] = []
+    const seenSystems: string[] = []
+    const provider: Provider = {
+      id: 'capturing',
+      async *stream(req: ChatRequest): AsyncGenerator<StreamEvent> {
+        seenTools.push((req.tools ?? []).map((t: ToolSpec) => t.name))
+        seenSystems.push([req.system, req.systemDynamic].filter(Boolean).join('\n\n'))
+        yield { type: 'text', delta: 'ok' }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+
+    const session = new Session({
+      provider,
+      model: 'test-model',
+      system: 'BASE',
+      registry,
+      memory,
+      store,
+      scope: { gateway: 'cli', chatId: 't' },
+      record,
+      cwd: tree.root,
+      skills: () => skills.list(),
+    })
+
+    for await (const _ of session.send('hello')) { /* drain */ }
+    expect(seenTools[0]).not.toContain('read_skill')
+    expect(seenSystems[0]).not.toContain('## Skills')
+
+    mkdirSync(path.join(skillsDir, 'arkivo'), { recursive: true })
+    writeFileSync(path.join(skillsDir, 'arkivo', 'SKILL.md'), skillFile('arkivo', 'Backup tool'))
+
+    for await (const _ of session.send('use arkivo')) { /* drain */ }
+    expect(seenTools[1]).toContain('read_skill')
+    expect(seenSystems[1]).toContain('## Skills')
+    expect(seenSystems[1]).toContain('- arkivo: Backup tool')
   })
 })
 

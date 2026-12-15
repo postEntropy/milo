@@ -145,7 +145,7 @@ export function googleWriteToolNames(account: GoogleAccount | null): string[] {
 
 export interface ToolRegistryOptions {
   search?: SearchProvider | null
-  /** The skills directory, live; `read_skill` is only registered when it holds one. */
+  /** The skills directory, live; `read_skill` is registered whenever a library is wired in. */
   skills?: SkillLibrary
   /** The browser, when one is configured — its three tools ride along with it. */
   browser?: BrowserSession | null
@@ -176,18 +176,17 @@ export interface ToolRegistryOptions {
 
 /**
  * `web_search` is only registered when a search provider is configured, and
- * `skill` only when a skill is found at startup — the model never sees a tool it
- * has nothing to use on. The browser tools follow the same rule: off in the
+ * `read_skill` whenever a skill library is wired in — `Session` and
+ * `runSubagent` still omit `read_skill` from a turn's tool catalog while the
+ * library is empty, so the model never sees a tool it has nothing to use on,
+ * yet installing the first skill while Milo runs works on the very next turn
+ * without a restart. The browser tools follow the same rule: off in the
  * config means absent from the catalog, not present and failing.
- *
- * What the registry is handed for skills is the library, not a list: which skills
- * exist is answered when the tool is called, so one installed while Milo runs is
- * served from the next turn on.
  */
 export function createToolRegistry(options: ToolRegistryOptions = {}): ToolRegistry {
   const tools: Tool<unknown>[] = [...builtinTools]
   if (options.search) tools.push(createWebSearchTool(options.search))
-  if (options.skills && options.skills.list().length > 0) tools.push(createReadSkillTool(options.skills))
+  if (options.skills) tools.push(createReadSkillTool(options.skills))
   if (options.browser) tools.push(...createBrowserTools(options.browser))
   if (options.computer) tools.push(...createComputerTools(options.computer))
   if (options.google) {
