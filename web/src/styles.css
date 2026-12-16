@@ -603,6 +603,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .tool-line { position: relative; display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); min-height: var(--control-sm); padding: var(--space-2) var(--control-sm) var(--space-2) 24px; color: var(--fg-2); font-size: var(--text-xs); }
 .tool-line-toggle { display: flex; min-width: 0; flex: 1; align-items: center; border: 0; background: transparent; padding: 0; color: inherit; text-align: start; cursor: pointer; }
 .tool-line-toggle:hover { color: var(--fg); }
+.tool-computer-chevron { flex: none; align-self: center; color: var(--muted); transition: transform var(--motion-fast); }
+.tool-computer-chevron.is-open { transform: rotate(90deg); }
+.tool-computer-steps { padding-inline-start: var(--space-5); }
 .tool-line svg.icon { color: var(--muted); stroke-width: 2.5; }
 .message-content .tool-line code { display: flex; min-width: 0; flex: 1; align-items: baseline; gap: var(--space-3); font: 500 var(--text-sm) var(--font-mono); white-space: nowrap; }
 .message-content .tool-line .tool-name { flex: none; color: var(--fg); }
@@ -935,7 +938,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .send-button.stop { border: 0; background: var(--surface-warm); color: var(--fg); box-shadow: none; }
 .send-button.stop:hover:not(:disabled) { background: var(--border-soft); transform: none; }
 .queue-list { width: min(940px, 100%); margin: 0 auto; }
-.queue-chip { display: flex; min-height: var(--control-md); align-items: center; gap: var(--space-4); margin-bottom: var(--space-3); border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--surface-warm); padding: var(--space-3) var(--space-6); color: var(--muted); font-size: var(--text-xs); }
+.composer-queue:not(:empty) { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-5) var(--space-6) 0; color: var(--muted); font-size: var(--text-xs); font-weight: 500; }
+.composer-queue svg { color: var(--accent); }
 .job-strip { display: flex; flex-direction: column; gap: var(--space-3); margin-bottom: var(--space-3); }
 .job-entry { display: flex; flex-direction: column; }
 .job-chip { display: flex; min-height: var(--control-md); align-items: center; gap: var(--space-2); border-radius: var(--radius-sm); background: var(--surface-warm); padding: var(--space-2) var(--space-3) var(--space-2) var(--space-6); }

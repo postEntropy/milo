@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { groupComputerRuns } from '../src/gateways/tool-line.js'
 import { runAgent } from '../src/core/agent/loop.js'
 import { runSubagent } from '../src/core/agent/subagent.js'
 import { buildSystemPrompt } from '../src/core/agent/system.js'
@@ -2751,5 +2752,30 @@ describe('Computer Use capability', () => {
     expect(askCount).toBe(2)
     expect(ask).toHaveBeenCalledTimes(2)
     expect(pressSpy).not.toHaveBeenCalled()
+  })
+
+  it('groups consecutive computer_* tool calls (2+) while keeping single calls and other tools flat', () => {
+    const items = [
+      { name: 'web_search', id: 1 },
+      { name: 'computer_list', id: 2 },
+      { name: 'computer_open', id: 3 },
+      { name: 'computer_act', id: 4 },
+      { name: 'shell_command', id: 5 },
+      { name: 'computer_snapshot', id: 6 },
+    ]
+    const grouped = groupComputerRuns(items, (i) => i.name)
+    expect(grouped).toEqual([
+      { kind: 'single', item: { name: 'web_search', id: 1 } },
+      {
+        kind: 'computer-group',
+        items: [
+          { name: 'computer_list', id: 2 },
+          { name: 'computer_open', id: 3 },
+          { name: 'computer_act', id: 4 },
+        ],
+      },
+      { kind: 'single', item: { name: 'shell_command', id: 5 } },
+      { kind: 'single', item: { name: 'computer_snapshot', id: 6 } },
+    ])
   })
 })

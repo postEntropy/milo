@@ -504,3 +504,44 @@ export function toolDetail(args: unknown): string {
   }
   return ''
 }
+
+export function isComputerToolName(name: string): boolean {
+  return name.startsWith('computer_')
+}
+
+export type ComputerRunSegment<T> =
+  | { kind: 'single'; item: T }
+  | { kind: 'computer-group'; items: T[] }
+
+/**
+ * Collapses consecutive `computer_*` tool calls (2 or more in a row) into one
+ * expandable segment while keeping single calls and non-computer tools flat.
+ */
+export function groupComputerRuns<T>(
+  items: readonly T[],
+  getToolName: (item: T) => string,
+): ComputerRunSegment<T>[] {
+  const out: ComputerRunSegment<T>[] = []
+  let run: T[] = []
+
+  const flush = (): void => {
+    if (run.length === 1) {
+      out.push({ kind: 'single', item: run[0]! })
+    } else if (run.length > 1) {
+      out.push({ kind: 'computer-group', items: run })
+    }
+    run = []
+  }
+
+  for (const item of items) {
+    if (isComputerToolName(getToolName(item))) {
+      run.push(item)
+      continue
+    }
+    flush()
+    out.push({ kind: 'single', item })
+  }
+  flush()
+
+  return out
+}

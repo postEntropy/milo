@@ -997,12 +997,45 @@ struct ToolChain: View {
                 .accessibilityLabel(folded ? "Show \(calls.count) tool calls" : "Hide tool calls")
 
                 if !folded {
-                    ForEach(Array(calls.enumerated()), id: \.offset) { _, call in
-                        ToolRow(tool: call)
+                    ForEach(Array(groupedCalls.enumerated()), id: \.offset) { _, segment in
+                        switch segment {
+                        case .single(let call):
+                            ToolRow(tool: call)
+                        case .computerGroup(let groupCalls):
+                            ComputerToolGroup(calls: groupCalls)
+                        }
                     }
                 }
             }
         }
+    }
+
+    private enum ToolChainSegment {
+        case single(ToolMark)
+        case computerGroup([ToolMark])
+    }
+
+    private var groupedCalls: [ToolChainSegment] {
+        var out: [ToolChainSegment] = []
+        var run: [ToolMark] = []
+        func flush() {
+            if run.count == 1, let only = run.first {
+                out.append(.single(only))
+            } else if run.count > 1 {
+                out.append(.computerGroup(run))
+            }
+            run.removeAll(keepingCapacity: true)
+        }
+        for call in calls {
+            if call.name.hasPrefix("computer_") {
+                run.append(call)
+            } else {
+                flush()
+                out.append(.single(call))
+            }
+        }
+        flush()
+        return out
     }
 
     /// What a folded chain says about itself: how many calls it holds, and — because a
@@ -1028,6 +1061,70 @@ struct ToolChain: View {
             }
         }
         // The sweep handing over to the settled count, drawn rather than swapped.
+        .animation(.easeInOut(duration: 0.22), value: running)
+    }
+}
+
+/// Collapses consecutive `computer_*` calls into one live summary line showing
+/// the latest desktop action, expanding all steps on tap.
+struct ComputerToolGroup: View {
+    let calls: [ToolMark]
+    @State private var expanded = false
+
+    private var running: Bool { calls.contains { $0.state == "running" } }
+    private var failedCount: Int { calls.filter { $0.state == "failed" }.count }
+    private var latest: ToolMark { calls.last! }
+    private var latestText: String {
+        latest.text.isEmpty ? ToolIcons.label(latest.name) : latest.text
+    }
+    private var markColor: Color {
+        if running { return MiloTheme.accent }
+        if failedCount > 0 { return MiloTheme.danger }
+        return MiloTheme.muted
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.22)) { expanded.toggle() }
+            } label: {
+                HStack(alignment: .center, spacing: MiloTheme.Space.two) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(MiloTheme.muted)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                    Image(systemName: ToolIcons.symbol(latest.name))
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(markColor)
+                    if running {
+                        Glare(text: "\(latestText) · \(calls.count) actions", font: MiloTheme.Text.body)
+                            .lineLimit(1)
+                    } else {
+                        Text("\(latestText) · \(calls.count) actions")
+                            .font(MiloTheme.Text.body)
+                            .foregroundStyle(failedCount > 0 ? MiloTheme.danger : MiloTheme.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    if failedCount > 0 {
+                        Text(failedCount == calls.count ? "all failed" : "\(failedCount) failed")
+                            .font(MiloTheme.Text.meta)
+                            .foregroundStyle(MiloTheme.danger)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableStyle())
+            .accessibilityLabel(expanded ? "Hide \(calls.count) desktop actions" : "Show \(calls.count) desktop actions")
+
+            if expanded {
+                ForEach(Array(calls.enumerated()), id: \.offset) { _, call in
+                    ToolRow(tool: call)
+                        .padding(.leading, MiloTheme.Space.three)
+                }
+            }
+        }
         .animation(.easeInOut(duration: 0.22), value: running)
     }
 }

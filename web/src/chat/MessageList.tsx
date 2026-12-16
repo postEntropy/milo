@@ -7,7 +7,7 @@ import { formatTokens, humanSize } from '../../../src/util/format.ts'
 import type { BotAuthor, FrameAttachment, SessionCardItem, ThinkingDisplay, ToolMark, TranscriptPart, TurnSource } from '@protocol'
 import { proseOf, waitIndicator } from '../../../src/gateways/web/protocol.ts'
 import type { RoutineDelivery } from '../../../src/core/outgoing.ts'
-import { toolBrand, toolParts, changeTotals } from '../../../src/gateways/tool-line.ts'
+import { toolBrand, toolParts, changeTotals, groupComputerRuns } from '../../../src/gateways/tool-line.ts'
 import type { FileChange } from '../../../src/core/change.ts'
 import { toolRows } from './tool-runs.js'
 import type { TodoItem, TodoStatus } from '../../../src/core/todos.ts'
@@ -377,9 +377,68 @@ function ToolPreview({ id, callId, sessionId, width, height }: { id: string; cal
  * Calls made one after another are steps of one sequence, joined by a thread.
  */
 function ToolRun({ steps, sessionId, crewBots }: { steps: Array<{ tool: ToolMark; key: string }>; sessionId?: string; crewBots?: BotAuthor[] }) {
+  const segments = groupComputerRuns(steps, (step) => step.tool.name)
   return <div className="tool-run">
-    {steps.map((step) => <ToolLine key={step.key} tool={step.tool} sessionId={sessionId} crewBots={crewBots} />)}
+    {segments.map((segment) =>
+      segment.kind === 'single' ? (
+        <ToolLine key={segment.item.key} tool={segment.item.tool} sessionId={sessionId} crewBots={crewBots} />
+      ) : (
+        <ComputerToolGroup key={`cg-${segment.items[0]!.key}`} steps={segment.items} sessionId={sessionId} crewBots={crewBots} />
+      ),
+    )}
   </div>
+}
+
+/**
+ * Collapses consecutive `computer_*` calls into one live summary line showing
+ * the latest desktop action, expanding all steps on click.
+ */
+function ComputerToolGroup({
+  steps,
+  sessionId,
+  crewBots,
+}: {
+  steps: Array<{ tool: ToolMark; key: string }>
+  sessionId?: string
+  crewBots?: BotAuthor[]
+}) {
+  const [open, setOpen] = useState(false)
+  const latest = steps[steps.length - 1]!.tool
+  const running = steps.some((s) => s.tool.state === 'running')
+  const failed = steps.filter((s) => s.tool.state === 'failed').length
+  const { label, value } = toolParts(latest.name, latest.text)
+  const stateClass = running ? 'running' : failed > 0 ? 'failed' : 'done'
+
+  return (
+    <div className="tool-computer-group">
+      <div className={`tool-line ${stateClass}`}>
+        <button
+          type="button"
+          className="tool-line-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <code>
+            <Icon className="tool-mark" name={toolIconName(latest.name)} size={14} />
+            <span className="tool-name">{label}</span>
+            {value && <span className="tool-value">{value}</span>}
+            <span className="tool-value">· {steps.length} actions</span>
+            {failed > 0 && (
+              <span className="tool-failed">{failed === steps.length ? 'all failed' : `${failed} failed`}</span>
+            )}
+            <Icon className={`tool-computer-chevron${open ? ' is-open' : ''}`} name="chevron" size={12} />
+          </code>
+        </button>
+      </div>
+      {open && (
+        <div className="tool-computer-steps">
+          {steps.map((step) => (
+            <ToolLine key={step.key} tool={step.tool} sessionId={sessionId} crewBots={crewBots} />
+          ))}
+        </div>
+      )}
+    </div>
+  )
 }
 
 /** A shape per state, so the step is told apart without leaning on colour. */
@@ -856,8 +915,8 @@ const MessageRow = memo(function MessageRow({ message, thinking, sessionId, crew
       )}
       {!message.error && message.status && <div className="message-status">{message.status}</div>}
     </div>
-    {message.delivery && <div className="message-delivery" role="status">
-      <span>{message.delivery.state === 'sending' ? 'Sending…' : message.delivery.state === 'queued' ? 'Queued' : message.delivery.detail ?? 'Could not send.'}</span>
+    {message.delivery && message.delivery.state !== 'queued' && <div className="message-delivery" role="status">
+      <span>{message.delivery.state === 'sending' ? 'Sending…' : message.delivery.detail ?? 'Could not send.'}</span>
       {message.delivery.state === 'failed' && prose && <CopyButton text={prose} />}
       {message.delivery.state === 'failed' && onRestorePending && <button type="button" className="button" onClick={() => onRestorePending(message.id)}>Restore</button>}
       {message.delivery.state === 'failed' && onDismissPending && <button type="button" className="button" onClick={() => onDismissPending(message.id)}>Dismiss</button>}
