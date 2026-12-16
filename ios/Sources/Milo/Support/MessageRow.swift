@@ -997,14 +997,17 @@ struct ToolChain: View {
                 .accessibilityLabel(folded ? "Show \(calls.count) tool calls" : "Hide tool calls")
 
                 if !folded {
-                    ForEach(Array(groupedCalls.enumerated()), id: \.offset) { _, segment in
-                        switch segment {
-                        case .single(let call):
-                            ToolRow(tool: call)
-                        case .computerGroup(let groupCalls):
-                            ComputerToolGroup(calls: groupCalls)
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        ForEach(Array(groupedCalls.enumerated()), id: \.offset) { _, segment in
+                            switch segment {
+                            case .single(let call):
+                                ToolRow(tool: call)
+                            case .computerGroup(let groupCalls):
+                                ComputerToolGroup(calls: groupCalls)
+                            }
                         }
                     }
+                    .padding(.leading, MiloTheme.Space.four)
                 }
             }
         }
@@ -1119,10 +1122,12 @@ struct ComputerToolGroup: View {
             .accessibilityLabel(expanded ? "Hide \(calls.count) desktop actions" : "Show \(calls.count) desktop actions")
 
             if expanded {
-                ForEach(Array(calls.enumerated()), id: \.offset) { _, call in
-                    ToolRow(tool: call)
-                        .padding(.leading, MiloTheme.Space.three)
+                VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                    ForEach(Array(calls.enumerated()), id: \.offset) { _, call in
+                        ToolRow(tool: call)
+                    }
                 }
+                .padding(.leading, MiloTheme.Space.four)
             }
         }
         .animation(.easeInOut(duration: 0.22), value: running)
