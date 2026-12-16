@@ -6,7 +6,11 @@ import type { Tool } from './types.js'
 import { compileFilePattern, resolveScopedPath, toPosix, walk } from './walk.js'
 
 const schema = z.object({
-  pattern: z.string().describe('JavaScript regular expression, matched within a single line.'),
+  pattern: z
+    .string()
+    .describe(
+      'JavaScript regular expression, matched within a single line. Do not use inline flags such as (?i); set `ignoreCase: true` instead.',
+    ),
   path: z.string().optional().describe('File or directory to search (default: the working directory).'),
   glob: z.string().optional().describe('Only search files matching this glob, e.g. `*.ts`.'),
   ignoreCase: z.boolean().optional().describe('Case-insensitive match.'),
@@ -50,7 +54,10 @@ export const grepTool: Tool<GrepArgs> = {
     try {
       matcher = new RegExp(args.pattern, args.ignoreCase ? 'i' : '')
     } catch (error) {
-      return { content: `Invalid pattern "${args.pattern}": ${errorMessage(error)}`, isError: true }
+      const hint = /\(\?[imsux-]+\)/.test(args.pattern)
+        ? ' Inline flags like (?i) are not supported in JS RegExp; pass `ignoreCase: true` instead.'
+        : ''
+      return { content: `Invalid pattern "${args.pattern}": ${errorMessage(error)}${hint}`, isError: true }
     }
 
     let fileFilter: RegExp | null = null

@@ -108,6 +108,15 @@ describe('grep', () => {
     expect(result.content).toContain('Invalid pattern')
   })
 
+  it('guides callers to ignoreCase when an inline (?i) regex flag fails', async () => {
+    const { root } = build(STANDARD)
+
+    const result = await grepTool.execute({ pattern: '(?i)alpha' }, ctxFor(root))
+
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain('ignoreCase: true')
+  })
+
   it('rejects a missing path', async () => {
     const { root } = build(STANDARD)
 
