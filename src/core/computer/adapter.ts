@@ -1002,7 +1002,7 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     window: DiscoveredWindow,
     x: number,
     y: number,
-    captureId: string,
+    _captureId: string,
     options?: { button?: 'left' | 'right' | 'middle'; count?: number; deliveryMode?: ComputerInputDeliveryMode },
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome> {
@@ -1021,7 +1021,9 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
       const result = await driver.click(
         sdk.ClickInput.new({
           target: new sdk.ActionTarget.Window({ pid: window.pid, windowId: BigInt(window.windowId) }),
-          position: new sdk.ClickPosition.CapturedCoordinates({ x, y, captureId }),
+          // `getWindowState` returns a `snapshotId` (e.g. `s00000002`), not a `capture_id`,
+          // and `session.ts` already verified snapshot freshness before calling the adapter.
+          position: new sdk.ClickPosition.Coordinates({ x, y }),
           deliveryMode,
           button,
           count: options?.count ?? 1,

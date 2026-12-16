@@ -968,15 +968,23 @@ export class ComputerManager {
         } catch {
           effectiveStatus = status
         }
-        const guidance = hyprlandRefusalGuidance(
-          effectiveStatus.hyprlandPluginState,
-          liveWindow.appName,
-          options.input.action,
-        )
-        if (guidance) {
+        const rawRefusal = [outcome.errorCode, outcome.error, outcome.summary].filter(Boolean).join(' ')
+        if (deliveryMode === 'foreground' && /unsupported_layout/i.test(rawRefusal)) {
           outcome = {
             ...outcome,
-            hint: guidance,
+            hint: 'Foreground keyboard input was refused because the active Hyprland keyboard layout or XKB options (e.g. non-US layout or modifier remaps like caps:super) are unsupported for synthetic key injection. Prefer clicking UI controls with delivery_mode:"foreground" or AT-SPI element refs.',
+          }
+        } else if (deliveryMode !== 'foreground') {
+          const guidance = hyprlandRefusalGuidance(
+            effectiveStatus.hyprlandPluginState,
+            liveWindow.appName,
+            options.input.action,
+          )
+          if (guidance) {
+            outcome = {
+              ...outcome,
+              hint: guidance,
+            }
           }
         }
       }
