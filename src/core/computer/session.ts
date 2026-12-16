@@ -6,6 +6,7 @@ import type {
   ComputerCapabilityStatus,
   ComputerDriverAdapter,
   ComputerFacts,
+  ComputerInputDeliveryMode,
   ComputerScrollDirection,
   DiscoveredApp,
   DiscoveredWindow,
@@ -79,12 +80,14 @@ export interface ComputerActInput {
   modifiers?: string[]
   direction?: ComputerScrollDirection
   amount?: number
+  deliveryMode?: ComputerInputDeliveryMode
 }
 
 export interface ComputerObservationResult {
   window: DiscoveredWindow
   snapshot: BoundSnapshot
   insufficientEvidence?: string
+  inputLimitations?: string[]
 }
 
 export interface ComputerActResult {
@@ -230,7 +233,7 @@ export class ComputerManager {
   }
 
   async probe(signal?: AbortSignal, options?: { fresh?: boolean }): Promise<ComputerCapabilityStatus> {
-    if (!options?.fresh && this.cachedStatus) return this.cachedStatus
+    if (!options?.fresh && this.cachedStatus?.available) return this.cachedStatus
     const status = await this.adapter.probe(signal)
     this.cachedStatus = status
     return status
@@ -424,6 +427,8 @@ export class ComputerManager {
     const win = lease.window
     const targetName = windowLabel(win)
     const snap = lease.snapshot
+    const deliveryMode: ComputerInputDeliveryMode = args.deliveryMode === 'foreground' ? 'foreground' : 'background'
+    const fgTag = deliveryMode === 'foreground' ? ' (foreground — brings window forward)' : ''
 
     if (args.action === 'click') {
       if (args.ref) {
@@ -450,18 +455,18 @@ export class ComputerManager {
           ...(el.elementToken ? { elementToken: el.elementToken } : {}),
           elementRole: el.role,
           ...(el.label ? { elementLabel: el.label } : {}),
-          summary: `${clickKind} ${desc || el.ref} (${el.ref}) in ${targetName}`,
+          summary: `${clickKind} ${desc || el.ref} (${el.ref}) in ${targetName}${fgTag}`,
         }
       }
       if (typeof args.x === 'number' && typeof args.y === 'number') {
-        const check = await this.validatePixelCoords(snap, args.x, args.y, args.captureId, signal)
+        const check = await this.validatePixelCoords(snap, args.x, args.y, args.captureId, deliveryMode, signal)
         if (!check.ok) return check
         const clickKind = args.count && args.count > 1 ? `Double-click` : args.button === 'right' ? 'Right-click' : 'Click'
         return {
           ok: true,
           window: win,
           captureId: snap!.captureId,
-          summary: `${clickKind} at (${Math.round(args.x)}, ${Math.round(args.y)}) in ${targetName}`,
+          summary: `${clickKind} at (${Math.round(args.x)}, ${Math.round(args.y)}) in ${targetName}${fgTag}`,
         }
       }
       return { ok: false, error: 'click requires either an element ref from the latest snapshot or pixel coordinates (x, y) with capture_id from the latest screenshot.' }
@@ -505,31 +510,57 @@ export class ComputerManager {
         elementRole: el.role,
         ...(el.elementToken ? { elementToken: el.elementToken } : {}),
         ...(el.label ? { elementLabel: el.label } : {}),
-        summary: `Type "${preview}"${targetEl} in ${targetName}`,
+        summary: `Type "${preview}"${targetEl} in ${targetName}${fgTag}`,
       }
     }
 
     if (args.action === 'press') {
       if (!args.key?.trim()) return { ok: false, error: 'press requires a key name (for example "Return", "Tab", or "Escape").' }
       const combo = args.modifiers && args.modifiers.length > 0 ? `${args.modifiers.join('+')}+${args.key}` : args.key
-      return { ok: true, window: win, captureId: snap?.captureId ?? null, summary: `Press ${combo} in ${targetName}` }
+      return { ok: true, window: win, captureId: snap?.captureId ?? null, summary: `Press ${combo} in ${targetName}${fgTag}` }
     }
 
     if (args.action === 'scroll') {
       if (!args.direction) return { ok: false, error: 'scroll requires a direction (up, down, left, or right).' }
-      if (typeof args.x === 'number' && typeof args.y === 'number') {
-        const check = await this.validatePixelCoords(snap, args.x, args.y, args.captureId, signal)
+      const hasX = typeof args.x === 'number'
+      const hasY = typeof args.y === 'number'
+      if (hasX !== hasY) {
+        return { ok: false, error: 'scroll requires both x and y coordinates when specifying a scroll position.' }
+      }
+      if (hasX && hasY) {
+        const check = await this.validatePixelCoords(snap, args.x!, args.y!, args.captureId, deliveryMode, signal)
         if (!check.ok) return check
       }
       return {
         ok: true,
         window: win,
         captureId: snap?.captureId ?? null,
-        summary: `Scroll ${args.direction} (${args.amount ?? 3} lines) in ${targetName}`,
+        summary: `Scroll ${args.direction} (${args.amount ?? 3} lines) in ${targetName}${fgTag}`,
       }
     }
 
     return { ok: false, error: `Unknown computer action "${String((args as { action?: unknown }).action)}".` }
+  }
+
+  private async focusAndTypeForeground(
+    window: DiscoveredWindow,
+    element: WindowElementRef,
+    text: string,
+    signal?: AbortSignal,
+  ): Promise<ComputerActionOutcome> {
+    const clickOutcome = await this.adapter.clickElement(
+      window,
+      element.elementToken!,
+      { deliveryMode: 'foreground' },
+      signal,
+    )
+    if (clickOutcome.effect !== 'confirmed' || clickOutcome.completion !== 'completed' || clickOutcome.uncertain) {
+      return {
+        ...clickOutcome,
+        summary: `Stopped before typing into ${element.ref}: foreground focus click was ${clickOutcome.effect} (${clickOutcome.completion}) — re-observe window state before retrying.`,
+      }
+    }
+    return this.adapter.typeText(window, text, signal, { deliveryMode: 'foreground' })
   }
 
   private async validatePixelCoords(
@@ -537,6 +568,7 @@ export class ComputerManager {
     x: number,
     y: number,
     captureId: string | undefined,
+    deliveryMode: ComputerInputDeliveryMode,
     signal?: AbortSignal,
   ): Promise<{ ok: true } | { ok: false; error: string }> {
     if (!snap?.screenshot) {
@@ -567,6 +599,7 @@ export class ComputerManager {
       }
     }
     if (
+      deliveryMode !== 'foreground' &&
       this.cachedStatus &&
       !this.cachedStatus.inputModes.windowScopedPointer &&
       !this.cachedStatus.inputModes.xsendEvent &&
@@ -770,6 +803,9 @@ export class ComputerManager {
       // Expire all action references immediately before dispatching the action.
       lease.snapshot = null
 
+      const deliveryMode: ComputerInputDeliveryMode =
+        options.input.deliveryMode === 'foreground' ? 'foreground' : 'background'
+
       let outcome: ComputerActionOutcome
       try {
         if (options.input.action === 'click') {
@@ -778,7 +814,7 @@ export class ComputerManager {
               outcome = await this.adapter.clickElement(
                 liveWindow,
                 resolvedElement.elementToken,
-                { button: options.input.button, count: options.input.count },
+                { button: options.input.button, count: options.input.count, deliveryMode },
                 options.signal,
               )
             } else if (resolvedElement.frame && prevSnapshot?.screenshot?.frameValid) {
@@ -789,7 +825,7 @@ export class ComputerManager {
                 cx,
                 cy,
                 prevSnapshot.captureId,
-                { button: options.input.button, count: options.input.count },
+                { button: options.input.button, count: options.input.count, deliveryMode },
                 options.signal,
               )
             } else {
@@ -804,7 +840,7 @@ export class ComputerManager {
               Math.round(options.input.x!),
               Math.round(options.input.y!),
               options.input.captureId!,
-              { button: options.input.button, count: options.input.count },
+              { button: options.input.button, count: options.input.count, deliveryMode },
               options.signal,
             )
           }
@@ -830,6 +866,7 @@ export class ComputerManager {
               resolvedElement.elementToken,
               options.input.text!,
               options.signal,
+              { deliveryMode },
             )
             // Only consider fallback when the SDK positively reports the action never started.
             if (setRes.effect !== 'refused' || setRes.completion !== 'not_started') {
@@ -847,10 +884,17 @@ export class ComputerManager {
                   summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
                 }
               } else {
-                outcome = await this.adapter.typeText(liveWindow, options.input.text!, options.signal)
+                outcome = await this.adapter.typeText(liveWindow, options.input.text!, options.signal, { deliveryMode })
               }
+            } else if (deliveryMode === 'foreground') {
+              outcome = await this.focusAndTypeForeground(
+                liveWindow,
+                resolvedElement,
+                options.input.text!,
+                options.signal,
+              )
             } else {
-              // Never click an element to simulate typing; clicking can activate controls.
+              // Never click an element to simulate typing in background; clicking can activate controls.
               outcome = {
                 effect: 'refused',
                 completion: 'not_started',
@@ -872,8 +916,15 @@ export class ComputerManager {
                 summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
               }
             } else {
-              outcome = await this.adapter.typeText(liveWindow, options.input.text!, options.signal)
+              outcome = await this.adapter.typeText(liveWindow, options.input.text!, options.signal, { deliveryMode })
             }
+          } else if (deliveryMode === 'foreground') {
+            outcome = await this.focusAndTypeForeground(
+              liveWindow,
+              resolvedElement,
+              options.input.text!,
+              options.signal,
+            )
           } else {
             outcome = {
               effect: 'refused',
@@ -884,7 +935,13 @@ export class ComputerManager {
             }
           }
         } else if (options.input.action === 'press') {
-          outcome = await this.adapter.pressKey(liveWindow, options.input.key!, options.input.modifiers, options.signal)
+          outcome = await this.adapter.pressKey(
+            liveWindow,
+            options.input.key!,
+            options.input.modifiers,
+            options.signal,
+            { deliveryMode },
+          )
         } else {
           const sx = typeof options.input.x === 'number' ? Math.round(options.input.x) : Math.round(liveWindow.bounds.width / 2)
           const sy = typeof options.input.y === 'number' ? Math.round(options.input.y) : Math.round(liveWindow.bounds.height / 2)
@@ -895,6 +952,7 @@ export class ComputerManager {
             options.input.direction!,
             options.input.amount ?? 3,
             options.signal,
+            { deliveryMode },
           )
         }
       } catch (error) {
@@ -1044,7 +1102,26 @@ export class ComputerManager {
       }
     }
 
-    return { window: snapshot.window, snapshot, ...(insufficientEvidence ? { insufficientEvidence } : {}) }
+    const inputLimitations: string[] = []
+    for (const item of status.limitations) {
+      if (item && !inputLimitations.includes(item)) inputLimitations.push(item)
+    }
+    const hasSyntheticInput =
+      status.inputModes.windowScopedPointer || status.inputModes.xsendEvent || status.inputModes.hyprlandPlugin
+    if (!hasSyntheticInput) {
+      const hyprNote = status.hyprlandPluginState ? hyprlandPluginLimitation(status.hyprlandPluginState) : null
+      const note =
+        hyprNote ??
+        'Background synthetic input (pixel clicks, key presses, scroll) is unavailable; use AT-SPI element refs or request delivery_mode: "foreground" if the user allows bringing the window forward.'
+      if (!inputLimitations.includes(note)) inputLimitations.push(note)
+    }
+
+    return {
+      window: snapshot.window,
+      snapshot,
+      ...(insufficientEvidence ? { insufficientEvidence } : {}),
+      ...(inputLimitations.length > 0 ? { inputLimitations } : {}),
+    }
   }
 
   async close(): Promise<void> {

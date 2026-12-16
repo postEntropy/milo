@@ -100,6 +100,19 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
   const computer = loaded.config.computer.enabled
     ? new ComputerManager(new CuaDriverAdapter())
     : null
+  if (computer) {
+    // Probe host Computer Use capabilities on startup without blocking boot so
+    // limitations (such as discovery-only Hyprland plugins) are cached and logged early.
+    void computer.probe().then((status) => {
+      if (!status.available) {
+        logWarn(`computer use unavailable at startup: ${status.reason ?? status.summary}`)
+      } else if (status.limitations.length > 0) {
+        logWarn(`computer use limitations at startup: ${status.limitations.join(' ')}`)
+      }
+    }).catch((error) => {
+      logWarn(`computer use startup probe failed: ${errorMessage(error)}`)
+    })
+  }
 
   // The embedding engine is a process with a lifetime, so it is brought up here
   // and taken down with this process. Not waited for: the first turn does not

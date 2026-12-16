@@ -2513,4 +2513,243 @@ describe('Computer Use capability', () => {
       }
     }
   })
+
+  it('announces input limitations in computer_open and supports foreground delivery_mode in computer_act', async () => {
+    const adapter = makeFakeAdapter({
+      probe: async () =>
+        readyStatus({
+          hyprlandPluginState: 'loaded_discovery_only',
+          inputModes: { accessibility: true, windowScopedPointer: false, xsendEvent: false, hyprlandPlugin: false },
+          limitations: ['Hyprland plugin loaded. Background input unavailable. This module only announces discovery support.'],
+          summary: 'Ready (discovery only)',
+        }),
+    })
+    const clickCoordsSpy = vi.spyOn(adapter, 'clickCoordinates')
+    const pressKeySpy = vi.spyOn(adapter, 'pressKey')
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+    const openTool = registry.get('computer_open')!
+    const actTool = registry.get('computer_act')!
+    const ctx = {
+      cwd: process.cwd(),
+      surface: 'cli' as const,
+      turnId: 'turn-fg',
+      visionConfirmed: true,
+      computer: manager,
+      signal: new AbortController().signal,
+    }
+
+    const openRes = await openTool.execute({ windowId: '94321041156240' }, ctx)
+    expect(openRes.isError).toBeUndefined()
+    expect(openRes.content).toContain('Input limitations:')
+    expect(openRes.content).toContain('Background input unavailable')
+
+    // Pixel click in background is still rejected when background pointer routing is unavailable.
+    const bgPlanned = await manager.planAction('turn-fg', {
+      action: 'click',
+      x: 50,
+      y: 40,
+      captureId: 's1',
+    })
+    expect(bgPlanned.ok).toBe(false)
+
+    // Foreground pixel click is allowed and clearly labeled in the approval summary.
+    const fgPlanned = await manager.planAction('turn-fg', {
+      action: 'click',
+      x: 50,
+      y: 40,
+      captureId: 's1',
+      deliveryMode: 'foreground',
+    })
+    expect(fgPlanned.ok).toBe(true)
+    if (fgPlanned.ok) {
+      expect(fgPlanned.summary).toContain('foreground — brings window forward')
+    }
+
+    const clickRes = await actTool.execute(
+      { action: 'click', x: 50, y: 40, capture_id: 's1', delivery_mode: 'foreground' },
+      ctx,
+    )
+    expect(clickRes.isError).toBe(false)
+    expect(clickCoordsSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ windowId: '94321041156240' }),
+      50,
+      40,
+      's1',
+      expect.objectContaining({ deliveryMode: 'foreground' }),
+      ctx.signal,
+    )
+
+    const pressRes = await actTool.execute(
+      { action: 'press', key: ',', modifiers: ['ctrl'], delivery_mode: 'foreground' },
+      ctx,
+    )
+    expect(pressRes.isError).toBe(false)
+    expect(pressKeySpy).toHaveBeenCalledWith(
+      expect.objectContaining({ windowId: '94321041156240' }),
+      ',',
+      ['ctrl'],
+      ctx.signal,
+      { deliveryMode: 'foreground' },
+    )
+  })
+
+  it('retries unavailable startup probes, rejects partial scroll coordinates, and handles foreground typing fallback and approval denial', async () => {
+    let available = false
+    const setElementValue = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'refused',
+      completion: 'not_started',
+      route: 'accessibility',
+      summary: 'set_value unsupported',
+      uncertain: false,
+    }))
+    const adapter = makeFakeAdapter({
+      probe: async () =>
+        available
+          ? readyStatus()
+          : {
+              available: false,
+              platform: 'linux',
+              sdkVersion: null,
+              displayServer: 'none',
+              waylandEnabled: false,
+              atspiAvailable: false,
+              screenCaptureAvailable: false,
+              inputModes: { accessibility: false, windowScopedPointer: false, xsendEvent: false, hyprlandPlugin: false },
+              limitations: ['Display not ready yet'],
+              reason: 'Display not ready yet',
+              summary: 'Unavailable',
+            },
+      setElementValue,
+    })
+    const clickElSpy = vi.spyOn(adapter, 'clickElement')
+    const typeTextSpy = vi.spyOn(adapter, 'typeText')
+    const manager = new ComputerManager(adapter)
+
+    // Startup probe fails temporarily, then recovers without needing { fresh: true }.
+    const firstProbe = await manager.probe()
+    expect(firstProbe.available).toBe(false)
+    available = true
+    const secondProbe = await manager.probe()
+    expect(secondProbe.available).toBe(true)
+
+    const registry = createToolRegistry({ computer: manager })
+    const openTool = registry.get('computer_open')!
+    const actTool = registry.get('computer_act')!
+    const ctx = {
+      cwd: process.cwd(),
+      surface: 'cli' as const,
+      turnId: 'turn-fg-2',
+      visionConfirmed: true,
+      computer: manager,
+      signal: new AbortController().signal,
+    }
+
+    await openTool.execute({ windowId: '94321041156240' }, ctx)
+
+    // Partial scroll coordinates must be rejected before dispatch.
+    const partialScroll = await manager.planAction('turn-fg-2', {
+      action: 'scroll',
+      x: 50,
+      direction: 'down',
+    })
+    expect(partialScroll.ok).toBe(false)
+
+    // Background typing still refuses when set_value is unsupported and focusElement is absent.
+    const bgType = await actTool.execute({ action: 'type', ref: 'c3', text: 'hello' }, ctx)
+    expect(bgType.isError).toBe(true)
+    expect(clickElSpy).not.toHaveBeenCalled()
+    expect(typeTextSpy).not.toHaveBeenCalled()
+
+    // Re-snapshot because act expired refs, then test foreground typing fallback.
+    const snapRes = await registry.get('computer_snapshot')!.execute({}, ctx)
+    const inputRef = snapRes.content.match(/(c\d+) text box/)?.[1]
+    expect(inputRef).toBeTruthy()
+    const fgType = await actTool.execute(
+      { action: 'type', ref: inputRef!, text: 'hello', delivery_mode: 'foreground' },
+      ctx,
+    )
+    expect(fgType.isError).toBe(false)
+    expect(clickElSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ windowId: '94321041156240' }),
+      'tok-input-3',
+      { deliveryMode: 'foreground' },
+      ctx.signal,
+    )
+    expect(typeTextSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ windowId: '94321041156240' }),
+      'hello',
+      ctx.signal,
+      { deliveryMode: 'foreground' },
+    )
+
+    // Uncertain foreground focus click must stop before typing.
+    typeTextSpy.mockClear()
+    clickElSpy.mockResolvedValueOnce({
+      effect: 'unverifiable',
+      completion: 'unknown',
+      route: 'accessibility',
+      summary: 'uncertain click',
+      uncertain: true,
+    })
+    const snapRes2 = await registry.get('computer_snapshot')!.execute({}, ctx)
+    const inputRef2 = snapRes2.content.match(/(c\d+) text box/)?.[1]
+    expect(inputRef2).toBeTruthy()
+    const uncertainFgType = await actTool.execute(
+      { action: 'type', ref: inputRef2!, text: 'secret', delivery_mode: 'foreground' },
+      ctx,
+    )
+    expect(uncertainFgType.content).toContain('Stopped before typing')
+    expect(typeTextSpy).not.toHaveBeenCalled()
+
+    // Approval denial in Ask mode prevents foreground execution.
+    const messages: Message[] = [{ role: 'user', content: [{ type: 'text', text: 'press ctrl+comma' }] }]
+    const provider = scriptedProvider([
+      () => [
+        { type: 'tool-call', id: 'call-open', name: 'computer_open', args: { windowId: '94321041156240' } },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        {
+          type: 'tool-call',
+          id: 'call-press',
+          name: 'computer_act',
+          args: { action: 'press', key: ',', modifiers: ['ctrl'], delivery_mode: 'foreground' },
+        },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'text', delta: 'Cancelled.' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ])
+    const ask = vi.fn(async (req: { tool: string }) => {
+      askCount += 1
+      if (req.tool === 'computer_open') return { allowed: true }
+      return { allowed: false }
+    })
+    const pressSpy = vi.spyOn(adapter, 'pressKey')
+    let askCount = 0
+    for await (const _ of runAgent({
+      provider,
+      model: 'fake',
+      messages,
+      tools: registry.specs(),
+      registry,
+      permission: { policy: new DefaultPermissionPolicy({ mode: 'ask' }), ask },
+      context: {
+        cwd: process.cwd(),
+        turnId: 'turn-fg-deny',
+        computer: manager,
+        computerAllowed: true,
+        visionConfirmed: true,
+        signal: new AbortController().signal,
+      },
+    })) {
+      // drain
+    }
+    expect(askCount).toBe(2)
+    expect(ask).toHaveBeenCalledTimes(2)
+    expect(pressSpy).not.toHaveBeenCalled()
+  })
 })

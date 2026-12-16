@@ -151,6 +151,8 @@ export interface ComputerToolPreview {
 
 export type ComputerScrollDirection = 'up' | 'down' | 'left' | 'right'
 
+export type ComputerInputDeliveryMode = 'background' | 'foreground'
+
 export interface ComputerDriverAdapter {
   probe(signal?: AbortSignal): Promise<ComputerCapabilityStatus>
   listApps(signal?: AbortSignal): Promise<DiscoveredApp[]>
@@ -167,7 +169,7 @@ export interface ComputerDriverAdapter {
   clickElement(
     window: DiscoveredWindow,
     elementToken: string,
-    options?: { button?: 'left' | 'right' | 'middle'; count?: number },
+    options?: { button?: 'left' | 'right' | 'middle'; count?: number; deliveryMode?: ComputerInputDeliveryMode },
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome>
   clickCoordinates(
@@ -175,7 +177,7 @@ export interface ComputerDriverAdapter {
     x: number,
     y: number,
     captureId: string,
-    options?: { button?: 'left' | 'right' | 'middle'; count?: number },
+    options?: { button?: 'left' | 'right' | 'middle'; count?: number; deliveryMode?: ComputerInputDeliveryMode },
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome>
   setElementValue?(
@@ -183,6 +185,7 @@ export interface ComputerDriverAdapter {
     elementToken: string,
     value: string,
     signal?: AbortSignal,
+    options?: { deliveryMode?: ComputerInputDeliveryMode },
   ): Promise<ComputerActionOutcome>
   /**
    * Optional non-activating focus primitive. Only implemented by backends that can
@@ -193,8 +196,19 @@ export interface ComputerDriverAdapter {
     elementToken: string,
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome>
-  typeText(window: DiscoveredWindow, text: string, signal?: AbortSignal): Promise<ComputerActionOutcome>
-  pressKey(window: DiscoveredWindow, key: string, modifiers?: string[], signal?: AbortSignal): Promise<ComputerActionOutcome>
+  typeText(
+    window: DiscoveredWindow,
+    text: string,
+    signal?: AbortSignal,
+    options?: { deliveryMode?: ComputerInputDeliveryMode },
+  ): Promise<ComputerActionOutcome>
+  pressKey(
+    window: DiscoveredWindow,
+    key: string,
+    modifiers?: string[],
+    signal?: AbortSignal,
+    options?: { deliveryMode?: ComputerInputDeliveryMode },
+  ): Promise<ComputerActionOutcome>
   scroll(
     window: DiscoveredWindow,
     x: number,
@@ -202,6 +216,7 @@ export interface ComputerDriverAdapter {
     direction: ComputerScrollDirection,
     amount: number,
     signal?: AbortSignal,
+    options?: { deliveryMode?: ComputerInputDeliveryMode },
   ): Promise<ComputerActionOutcome>
   close(): Promise<void>
 }

@@ -15,6 +15,7 @@ import type {
   ComputerActionOutcome,
   ComputerCapabilityStatus,
   ComputerDriverAdapter,
+  ComputerInputDeliveryMode,
   ComputerScrollDirection,
   DiscoveredApp,
   DiscoveredWindow,
@@ -170,6 +171,32 @@ async function hydrateLinuxDisplayEnv(
     if (x11Socket) {
       env.DISPLAY = `:${x11Socket.slice(1)}`
     }
+  }
+}
+
+function foregroundWindowTarget(
+  window: DiscoveredWindow,
+):
+  | { ok: true; target: { kind: 'window'; pid: number; window_id: number } }
+  | { ok: false; outcome: ComputerActionOutcome } {
+  const trimmed = window.windowId.trim()
+  const numericId = Number(trimmed)
+  if (!/^\d+$/.test(trimmed) || !Number.isSafeInteger(numericId)) {
+    return {
+      ok: false,
+      outcome: {
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'synthetic_events',
+        errorCode: 'window_id_out_of_range',
+        summary: `Refused foreground action: windowId "${window.windowId}" exceeds safe integer precision for JSON tool dispatch.`,
+        uncertain: false,
+      },
+    }
+  }
+  return {
+    ok: true,
+    target: { kind: 'window', pid: window.pid, window_id: numericId },
   }
 }
 
@@ -586,6 +613,7 @@ export async function probeHyprlandPluginStatus(
 export class CuaDriverAdapter implements ComputerDriverAdapter {
   private sdk: CuaSdkModule | null = null
   private driver: CuaDriverLike | null = null
+  private driverInitPromise: Promise<{ sdk: CuaSdkModule; driver: CuaDriverLike }> | null = null
   private closed = false
   private readonly probeDeps: HyprlandProbeDeps
 
@@ -601,19 +629,30 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
 
   private async ensureDriver(): Promise<{ sdk: CuaSdkModule; driver: CuaDriverLike }> {
     if (this.closed) throw new Error('Desktop driver has been closed.')
-    const sdk = await this.loadSdk()
-    if (this.driver) return { sdk, driver: this.driver }
-    const platform = this.probeDeps.platform ?? process.platform
-    await hydrateLinuxDisplayEnv({ ...this.probeDeps, env: process.env, platform })
-    if (
-      platform === 'linux' &&
-      process.env.WAYLAND_DISPLAY &&
-      process.env.CUA_DRIVER_RS_ENABLE_WAYLAND === undefined
-    ) {
-      process.env.CUA_DRIVER_RS_ENABLE_WAYLAND = '1'
+    if (this.driver && this.sdk) return { sdk: this.sdk, driver: this.driver }
+    if (this.driverInitPromise) return this.driverInitPromise
+    this.driverInitPromise = (async () => {
+      const sdk = await this.loadSdk()
+      if (this.closed) throw new Error('Desktop driver has been closed.')
+      if (this.driver) return { sdk, driver: this.driver }
+      const platform = this.probeDeps.platform ?? process.platform
+      await hydrateLinuxDisplayEnv({ ...this.probeDeps, env: process.env, platform })
+      if (this.closed) throw new Error('Desktop driver has been closed.')
+      if (
+        platform === 'linux' &&
+        process.env.WAYLAND_DISPLAY &&
+        process.env.CUA_DRIVER_RS_ENABLE_WAYLAND === undefined
+      ) {
+        process.env.CUA_DRIVER_RS_ENABLE_WAYLAND = '1'
+      }
+      this.driver = sdk.CuaDriver.create({ claudeCodeCompatibility: false, embedded: true })
+      return { sdk, driver: this.driver }
+    })()
+    try {
+      return await this.driverInitPromise
+    } finally {
+      this.driverInitPromise = null
     }
-    this.driver = sdk.CuaDriver.create({ claudeCodeCompatibility: false, embedded: true })
-    return { sdk, driver: this.driver }
   }
 
   async probe(signal?: AbortSignal): Promise<ComputerCapabilityStatus> {
@@ -928,7 +967,7 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
   async clickElement(
     window: DiscoveredWindow,
     elementToken: string,
-    options?: { button?: 'left' | 'right' | 'middle'; count?: number },
+    options?: { button?: 'left' | 'right' | 'middle'; count?: number; deliveryMode?: ComputerInputDeliveryMode },
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome> {
     const { sdk, driver } = await this.ensureDriver()
@@ -938,12 +977,16 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
         : options?.button === 'middle'
           ? sdk.ClickButton.Middle
           : sdk.ClickButton.Left
+    const deliveryMode =
+      options?.deliveryMode === 'foreground'
+        ? sdk.InputDeliveryMode.Foreground
+        : sdk.InputDeliveryMode.Background
     try {
       const result = await driver.click(
         sdk.ClickInput.new({
           target: new sdk.ActionTarget.Window({ pid: window.pid, windowId: BigInt(window.windowId) }),
           position: new sdk.ClickPosition.Element({ elementToken }),
-          deliveryMode: sdk.InputDeliveryMode.Background,
+          deliveryMode,
           button,
           count: options?.count ?? 1,
         }),
@@ -960,7 +1003,7 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     x: number,
     y: number,
     captureId: string,
-    options?: { button?: 'left' | 'right' | 'middle'; count?: number },
+    options?: { button?: 'left' | 'right' | 'middle'; count?: number; deliveryMode?: ComputerInputDeliveryMode },
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome> {
     const { sdk, driver } = await this.ensureDriver()
@@ -970,12 +1013,16 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
         : options?.button === 'middle'
           ? sdk.ClickButton.Middle
           : sdk.ClickButton.Left
+    const deliveryMode =
+      options?.deliveryMode === 'foreground'
+        ? sdk.InputDeliveryMode.Foreground
+        : sdk.InputDeliveryMode.Background
     try {
       const result = await driver.click(
         sdk.ClickInput.new({
           target: new sdk.ActionTarget.Window({ pid: window.pid, windowId: BigInt(window.windowId) }),
           position: new sdk.ClickPosition.CapturedCoordinates({ x, y, captureId }),
-          deliveryMode: sdk.InputDeliveryMode.Background,
+          deliveryMode,
           button,
           count: options?.count ?? 1,
         }),
@@ -992,8 +1039,10 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     elementToken: string,
     value: string,
     signal?: AbortSignal,
+    options?: { deliveryMode?: ComputerInputDeliveryMode },
   ): Promise<ComputerActionOutcome> {
     const { driver } = await this.ensureDriver()
+    const deliveryMode = options?.deliveryMode === 'foreground' ? 'foreground' : 'background'
     try {
       const result = await driver.callTool(
         'set_value',
@@ -1001,7 +1050,7 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
           element_token: elementToken,
           pid: window.pid,
           value,
-          delivery_mode: 'background',
+          delivery_mode: deliveryMode,
         }),
         signal ? { signal } : undefined,
       )
@@ -1011,9 +1060,28 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     }
   }
 
-  async typeText(window: DiscoveredWindow, text: string, signal?: AbortSignal): Promise<ComputerActionOutcome> {
+  async typeText(
+    window: DiscoveredWindow,
+    text: string,
+    signal?: AbortSignal,
+    options?: { deliveryMode?: ComputerInputDeliveryMode },
+  ): Promise<ComputerActionOutcome> {
     const { sdk, driver } = await this.ensureDriver()
     try {
+      if (options?.deliveryMode === 'foreground') {
+        const fgTarget = foregroundWindowTarget(window)
+        if (!fgTarget.ok) return fgTarget.outcome
+        const result = await driver.callTool(
+          'type_text',
+          JSON.stringify({
+            text,
+            target: fgTarget.target,
+            delivery_mode: 'foreground',
+          }),
+          signal ? { signal } : undefined,
+        )
+        return toolResultToOutcome(result)
+      }
       const result = await driver.typeText(
         sdk.TypeTextInput.new({
           text,
@@ -1032,9 +1100,25 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     key: string,
     modifiers?: string[],
     signal?: AbortSignal,
+    options?: { deliveryMode?: ComputerInputDeliveryMode },
   ): Promise<ComputerActionOutcome> {
     const { sdk, driver } = await this.ensureDriver()
     try {
+      if (options?.deliveryMode === 'foreground') {
+        const fgTarget = foregroundWindowTarget(window)
+        if (!fgTarget.ok) return fgTarget.outcome
+        const result = await driver.callTool(
+          'press_key',
+          JSON.stringify({
+            key,
+            ...(modifiers && modifiers.length > 0 ? { modifiers } : {}),
+            target: fgTarget.target,
+            delivery_mode: 'foreground',
+          }),
+          signal ? { signal } : undefined,
+        )
+        return toolResultToOutcome(result)
+      }
       const result = await driver.pressKey(
         sdk.PressKeyInput.new({
           key,
@@ -1056,6 +1140,7 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     direction: ComputerScrollDirection,
     amount: number,
     signal?: AbortSignal,
+    options?: { deliveryMode?: ComputerInputDeliveryMode },
   ): Promise<ComputerActionOutcome> {
     const { sdk, driver } = await this.ensureDriver()
     const mappedDirection =
@@ -1067,6 +1152,24 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
             ? sdk.ScrollDirection.Left
             : sdk.ScrollDirection.Right
     try {
+      if (options?.deliveryMode === 'foreground') {
+        const fgTarget = foregroundWindowTarget(window)
+        if (!fgTarget.ok) return fgTarget.outcome
+        const result = await driver.callTool(
+          'scroll',
+          JSON.stringify({
+            x,
+            y,
+            direction,
+            by: 'line',
+            amount: Math.max(1, Math.round(amount)),
+            target: fgTarget.target,
+            delivery_mode: 'foreground',
+          }),
+          signal ? { signal } : undefined,
+        )
+        return toolResultToOutcome(result)
+      }
       const result = await driver.scroll(
         sdk.ScrollInput.new({
           x,

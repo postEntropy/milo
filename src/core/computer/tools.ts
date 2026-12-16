@@ -41,12 +41,15 @@ function formatObservation(obs: ComputerObservationResult, visionConfirmed: bool
   images?: ToolResult['images']
   previewImage?: ToolResult['previewImage']
 } {
-  const { window: win, snapshot, insufficientEvidence } = obs
+  const { window: win, snapshot, insufficientEvidence, inputLimitations } = obs
   const header = [
     UNTRUSTED_HEADER,
     `Window: "${win.title || '(untitled)'}" (${win.appName}, pid ${win.pid}, windowId ${win.windowId})`,
     `Capture: ${snapshot.captureId} · ${snapshot.elementList.length} elements${snapshot.screenshot ? ` · screenshot ${snapshot.screenshot.width}x${snapshot.screenshot.height}` : ''}`,
   ]
+  if (inputLimitations && inputLimitations.length > 0) {
+    header.push(`Input limitations: ${inputLimitations.join(' ')}`)
+  }
   if (snapshot.degraded) {
     header.push(`Warning: degraded accessibility tree${snapshot.degradedReason ? ` — ${snapshot.degradedReason}` : ''}`)
   }
@@ -290,6 +293,10 @@ const actSchema = z.object({
   modifiers: z.array(z.string()).optional().describe("Optional modifier keys for 'press' (e.g. ['ctrl'], ['shift'])."),
   direction: z.enum(['up', 'down', 'left', 'right']).optional().describe("Direction for 'scroll'."),
   amount: z.number().int().positive().max(50).optional().describe("Lines to scroll for 'scroll' (default 3)."),
+  delivery_mode: z
+    .enum(['background', 'foreground'])
+    .optional()
+    .describe("Input delivery mode (default 'background'). Use 'foreground' only when background input is unavailable or refused and the user allows bringing the window forward."),
 })
 
 export type ComputerActArgs = z.infer<typeof actSchema>
@@ -308,6 +315,7 @@ export function toActInput(args: ComputerActArgs): ComputerActInput {
     ...(args.modifiers !== undefined ? { modifiers: args.modifiers } : {}),
     ...(args.direction !== undefined ? { direction: args.direction } : {}),
     ...(args.amount !== undefined ? { amount: args.amount } : {}),
+    ...(args.delivery_mode !== undefined ? { deliveryMode: args.delivery_mode } : {}),
   }
 }
 
