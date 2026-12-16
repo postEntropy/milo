@@ -49,11 +49,15 @@ class ScriptedProvider implements Provider {
   readonly efforts: (ReasoningEffort | undefined)[] = []
   /** What the execution log would call each call, in order. */
   readonly purposes: string[] = []
+  /** The maxTokens ceiling each summary call asked for, in order. */
+  readonly maxTokens: (number | undefined)[] = []
   /** The words each call was handed, in order. */
   readonly prompts: string[] = []
   failing = false
   /** Refuses any request that names an effort, the way a provider without the field would. */
   rejectsEffort = false
+  /** Simulates a reasoning model spending the entire output ceiling before emitting visible text. */
+  emptyOnLengthBelow = 0
   /** Never answers: waits for the caller's budget to cut it off, the way a slow provider does. */
   hanging = false
 
@@ -67,6 +71,7 @@ class ScriptedProvider implements Provider {
       .join(' ')).join('\n'))
     if (!req.tools) {
       this.efforts.push(req.reasoningEffort)
+      this.maxTokens.push(req.maxTokens)
       if (this.hanging) {
         await new Promise<void>((resolve) =>
           req.signal?.addEventListener('abort', () => resolve(), { once: true }),
@@ -75,6 +80,11 @@ class ScriptedProvider implements Provider {
       }
       if (this.failing) throw new Error('summary failed')
       if (this.rejectsEffort && req.reasoningEffort) throw new Error('unknown field: reasoning_effort')
+      if (this.emptyOnLengthBelow > 0 && (req.maxTokens ?? 0) < this.emptyOnLengthBelow) {
+        yield { type: 'reasoning', delta: 'thinking...' }
+        yield { type: 'done', finishReason: 'length' }
+        return
+      }
       yield { type: 'text', delta: 'OLD_TURNS_SUMMARY' }
       yield { type: 'done', finishReason: 'stop' }
       return
@@ -414,6 +424,27 @@ describe('summarize', () => {
     // another warning — and the second call was the one that never got cancelled.
     expect(result).toBeNull()
     expect(provider.efforts).toEqual(['low'])
+  })
+
+  it('retries with a larger token ceiling when reasoning exhausts maxTokens before producing text', async () => {
+    const provider = new ScriptedProvider()
+    provider.emptyOnLengthBelow = 4096
+
+    const result = await summarize({ provider, model: 'm', dropped: longSeed() })
+
+    expect(result).toBe('OLD_TURNS_SUMMARY')
+    expect(provider.maxTokens).toEqual([2048, 4096])
+    expect(provider.efforts).toEqual(['low', undefined])
+  })
+
+  it('returns null when both summary attempts produce empty text', async () => {
+    const provider = new ScriptedProvider()
+    provider.emptyOnLengthBelow = 10_000
+
+    const result = await summarize({ provider, model: 'm', dropped: longSeed() })
+
+    expect(result).toBeNull()
+    expect(provider.efforts).toEqual(['low', undefined])
   })
 })
 

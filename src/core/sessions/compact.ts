@@ -352,8 +352,13 @@ export interface SummarizeOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 20_000
-/** A recap is deliberately short; a low ceiling keeps the fold from generating a second answer. */
-const SUMMARY_MAX_TOKENS = 512
+/**
+ * Compaction asks for a short summary, yet reasoning models spend part of
+ * `maxTokens` thinking before emitting visible text; 2048 keeps the fold
+ * bounded without starving low-effort reasoning.
+ */
+const SUMMARY_MAX_TOKENS = 2048
+const SUMMARY_RETRY_MAX_TOKENS = 4096
 
 const SUMMARY_SYSTEM = `You compress a conversation so it can continue with less context.
 Write a dense summary of the transcript the user provides:
@@ -392,8 +397,8 @@ export async function summarize(options: SummarizeOptions): Promise<string | nul
     purpose: options.purpose ?? 'compaction',
   }
 
-  const asked = await call({ ...request, reasoningEffort: 'low' })
-  if (asked.ok) return asked.text || null
+  const asked = await call({ ...request, reasoningEffort: 'low', maxTokens: SUMMARY_MAX_TOKENS })
+  if (asked.ok) return asked.text
 
   // A cut-off call is not the provider refusing the field: the attempt was ended
   // by its own budget, or because the turn asking for the summary was stopped.
@@ -409,10 +414,10 @@ export async function summarize(options: SummarizeOptions): Promise<string | nul
     return null
   }
 
-  logWarn(`summary failed with the effort hint, asking again without it: ${asked.error}`)
+  logWarn(`summary failed on first attempt, retrying without effort hint: ${asked.error}`)
 
-  const plain = await call(request)
-  if (plain.ok) return plain.text || null
+  const plain = await call({ ...request, maxTokens: SUMMARY_RETRY_MAX_TOKENS })
+  if (plain.ok) return plain.text
   logWarn(`summary failed, dropping the turns plain: ${plain.error}`)
   return null
 }
@@ -423,6 +428,7 @@ interface CallOptions {
   system: string
   messages: Message[]
   reasoningEffort?: ReasoningEffort
+  maxTokens?: number
   timeoutMs: number
   signal?: AbortSignal
   /** What the execution log calls this call. */
@@ -451,7 +457,7 @@ async function call(
       model: options.model,
       system: options.system,
       messages: options.messages,
-      maxTokens: SUMMARY_MAX_TOKENS,
+      maxTokens: options.maxTokens ?? SUMMARY_MAX_TOKENS,
       reasoningEffort: options.reasoningEffort,
       signal: controller.signal,
       trace: { purpose: options.purpose ?? 'compaction' },
@@ -461,6 +467,16 @@ async function call(
     }
     if (finishReason === 'error') {
       return { ok: false, aborted: null, error: 'summary call returned an error finish reason' }
+    }
+    if (!text.trim()) {
+      return {
+        ok: false,
+        aborted: null,
+        error:
+          finishReason === 'length'
+            ? 'summary call hit maxTokens before producing text'
+            : 'summary call returned empty text',
+      }
     }
     return { ok: true, text }
   } catch (error) {
