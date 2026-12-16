@@ -13,6 +13,7 @@ struct MainTabView: View {
     @State private var settings = false
     @State private var hiddenByTab: [AppTab: Bool] = [:]
     @State private var keyboardVisible = false
+    @State private var bottomSafeArea: CGFloat = 0
     @Namespace private var tabPillNamespace
 
     private var showsTabBar: Bool {
@@ -61,7 +62,6 @@ struct MainTabView: View {
                 .zIndex(selectedTab == .hub ? 1 : 0)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
             .mask {
                 VStack(spacing: 0) {
                     Color.black
@@ -71,10 +71,10 @@ struct MainTabView: View {
                             startPoint: .top,
                             endPoint: .bottom
                         )
-                        .frame(height: 20)
+                        .frame(height: MiloTheme.Space.two)
                     }
                 }
-                .ignoresSafeArea(edges: .top)
+                .padding(.top, -200)
             }
 
             if showsTabBar {
@@ -83,8 +83,9 @@ struct MainTabView: View {
             }
         }
         .miloWallpaperBackground()
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomSafeArea = $0 }
         .environment(\.symbolVariants, .none)
-        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: showsTabBar)
+        .animation(showsTabBar ? .spring(response: 0.28, dampingFraction: 0.88) : nil, value: showsTabBar)
         .sensoryFeedback(.selection, trigger: selectedTab)
         .task { await model.start(at: account) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
@@ -151,7 +152,7 @@ struct MainTabView: View {
         }
         .padding(.horizontal, MiloTheme.Space.four)
         .padding(.top, 2)
-        .padding(.bottom, 2)
+        .padding(.bottom, bottomSafeArea > 16 ? -min(10, bottomSafeArea - 16) : 2)
     }
 
     private func tabBarButton<Icon: View>(
