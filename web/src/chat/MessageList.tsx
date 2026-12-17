@@ -419,10 +419,16 @@ function ComputerToolGroup({
           onClick={() => setOpen((v) => !v)}
         >
           <code>
-            <Icon className="tool-mark" name={toolIconName(latest.name)} size={14} />
-            <span className="tool-name">{label}</span>
-            {value && <span className="tool-value">{value}</span>}
-            <span className="tool-value">· {steps.length} actions</span>
+            <Icon className="tool-mark" name={toolIconName(running ? latest.name : 'computer_act')} size={14} />
+            {running ? (
+              <>
+                <span className="tool-name">{label}</span>
+                {value && <span className="tool-value">{value}</span>}
+                <span className="tool-value">· {steps.length} actions</span>
+              </>
+            ) : (
+              <span className="tool-name">{steps.length} desktop actions</span>
+            )}
             {failed > 0 && (
               <span className="tool-failed">{failed === steps.length ? 'all failed' : `${failed} failed`}</span>
             )}

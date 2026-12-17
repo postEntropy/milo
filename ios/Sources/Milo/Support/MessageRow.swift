@@ -1072,8 +1072,10 @@ struct ToolChain: View {
 /// the latest desktop action, expanding all steps on tap.
 struct ComputerToolGroup: View {
     let calls: [ToolMark]
-    @State private var expanded = false
+    @AppStorage("tools-folded") private var foldedByDefault = false
+    @State private var chosen: Bool?
 
+    private var expanded: Bool { chosen ?? !foldedByDefault }
     private var running: Bool { calls.contains { $0.state == "running" } }
     private var failedCount: Int { calls.filter { $0.state == "failed" }.count }
     private var latest: ToolMark { calls.last! }
@@ -1089,21 +1091,21 @@ struct ComputerToolGroup: View {
     var body: some View {
         VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
             Button {
-                withAnimation(.easeInOut(duration: 0.22)) { expanded.toggle() }
+                withAnimation(.easeInOut(duration: 0.22)) { chosen = !expanded }
             } label: {
                 HStack(alignment: .center, spacing: MiloTheme.Space.two) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(MiloTheme.muted)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
-                    Image(systemName: ToolIcons.symbol(latest.name))
+                    Image(systemName: ToolIcons.symbol(running ? latest.name : "computer_act"))
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(markColor)
                     if running {
                         Glare(text: "\(latestText) · \(calls.count) actions", font: MiloTheme.Text.body)
                             .lineLimit(1)
                     } else {
-                        Text("\(latestText) · \(calls.count) actions")
+                        Text("\(calls.count) desktop actions")
                             .font(MiloTheme.Text.body)
                             .foregroundStyle(failedCount > 0 ? MiloTheme.danger : MiloTheme.muted)
                             .lineLimit(1)
