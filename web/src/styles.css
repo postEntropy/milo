@@ -614,7 +614,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-content .tool-line .tool-value { overflow: hidden; flex: 0 1 auto; min-width: 0; color: var(--muted); text-overflow: ellipsis; }
 .message-content .tool-line .tool-failed { flex: none; color: var(--danger); font-family: var(--font-body); }
 .tool-line code .tool-mark { flex: none; align-self: center; }
-:where(.message-content .tool-line).running code { --glare-dim: var(--muted); }
+.message-content .tool-line.running code { --glare-dim: var(--muted); }
 .message-content .tool-line.running .tool-name,
 .message-content .tool-line.running .tool-value { color: transparent; }
 .tool-call { display: flex; flex-direction: column; gap: var(--space-3); }
@@ -641,6 +641,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .tool-change-more { color: var(--muted); font: var(--text-xs) var(--font-mono); }
 .tool-run { display: flex; flex-direction: column; gap: var(--space-2); }
 
+.message-content .tool-line.running code,
 .glare {
   --glare-dim: var(--wait-dim);
   flex: 0 1 auto;
@@ -2455,7 +2456,7 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
   0%, 100% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 0 var(--accent-wash); }
   50% { opacity: .55; transform: scale(.88); box-shadow: 0 0 0 4px var(--accent-wash); }
 }
-.message.assistant.is-streaming .message-content::after { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: fade-in var(--motion-fast) var(--ease-standard) backwards, stream-pulse 1.6s ease-in-out infinite; }
+.message.assistant.is-streaming .message-content:not(:has(.tool-line.running))::after { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: fade-in var(--motion-fast) var(--ease-standard) backwards, stream-pulse 1.6s ease-in-out infinite; }
 
 /* Something new opened in the panel while it was folded away: one dot on its toggle, once. */
 .panel-toggle { position: relative; }
