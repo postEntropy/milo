@@ -101,7 +101,8 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
   const change = tool.change && tool.change.length > 0 ? tool.change : null
   const result = tool.result || null
   const preview = tool.preview ?? null
-  const hasDetail = change !== null || result !== null || preview !== null || !!tool.input
+  const images = tool.images && tool.images.length > 0 ? tool.images : null
+  const hasDetail = change !== null || result !== null || preview !== null || images !== null || !!tool.input
   const canOpen = hasDetail || tool.state === 'running'
   const bot = extractToolBot(tool, crewBots)
   const routine = bot ? null : extractCreatedRoutine(tool, { sessionId })
@@ -236,6 +237,7 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
       {open && change && <ToolChange files={change} />}
       {open && !bot && !change && result && <ToolResult text={result} />}
       {open && !bot && preview && <ToolPreview id={preview.id} callId={tool.callId} sessionId={sessionId} width={preview.width} height={preview.height} />}
+      {open && !bot && images && <ToolImages items={images} />}
       {open && !hasDetail && <div className="tool-result tool-running" role="status">{tool.state === 'running' ? 'Tool is still running.' : 'No output is available.'}</div>}
     </div>
   )
@@ -370,6 +372,46 @@ function ToolPreview({ id, callId, sessionId, width, height }: { id: string; cal
       ) : (
         <div className="tool-preview-note" role="status">Loading preview…</div>
       )}
+    </div>
+  )
+}
+
+/**
+ * Persisted images returned by a tool call (such as `view_image`), loaded only
+ * while its tool row is expanded and zoomable in `ImageViewer`.
+ */
+function ToolImages({ items }: { items: FrameAttachment[] }) {
+  const [open, setOpen] = useState<FrameAttachment | null>(null)
+  const [failed, setFailed] = useState<Record<string, boolean>>({})
+  const close = useCallback((): void => setOpen(null), [])
+
+  return (
+    <div className="tool-result tool-preview tool-images">
+      {items.map((item) => {
+        const src = attachmentUrl(item.id)
+        if (failed[item.id]) {
+          return <div key={item.id} className="tool-preview-note" role="status">Image unavailable.</div>
+        }
+        return (
+          <button
+            key={item.id}
+            className="tool-preview-btn"
+            type="button"
+            title={`Open ${item.name}`}
+            aria-label={`Open ${item.name}`}
+            onClick={() => setOpen(item)}
+          >
+            <img
+              className="tool-preview-img"
+              src={src}
+              alt={item.name}
+              loading="lazy"
+              onError={() => setFailed((current) => ({ ...current, [item.id]: true }))}
+            />
+          </button>
+        )
+      })}
+      {open && <ImageViewer src={attachmentUrl(open.id)} name={open.name} onClose={close} />}
     </div>
   )
 }

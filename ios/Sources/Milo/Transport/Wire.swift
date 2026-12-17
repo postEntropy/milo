@@ -159,6 +159,8 @@ struct ToolMark: Decodable, Hashable {
     var preview: ToolPreviewRef?
     /// Tool call id bound to `preview` so preview requests verify the exact call.
     var callId: String?
+    /// Persisted images returned by this call (`view_image`, browser shots).
+    var images: [FrameAttachment]?
 }
 
 /// One line of a change: the number it had, the number it has, and whether it arrived,
@@ -477,7 +479,7 @@ enum AgentEvent: Decodable {
     case textDelta(String)
     case reasoningDelta(String, replayed: Bool)
     case toolStart(id: String, name: String, text: String?, input: String?)
-    case toolEnd(id: String, name: String, isError: Bool, drawFailure: Bool, result: String?, change: [FileChange]?, preview: ToolPreviewRef?)
+    case toolEnd(id: String, name: String, isError: Bool, drawFailure: Bool, result: String?, change: [FileChange]?, preview: ToolPreviewRef?, images: [FrameAttachment]?)
     case todo([TodoItem])
     /// The project's checks after a turn that wrote. The words are the core's, so
     /// the phone says what the browser and the terminal say.
@@ -506,7 +508,7 @@ enum AgentEvent: Decodable {
     case other
 
     private enum CodingKeys: String, CodingKey {
-        case input, type, delta, replayed, id, name, isError, drawFailure, items, message, render, draft, text, finishReason, result, ok, change, preview
+        case input, type, delta, replayed, id, name, isError, drawFailure, items, message, render, draft, text, finishReason, result, ok, change, preview, images
         case inputTokens, outputTokens, ms, added, removed, compacted, label
         case folded, tokens, summarized, ids
         case bot, status, error
@@ -540,7 +542,8 @@ enum AgentEvent: Decodable {
                 drawFailure: read(.drawFailure, false),
                 result: readText(.result),
                 change: (try? container.decodeIfPresent([FileChange].self, forKey: .change)) ?? nil,
-                preview: (try? container.decodeIfPresent(ToolPreviewRef.self, forKey: .preview)) ?? nil
+                preview: (try? container.decodeIfPresent(ToolPreviewRef.self, forKey: .preview)) ?? nil,
+                images: (try? container.decodeIfPresent([FrameAttachment].self, forKey: .images)) ?? nil
             )
         case "todo": self = .todo(read(.items, []))
         case "verification": self = .verification(text: readText(.text) ?? "", ok: read(.ok, false))

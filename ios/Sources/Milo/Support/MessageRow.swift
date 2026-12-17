@@ -1130,19 +1130,25 @@ struct ToolRow: View {
                 .accessibilityLabel(opensDrawer ? detailLabel : (showingResult ? detailHiddenLabel : detailLabel))
 
                 if !opensDrawer && showingResult {
-                    Group {
-                        if let change = tool.change, !change.isEmpty {
-                            changeBody(change)
-                        } else {
-                            toolDetailBody(input: tool.input, output: tool.result)
-                        }
-                    }
-                    .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.22)) { showingResult = false }
+                    let hasTextDetail = !(tool.input?.isEmpty ?? true) || !(tool.result?.isEmpty ?? true)
+                    if let change = tool.change, !change.isEmpty {
+                        changeBody(change)
+                            .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.22)) { showingResult = false }
+                            }
+                    } else if hasTextDetail || (tool.preview == nil && (tool.images?.isEmpty ?? true)) {
+                        toolDetailBody(input: tool.input, output: tool.result)
+                            .contentShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                            .onTapGesture {
+                                withAnimation(.easeInOut(duration: 0.22)) { showingResult = false }
+                            }
                     }
                     if let preview = tool.preview {
                         ToolPreviewView(preview: preview, callId: tool.callId)
+                    }
+                    if let images = tool.images, !images.isEmpty {
+                        ToolImagesView(items: images)
                     }
                 }
             } else {
@@ -1786,6 +1792,7 @@ struct ToolRow: View {
         if let input = tool.input, !input.isEmpty { return true }
         if let change = tool.change, !change.isEmpty { return true }
         if tool.preview != nil { return true }
+        if let images = tool.images, !images.isEmpty { return true }
         return !(tool.result?.isEmpty ?? true)
     }
 
@@ -2369,6 +2376,26 @@ private struct ToolPreviewView: View {
             state = .expired
         case .unavailable:
             state = .failed
+        }
+    }
+}
+
+/// Persisted images returned by a tool call (such as `view_image`), loaded only while its row is expanded.
+private struct ToolImagesView: View {
+    let items: [FrameAttachment]
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+            ForEach(items) { item in
+                if let url = model.attachmentURL(item.id) {
+                    Picture(url: url, alt: item.name, maxWidth: .infinity, maxHeight: 320)
+                } else {
+                    Text("Image unavailable.")
+                        .font(MiloTheme.Text.meta)
+                        .foregroundStyle(MiloTheme.muted)
+                }
+            }
         }
     }
 }

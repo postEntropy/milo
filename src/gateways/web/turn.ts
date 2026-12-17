@@ -55,7 +55,8 @@ export function displayEvent(event: AgentEvent, turnId: string, display: Display
     const result = display.tools === 'full' ? toolResult(event.result) : ''
     const change = display.tools === 'full' ? event.change : undefined
     const preview = display.tools === 'full' ? event.preview : undefined
-    send({ type: 'event', turnId, event: { ...event, result, change, preview, drawFailure: drawsToolFailure(event.name) } })
+    const images = display.tools === 'full' && event.images && event.images.length > 0 ? event.images : undefined
+    send({ type: 'event', turnId, event: { ...event, result, change, preview, images, drawFailure: drawsToolFailure(event.name) } })
     return
   }
   // A thought always rides, whatever the display: `collapsed` draws it folded, and

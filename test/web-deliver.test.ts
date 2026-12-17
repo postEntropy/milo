@@ -360,6 +360,75 @@ describe('a file a client sends with a message', () => {
     const session = await runtime.getSession({ gateway: 'web', chatId: CHAT })
     expect(session.messages).toEqual([])
   })
+
+  it('registers view_image results on live tool-end and reloaded transcripts', async () => {
+    const picture = path.join(home, 'current.png')
+    // Valid 1x1 PNG bytes.
+    writeFileSync(
+      picture,
+      Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=', 'base64'),
+    )
+    let calls = 0
+    const provider: Provider = {
+      id: 'view-image-test',
+      async *stream(): AsyncGenerator<StreamEvent> {
+        calls += 1
+        if (calls === 1) {
+          yield { type: 'tool-call', id: 'c1', name: 'view_image', args: { path: picture } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        yield { type: 'text', delta: 'Looked at it.' }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+
+    const runtime = buildWith(provider)
+    const hub = new WebHub(runtime)
+    const frames: ServerFrame[] = []
+    const client = { send: (frame: ServerFrame) => frames.push(frame) }
+    await hub.connect(client, CHAT)
+    frames.length = 0
+
+    hub.handle(client, { type: 'send', text: 'check current.png' }, CHAT)
+    expect(await waitFor(() => frames.some((frame) => frame.type === 'turn-end'))).toBe(true)
+
+    const toolEnd = frames.find(
+      (frame): frame is Extract<ServerFrame, { type: 'event' }> =>
+        frame.type === 'event' && frame.event.type === 'tool-end' && frame.event.name === 'view_image',
+    )
+    expect(toolEnd?.event.type === 'tool-end' ? toolEnd.event.images : undefined).toEqual([
+      expect.objectContaining({ name: 'current.png', mimeType: 'image/png', image: true }),
+    ])
+    const liveAttachmentId = toolEnd?.event.type === 'tool-end' ? toolEnd.event.images?.[0]?.id : undefined
+    expect(liveAttachmentId && hub.attachment(liveAttachmentId)?.path).toBeTruthy()
+
+    const session = await runtime.getSession({ gateway: 'web', chatId: CHAT })
+    const displayed = transcriptOf(session.messages, (file) => hub.register(file))
+    const toolPart = displayed.flatMap((message) => message.parts).find((part) => part.kind === 'tool')
+    expect(toolPart).toMatchObject({
+      kind: 'tool',
+      tool: {
+        name: 'view_image',
+        images: [expect.objectContaining({ id: liveAttachmentId, name: 'current.png', mimeType: 'image/png', image: true })],
+      },
+    })
+
+    // If the cached image on disk is later evicted, reloading still keeps the attachment metadata
+    // with size 0 rather than silently dropping the tool row's image reference.
+    const registered = hub.attachment(liveAttachmentId!)
+    expect(registered).toBeTruthy()
+    rmSync(registered!.path, { force: true })
+    const reloaded = transcriptOf(session.messages, (file) => hub.register(file))
+    const reloadedTool = reloaded.flatMap((message) => message.parts).find((part) => part.kind === 'tool')
+    expect(reloadedTool).toMatchObject({
+      kind: 'tool',
+      tool: {
+        name: 'view_image',
+        images: [expect.objectContaining({ id: liveAttachmentId, name: 'current.png', size: 0 })],
+      },
+    })
+  })
 })
 
 const tick = (ms = 10): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))

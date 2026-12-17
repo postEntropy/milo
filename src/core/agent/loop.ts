@@ -553,6 +553,10 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
           const call = run[at]
           yield { type: 'tool-start', id: call.id, name: call.name, args: call.args }
           const result = pending ? await pending[at] : await executeTraced(call)
+          const images: ImageRef[] = result.ephemeralImages
+            ? (result.images ?? []).filter((img) => Boolean(img.data)).map((img) => ({ mimeType: img.mimeType, path: '', inlineData: img.data }))
+            : await persistImages(result.images)
+          const persistedImages = result.ephemeralImages ? [] : images
           yield {
             type: 'tool-end',
             id: call.id,
@@ -561,6 +565,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
             isError: Boolean(result.isError),
             ...(result.change && result.change.length > 0 ? { change: result.change } : {}),
             ...(result.previewImage ? { previewImage: result.previewImage } : {}),
+            ...(persistedImages.length > 0 ? { persistedImages } : {}),
           }
           // Said whether or not the call reported a failure: a command that exits nonzero
           // has usually written some of what it was doing, and a screen left showing the
@@ -575,9 +580,6 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
           // The panel is the same shape of display state: the web gateway resolves
           // the request into a view, and none of it goes back to the model.
           if (result.panel) yield { type: 'panel', request: result.panel }
-          const images: ImageRef[] = result.ephemeralImages
-            ? (result.images ?? []).filter((img) => Boolean(img.data)).map((img) => ({ mimeType: img.mimeType, path: '', inlineData: img.data }))
-            : await persistImages(result.images)
           results.push(result)
           answeredIds.add(call.id)
           messages.push({

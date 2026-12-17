@@ -263,4 +263,84 @@ describe('web Settings reads a routine’s runs', () => {
     expect(status.failure).toBeNull()
     expect(status.messages.length).toBeGreaterThan(0)
   })
+
+  it('registers view_image results in live and reopened routine transcripts, and errors without a file registry', async () => {
+    writeConfig()
+    const picture = path.join(home, 'routine-check.png')
+    writeFileSync(
+      picture,
+      Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=', 'base64'),
+    )
+    let resolveSecondStep!: () => void
+    const secondStepGate = new Promise<void>((resolve) => { resolveSecondStep = resolve })
+    const viewProvider = (holdSecondStep = false): Provider => {
+      let calls = 0
+      return {
+        id: 'test',
+        async *stream(): AsyncGenerator<StreamEvent> {
+          calls += 1
+          if (calls === 1) {
+            yield { type: 'tool-call', id: 'c1', name: 'view_image', args: { path: picture } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (holdSecondStep) {
+            await secondStepGate
+          }
+          yield { type: 'text', delta: 'checked it' }
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      }
+    }
+
+    const served: string[] = []
+    const runtime = build(viewProvider(true))
+    const settings = new WebSettings(runtime, home, registry(served))
+    const created = await settings.handle('routine-add', {
+      prompt: 'inspect the screenshot',
+      every: '6h',
+      target: { gateway: 'web', chatId: CHAT },
+    }) as { routine: { id: string } }
+
+    const started = await settings.handle('routine-run', { id: created.routine.id, async: true }) as { runId: string }
+    let liveStatus = await settings.handle('run-status', { id: started.runId }) as { running: boolean; failure: string | null; messages: TranscriptMessage[] }
+    for (let i = 0; i < 40 && !liveStatus.messages.flatMap((m) => m.parts).some((p) => p.kind === 'tool' && p.tool.state === 'done'); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      liveStatus = await settings.handle('run-status', { id: started.runId }) as { running: boolean; failure: string | null; messages: TranscriptMessage[] }
+    }
+    expect(liveStatus.running).toBe(true)
+    expect(served).toContain('routine-check.png')
+    expect(liveStatus.messages.flatMap((m) => m.parts).find((p) => p.kind === 'tool')).toMatchObject({
+      kind: 'tool',
+      tool: { name: 'view_image', state: 'done', images: [expect.objectContaining({ name: 'routine-check.png' })] },
+    })
+
+    resolveSecondStep()
+    let settledStatus = await settings.handle('run-status', { id: started.runId }) as { running: boolean; failure: string | null; messages: TranscriptMessage[] }
+    for (let i = 0; i < 40 && settledStatus.running; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      settledStatus = await settings.handle('run-status', { id: started.runId }) as { running: boolean; failure: string | null; messages: TranscriptMessage[] }
+    }
+    expect(settledStatus.running).toBe(false)
+    expect(settledStatus.failure).toBeNull()
+
+    const reopened = await settings.handle('run-transcript', { id: started.runId }) as TranscriptMessage[]
+    expect(reopened.flatMap((m) => m.parts).find((p) => p.kind === 'tool')).toMatchObject({
+      kind: 'tool',
+      tool: { name: 'view_image', images: [expect.objectContaining({ name: 'routine-check.png' })] },
+    })
+
+    const noRegistrySameStore = new WebSettings(runtime, home)
+    await expect(noRegistrySameStore.handle('run-transcript', { id: started.runId })).rejects.toThrow("web server's file registry")
+
+    const noRegistryLiveSettings = new WebSettings(build(viewProvider(false)), home)
+    const noRegistryLive = await noRegistryLiveSettings.handle('routine-run', { id: created.routine.id, async: true }) as { runId: string }
+    let failedLive = await noRegistryLiveSettings.handle('run-status', { id: noRegistryLive.runId }) as { running: boolean; failure: string | null }
+    for (let i = 0; i < 40 && failedLive.running; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      failedLive = await noRegistryLiveSettings.handle('run-status', { id: noRegistryLive.runId }) as { running: boolean; failure: string | null }
+    }
+    expect(failedLive.running).toBe(false)
+    expect(failedLive.failure).toContain("web server's file registry")
+  })
 })

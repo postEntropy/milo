@@ -128,6 +128,25 @@ describe('web protocol', () => {
     expect(output[1]).toMatchObject({ event: { type: 'tool-end', change: undefined } })
   })
 
+  it('carries tool images at the level that draws detail, and withholds them below', () => {
+    const images = [{ id: 'img-1', name: 'current.png', mimeType: 'image/png', size: 12, image: true }]
+    output.length = 0
+    displayEvent(
+      { type: 'tool-end', id: '1', name: 'view_image', result: 'Looking at current.png.', isError: false, images },
+      'turn',
+      { tools: 'full', thinking: 'expanded' },
+      send as never,
+    )
+    displayEvent(
+      { type: 'tool-end', id: '2', name: 'view_image', result: 'Looking at current.png.', isError: false, images },
+      'turn',
+      { tools: 'name', thinking: 'expanded' },
+      send as never,
+    )
+    expect(output[0]).toMatchObject({ event: { type: 'tool-end', images } })
+    expect(output[1]).toMatchObject({ event: { type: 'tool-end', images: undefined } })
+  })
+
   it('keeps failures visible when tool lines are hidden', () => {
     output.length = 0
     displayEvent({ type: 'tool-start', id: '1', name: 'write_file', args: { path: 'a.txt' } }, 'turn', { tools: 'off', thinking: 'expanded' }, send as never)

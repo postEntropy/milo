@@ -3330,7 +3330,7 @@ final class AppModel {
                     await refreshCrewBots()
                 }
             }
-        case .toolEnd(let id, let name, let isError, let drawFailure, let result, let change, let preview):
+        case .toolEnd(let id, let name, let isError, let drawFailure, let result, let change, let preview, let images):
             let targetIndex = messages.lastIndex { message in
                 !message.isUser && message.parts.contains { part in
                     if case .tool(let tool) = part { return tool.state == "running" && tool.name == name }
@@ -3353,9 +3353,10 @@ final class AppModel {
                         tool.preview = preview
                         tool.callId = id
                     }
+                    if let images, !images.isEmpty { tool.images = images }
                     parts[index] = .tool(tool)
                 } else if isError && drawFailure {
-                    parts.append(.tool(ToolMark(name: name, text: name, state: "failed", preview: preview, callId: id)))
+                    parts.append(.tool(ToolMark(name: name, text: name, state: "failed", preview: preview, callId: id, images: images)))
                 }
                 messages[targetIndex].parts = parts
             }

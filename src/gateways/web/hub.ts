@@ -28,7 +28,7 @@ import { COMMAND_CATALOG } from '../command-catalog.js'
 import type { ClientFrame, FrameAttachment, JobView, PaletteState, PanelInput, PanelKind, PanelState, PanelTab, PanelView, PermissionRequest, SendTarget, ServerFrame, TranscriptMessage } from './protocol.js'
 import { PERMISSION_TIMEOUT_MS, PLAN_APPROVAL, PROTOCOL_VERSION, transcriptChunks } from './protocol.js'
 import { displayEvent, withWords } from './turn.js'
-import { incomingAttachments, panelsOf, transcriptOf } from './transcript.js'
+import { incomingAttachments, panelsOf, registerToolImages, transcriptOf } from './transcript.js'
 import type { PanelFacts } from '../../core/agent/system.js'
 import type { ClientKind } from '../../core/client.js'
 import { resolveToolPath } from '../../core/tools/walk.js'
@@ -1330,6 +1330,7 @@ export class WebHub {
           currentMentions = undefined
           pendingRetry = undefined
           let inBot = false
+          const toolArgs = new Map<string, unknown>()
           for await (const event of turn) {
             if (event.type === 'bot-start') {
               inBot = true
@@ -1353,8 +1354,13 @@ export class WebHub {
               this.broadcastPanel(chat)
               continue
             }
+            if (event.type === 'tool-start') {
+              toolArgs.set(event.id, event.args)
+            }
             if (event.type === 'tool-end') {
-              const { previewImage, ...rest } = event
+              const args = toolArgs.get(event.id)
+              toolArgs.delete(event.id)
+              const { previewImage, persistedImages: rawImages, ...rest } = event
               const preview =
                 previewImage && display.tools === 'full' && sessionId
                   ? await this.previews.put({
@@ -1364,8 +1370,16 @@ export class WebHub {
                       ...previewImage,
                     })
                   : null
+              const images =
+                rawImages && rawImages.length > 0 && display.tools === 'full'
+                  ? registerToolImages(event.name, args, rawImages, (file) => this.register(file))
+                  : undefined
               displayEvent(
-                { ...rest, ...(preview ? { preview } : {}) },
+                {
+                  ...rest,
+                  ...(preview ? { preview } : {}),
+                  ...(images && images.length > 0 ? { images } : {}),
+                },
                 id,
                 display,
                 (frame) => { if (sessionId) this.emitTurn(sessionId, frame) },

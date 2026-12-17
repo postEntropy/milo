@@ -1325,5 +1325,44 @@ describe('runAgent — concurrent tool error & abort pairing', () => {
       vi.useRealTimers()
     }
   })
+
+  it('keeps ephemeral tool images off tool-end while keeping previewImage', async () => {
+    const provider = new ScriptedProvider([
+      [{ type: 'tool-call', id: 'c1', name: 'snap', args: {} }, { type: 'done', finishReason: 'tool_calls' }],
+      [{ type: 'text', delta: 'done' }, { type: 'done', finishReason: 'stop' }],
+    ])
+    const previewImage = { mimeType: 'image/png' as const, data: 'AAAA', width: 10, height: 10 }
+    const registry = new ToolRegistry([
+      {
+        name: 'snap',
+        description: 'snap',
+        schema: z.object({}),
+        async execute() {
+          return {
+            content: 'ok',
+            images: [{ mimeType: 'image/png', data: 'AAAA' }],
+            ephemeralImages: true,
+            previewImage,
+          }
+        },
+      },
+    ])
+
+    const events: AgentEvent[] = []
+    for await (const event of runAgent({
+      provider,
+      model: 'm',
+      tools: registry.specs(),
+      registry,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'snap' }] }],
+      context: { cwd: process.cwd(), signal: new AbortController().signal },
+    })) {
+      events.push(event)
+    }
+
+    const ended = events.find((event) => event.type === 'tool-end')
+    expect(ended).toMatchObject({ type: 'tool-end', id: 'c1', previewImage })
+    expect(ended && 'persistedImages' in ended ? ended.persistedImages : undefined).toBeUndefined()
+  })
 })
 

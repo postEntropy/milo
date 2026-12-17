@@ -8,7 +8,7 @@ import {
 import { isProjectIcon, projectIconNames, type ProjectIcon } from '../../../core/project-icons.js'
 import { readDisplay } from '../../../core/config/load.js'
 import type { ToolMark, TranscriptMessage, TranscriptPart } from '../protocol.js'
-import { transcriptOf, type RegisterFile } from '../transcript.js'
+import { registerToolImages, transcriptOf, type RegisterFile } from '../transcript.js'
 import { drawsToolFailure, toolDraw, toolInput, toolResult, type ToolLevel } from '../../tool-line.js'
 import { sessionId } from './input.js'
 import { optionalText } from './input.js'
@@ -25,6 +25,7 @@ interface ActiveRunState {
   startedAt: number
   parts: TranscriptPart[]
   toolsById: Map<string, ToolMark>
+  toolArgs: Map<string, unknown>
   running: boolean
   failure: string | null
   thoughtMs?: number
@@ -40,7 +41,13 @@ function appendDelta(parts: TranscriptPart[], kind: 'text' | 'reasoning', delta:
   }
 }
 
-function applyRunEvent(state: ActiveRunState, event: AgentEvent, level: ToolLevel): void {
+function requireFileRegistry(files?: { register: RegisterFile }): RegisterFile {
+  return files?.register ?? ((file: { name: string }) => {
+    throw new Error(`Serving ${file.name} needs the web server's file registry.`)
+  })
+}
+
+function applyRunEvent(state: ActiveRunState, event: AgentEvent, level: ToolLevel, register: RegisterFile): void {
   switch (event.type) {
     case 'reasoning-delta':
       appendDelta(state.parts, 'reasoning', event.delta)
@@ -52,6 +59,7 @@ function applyRunEvent(state: ActiveRunState, event: AgentEvent, level: ToolLeve
       appendDelta(state.parts, 'text', event.delta)
       return
     case 'tool-start': {
+      state.toolArgs.set(event.id, event.args)
       const drawn = toolDraw(event.name, event.args, level)
       if (!drawn) return
       const input = level === 'full' ? toolInput(event.name, event.args) : ''
@@ -66,18 +74,26 @@ function applyRunEvent(state: ActiveRunState, event: AgentEvent, level: ToolLeve
       return
     }
     case 'tool-end': {
+      const args = state.toolArgs.get(event.id)
+      state.toolArgs.delete(event.id)
       const existing = state.toolsById.get(event.id)
       const outcome = level === 'full' ? toolResult(event.result) : ''
+      const images =
+        level === 'full' && event.persistedImages?.length
+          ? registerToolImages(event.name, args, event.persistedImages, register)
+          : undefined
       if (existing) {
         existing.state = event.isError ? 'failed' : 'done'
         if (outcome) existing.result = outcome
         if (level === 'full' && event.change && event.change.length > 0) existing.change = event.change
+        if (images && images.length > 0) existing.images = images
       } else if (event.isError && drawsToolFailure(event.name)) {
         const mark: ToolMark = {
           name: event.name,
           text: event.name,
           state: 'failed',
           ...(outcome ? { result: outcome } : {}),
+          ...(images && images.length > 0 ? { images } : {}),
         }
         state.toolsById.set(event.id, mark)
         state.parts.push({ kind: 'tool', tool: mark })
@@ -289,12 +305,12 @@ export class WebRoutineSettings {
     const execution = runRoutineOnce(this.runtime, routine, {
       onStarted: (runId) => {
         startedId = runId
-        active = { startedAt: Date.now(), parts: [], toolsById: new Map(), running: true, failure: null }
+        active = { startedAt: Date.now(), parts: [], toolsById: new Map(), toolArgs: new Map(), running: true, failure: null }
         this.activeRuns.set(runId, active)
         resolveStarted(runId)
       },
       onEvent: (event) => {
-        if (active) applyRunEvent(active, event, level)
+        if (active) applyRunEvent(active, event, level, requireFileRegistry(this.files))
       },
     }).then(
       (result) => {
@@ -356,9 +372,7 @@ export class WebRoutineSettings {
     if (!record) throw new Error('No such run.')
     // A run that delivered a file is only drawable where the files can be
     // served; said rather than dropped, so a picture never vanishes from a run.
-    const register = this.files?.register ?? ((file: { name: string }) => {
-      throw new Error(`Serving ${file.name} needs the web server's file registry.`)
-    })
+    const register = requireFileRegistry(this.files)
     const [opening, ...answered] = record.messages
     const messages = opening?.role === 'user' ? answered : record.messages
     // A run that stayed quiet answered the marker; the page draws what it meant,

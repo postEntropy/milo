@@ -70,6 +70,20 @@ describe('one step of a turn folded into its message', () => {
     expect(next.waitPhase).toBe('waiting-response')
   })
 
+  it('attaches tool-end images onto the settled tool mark', () => {
+    const running: TranscriptPart = { kind: 'tool', tool: { name: 'view_image', text: 'Viewed image current.png', state: 'running' } }
+    const images = [{ id: 'img-1', name: 'current.png', mimeType: 'image/png', size: 64, image: true }]
+    const next = applyEvent(message([running], 'tool'), {
+      type: 'tool-end',
+      id: 'c1',
+      name: 'view_image',
+      result: 'Looking at current.png.',
+      isError: false,
+      images,
+    })
+    expect(next.parts[0]).toMatchObject({ kind: 'tool', tool: { state: 'done', images } })
+  })
+
   it('says a failure that would otherwise go unsaid, even with no line to put it on', () => {
     const next = applyEvent(message([], 'tool'), { type: 'tool-end', id: 'c1', name: 'shell_command', result: 'boom', isError: true })
     expect(next.parts[0]).toMatchObject({ kind: 'tool', tool: { name: 'shell_command', state: 'failed', result: 'boom' } })

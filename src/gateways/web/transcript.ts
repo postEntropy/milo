@@ -1,10 +1,11 @@
+import { posix as pathPosix } from 'node:path'
 import { thoughtLabel } from '../../core/sessions/format.js'
 import type { FileChange } from '../../core/change.js'
 import type { OutgoingFile } from '../../core/outgoing.js'
 import { genUiFromArgs } from '../../core/genui.js'
 import { GenUiFence } from '../../core/genui-fence.js'
 import type { PanelRequest } from '../../core/panel.js'
-import type { BotAuthor, Message } from '../../core/providers/types.js'
+import type { BotAuthor, ImageRef, Message } from '../../core/providers/types.js'
 import { sourcesOfTurn } from '../../core/sources.js'
 import { todosFromArgs } from '../../core/todos.js'
 import { rawTurn } from '../raw.js'
@@ -14,12 +15,86 @@ import type { FrameAttachment, ToolState, TranscriptMessage, TranscriptPart } fr
 /** Notes a file a transcript drew and describes it for the browser. */
 export type RegisterFile = (file: OutgoingFile) => FrameAttachment
 
+const IMAGE_EXTENSION: Record<ImageRef['mimeType'], string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+}
+
+function toolImageName(
+  toolName: string,
+  args: unknown,
+  image: ImageRef,
+  index: number,
+  total: number,
+): string {
+  if (toolName === 'view_image' && args && typeof args === 'object' && !Array.isArray(args)) {
+    const rawPath = (args as Record<string, unknown>).path
+    if (typeof rawPath === 'string' && rawPath.trim()) {
+      const name = pathPosix.basename(rawPath.trim().replaceAll('\\', '/'))
+      if (name && name !== '.' && name !== '..') {
+        if (total <= 1) return name
+        const ext = pathPosix.extname(name)
+        const stem = ext ? name.slice(0, -ext.length) : name
+        return `${stem}-${index + 1}${ext}`
+      }
+    }
+  }
+  if (toolName === 'browser_snapshot') {
+    const suffix = total > 1 ? `-${index + 1}` : ''
+    return `browser-snapshot${suffix}.${IMAGE_EXTENSION[image.mimeType]}`
+  }
+  const base = pathPosix.basename(image.path.replaceAll('\\', '/'))
+  return base && base !== '.' && base !== '..'
+    ? base
+    : `image-${index + 1}.${IMAGE_EXTENSION[image.mimeType]}`
+}
+
+/** Registers persisted tool-result images so Web and iOS can load them via `/attachment/<id>`. */
+export function registerToolImages(
+  toolName: string,
+  args: unknown,
+  images: ImageRef[] | undefined,
+  register: RegisterFile,
+): FrameAttachment[] {
+  if (!images || images.length === 0) return []
+  const persisted = images.filter((image) => Boolean(image.path))
+  return persisted.map((image, index) =>
+    register({
+      path: image.path,
+      name: toolImageName(toolName, args, image, index, persisted.length),
+      mimeType: image.mimeType,
+    }),
+  )
+}
+
 /** The incoming files shown with a user message, in live turns and history. */
 export function incomingAttachments(content: Message['content'], register: RegisterFile): FrameAttachment[] {
   return content.flatMap((part) =>
     (part.type === 'image' && !part.derivedFromDocument) || part.type === 'document' || part.type === 'audio'
       ? [register({ path: part.path, name: part.name, mimeType: part.mimeType })]
       : [])
+}
+
+type ToolOutcome = { failed: boolean; result: string; change?: FileChange[]; images?: ImageRef[] }
+
+function outcomesAfter(messages: Message[], assistantIndex: number): Map<string, ToolOutcome> {
+  const outcomes = new Map<string, ToolOutcome>()
+  for (let index = assistantIndex + 1; index < messages.length; index += 1) {
+    const next = messages[index]!
+    if (next.internal) continue
+    if (next.role !== 'tool') break
+    for (const part of next.content) {
+      if (part.type === 'tool-result') {
+        outcomes.set(part.id, {
+          failed: part.isError === true,
+          result: part.content,
+          ...(part.change && part.change.length > 0 ? { change: part.change } : {}),
+          ...(part.images && part.images.length > 0 ? { images: part.images } : {}),
+        })
+      }
+    }
+  }
+  return outcomes
 }
 
 /**
@@ -52,38 +127,30 @@ export function transcriptOf(
   /** The assistant and `tool` messages behind the group being built, for its raw. */
   let sources: Message[] = []
 
-  // What became of each call. The result rides on a message of its own, after the
-  // call, so every outcome is gathered before anything is drawn: a line that cannot
-  // say it failed is a line that lies — and the result is kept with it for the detail
-  // under the line.
-  const outcomes = new Map<string, { failed: boolean; result: string; change?: FileChange[] }>()
-  for (const message of messages) {
-    if (message.role !== 'tool') continue
-    for (const part of message.content) {
-      if (part.type === 'tool-result') {
-        outcomes.set(part.id, {
-          failed: part.isError === true,
-          result: part.content,
-          ...(part.change && part.change.length > 0 ? { change: part.change } : {}),
-        })
-      }
-    }
-  }
-
   /**
    * How a call ended, for the line beside it. Nothing to say where no result came. The
    * result is offered only at `full`: below it the line is the name alone, and a detail
    * under a name the person asked to keep short is the level not being honoured.
    */
-  const endingOf = (id: string): { state?: ToolState; result?: string; change?: FileChange[] } => {
+  const endingOf = (
+    outcomes: Map<string, ToolOutcome>,
+    id: string,
+    name: string,
+    args: unknown,
+  ): { state?: ToolState; result?: string; change?: FileChange[]; images?: FrameAttachment[] } => {
     const outcome = outcomes.get(id)
     if (!outcome) return {}
     const result = level === 'full' ? toolResult(outcome.result) : ''
     const change = level === 'full' ? outcome.change : undefined
+    const images =
+      level === 'full' && outcome.images?.length
+        ? registerToolImages(name, args, outcome.images, register)
+        : undefined
     return {
       state: outcome.failed ? 'failed' : 'done',
       ...(result ? { result } : {}),
       ...(change ? { change } : {}),
+      ...(images && images.length > 0 ? { images } : {}),
     }
   }
 
@@ -107,7 +174,8 @@ export function transcriptOf(
     sources = []
   }
 
-  for (const message of messages) {
+  for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
+    const message = messages[messageIndex]!
     if (message.internal) continue
     const text = message.content.filter((part) => part.type === 'text').map((part) => part.text).join('')
     if (message.role === 'user') {
@@ -150,6 +218,7 @@ export function transcriptOf(
         closeAssistant()
       }
       sources.push(message)
+      const stepOutcomes = outcomesAfter(messages, messageIndex)
       const parts: TranscriptPart[] = []
       const attachments = message.content.flatMap((part) => part.type === 'file'
         ? [register({ path: part.path, name: part.name, mimeType: part.mimeType })]
@@ -174,9 +243,9 @@ export function transcriptOf(
           const mark = toolDraw(part.name, part.args, level)
           if (mark) {
             const input = level === 'full' ? toolInput(part.name, part.args) : ''
-            parts.push({ kind: 'tool', tool: { ...mark, ...(input ? { input } : {}), ...endingOf(part.id) } })
+            parts.push({ kind: 'tool', tool: { ...mark, ...(input ? { input } : {}), ...endingOf(stepOutcomes, part.id, part.name, part.args) } })
           }
-          else if (drawsToolFailure(part.name) && outcomes.get(part.id)?.failed === true) {
+          else if (drawsToolFailure(part.name) && stepOutcomes.get(part.id)?.failed === true) {
             // The call draws nothing of its own — its result is what the person is
             // looking at — but a failure is still said. Nothing goes wrong in silence.
             parts.push({ kind: 'tool', tool: { name: part.name, text: toolText(part.name), state: 'failed' } })

@@ -298,6 +298,65 @@ describe('transcriptOf — the second copy, without the tool output', () => {
     expect(toolParts(messages, 'name')[0]).not.toMatchObject({ tool: { change } })
   })
 
+  it('registers persisted tool images on the call at full detail and withholds them below', () => {
+    const messages: Message[] = [
+      { role: 'user', content: [{ type: 'text', text: 'check screenshot' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool-call', id: 'c1', name: 'view_image', args: { path: '/tmp/milo-1000/scratch/current.png' } }],
+      },
+      {
+        role: 'tool',
+        content: [
+          {
+            type: 'tool-result',
+            id: 'c1',
+            name: 'view_image',
+            content: 'Looking at /tmp/milo-1000/scratch/current.png.',
+            images: [{ mimeType: 'image/png', path: '/milo/images/abc.png' }],
+          },
+        ],
+      },
+    ]
+
+    expect(toolParts(messages)[0]).toMatchObject({
+      tool: {
+        name: 'view_image',
+        images: [{ id: '/milo/images/abc.png', name: 'current.png', mimeType: 'image/png' }],
+      },
+    })
+    expect(toolParts(messages, 'name')[0]).not.toMatchObject({ tool: { images: expect.anything() } })
+  })
+
+  it('keeps tool images matched to their own turn when call ids repeat and names browser shots', () => {
+    const messages: Message[] = [
+      { role: 'user', content: [{ type: 'text', text: 'first' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'view_image', args: { path: '/tmp/first.png' } }] },
+      {
+        role: 'tool',
+        content: [{ type: 'tool-result', id: 'c1', name: 'view_image', content: 'Looking at /tmp/first.png.', images: [{ mimeType: 'image/png', path: '/milo/images/first.png' }] }],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'second' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'view_image', args: { path: '/tmp/second.png' } }] },
+      {
+        role: 'tool',
+        content: [{ type: 'tool-result', id: 'c1', name: 'view_image', content: 'Looking at /tmp/second.png.', images: [{ mimeType: 'image/png', path: '/milo/images/second.png' }] }],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'browser' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'browser_snapshot', args: { mode: 'shot' } }] },
+      {
+        role: 'tool',
+        content: [{ type: 'tool-result', id: 'c1', name: 'browser_snapshot', content: 'The viewport as it is now.', images: [{ mimeType: 'image/jpeg', path: '/milo/images/shot.jpg' }] }],
+      },
+    ]
+
+    expect(toolParts(messages)).toMatchObject([
+      { tool: { name: 'view_image', images: [{ id: '/milo/images/first.png', name: 'first.png' }] } },
+      { tool: { name: 'view_image', images: [{ id: '/milo/images/second.png', name: 'second.png' }] } },
+      { tool: { name: 'browser_snapshot', images: [{ id: '/milo/images/shot.jpg', name: 'browser-snapshot.jpg', mimeType: 'image/jpeg' }] } },
+    ])
+  })
+
   it('leaves the no-output copy off when it would read as the whole one', () => {
     const messages: Message[] = [
       { role: 'user', content: [{ type: 'text', text: 'look' }] },

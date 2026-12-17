@@ -45,6 +45,7 @@ export function applyEvent(message: ChatMessage, event: AgentEvent, says?: strin
     const result = event.result ? { result: event.result } : {}
     const change = event.change && event.change.length > 0 ? { change: event.change } : {}
     const preview = event.preview ? { preview: event.preview, callId: event.id } : {}
+    const images = event.images && event.images.length > 0 ? { images: event.images } : {}
     let running = -1
     for (let index = message.parts.length - 1; index >= 0; index -= 1) {
       const part = message.parts[index]
@@ -55,10 +56,10 @@ export function applyEvent(message: ChatMessage, event: AgentEvent, says?: strin
       // failure worth saying, unless it is a tool that is not one any more.
       // Nothing goes wrong in silence.
       ? event.isError && (event.drawFailure ?? drawsToolFailure(event.name))
-        ? [...message.parts, { kind: 'tool', tool: { name: event.name, text: toolText(event.name), state: 'failed', ...result, ...change, ...preview } }]
+        ? [...message.parts, { kind: 'tool', tool: { name: event.name, text: toolText(event.name), state: 'failed', ...result, ...change, ...preview, ...images } }]
         : message.parts
       : message.parts.map((part, index): TranscriptPart => index === running && part.kind === 'tool'
-        ? { ...part, tool: { ...part.tool, state: event.isError ? 'failed' : 'done', ...result, ...change, ...preview } }
+        ? { ...part, tool: { ...part.tool, state: event.isError ? 'failed' : 'done', ...result, ...change, ...preview, ...images } }
         : part)
     return {
       ...message,

@@ -1,7 +1,7 @@
 import type { FileChange } from '../change.js'
 import type { GenUiRender } from '../genui.js'
 import type { PanelRequest } from '../panel.js'
-import type { BotAuthor } from '../providers/types.js'
+import type { BotAuthor, ImageRef } from '../providers/types.js'
 import type { TodoItem } from '../todos.js'
 import type { ToolPreviewImage } from '../tools/types.js'
 import type { VerificationResult } from '../verification.js'
@@ -39,6 +39,8 @@ export type AgentEvent =
       change?: FileChange[]
       /** Live-only preview frame for web/iOS expanded tool rows; never persisted or sent to the model. */
       previewImage?: ToolPreviewImage
+      /** Persisted images returned by this call (`view_image`, browser shots). Ephemeral frames are omitted. */
+      persistedImages?: ImageRef[]
     }
   /**
    * The plan the turn is keeping changed. A surface draws the whole list from
