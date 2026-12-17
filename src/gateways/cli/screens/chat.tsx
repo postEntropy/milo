@@ -89,18 +89,25 @@ function BusyStatus({
   label,
   startedAt,
   queued,
-  color,
+  theme,
+  width,
 }: {
   label: string
   startedAt: number
   queued: number
-  color: ThemeColor
+  theme: TuiTheme
+  width: number
 }) {
   const elapsed = useElapsed(true, startedAt)
+  const time = formatSeconds(elapsed)
+  const queue = queued > 0 ? ` · ${queued} queued` : ''
+  const available = width - time.length - queue.length - 3
   return (
-    <Text color={color}>
-      <Spinner type="dots" /> {label} {formatSeconds(elapsed)}
-      {queued > 0 ? ` · ${queued} queued` : ''}
+    <Text wrap="truncate-end">
+      <Text color={theme.secondary}><Spinner type="dots" /></Text>
+      {' '}{truncateLine(label, Math.max(1, available))}
+      <Text color={theme.muted}> {time}</Text>
+      {queue && <Text color={theme.secondary}>{queue}</Text>}
     </Text>
   )
 }
@@ -532,34 +539,14 @@ export function ChatScreen({
     prevLineCountRef.current = allLines.length
     if (effectiveOffset !== scrollOffset) setScrollOffset(effectiveOffset)
   }, [allLines.length, effectiveOffset, scrollOffset])
+  const welcome = !busy && !activePicker && !activePopupRows && !displayItems.length
+  const fullWelcome = welcome && chatHeight >= 8 && columns >= 44
   const bodyLines = useMemo<Line[]>(() => {
-    if (window.lines.length === 0 && !busy && displayItems.length === 0) {
-      // Anchored like any other content: the empty-state hero waits just above
-      // the composer, not stranded at the top of an empty screen.
-      return padToBottom(
-        emptyHeroLines({
-          chatHeight,
-          columns,
-          width: baseWidth,
-          activeTheme,
-          modelName: model?.model,
-          folderLabel,
-        }),
-        chatHeight,
-      )
-    }
-    return padToBottom(window.lines, chatHeight)
-  }, [
-    window.lines,
-    chatHeight,
-    busy,
-    displayItems.length,
-    columns,
-    baseWidth,
-    activeTheme,
-    model?.model,
-    folderLabel,
-  ])
+    const lines = welcome
+      ? emptyHeroLines(chatHeight, baseWidth, activeTheme, fullWelcome, folderLabel)
+      : window.lines
+    return padToBottom(lines, chatHeight)
+  }, [welcome, fullWelcome, window.lines, chatHeight, baseWidth, activeTheme, folderLabel])
 
   const push = (item: Item) => setItems((current) => [...current, item])
 
@@ -1480,11 +1467,12 @@ export function ChatScreen({
       : contextRatio >= 0.7
         ? activeTheme.warning
         : activeTheme.muted
+  const contextMeter = '○◔◑◕●'[Math.min(4, Math.round(contextRatio * 4))]
   const contextText =
     contextTokens > 0
       ? budgetTokens
-        ? `◔ ${formatTokens(contextTokens)}/${formatTokens(budgetTokens)} tok`
-        : `◔ ${formatTokens(contextTokens)} tok`
+        ? `${contextMeter} ${formatTokens(contextTokens)}/${formatTokens(budgetTokens)} tok`
+        : `${formatTokens(contextTokens)} tok`
       : ''
   const counterParts: Array<{ text: string; color: ThemeColor }> = [
     ...(runningJobs > 0
@@ -1509,7 +1497,7 @@ export function ChatScreen({
   const footerParts: FooterPart[] = [
     ...(model
       ? [
-          { text: model.model, color: activeTheme.accent, bold: true },
+          { text: model.model, color: activeTheme.secondary, bold: true },
           { label: 'effort', text: model.effort, color: activeTheme.secondary },
         ]
       : [{ text: 'Milo', color: activeTheme.muted }]),
@@ -1531,7 +1519,7 @@ export function ChatScreen({
     ...(display.tools !== 'full' ? [{ label: 'tools', text: display.tools, color: activeTheme.warning }] : []),
     ...(display.thinking === 'collapsed' ? [{ label: 'thinking', text: 'collapsed', color: activeTheme.warning }] : []),
     ...(mouseOff ? [{ text: 'mouse off', color: activeTheme.warning }] : []),
-    ...(folderLabel ? [{ label: 'folder', text: folderLabel, color: activeTheme.secondary }] : []),
+    ...(folderLabel && !fullWelcome ? [{ label: 'folder', text: folderLabel, color: activeTheme.secondary }] : []),
     ...(sessionId ? [{ label: 'session', text: sessionId, color: activeTheme.muted }] : []),
   ]
   const footerWidth = Math.max(1, columns - 4)
@@ -1552,7 +1540,7 @@ export function ChatScreen({
     : jobNotice
       ? jobText.length + 2
       : idleText ? idleText.length + 2 : 0
-  const showCounters = counterParts.length > 0 && statusWidth + countersWidth <= columns - 4
+  const showCounters = counterParts.length > 0 && statusWidth + countersWidth + (statusWidth ? 2 : 0) <= columns - 4
 
   const thumbHeight = scrollable
     ? Math.max(1, Math.min(chatHeight, Math.round((chatHeight / allLines.length) * chatHeight)))
@@ -1600,7 +1588,13 @@ export function ChatScreen({
 
       <Box paddingX={2} width={columns} justifyContent="space-between">
         {busy ? (
-          <BusyStatus label={statusLabel} startedAt={startedAt} queued={queued} color={activeTheme.warning} />
+          <BusyStatus
+            label={statusLabel}
+            startedAt={startedAt}
+            queued={queued}
+            theme={activeTheme}
+            width={footerWidth - (showCounters ? countersWidth + 2 : 0)}
+          />
         ) : jobNotice ? (
           <Text color={activeTheme.warning}>
             <Spinner type="dots" /> {jobText}
@@ -1882,15 +1876,6 @@ function statsRows(stats: SessionStats): { label: string; value: string }[] {
   return rows
 }
 
-const EMPTY_HINT_ITEMS: Array<{ key: string; label?: string }> = [
-  { key: 'Enter', label: 'send' },
-  { key: 'Shift+Enter', label: 'newline' },
-  { key: 'Ctrl+S', label: 'sessions' },
-  { key: '/folder', label: 'workspace' },
-  { key: '@file', label: 'attach' },
-  { key: '/help' },
-]
-
 function segmentStyle(segment: LineSegment): {
   bold?: boolean
   italic?: boolean
@@ -1905,103 +1890,33 @@ function segmentStyle(segment: LineSegment): {
   }
 }
 
-function hintRows(width: number, activeTheme: TuiTheme): Line[] {
-  const rows: Array<Array<{ key: string; label?: string }>> = []
-  let current: Array<{ key: string; label?: string }> = []
-  let currentWidth = 0
-
-  for (const item of EMPTY_HINT_ITEMS) {
-    const itemText = item.label ? `${item.key} ${item.label}` : item.key
-    const added = current.length === 0 ? itemText.length : 3 + itemText.length
-    if (current.length > 0 && currentWidth + added > width) {
-      rows.push(current)
-      current = [item]
-      currentWidth = itemText.length
-    } else {
-      current.push(item)
-      currentWidth += added
-    }
-  }
-  if (current.length > 0) rows.push(current)
-
-  return rows.map((row) => {
-    const segments: LineSegment[] = []
-    let plain = ''
-    row.forEach((item, index) => {
-      if (index > 0) {
-        segments.push({ text: ' · ', color: activeTheme.muted })
-        plain += ' · '
-      }
-      segments.push({ text: item.key, color: activeTheme.secondary })
-      plain += item.key
-      if (item.label) {
-        segments.push({ text: ` ${item.label}`, color: activeTheme.muted })
-        plain += ` ${item.label}`
-      }
-    })
-    return { text: plain, segments }
-  })
-}
-
-function emptyHeroLines({
-  chatHeight,
-  columns,
-  width,
-  activeTheme,
-  modelName,
-  folderLabel,
-}: {
-  chatHeight: number
-  columns: number
-  width: number
-  activeTheme: TuiTheme
-  modelName?: string
-  folderLabel: string | null
-}): Line[] {
-  const [topMark, midMark, bottomMark] = miloMarkRows(activeTheme)
-
-  if (chatHeight < 8 || columns < 44) {
-    const readySuffix = width >= 12 ? ' · ready' : ''
-    const readyLine: Line = {
-      text: truncateLine(`MILO${readySuffix}`, width),
-      segments: [
-        { text: 'MILO', bold: true, color: topMark.color },
-        ...(readySuffix ? [{ text: readySuffix, color: activeTheme.muted }] : []),
-      ],
-    }
-    if (chatHeight < 2) return [readyLine]
-    const subText = width >= 25 ? 'Ask Milo anything · /help' : truncateLine('Ask Milo · /help', width)
-    return [readyLine, { text: subText, color: activeTheme.muted }]
+function emptyHeroLines(
+  height: number,
+  width: number,
+  theme: TuiTheme,
+  full: boolean,
+  folder: string | null,
+): Line[] {
+  if (!full) {
+    const title = { text: width >= 12 ? 'MILO · ready' : 'MILO', color: theme.logoTop }
+    if (height < 2) return [title]
+    return [title, { text: width >= 25 ? 'Ask Milo anything · /help' : truncateLine('Ask Milo · /help', width), color: theme.muted }]
   }
 
-  const markWidth = topMark.text.length + 2
-  const folderText = truncateLine(folderLabel ?? 'Default directory', Math.max(8, width - markWidth))
-  const maxModelWidth = Math.max(0, width - markWidth - 'MILO'.length - 3)
-  const fittedModel = modelName && maxModelWidth >= 4 ? truncateLine(modelName, maxModelWidth) : ''
-
-  const titleSegments: LineSegment[] = [
-    ...topMark.segments,
-    { text: '  ' },
-    { text: 'MILO', bold: true, color: topMark.color },
-    ...(fittedModel
-      ? [
-          { text: ' · ', color: activeTheme.muted },
-          { text: fittedModel, color: activeTheme.secondary },
-        ]
-      : []),
-  ]
-
-  const folderSegments: LineSegment[] = [
-    ...midMark.segments,
-    { text: '  ' },
-    { text: folderText, color: activeTheme.muted },
-  ]
-
+  const mark = miloMarkRows(theme)
+  const inset = Math.max(...mark.map(line => line.text.length)) + 2
+  const location = folder ? 'folder ' : 'Default directory'
+  const room = width - inset - 'MILO  ·  '.length - location.length
+  const row = (index: 0 | 1 | 2, ...content: LineSegment[]): Line => {
+    const segments = [...mark[index].segments, { text: ' '.repeat(inset - mark[index].text.length) }, ...content]
+    return { text: segments.map(part => part.text).join(''), segments }
+  }
   return [
-    { text: titleSegments.map((segment) => segment.text).join(''), segments: titleSegments },
-    { text: folderSegments.map((segment) => segment.text).join(''), segments: folderSegments },
-    { text: bottomMark.text, segments: bottomMark.segments },
-    { text: '' },
-    ...hintRows(width, activeTheme),
+    row(0, { text: 'MILO', bold: true, color: theme.logoTop },
+      { text: '  ·  ', color: theme.muted },
+      { text: location, color: theme.muted },
+      { text: folder ? truncateLine(folder, room) : '', color: theme.secondary }),
+    row(1, { text: folder ? 'What should we work on here?' : 'What can I help with?', bold: true }),
+    row(2, { text: '/help', color: theme.secondary }, { text: '  Explore commands', color: theme.muted }),
   ]
 }

@@ -319,9 +319,8 @@ describe('ChatScreen', () => {
     expect(lastFrame()).not.toContain('thinking…')
 
     releaseWait()
-    await tick()
-    expect(lastFrame()).toContain('thinking…')
-    expect(lastFrame()).toContain('checking options carefully')
+    const thinking = await waitForFrame(lastFrame, 'checking options carefully')
+    expect(thinking).toContain('thinking…')
 
     await tick(1100)
     releaseThink()
@@ -1166,7 +1165,7 @@ describe('ChatScreen', () => {
     expect(sent[0]).toBe('first line\nsecond line')
   })
 
-  it('renders the empty-state hero with two-tone mark, model, folder, and hints, collapsing on tiny viewports', async () => {
+  it('renders the empty-state hero with a two-tone mark and a single copy of the model and folder, collapsing on tiny viewports', async () => {
     async function* emptyStream(): AsyncGenerator<AgentEvent> {
       yield { type: 'done', finishReason: 'stop' }
     }
@@ -1181,9 +1180,10 @@ describe('ChatScreen', () => {
     expect(fullFrame).toContain('▄██████▀')
     expect(fullFrame).toContain('▀█████▀')
     expect(fullFrame).toContain('MILO')
-    expect(fullFrame).toContain('claude-sonnet-4')
-    expect(fullFrame).toContain('my-workspace')
-    expect(fullFrame).toContain('Enter send')
+    expect(fullFrame.match(/claude-sonnet-4/g)).toHaveLength(1)
+    expect(fullFrame.match(/my-workspace/g)).toHaveLength(1)
+    expect(fullFrame).toContain('What should we work on here?')
+    expect(fullFrame).not.toContain('Enter send')
     expect(fullFrame).toContain('/help')
     expect(fullFrame).not.toContain('● Ready')
     expect(fullFrame).not.toMatch(/[─╭╰╮╯│]/)
@@ -1280,9 +1280,9 @@ describe('ChatScreen', () => {
     }
 
     await submit(stdin, 'first')
-    const lowUsage = await waitForFrame(lastFrame, '◔ 12k/200k tok')
+    const lowUsage = await waitForFrame(lastFrame, '○ 12k/200k tok')
     if (lowUsage.includes('\u001b[')) {
-      const statusRow = lowUsage.split('\n').find((row) => row.includes('◔ 12k/200k tok')) ?? ''
+      const statusRow = lowUsage.split('\n').find((row) => row.includes('○ 12k/200k tok')) ?? ''
       expect(statusRow).toContain('\u001b[38;2;125;115;115m')
       expect(statusRow).not.toContain('\u001b[38;2;151;108;12m')
       expect(statusRow).not.toContain('\u001b[38;2;218;57;47m')
@@ -1290,16 +1290,16 @@ describe('ChatScreen', () => {
 
     usageTokens = 150_000
     await submit(stdin, 'second')
-    const warnUsage = await waitForFrame(lastFrame, '◔ 150k/200k tok')
+    const warnUsage = await waitForFrame(lastFrame, '◕ 150k/200k tok')
     if (warnUsage.includes('\u001b[')) {
-      expect(warnUsage).toContain('\u001b[38;2;151;108;12m◔ 150k/200k tok')
+      expect(warnUsage).toContain('\u001b[38;2;151;108;12m◕ 150k/200k tok')
     }
 
     usageTokens = 185_000
     await submit(stdin, 'third')
-    const highUsage = await waitForFrame(lastFrame, '◔ 185k/200k tok')
+    const highUsage = await waitForFrame(lastFrame, '● 185k/200k tok')
     if (highUsage.includes('\u001b[')) {
-      expect(highUsage).toContain('\u001b[38;2;218;57;47m◔ 185k/200k tok')
+      expect(highUsage).toContain('\u001b[38;2;218;57;47m● 185k/200k tok')
     }
   })
 
@@ -1560,7 +1560,21 @@ describe('ModelPicker', () => {
     const frame = lastFrame() ?? ''
     expect(frame).toContain('Command Code')
     expect(frame).toContain('Ollama')
-    expect(frame).toContain('first-run setup')
+    expect(frame).toContain('Choose a provider')
+  })
+
+  it('keeps the selected provider visible when the list wraps on a short terminal', async () => {
+    const app = render(<ModelPicker onDone={() => {}} />)
+    Object.defineProperty(app.stdout, 'rows', { value: 8, configurable: true })
+    Object.defineProperty(app.stdout, 'columns', { value: 36, configurable: true })
+    app.stdout.emit('resize')
+    await type(app.stdin, UP)
+    const frame = stripAnsi(await waitForFrame(app.lastFrame, 'Add custom provider'))
+    expect(frame).toContain('❯ + Add custom provider')
+    expect(frame.split('\n').length).toBeLessThanOrEqual(7)
+    expect(frame).not.toContain('Command Code')
+    await type(app.stdin, DOWN)
+    expect(stripAnsi(await waitForFrame(app.lastFrame, 'Command Code'))).toContain('❯ Command Code')
   })
 
   it('cancels on Ctrl+C', async () => {

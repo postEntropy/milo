@@ -5,7 +5,7 @@ import type { LoadedConfig } from '../core/config/load.js'
 import { formatInstallVersion, readInstallVersion } from '../core/version.js'
 import { errorMessage } from '../util/errors.js'
 import type { PermissionMode } from '../core/tools/permission.js'
-import { DEFAULT_WORKING_DIRECTORY } from '../core/config/paths.js'
+import { authFile, configFile, DEFAULT_WORKING_DIRECTORY, sessionsDir } from '../core/config/paths.js'
 
 import { parseArgs, type Args } from './args.js'
 import { isResourceCommand, resolveCommand, resolveInitialMode, SERVE_USAGE, validateArgs } from './dispatch.js'
@@ -15,50 +15,68 @@ function installVersionLine(): string {
 }
 
 function printHelp(): void {
-  console.log(`milo ${installVersionLine()} — a multi-surface agent
+  const color = process.stdout.isTTY && process.env.TERM !== 'dumb' && process.env.NO_COLOR === undefined
+  const heading = (title: string) => color ? `\x1b[1m${title}\x1b[0m` : title
+  const width = process.stdout.columns || 80
+  const lines = [`  ${heading('Milo')}  ·  ${installVersionLine()}`]
+  function group(title: string, entries: [string, string][]) {
+    lines.push('', `  ${heading(title)}`)
+    for (const [command, description] of entries) {
+      const prefix = `    milo${command ? ` ${command}` : ''}`
+      const inline = prefix.padEnd(31)
+      lines.push(inline.length + description.length <= width && prefix.length < inline.length
+        ? inline + description
+        : `${prefix}\n      ${description}`)
+    }
+  }
 
-Usage:
-  milo                       Start the TUI chat
-  milo setup                 Configure providers, keys, tools, display, gateways, memory, skills
-  milo model                 Choose the provider/model (setup wizard)
-  milo skills                Install, list and remove skills (list | available | find | add | remove)
-  milo history               What the history log costs (status | trim)
-  milo log                   What the execution log holds (status | tail | follow | trim)
-  milo routines              The prompts Milo runs on a timer (list | add | remove | enable | run)
-  milo projects              The folders a session may work in (list | add | rename | move | remove)
-  milo google                Connect a Google account (connect | status | forget)
-  milo chatgpt               Sign in with a ChatGPT (Codex) subscription (login | status | logout)
-  milo pair                  Let a phone in: prints a one-time code and the address to give
-  milo devices               The devices paired with this Milo (list | revoke)
-  milo mcp                   The external tool servers (list | check | enable | disable)
-  milo version               Print the installed version and git commit
-  milo update                Update Milo or restore the previous build (--help for options)
-  milo export [path]         Export this Milo installation (~/.milo) to a .tar.gz archive
-  milo import <archive>      Restore a Milo installation from an exported archive (--dry-run | --yes)
-  milo completions           Shell tab completion (bash | zsh | powershell | install)
-  milo serve                 Run the enabled bot gateways and the web UI
-  milo service               Manage the background service (install | uninstall | start | stop | restart | status | logs)
-  milo web                   Open the web UI (connects to running milo serve, or starts standalone)
-  milo spotlight             Milo in a desktop popup, a keystroke away
-  milo serve --no-web        Run the bot gateways without the web UI
-  milo run "prompt"          One turn, no UI: the answer on stdout, JSON with --json
-  milo run --project <ref> "prompt"   Run in a registered project's folder
-  milo --continue            Continue the last session in this terminal
-  milo --resume <id>         Open a specific session (see /sessions)
-  milo --project <ref>       Work in a registered project, by id, name or folder
-  milo --cwd <folder>        Work in a folder as it is
-  milo --model <id>          Override the model for this session
-  milo --provider <id>       Use another configured provider
-  milo --mode <mode>         Permission mode: ask | auto | yolo
-  milo --yolo                Shorthand for --mode yolo
-  milo --web-port <port>     Port for the web UI (default 7717)
-
-In the chat: /model · /setup · /mode ask|auto|yolo · /yolo · /tools full|name|off · /thinking expanded|collapsed ·
-/effort low|medium|high · /new · /sessions · /resume · /stats · /skills · /clear · /help · /exit
-
-Config:  ~/.milo/config.yml
-Sessions: ~/.milo/sessions/
-Keys:    ~/.milo/auth.json (or env: COMMANDCODE_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, …)`)
+  group('Sessions', [
+    ['', 'Start a Session in the terminal'],
+    ['--continue', 'Continue the last Session'],
+    ['--resume <id>', 'Open a Session by ID'],
+    ['--cwd <folder>', 'Work in a folder'],
+    ['--project <ref>', 'Use a project by ID, name or path'],
+    ['run "prompt"', 'Print one answer or stream events with --json'],
+    ['run --project <ref> "prompt"', 'Run once in a project folder'],
+  ])
+  group('Models and permissions', [
+    ['setup', 'Configure Milo'],
+    ['model', 'Choose a provider and model'],
+    ['--provider <id>', 'Use a configured provider'],
+    ['--model <id>', 'Override the model for this Session'],
+    ['--mode <mode>', 'Set permissions to ask, auto or yolo'],
+    ['--yolo', 'Allow unrestricted actions'],
+  ])
+  group('Tools and connections', [
+    ['skills', 'List, find, install or remove skills'],
+    ['routines', 'Schedule prompts and manage runs'],
+    ['projects', 'Manage registered folders'],
+    ['mcp', 'Check, enable or disable tool servers'],
+    ['google', 'Manage a Google account connection'],
+    ['chatgpt', 'Sign in with a ChatGPT subscription'],
+    ['pair', 'Generate a one-time pairing code'],
+    ['devices', 'List or revoke paired devices'],
+  ])
+  group('Apps and services', [
+    ['web', 'Open the web app'],
+    ['spotlight', 'Open the desktop popup'],
+    ['serve', 'Run enabled gateways and the web app'],
+    ['serve --no-web', 'Run gateways without the web app'],
+    ['serve --web-port <n>', 'Set the web port (default 7717)'],
+    ['service', 'Manage the background service'],
+  ])
+  group('Maintenance', [
+    ['update', 'Update Milo or roll back with --rollback'],
+    ['version', 'Show the installed version and Git commit'],
+    ['history', 'Inspect or trim Session history'],
+    ['log', 'Read, follow or trim the execution log'],
+    ['export [path]', 'Back up this installation to a .tar.gz file'],
+    ['import <archive>', 'Restore a backup or preview with --dry-run'],
+    ['completions', 'Set up Bash, Zsh or PowerShell completion'],
+  ])
+  lines.push('', '  Use /help in a Session to explore commands.', '')
+  lines.push(`  Config    ${configFile()}`, `  Sessions  ${sessionsDir()}`, `  Keys      ${authFile()} or environment variables`)
+  console.log(lines.join('\n'))
 }
 
 async function runTui(

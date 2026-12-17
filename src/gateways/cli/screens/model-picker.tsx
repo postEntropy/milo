@@ -12,7 +12,7 @@ import { beginChatGptBrowserLogin, type ChatGptLogin } from '../../../core/chatg
 import { chatGptModels } from '../../../core/chatgpt/models.js'
 import { listModels, type ModelInfo } from '../../../core/providers/models.js'
 import { modelNote } from '../../model-label.js'
-import { MiloMark } from '../components/milo-mark.js'
+import { useTerminalSize } from '../use-terminal-size.js'
 import { isCtrlC } from '../keys.js'
 import { theme as defaultTheme, type TuiTheme } from '../theme.js'
 
@@ -32,7 +32,9 @@ const WIRE_CHOICES: ReadonlyArray<{ id: WireInput; label: string; hint: string }
   { id: 'auto', label: 'Auto', hint: 'Anthropic for Claude, OpenAI otherwise' },
 ]
 
-const VISIBLE_ROWS = 12
+function listStart(count: number, selected: number, visible: number): number {
+  return Math.max(0, Math.min(selected - Math.floor(visible / 2), count - visible))
+}
 
 function nextCustomId(name: string, existing: Record<string, ProviderEntry>): string {
   const base = slugifyProviderId(name) || 'custom'
@@ -342,39 +344,33 @@ export function ModelPicker({ current, theme: activeTheme = defaultTheme, onDone
     onDone(config)
   }
 
+  const { rows } = useTerminalSize()
+  // Reserve the Shell header, title and margins. Models also have a filter.
+  const providerRows = Math.max(1, rows - 4)
+  const modelRows = Math.max(1, rows - 7)
+  const first = listStart(choices.length, index, providerRows)
   return (
     <Box flexDirection="column" flexGrow={1} paddingX={2}>
-      <Box marginBottom={1} flexDirection="column">
-        <Box gap={2}>
-          <MiloMark compact theme={activeTheme} />
-          <Text bold>{current ? 'Change provider / model' : 'First-run setup'}</Text>
-        </Box>
-        <Text color={activeTheme.muted}>
-          {current
-            ? 'Esc to cancel and go back to the chat.'
-            : 'Configure your model provider — first-run setup. You can change it later with /model.'}
-        </Text>
-      </Box>
-
       {step === 'provider' && (
-        <Box flexDirection="column">
-          <Box marginBottom={1}>
-            <Text bold>Choose a provider</Text>
-            <Text color={activeTheme.muted}> · ↑/↓ move · Enter select · Esc cancel</Text>
+        <Box flexDirection="column" marginTop={1}>
+          <Box marginBottom={1} justifyContent="space-between">
+            <Text bold wrap="truncate-end">Choose a provider</Text>
+            <Text color={activeTheme.muted}>{index + 1} / {choices.length}</Text>
           </Box>
-          {choices.map((item, itemIndex) => {
+          {choices.slice(first, first + providerRows).map((item, offset) => {
+            const itemIndex = first + offset
             const isSelected = itemIndex === index
             const isCurrent = !item.addNew && current?.provider === item.id
             const tag =
               item.oauth === 'chatgpt'
-                ? ' (ChatGPT sign-in)'
+                ? ' · sign-in'
                 : item.keyless
-                  ? ' (no key needed)'
+                  ? ' · no key needed'
                   : item.custom
-                    ? ' (custom)'
+                    ? ' · custom'
                     : ''
             return (
-              <Text key={item.id}>
+              <Text key={item.id} wrap="truncate-end">
                 <Text bold={isSelected} color={isSelected ? activeTheme.accent : undefined}>
                   {isSelected ? '❯ ' : '  '}
                   {item.name}
@@ -480,9 +476,9 @@ export function ModelPicker({ current, theme: activeTheme = defaultTheme, onDone
 
       {step === 'models' && (
         <Box flexDirection="column">
-          <Box>
-            <Text bold>Choose a model</Text>
-            <Text color={activeTheme.muted}> · ↑/↓ move · type to filter · Enter select</Text>
+          <Box justifyContent="space-between" marginTop={1}>
+            <Text bold wrap="truncate-end">{activeName} models</Text>
+            <Text color={activeTheme.muted}>{filtered.length ? safeSelected + 1 : 0} / {filtered.length}</Text>
           </Box>
           <Box backgroundColor={activeTheme.surface} paddingX={2} marginY={1}>
             <Text bold color={activeTheme.surfaceText}>
@@ -501,10 +497,7 @@ export function ModelPicker({ current, theme: activeTheme = defaultTheme, onDone
               placeholder="(all models)"
             />
           </Box>
-          {renderModelList(filtered, safeSelected, activeTheme, current?.model)}
-          <Box marginTop={1}>
-            <Text color={activeTheme.muted}>{filtered.length} model(s)</Text>
-          </Box>
+          {renderModelList(filtered, safeSelected, modelRows, activeTheme, current?.model)}
         </Box>
       )}
 
@@ -527,16 +520,14 @@ export function ModelPicker({ current, theme: activeTheme = defaultTheme, onDone
 function renderModelList(
   filtered: ModelInfo[],
   selected: number,
+  visible: number,
   activeTheme: TuiTheme,
   currentModel?: string,
 ): ReactNode {
   if (filtered.length === 0) return <Text color={activeTheme.muted}>No models match the filter.</Text>
 
-  const start = Math.max(
-    0,
-    Math.min(selected - Math.floor(VISIBLE_ROWS / 2), filtered.length - VISIBLE_ROWS),
-  )
-  const window = filtered.slice(start, start + VISIBLE_ROWS)
+  const start = listStart(filtered.length, selected, visible)
+  const window = filtered.slice(start, start + visible)
 
   return (
     <Box flexDirection="column">
@@ -546,7 +537,7 @@ function renderModelList(
         const isCurrent = currentModel === model.id
         const note = modelNote(model)
         return (
-          <Text key={model.id}>
+          <Text key={model.id} wrap="truncate-end">
             <Text bold={isSelected} color={isSelected ? activeTheme.accent : undefined}>
               {isSelected ? '❯ ' : '  '}
               {model.id}
