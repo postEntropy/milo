@@ -89,6 +89,10 @@ struct PictureViewer: View {
     /// How far the picture has been pulled down, as the share of the travel that puts it
     /// away: the page behind comes back as it is pulled, and goes again if it is let go.
     @State private var pulled: CGFloat = 0
+    @State private var chromeVisible = true
+    @State private var zoomScale: CGFloat = 1
+    @State private var resetToken = 0
+    @State private var sharing = false
 
     init(url: URL, alt: String = "") {
         self.url = url
@@ -108,6 +112,16 @@ struct PictureViewer: View {
         case failed
     }
 
+    private var activePicture: UIImage? {
+        if let initialImage { return initialImage }
+        if case .picture(let picture) = read { return picture }
+        return nil
+    }
+
+    private var chromeOpacity: CGFloat {
+        (chromeVisible ? 1 : 0) * (1 - pulled)
+    }
+
     var body: some View {
         ZStack {
             // The page behind comes back exactly as far as the picture is pulled, so letting
@@ -117,16 +131,74 @@ struct PictureViewer: View {
                 .ignoresSafeArea()
             content
         }
-        .overlay(alignment: .topTrailing) {
-            MiloIconButton(systemName: "xmark", size: 15, span: 38, glass: true) { dismiss() }
-                .padding(MiloTheme.Space.three)
-                .opacity(1 - pulled)
-                .accessibilityLabel("Close the picture")
+        .overlay(alignment: .top) {
+            topBar
+                .opacity(chromeOpacity)
+                .allowsHitTesting(chromeVisible && pulled < 0.05)
+        }
+        .overlay(alignment: .bottom) {
+            if !alt.isEmpty, activePicture != nil {
+                Text(alt)
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, MiloTheme.Space.three)
+                    .padding(.vertical, MiloTheme.Space.two)
+                    .glassEffect(.regular, in: Capsule())
+                    .padding(.horizontal, MiloTheme.Space.three)
+                    .padding(.bottom, MiloTheme.Space.three)
+                    .opacity(chromeOpacity)
+                    .allowsHitTesting(false)
+            }
         }
         // The viewer is its own world: a picture is looked at, and what is drawn over it is
         // white whichever appearance the page behind wears.
         .preferredColorScheme(.dark)
+        .statusBarHidden(!chromeVisible)
+        .sheet(isPresented: $sharing) {
+            if let picture = activePicture {
+                ActivitySheet(items: [picture])
+            }
+        }
         .task(id: url) { await load() }
+    }
+
+    @ViewBuilder
+    private var topBar: some View {
+        HStack(spacing: MiloTheme.Space.two) {
+            if zoomScale > PictureZoom.zoomedThreshold {
+                Button {
+                    resetToken += 1
+                } label: {
+                    Text(String(format: "%.1f×", zoomScale))
+                        .font(MiloTheme.Text.small.monospacedDigit())
+                        .fontWeight(.semibold)
+                        .foregroundStyle(MiloTheme.foreground)
+                        .padding(.horizontal, MiloTheme.Space.three)
+                        .frame(height: 38)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                }
+                .buttonStyle(PressableStyle())
+                .accessibilityLabel("Reset zoom")
+                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
+
+            Spacer()
+
+            if activePicture != nil {
+                MiloIconButton(systemName: "square.and.arrow.up", size: 15, span: 38, glass: true) {
+                    sharing = true
+                }
+                .accessibilityLabel("Share picture")
+            }
+
+            MiloIconButton(systemName: "xmark", size: 15, span: 38, glass: true) { dismiss() }
+                .accessibilityLabel("Close the picture")
+        }
+        .padding(.horizontal, MiloTheme.Space.three)
+        .padding(.top, MiloTheme.Space.two)
+        .animation(.easeInOut(duration: 0.2), value: zoomScale > PictureZoom.zoomedThreshold)
     }
 
     @ViewBuilder
@@ -154,10 +226,12 @@ struct PictureViewer: View {
     private func zoomView(for picture: UIImage) -> some View {
         ZoomingPicture(
             image: picture,
+            resetToken: resetToken,
             onPull: pulled(by:),
             onSettle: { withAnimation(.easeOut(duration: 0.32)) { pulled = 0 } },
             onLeave: { withAnimation(.easeOut(duration: 0.3)) { pulled = 1 } },
-            onTap: { dismiss() },
+            onTap: { withAnimation(.easeInOut(duration: 0.2)) { chromeVisible.toggle() } },
+            onZoomChange: { zoomScale = $0 },
             onGone: gone
         )
         .ignoresSafeArea()
@@ -213,6 +287,7 @@ struct PictureViewer: View {
 /// moving around the picture rather than leaving it.
 private struct ZoomingPicture: UIViewRepresentable {
     let image: UIImage
+    let resetToken: Int
     /// The share of the way down the picture has been carried, while the hand is on it.
     let onPull: (CGFloat) -> Void
     /// Let go short of the way out: the picture springs back.
@@ -220,31 +295,41 @@ private struct ZoomingPicture: UIViewRepresentable {
     /// Let go past it: the picture is on its way off the screen.
     let onLeave: () -> Void
     let onTap: () -> Void
+    let onZoomChange: (CGFloat) -> Void
     /// The picture has finished leaving, and the cover can go.
     let onGone: () -> Void
 
     func makeUIView(context: Context) -> PictureZoom {
         let view = PictureZoom()
         view.show(image)
+        view.resetToken = resetToken
         view.onPull = onPull
         view.onSettle = onSettle
         view.onLeave = onLeave
         view.onTap = onTap
+        view.onZoomChange = onZoomChange
         view.onGone = onGone
         return view
     }
 
     func updateUIView(_ view: PictureZoom, context: Context) {
         view.show(image)
+        if view.resetToken != resetToken {
+            view.resetToken = resetToken
+            view.resetZoom(animated: true)
+        }
         view.onPull = onPull
         view.onSettle = onSettle
         view.onLeave = onLeave
         view.onTap = onTap
+        view.onZoomChange = onZoomChange
         view.onGone = onGone
     }
 }
 
 private final class PictureZoom: UIView, UIScrollViewDelegate {
+    static let zoomedThreshold: CGFloat = 1.01
+
     private let scroll = UIScrollView()
     private let photo = UIImageView()
     private let pull = UIPanGestureRecognizer()
@@ -258,10 +343,12 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
     /// the frame through the transform, so reading it back would look like a new fit.
     private var fitted: CGSize = .zero
 
+    var resetToken = 0
     var onPull: ((CGFloat) -> Void)?
     var onSettle: (() -> Void)?
     var onLeave: (() -> Void)?
     var onTap: (() -> Void)?
+    var onZoomChange: ((CGFloat) -> Void)?
     var onGone: (() -> Void)?
     var zoomScale: CGFloat { scroll.zoomScale }
 
@@ -287,8 +374,7 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
         doubleTap.numberOfTapsRequired = 2
         addGestureRecognizer(doubleTap)
 
-        // A tap anywhere puts the picture away, and waits for the second tap that would
-        // have zoomed instead.
+        // A single tap toggles the viewer controls, waiting for a second tap that would zoom.
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
         tap.require(toFail: doubleTap)
         addGestureRecognizer(tap)
@@ -310,6 +396,10 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
         setNeedsLayout()
     }
 
+    func resetZoom(animated: Bool) {
+        scroll.setZoomScale(1, animated: animated)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         scroll.frame = bounds
@@ -318,10 +408,14 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
         let fit = image.size.fitted(in: bounds.size)
         if fit != fitted {
             fitted = fit
+            let resolutionScale = max(image.size.width / fit.width, image.size.height / fit.height)
+            scroll.maximumZoomScale = min(12, max(6, resolutionScale * 2))
             scroll.zoomScale = 1
+            scroll.panGestureRecognizer.isEnabled = false
             photo.transform = .identity
             photo.frame = CGRect(origin: .zero, size: fit)
             scroll.contentSize = fit
+            onZoomChange?(1)
         }
         centre()
     }
@@ -340,19 +434,28 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
         )
     }
 
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        photo
+    }
+
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         // A finger on a zoomed picture is moving around it, not leaving it.
-        scrollView.panGestureRecognizer.isEnabled = scrollView.zoomScale > 1.001
+        scrollView.panGestureRecognizer.isEnabled = scrollView.zoomScale > Self.zoomedThreshold
         centre()
+        onZoomChange?(scrollView.zoomScale)
     }
 
     @objc private func zoomed(_ gesture: UITapGestureRecognizer) {
-        guard scroll.zoomScale <= 1.001 else {
+        guard scroll.zoomScale <= Self.zoomedThreshold else {
             scroll.setZoomScale(1, animated: true)
             return
         }
-        let at = gesture.location(in: photo)
-        let target: CGFloat = 2.5
+        let raw = gesture.location(in: photo)
+        let at = CGPoint(
+            x: min(max(0, raw.x), photo.bounds.width),
+            y: min(max(0, raw.y), photo.bounds.height)
+        )
+        let target = min(scroll.maximumZoomScale, 2.5)
         let size = CGSize(width: bounds.width / target, height: bounds.height / target)
         scroll.zoom(
             to: CGRect(x: at.x - size.width / 2, y: at.y - size.height / 2,
@@ -367,17 +470,18 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
 
     @objc private func pulled(_ gesture: UIPanGestureRecognizer) {
         let travel = gesture.translation(in: self)
+        let drift = travel.x * 0.35
         switch gesture.state {
         case .changed:
             let down = max(0, travel.y)
             let share = min(1, down / threshold)
-            scroll.transform = CGAffineTransform(translationX: 0, y: down)
-                .scaledBy(x: 1 - 0.25 * share, y: 1 - 0.25 * share)
+            scroll.transform = CGAffineTransform(translationX: drift, y: down)
+                .scaledBy(x: 1 - 0.2 * share, y: 1 - 0.2 * share)
             onPull?(share)
         case .ended:
             let speed = gesture.velocity(in: self).y
             if travel.y > threshold || speed > 900 {
-                leave()
+                leave(drift: drift)
             } else {
                 settle()
             }
@@ -409,7 +513,7 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
     /// a picture still showing when the cover goes would vanish in a frame. The easing
     /// starts at the speed the hand let it go and only slows, which is the way something
     /// let go of the finger moves.
-    private func leave() {
+    private func leave(drift: CGFloat) {
         isUserInteractionEnabled = false
         pull.isEnabled = false
         onLeave?()
@@ -419,7 +523,7 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
             options: [.curveEaseOut, .beginFromCurrentState]
         ) {
             self.scroll.transform = CGAffineTransform(
-                translationX: 0,
+                translationX: drift,
                 y: self.bounds.height
             ).scaledBy(x: 0.8, y: 0.8)
         } completion: { _ in
@@ -434,9 +538,21 @@ private final class PullGate: NSObject, UIGestureRecognizerDelegate {
     weak var zoom: PictureZoom?
 
     func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
-        guard let zoom else { return false }
-        return zoom.zoomScale <= 1.001
+        guard let zoom, zoom.zoomScale <= PictureZoom.zoomedThreshold else { return false }
+        guard let pan = gesture as? UIPanGestureRecognizer else { return true }
+        let velocity = pan.velocity(in: zoom)
+        return velocity.y > 0 && abs(velocity.y) >= abs(velocity.x)
     }
+}
+
+private struct ActivitySheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 private extension CGSize {
