@@ -3,6 +3,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmS
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+import { setTimeout as delay } from 'node:timers/promises'
 import { readConfig } from '../core/config/load.js'
 import { findInstallRoot } from '../core/version.js'
 import { errorMessage } from '../util/errors.js'
@@ -507,88 +508,111 @@ function stopWindowsService(
   rmSync(paths.windowsPidFile, { force: true })
 }
 
-/**
- * Checks whether a Milo background service unit/plist/task is installed, and if so,
- * restarts it when it is currently active. Used by `milo update`.
- */
-export function restartInstalledServiceIfActive(deps: ServiceDeps = {}): {
+export interface RestartOutcome {
   installed: boolean
   restarted: boolean
   error?: string
-} {
+  retry?: () => Promise<RestartOutcome>
+}
+
+// A manager can accept a restart before the gateways have even loaded. Only
+// accept the startup line from this invocation, including for bot-only installs.
+function logReadiness(file: string): () => boolean {
+  const previous = existsSync(file) ? statSync(file) : undefined
+  return () => {
+    if (!existsSync(file)) return false
+    const current = statSync(file)
+    const offset = previous && previous.ino === current.ino && previous.size <= current.size ? previous.size : 0
+    const length = Math.min(current.size - offset, 64 * 1024)
+    if (!length) return false
+    const fd = openSync(file, 'r')
+    try {
+      const buf = Buffer.alloc(length)
+      const count = readSync(fd, buf, 0, length, current.size - length)
+      return /^Milo serving: /m.test(buf.toString('utf8', 0, count))
+    } finally {
+      closeSync(fd)
+    }
+  }
+}
+
+export async function restartInstalledServiceIfActive(
+  deps: ServiceDeps = {},
+): Promise<RestartOutcome> {
   const run = deps.run ?? defaultRun
   const isPidRunning = deps.isPidRunning ?? defaultIsPidRunning
-  const paths = resolveServicePaths(deps, false)
-  const systemPaths = resolveServicePaths(deps, true)
+  const stopped = { installed: true, restarted: false }
 
-  if (paths.platform === 'linux') {
-    const candidates = [
-      { file: paths.systemdFile, system: false },
-      { file: systemPaths.systemdFile, system: true },
-    ]
-    for (const candidate of candidates) {
-      if (!existsSync(candidate.file)) continue
-      const active = run('systemctl', systemctlArgs(candidate.system, ['is-active', '--quiet', SYSTEMD_UNIT_NAME]))
-      if (active.code !== 0) return { installed: true, restarted: false }
-      const restart = run('systemctl', systemctlArgs(candidate.system, ['restart', SYSTEMD_UNIT_NAME]))
-      if (restart.code !== 0) {
-        return {
-          installed: true,
-          restarted: false,
-          error: restart.stderr.trim() || `systemctl restart exited with code ${restart.code}`,
-        }
-      }
-      return { installed: true, restarted: true }
+  // Retry the same unit even if a failed build left it inactive.
+  async function restart(start: () => () => boolean): Promise<RestartOutcome> {
+    try {
+      const ready = start()
+      const deadline = Date.now() + 30_000
+      do {
+        if (ready()) return { installed: true, restarted: true }
+        await delay(500)
+      } while (Date.now() < deadline)
+      throw new Error('Milo did not report readiness within 30 seconds. Check `milo service logs`.')
+    } catch (error) {
+      return { ...stopped, error: errorMessage(error), retry: () => restart(start) }
     }
-    return { installed: false, restarted: false }
   }
 
-  if (paths.platform === 'darwin') {
-    const candidates = [
-      { file: paths.launchdFile, system: false },
-      { file: systemPaths.launchdFile, system: true },
-    ]
-    for (const candidate of candidates) {
-      if (!existsSync(candidate.file)) continue
-      const target = launchdTarget(candidate.system, paths.uid)
-      const printRes = run('launchctl', ['print', target])
-      if (printRes.code !== 0) return { installed: true, restarted: false }
-      const kickstart = run('launchctl', ['kickstart', '-k', target])
-      if (kickstart.code !== 0) {
-        return {
-          installed: true,
-          restarted: false,
-          error: kickstart.stderr.trim() || `launchctl kickstart exited with code ${kickstart.code}`,
-        }
-      }
-      return { installed: true, restarted: true }
-    }
-    return { installed: false, restarted: false }
+  function checked(command: string, args: string[]): string {
+    const result = run(command, args)
+    if (result.code !== 0) throw new Error(result.stderr.trim() || `${command} ${args.join(' ')} exited with code ${result.code}`)
+    return result.stdout.trim()
   }
 
-  if (paths.platform === 'win32') {
-    const candidates = [paths, systemPaths]
-    for (const candidate of candidates) {
-      if (!existsSync(candidate.windowsTaskXml)) continue
-      const query = run('schtasks', ['/Query', '/TN', candidate.windowsTaskName, '/FO', 'LIST'])
-      if (query.code !== 0) return { installed: false, restarted: false }
-      const pid = readServicePid(candidate.windowsPidFile)
-      const active = (pid !== null && isPidRunning(pid)) || isWindowsTaskRunningOutput(query.stdout)
-      if (!active) return { installed: true, restarted: false }
-      stopWindowsService(candidate, run, isPidRunning)
-      const start = run('schtasks', ['/Run', '/TN', candidate.windowsTaskName])
-      if (start.code !== 0) {
-        return {
-          installed: true,
-          restarted: false,
-          error: start.stderr.trim() || `schtasks /Run exited with code ${start.code}`,
+  for (const system of [false, true]) {
+    const paths = resolveServicePaths(deps, system)
+    if (paths.platform === 'linux' && existsSync(paths.systemdFile)) {
+      const unit = (args: string[]) => systemctlArgs(paths.system, [...args, SYSTEMD_UNIT_NAME])
+      const active = run('systemctl', unit(['is-active', '--quiet']))
+      if (active.code === 3) return stopped
+      if (active.code !== 0) throw new Error(active.stderr.trim() || 'Cannot determine systemd service status.')
+      return restart(() => {
+        checked('systemctl', unit(['restart']))
+        const invocation = checked('systemctl', unit(['show', '--property=InvocationID', '--value']))
+        if (!invocation) throw new Error('No systemd invocation ID after restart.')
+        return () => {
+          checked('systemctl', unit(['is-active', '--quiet']))
+          const lines = checked('journalctl', [
+            '-b', '--no-pager', '-o', 'cat', '-n', '100', `_SYSTEMD_INVOCATION_ID=${invocation}`,
+          ])
+          return /^Milo serving: /m.test(lines)
         }
-      }
-      return { installed: true, restarted: true }
+      })
     }
-    return { installed: false, restarted: false }
-  }
 
+    if (paths.platform === 'darwin' && existsSync(paths.launchdFile)) {
+      const target = launchdTarget(paths.system, paths.uid)
+      const status = run('launchctl', ['print', target])
+      if (status.code !== 0 || !/state = running/.test(status.stdout)) return stopped
+      return restart(() => {
+        const ready = logReadiness(paths.stderrLog)
+        checked('launchctl', ['kickstart', '-k', target])
+        return () => ready() && /state = running/.test(checked('launchctl', ['print', target]))
+      })
+    }
+
+    if (paths.platform === 'win32' && existsSync(paths.windowsTaskXml)) {
+      const task = paths.windowsTaskName
+      const query = checked('schtasks', ['/Query', '/TN', task, '/FO', 'LIST'])
+      const running = () => {
+        const pid = readServicePid(paths.windowsPidFile)
+        return pid !== null && isPidRunning(pid)
+      }
+      if (!running() && !isWindowsTaskRunningOutput(query)) return stopped
+      return restart(() => {
+        const ready = logReadiness(paths.stderrLog)
+        stopWindowsService(paths, run, isPidRunning)
+        checked('schtasks', ['/Run', '/TN', task])
+        return () => ready() && running()
+      })
+    }
+    if (paths.system) break
+  }
   return { installed: false, restarted: false }
 }
 

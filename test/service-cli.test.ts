@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -322,7 +322,7 @@ describe('milo service', () => {
     expect(calls).toContainEqual({ command: 'schtasks', args: ['/Delete', '/TN', 'Milo', '/F'] })
   })
 
-  it('restarts an active systemd service during updates and skips inactive ones', () => {
+  it('restarts an active systemd service during updates and skips inactive ones', async () => {
     const home = makeTempDir('milo-svc-restart-')
     const xdgConfig = path.join(home, '.config')
     const unitFile = path.join(xdgConfig, 'systemd', 'user', 'milo.service')
@@ -330,12 +330,14 @@ describe('milo service', () => {
     writeFileSync(unitFile, '[Unit]\nDescription=Milo\n', 'utf8')
 
     const calls: string[][] = []
-    const activeOutcome = restartInstalledServiceIfActive({
+    const activeOutcome = await restartInstalledServiceIfActive({
       platform: 'linux',
       homeDir: home,
       xdgConfigHome: xdgConfig,
-      run: (_cmd, args) => {
+      run: (cmd, args) => {
         calls.push(args)
+        if (args.includes('show')) return { code: 0, stdout: 'new-id', stderr: '' }
+        if (cmd === 'journalctl') return { code: 0, stdout: 'Milo serving: telegram', stderr: '' }
         return { code: 0, stdout: '', stderr: '' }
       },
     })
@@ -343,9 +345,12 @@ describe('milo service', () => {
     expect(calls).toEqual([
       ['--user', 'is-active', '--quiet', 'milo.service'],
       ['--user', 'restart', 'milo.service'],
+      ['--user', 'show', '--property=InvocationID', '--value', 'milo.service'],
+      ['--user', 'is-active', '--quiet', 'milo.service'],
+      ['-b', '--no-pager', '-o', 'cat', '-n', '100', '_SYSTEMD_INVOCATION_ID=new-id'],
     ])
 
-    const inactiveOutcome = restartInstalledServiceIfActive({
+    const inactiveOutcome = await restartInstalledServiceIfActive({
       platform: 'linux',
       homeDir: home,
       xdgConfigHome: xdgConfig,
@@ -354,7 +359,33 @@ describe('milo service', () => {
     expect(inactiveOutcome).toEqual({ installed: true, restarted: false })
   })
 
-  it('restarts an active Windows scheduled task during updates and skips inactive ones', () => {
+  it('ignores launchd readiness lines from a previous run', async () => {
+    const home = makeTempDir('milo-launchd-')
+    const agents = path.join(home, 'Library', 'LaunchAgents')
+    const logs = path.join(home, '.milo', 'logs')
+    mkdirSync(agents, { recursive: true })
+    mkdirSync(logs, { recursive: true })
+    writeFileSync(path.join(agents, 'com.milo.serve.plist'), '')
+    const file = path.join(logs, 'service.stderr.log')
+    writeFileSync(file, 'Milo serving: web\n')
+    let started = false
+    const result = await restartInstalledServiceIfActive({
+      platform: 'darwin', homeDir: home, miloHome: path.join(home, '.milo'), isRoot: false,
+      run: (_cmd, args) => {
+        if (args.includes('kickstart')) {
+          setImmediate(() => {
+            appendFileSync(file, 'Milo serving: telegram\n')
+            started = true
+          })
+        }
+        return { code: 0, stdout: 'state = running', stderr: '' }
+      },
+    })
+    expect(started).toBe(true)
+    expect(result.restarted).toBe(true)
+  })
+
+  it('restarts an active Windows scheduled task during updates and skips inactive ones', async () => {
     const home = makeTempDir('milo-win-svc-restart-')
     const miloHome = path.join(home, '.milo')
     const logDir = path.join(miloHome, 'logs')
@@ -363,13 +394,17 @@ describe('milo service', () => {
     writeFileSync(path.join(logDir, 'service.pid'), '9191\n', 'utf8')
 
     const calls: Array<{ cmd: string; args: string[] }> = []
-    const activeOutcome = restartInstalledServiceIfActive({
+    const activeOutcome = await restartInstalledServiceIfActive({
       platform: 'win32',
       homeDir: home,
       miloHome,
       isPidRunning: (pid) => pid === 9191,
       run: (cmd, args) => {
         calls.push({ cmd, args })
+        if (args.includes('/Run')) {
+          writeFileSync(path.join(logDir, 'service.pid'), '9191')
+          writeFileSync(path.join(logDir, 'service.stderr.log'), 'Milo serving: web')
+        }
         return { code: 0, stdout: 'Status: Ready\n', stderr: '' }
       },
     })
@@ -381,7 +416,7 @@ describe('milo service', () => {
       { cmd: 'schtasks', args: ['/Run', '/TN', 'Milo'] },
     ])
 
-    const inactiveOutcome = restartInstalledServiceIfActive({
+    const inactiveOutcome = await restartInstalledServiceIfActive({
       platform: 'win32',
       homeDir: home,
       miloHome,
@@ -389,6 +424,25 @@ describe('milo service', () => {
       run: () => ({ code: 0, stdout: 'Status: Ready\n', stderr: '' }),
     })
     expect(inactiveOutcome).toEqual({ installed: true, restarted: false })
+  })
+
+  it('restarts the restored build even when the failed service is no longer active', async () => {
+    const home = makeTempDir('milo-retry-')
+    const unit = path.join(home, 'systemd', 'user', 'milo.service')
+    mkdirSync(path.dirname(unit), { recursive: true })
+    writeFileSync(unit, '')
+    let starts = 0
+    const result = await restartInstalledServiceIfActive({
+      platform: 'linux', isRoot: false, xdgConfigHome: home,
+      run: (cmd, args) => {
+        if (args.includes('restart')) starts++
+        if (args.includes('is-active') && starts === 1) return { code: 3, stdout: '', stderr: 'crashed' }
+        return { code: 0, stdout: cmd === 'journalctl' ? 'Milo serving: web' : 'id', stderr: '' }
+      },
+    })
+    expect(result.error).toContain('crashed')
+    expect(await result.retry?.()).toEqual({ installed: true, restarted: true })
+    expect(starts).toBe(2)
   })
 
   it('rejects unknown actions and invalid ports with a clear message', async () => {

@@ -680,7 +680,7 @@ export async function runUpdate(
       out(`Switched ${beforeCommit} -> ${afterCommit}${refLabel}.`)
     }
     installShellCompletions()
-    const service = restartInstalledServiceIfActive()
+    const service = await restartInstalledServiceIfActive()
     if (service.restarted) {
       out(color ? '\x1b[32mRestarted the Milo background service.\x1b[0m' : 'Restarted the Milo background service.')
     } else if (service.error) {
