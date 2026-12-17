@@ -231,7 +231,7 @@ describe('browser_act', () => {
     })
     const result = await run(byName.get('browser_act')!, { action: 'type', ref: 'r2', text: 'hunter2' })
     expect(result.isError).toBe(true)
-    expect(result.content).toContain('does not fill credentials')
+    expect(result.content).toContain('cannot fill credentials or payment details without interactive user approval')
     expect(actions).toEqual([])
   })
 
