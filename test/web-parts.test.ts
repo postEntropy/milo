@@ -1,7 +1,23 @@
 import { describe, expect, it } from 'vitest'
+import { applyDeltas, applyEvent } from '../web/src/chat/frames.js'
+import type { ChatMessage } from '../web/src/chat/message.js'
 import { appendDeltas, takeSmoothDeltas, withDelta, type PendingDelta } from '../web/src/chat/parts.js'
 
 describe('a frame of tokens', () => {
+  it('labels consecutive thoughts independently even with no intervening tool', () => {
+    let message: ChatMessage = { id: 'turn', role: 'assistant', parts: [] }
+    for (const ms of [999, 1000, 1200]) {
+      message = applyEvent(message, { type: 'reasoning-start' })
+      message = applyDeltas(message, [{ kind: 'reasoning', delta: 'checking' }])
+      message = applyEvent(message, { type: 'reasoning-end', ms })
+    }
+    expect(message.parts).toEqual([
+      { kind: 'reasoning', text: 'checking', label: 'Thought' },
+      { kind: 'reasoning', text: 'checking', label: 'Thought for 1s' },
+      { kind: 'reasoning', text: 'checking', label: 'Thought for 1.2s' },
+    ])
+  })
+
   it('gathers one channel into a single run', () => {
     let batch: PendingDelta[] = []
     for (const [kind, delta] of [['text', 'Vou ver '], ['reasoning', 'qual '], ['reasoning', 'gerenciador'], ['text', ' é o SDDM']] as const) {

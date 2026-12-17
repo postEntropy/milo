@@ -1,3 +1,4 @@
+import type { ReasoningEnd } from '../../core/agent/events.js'
 import type { GenUiRender } from '../../core/genui.js'
 import type { Idea } from '../../core/ideas.js'
 import type { RoutineDelivery } from '../../core/outgoing.js'
@@ -142,7 +143,7 @@ export type AgentEvent =
   | { type: 'response-waiting' }
   | { type: 'reasoning-start' }
   | { type: 'reasoning-delta'; delta: string; replayed?: boolean }
-  | { type: 'reasoning-end'; ms?: number }
+  | (ReasoningEnd & { label?: string })
   | { type: 'text-delta'; delta: string }
   | { type: 'tool-start'; id: string; name: string; args: unknown; text?: string; input?: string }
   | { type: 'tool-end'; id: string; name: string; result: string; isError: boolean; drawFailure?: boolean; change?: FileChange[]; preview?: ToolPreviewRef }
@@ -420,7 +421,7 @@ export interface ToolMark {
 /** One piece of a turn as the page draws it, in the order it happened. */
 export type TranscriptPart =
   | { kind: 'text'; text: string }
-  | { kind: 'reasoning'; text: string }
+  | { kind: 'reasoning'; text: string; label?: string }
   | { kind: 'tool'; tool: ToolMark }
   | { kind: 'todo'; items: TodoItem[] }
   /** What the project's checks answered after the turn. */

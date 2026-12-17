@@ -4,7 +4,7 @@ import { genUiFromArgs, type GenUiNode, type GenUiRender } from '../../core/genu
 import { GenUiFence } from '../../core/genui-fence.js'
 import type { PanelRequest } from '../../core/panel.js'
 import type { ContentPart, Message } from '../../core/providers/types.js'
-import { formatSeconds } from '../../core/sessions/format.js'
+import { thoughtLabel } from '../../core/sessions/format.js'
 import { formatSourcesFooter, sourcesOfTurn } from '../../core/sources.js'
 import { todosFromArgs } from '../../core/todos.js'
 import {
@@ -144,28 +144,16 @@ function pushAssistantMessage(
   if (includeBotHeader && message.bot) {
     items.push({ kind: 'bot', bot: message.bot })
   }
-  const thoughtHeader =
-    message.thoughtMs !== undefined && message.thoughtMs >= 1000
-      ? `✻ Thought for ${formatSeconds(message.thoughtMs / 1000)}`
-      : ''
-  const hasReasoning = message.content.some((part) => part.type === 'reasoning' && part.text.trim() !== '')
-  let emittedHeader = false
-
-  if (!hasReasoning && thoughtHeader) {
-    items.push({ kind: 'reasoning', header: thoughtHeader, text: '' })
-    emittedHeader = true
+  const thoughts = message.content.filter((part) => part.type === 'reasoning' && part.text.trim() !== '')
+  if (!thoughts.length && message.thoughtMs !== undefined && message.thoughtMs >= 1000) {
+    items.push({ kind: 'reasoning', header: `✻ ${thoughtLabel(message.thoughtMs)}`, text: '' })
   }
 
   for (const part of message.content) {
     if (part.type === 'reasoning') {
       if (!part.text.trim()) continue
-      const header = !emittedHeader ? thoughtHeader : ''
-      emittedHeader = true
-      if (display.thinking === 'collapsed') {
-        if (header) items.push({ kind: 'reasoning', header, text: '' })
-      } else {
-        items.push({ kind: 'reasoning', header, text: part.text })
-      }
+      const ms = part.durationMs ?? (thoughts.length === 1 ? message.thoughtMs : undefined)
+      items.push({ kind: 'reasoning', header: `✻ ${thoughtLabel(ms)}`, text: display.thinking === 'collapsed' ? '' : part.text })
       continue
     }
 

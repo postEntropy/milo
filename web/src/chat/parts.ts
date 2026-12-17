@@ -48,7 +48,7 @@ export function appendText(parts: TranscriptPart[], delta: string): TranscriptPa
 /** The same for a thought, so a turn's reasoning stays one block per step. */
 export function appendReasoning(parts: TranscriptPart[], delta: string): TranscriptPart[] {
   const last = parts[parts.length - 1]
-  return last?.kind === 'reasoning'
+  return last?.kind === 'reasoning' && last.label === undefined
     ? [...parts.slice(0, -1), { ...last, text: last.text + delta }]
     : [...parts, { kind: 'reasoning', text: delta }]
 }

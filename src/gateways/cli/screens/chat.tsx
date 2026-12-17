@@ -26,6 +26,7 @@ import { prepareTurnMedia } from '../../media.js'
 import {
   describeRebase,
   formatSeconds,
+  thoughtLabel,
   type SessionStats,
   type SessionSummary,
 } from '../../../core/sessions/index.js'
@@ -977,14 +978,15 @@ export function ChatScreen({
     let reasoningChars = 0
     let botTurnHandled = false
     let activeBot: BotAuthor | null = null
+    let hasThought = false
     const flushReasoning = (ms?: number) => {
       flushStream()
       const thought = reasoningRef.current.trim()
       reasoningRef.current = ''
       setReasoning('')
-      // Only observed reasoning blocks longer than 1s report a duration.
-      const header = ms !== undefined && ms >= 1000 ? `✻ Thought for ${formatSeconds(ms / 1000)}` : ''
-      if (!thought && !header) return
+      if (!hasThought && (ms === undefined || ms < 1000)) return
+      hasThought = false
+      const header = `✻ ${thoughtLabel(ms)}`
       push({ kind: 'reasoning', header, text: thought })
     }
     const flushBotTail = () => {
@@ -1032,7 +1034,7 @@ export function ChatScreen({
             updatePhase(waitState.phase)
           },
           onText: (delta) => {
-            if (reasoningRef.current.trim()) flushReasoning()
+            if (hasThought) flushReasoning()
             // Only text someone can read counts as an answer: a bare newline is
             // not one, and counting it switched off the rules that keep a turn's
             // thinking visible — leaving a ✻ line and nothing else on screen.
@@ -1048,13 +1050,14 @@ export function ChatScreen({
             if (!replayed) updatePhase('thinking')
             // `collapsed` keeps only the line above: nothing on the terminal is
             // going to display the text, and it has no way to open it.
+            if (delta.trim()) hasThought = true
             if (display.thinking === 'collapsed') return
             reasoningRef.current += delta
             scheduleFlush()
           },
           onToolStart: (name, args) => {
             toolArgsRef.current = args
-            if (reasoningRef.current.trim()) flushReasoning()
+            if (hasThought) flushReasoning()
             // The step's text ends here. A turn's answer arrives one message per
             // step, and left as one blob the preamble before a tool call runs
             // straight into what follows it — "interage com a confirmação." +
@@ -1146,7 +1149,7 @@ export function ChatScreen({
             push({ kind: 'info', text: `⏳ waited ${formatSeconds(ms / 1000)} for another Milo.` })
           },
           onJobWaiting: (ids) => {
-            if (reasoningRef.current.trim()) flushReasoning()
+            if (hasThought) flushReasoning()
             commitLive()
             draftUiActiveRef.current = false
             setToolName(ids.length === 1 ? `waiting for ${ids[0]}` : `waiting for ${ids.length} jobs`)
@@ -1767,7 +1770,7 @@ function applyEvent(event: AgentEvent, handlers: EventHandlers): void {
       handlers.onReasoningStart()
       break
     case 'reasoning-end':
-      handlers.onReasoningEnd(event.ms)
+      handlers.onReasoningEnd(event.ms ?? event.observedMs)
       break
     case 'text-delta':
       handlers.onText(event.delta)

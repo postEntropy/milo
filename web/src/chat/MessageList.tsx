@@ -1,7 +1,7 @@
 import { createPortal } from 'react-dom'
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useCopy, type CopyState } from '../lib/clipboard.js'
-import { formatSeconds } from '../../../src/core/sessions/format.ts'
+import { thoughtLabel } from '../../../src/core/sessions/format.ts'
 import { formatWhen } from '../../../src/core/time.js'
 import { formatTokens, humanSize } from '../../../src/util/format.ts'
 import type { BotAuthor, FrameAttachment, SessionCardItem, ThinkingDisplay, ToolMark, TranscriptPart, TurnSource } from '@protocol'
@@ -811,9 +811,6 @@ const MessageRow = memo(function MessageRow({ message, thinking, sessionId, crew
     seen.set(part.kind, occurrence + 1)
     return { part, key: `${part.kind}-${occurrence}` }
   })
-  // Named by position rather than by counting again once the calls are grouped: the
-  // settle-in time belongs to the turn's first thought, wherever the thread lands.
-  const firstReasoning = keyed.find(({ part }) => part.kind === 'reasoning')?.key
   const prose = proseOf(message)
   const waiting = waitIndicator(message.waitPhase)
   // What the message draws, wherever it is placed: a routine's delivery puts all of
@@ -831,7 +828,7 @@ const MessageRow = memo(function MessageRow({ message, thinking, sessionId, crew
         if (part.kind === 'reasoning') {
           // Every thought is on screen; the display only decides whether it
           // arrives open or folded, both one press from the other.
-          return <Reasoning key={key} text={part.text} thoughtMs={key === firstReasoning ? message.thoughtMs : undefined} open={thinking === 'expanded'} />
+          return <Reasoning key={key} text={part.text} label={part.label} open={thinking === 'expanded'} />
         }
         if (part.kind === 'text') return <Markdown key={key} text={part.text} streaming={running && index === rows.length - 1} />
         if (part.kind === 'tool') return <ToolRun key={key} steps={[{ tool: part.tool, key }]} sessionId={sessionId} crewBots={crewBots} />
@@ -949,24 +946,15 @@ const MessageRow = memo(function MessageRow({ message, thinking, sessionId, crew
  * The display is the rule, not a starting point: a change to it reaches every
  * thought on screen, including one the person opened by hand.
  */
-function Reasoning({ text, thoughtMs, open }: { text: string; thoughtMs?: number; open: boolean }) {
+function Reasoning({ text, label = 'Thought', open }: { text: string; label?: string; open: boolean }) {
   const [expanded, setExpanded] = useState(open)
   useEffect(() => { setExpanded(open) }, [open])
   return <div className={`reasoning ${expanded ? 'open' : ''}`}>
     <button className="reasoning-summary" type="button" aria-expanded={expanded} aria-label={expanded ? 'Hide thinking' : 'Show thinking'} onClick={() => setExpanded((value) => !value)}>
-      {thoughtLabel(thoughtMs)}
+      {label}
     </button>
     <div className="reasoning-collapse"><div className="reasoning-clip"><div className="reasoning-body">{text}</div></div></div>
   </div>
-}
-
-/**
- * What the line over a thought says: how long the turn waited before it said
- * anything, when that is known and worth saying — the thought's own name otherwise.
- * The terminal's wording for the wait, so both surfaces say the same thing about it.
- */
-function thoughtLabel(ms?: number): string {
-  return ms !== undefined && ms >= 1000 ? `Thought for ${formatSeconds(ms / 1000)}` : 'Thought'
 }
 
 /**

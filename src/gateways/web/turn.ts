@@ -1,4 +1,4 @@
-import { statusText } from '../../core/sessions/format.js'
+import { statusText, thoughtLabel } from '../../core/sessions/format.js'
 import { drawsToolFailure, toolDraw, toolResult, toolInput } from '../tool-line.js'
 import type { DisplayConfig } from '../../core/config/schema.js'
 import type { AgentEvent, ServerFrame } from './protocol.js'
@@ -24,6 +24,10 @@ export function withWords(frame: ServerFrame): ServerFrame {
 }
 
 export function displayEvent(event: AgentEvent, turnId: string, display: DisplayConfig, send: SendFrame): void {
+  if (event.type === 'reasoning-end') {
+    send({ type: 'event', turnId, event: { ...event, label: thoughtLabel(event.ms ?? event.observedMs) } })
+    return
+  }
   if (event.type === 'tool-start') {
     // Whether the call is drawn at all is `toolDraw`'s answer — the same one a
     // session read back from disk and the settings preview use, so the three can

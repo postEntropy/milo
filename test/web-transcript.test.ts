@@ -27,6 +27,16 @@ const toolParts = (messages: Message[], level?: 'full' | 'name' | 'off') =>
   transcriptOf(messages, register, level).flatMap((message) => message.parts).filter((part) => part.kind === 'tool')
 
 describe('transcriptOf — a turn keeps the order it happened in', () => {
+  it('restores a separate label for each thought on the web and phone', () => {
+    expect(of([{ role: 'assistant', thoughtMs: 3900, content: [
+      { type: 'reasoning', text: 'first', durationMs: 3000 },
+      { type: 'reasoning', text: 'second', durationMs: 900 },
+    ] }]).at(-1)?.parts).toEqual([
+      { kind: 'reasoning', text: 'first', label: 'Thought for 3s' },
+      { kind: 'reasoning', text: 'second', label: 'Thought' },
+    ])
+  })
+
   it('draws a tool line between the prose around it', () => {
     const messages: Message[] = [
       { role: 'user', content: [{ type: 'text', text: 'look' }] },

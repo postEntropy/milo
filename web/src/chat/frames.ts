@@ -1,3 +1,4 @@
+import { thoughtLabel } from '../../../src/core/sessions/format.ts'
 import type { AgentEvent, TranscriptPart, TurnWaitState } from '@protocol'
 import { finalThoughtMs, reduceTurnWaitState } from '../../../src/gateways/web/protocol.ts'
 import { drawsToolFailure, toolText } from '../../../src/gateways/tool-line.ts'
@@ -77,8 +78,12 @@ export function applyEvent(message: ChatMessage, event: AgentEvent, says?: strin
     }
   }
   if (event.type === 'reasoning-end') {
+    const last = message.parts.at(-1)
     return {
       ...message,
+      parts: last?.kind === 'reasoning' && last.label === undefined
+        ? [...message.parts.slice(0, -1), { ...last, label: event.label ?? thoughtLabel(event.ms ?? event.observedMs) }]
+        : message.parts,
       waitPhase: nextWait.phase,
       thoughtMs: nextWait.thoughtMs,
       ...(nextWait.hasUnobservedReasoning ? { hasUnobservedReasoning: true } : {}),

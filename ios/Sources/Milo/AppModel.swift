@@ -3287,8 +3287,11 @@ final class AppModel {
                 $0.waitPhase = .thinking
                 $0.status = nil
             }
-        case .reasoningEnd(let ms):
+        case .reasoningEnd(let ms, let label):
             mutatingLast { message in
+                if case .reasoning(let text, nil)? = message.parts.last {
+                    message.parts[message.parts.count - 1] = .reasoning(text, label: label ?? "Thought")
+                }
                 let nextPhase: WaitPhase? = message.waitPhase == .thinking ? .waitingResponse : message.waitPhase
                 if let ms, ms >= 0 {
                     message.waitPhase = nextPhase
@@ -3579,7 +3582,7 @@ final class AppModel {
             switch (reasoning, parts.last) {
             case (false, .text(let existing)?):
                 parts[parts.count - 1] = .text(existing + delta)
-            case (true, .reasoning(let existing)?):
+            case (true, .reasoning(let existing, nil)?):
                 parts[parts.count - 1] = .reasoning(existing + delta)
             case (false, _):
                 parts.append(.text(delta))

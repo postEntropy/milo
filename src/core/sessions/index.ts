@@ -31,6 +31,7 @@ export {
   describeCompaction,
   describeRebase,
   formatSeconds,
+  thoughtLabel,
   formatSessionList,
   formatStats,
   quotedLead,

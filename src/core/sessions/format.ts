@@ -103,6 +103,10 @@ export interface SessionListStyle {
   projectName?: (id: string) => string | undefined
 }
 
+export function thoughtLabel(ms?: number): string {
+  return ms !== undefined && ms >= 1000 ? `Thought for ${formatSeconds(ms / 1000)}` : 'Thought'
+}
+
 /**
  * A span of seconds as both surfaces say it: a tenth of a second matters at 6.4s,
  * and at 51s it is noise. The terminal's status band and the web's turn clock read

@@ -52,6 +52,8 @@ export interface AudioPart {
 export interface ReasoningPart {
   type: 'reasoning'
   text: string
+  /** Provider duration or elapsed streaming time for this block. */
+  durationMs?: number
   /**
    * The provider's signature over this thought, when it gave one. Only the
    * Anthropic wire has one, and a thinking block is only replayable with it.
@@ -153,13 +155,7 @@ export interface Message {
    * wires, which build their blocks from `role` and `content` alone.
    */
   at?: number
-  /**
-   * How long the turn took to say anything, when that is worth saying, set on its
-   * first message. It is what the line over a thought reports — "Thought for 8.2s" —
-   * and it is kept for the same reason `at` is: a session read back from disk says
-   * how long it thought, not only a turn the surface happened to watch. Display
-   * state, like `at`, so the wires ignore it.
-   */
+  /** Turn-level accounting. Individual thoughts carry their own duration. */
   thoughtMs?: number
   /**
    * What the project's own checks answered after this turn, when the gate ran. Set on

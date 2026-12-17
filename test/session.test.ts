@@ -908,7 +908,7 @@ describe('how long a turn took to say anything', () => {
     }
   })
 
-  it('omits client-clock duration for streamed reasoning without explicit provider durationMs, while preserving reasoning content', async () => {
+  it('saves elapsed time on the thought without adding it to provider totals', async () => {
     vi.useFakeTimers()
     try {
       const dir = mkdtempSync(path.join(tmpdir(), 'milo-session-'))
@@ -939,7 +939,7 @@ describe('how long a turn took to say anything', () => {
       const messages = (await store.load(record.id))!.messages
       expect(messages[0]?.thoughtMs).toBeUndefined()
       expect(messages[1]?.thoughtMs).toBeUndefined()
-      expect(messages[1]?.content).toContainEqual({ type: 'reasoning', text: 'thinking...' })
+      expect(messages[1]?.content).toContainEqual({ type: 'reasoning', text: 'thinking...', durationMs: 1500 })
     } finally {
       vi.useRealTimers()
     }

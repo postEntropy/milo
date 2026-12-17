@@ -6,11 +6,19 @@ import type { TodoItem } from '../todos.js'
 import type { ToolPreviewImage } from '../tools/types.js'
 import type { VerificationResult } from '../verification.js'
 
+export interface ReasoningEnd {
+  type: 'reasoning-end'
+  /** Only provider durations count towards the turn total. */
+  ms?: number
+  /** Elapsed stream time for the visible block when the provider omits timing. */
+  observedMs?: number
+}
+
 export type AgentEvent =
   | { type: 'response-waiting' }
   | { type: 'reasoning-start' }
   | { type: 'reasoning-delta'; delta: string; replayed?: boolean }
-  | { type: 'reasoning-end'; ms?: number }
+  | ReasoningEnd
   | { type: 'text-delta'; delta: string }
   | { type: 'tool-start'; id: string; name: string; args: unknown }
   | {

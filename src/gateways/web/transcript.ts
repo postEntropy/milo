@@ -1,3 +1,4 @@
+import { thoughtLabel } from '../../core/sessions/format.js'
 import type { FileChange } from '../../core/change.js'
 import type { OutgoingFile } from '../../core/outgoing.js'
 import { genUiFromArgs } from '../../core/genui.js'
@@ -152,7 +153,7 @@ export function transcriptOf(
       // plan rides on the `todo` call's own arguments, so it survives a reload
       // the way any other part of the transcript does.
       for (const part of message.content) {
-        if (part.type === 'reasoning' && part.text) parts.push({ kind: 'reasoning', text: part.text })
+        if (part.type === 'reasoning' && part.text) parts.push({ kind: 'reasoning', text: part.text, ...(part.durationMs !== undefined ? { label: thoughtLabel(part.durationMs) } : {}) })
         else if (part.type === 'text' && part.text) parts.push(...textParts(part.text))
         else if (part.type === 'tool-call') {
           // A session stored while a turn could draw by calling a tool still holds
@@ -195,8 +196,7 @@ export function transcriptOf(
           // The turn's start, not the last step: a turn drawn as one message is
           // said to have happened when it began.
           ...(message.at !== undefined ? { at: message.at } : {}),
-          // How long it took to say anything: the line over a thought reports it, and
-          // a session read back has to say it too rather than only a turn watched live.
+          // The message menu reports the provider total for the turn.
           ...(message.thoughtMs !== undefined ? { thoughtMs: message.thoughtMs } : {}),
         }
         transcript.push(currentAssistant)

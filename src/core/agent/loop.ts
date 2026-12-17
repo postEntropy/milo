@@ -20,6 +20,7 @@ import type {
   Message,
   Provider,
   ReasoningEffort,
+  ReasoningPart,
   ToolSpec,
   TraceTag,
 } from '../providers/types.js'
@@ -255,8 +256,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
     const parts: ContentPart[] = []
     const toolCalls: { id: string; name: string; args: unknown }[] = []
     let text = ''
-    let reasoning = ''
-    let signature = ''
+    const thoughts: ReasoningPart[] = []
     let finish: FinishReason = 'stop'
 
     // Before every request, not once a turn: what makes a page snapshot expensive
@@ -264,7 +264,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
     dropOldSnapshots(messages, options.keepSnapshots)
 
     for (let attempt = 0; ; attempt += 1) {
-      const reasoningTracker = createReasoningTracker()
+      const reasoningTracker = createReasoningTracker(thoughts)
       const citations = new CitationFilter()
       const fence = options.genui ? new GenUiFence({ drafts: true }) : null
       try {
@@ -297,19 +297,19 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
             if (event.replayed) {
               const closed = reasoningTracker.end()
               if (closed) yield closed
-              reasoning += event.delta
+              reasoningTracker.append(event.delta)
               yield { type: 'reasoning-delta', delta: event.delta, replayed: true }
             } else {
               const started = reasoningTracker.start()
               if (started) yield started
-              reasoning += event.delta
+              reasoningTracker.append(event.delta)
               yield { type: 'reasoning-delta', delta: event.delta }
             }
           } else if (event.type === 'reasoning-end') {
             const closed = reasoningTracker.end(event.durationMs)
             if (closed) yield closed
           } else if (event.type === 'reasoning-signature') {
-            signature = event.signature
+            reasoningTracker.sign(event.signature)
           } else if (event.type === 'text') {
             const closed = reasoningTracker.end()
             if (closed) yield closed
@@ -388,10 +388,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
           // just read. A tool call that half-arrived is left out — a call without
           // its result is a request the Anthropic wire refuses — and the turn ends
           // in the error either way.
-          const shown: ContentPart[] = []
-          if (reasoning) {
-            shown.push({ type: 'reasoning', text: reasoning, ...(signature ? { signature } : {}) })
-          }
+          const shown: ContentPart[] = [...thoughts]
           if (text) shown.push({ type: 'text', text })
           if (shown.length > 0) messages.push({ role: 'assistant', content: shown, at: Date.now() })
           throw error
@@ -400,20 +397,13 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
         // reasoning already drawn is the model's scratch, not its answer, and the
         // answer it is replaced by is the one worth the wait.
         text = ''
-        reasoning = ''
-        signature = ''
+        thoughts.length = 0
         finish = 'stop'
         await sleep(Math.min(STREAM_RETRY_DELAY_MS * 2 ** attempt, STREAM_RETRY_MAX_DELAY_MS), options.signal)
       }
     }
 
-    // The thought comes first because that is how it arrived; it stays in the
-    // transcript for whoever reads it. The Anthropic wire signs it and requires
-    // it echoed on the next request, so the signature rides along when there is
-    // one; without it the part is dropped on the way out, as before.
-    if (reasoning) {
-      parts.push({ type: 'reasoning', text: reasoning, ...(signature ? { signature } : {}) })
-    }
+    parts.push(...thoughts)
     if (text) parts.push({ type: 'text', text })
     for (const call of toolCalls) {
       parts.push({ type: 'tool-call', id: call.id, name: call.name, args: call.args })
@@ -613,7 +603,8 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
   // is not something a surface can read.
   let rawClosing = ''
   const closingFence = options.genui ? new GenUiFence({ drafts: true }) : null
-  const closingReasoningTracker = createReasoningTracker()
+  const closingThoughts: ReasoningPart[] = []
+  const closingReasoningTracker = createReasoningTracker(closingThoughts)
   yield { type: 'response-waiting' }
   try {
     for await (const event of provider.stream({
@@ -635,12 +626,16 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
         if (event.replayed) {
           const closed = closingReasoningTracker.end()
           if (closed) yield closed
+          closingReasoningTracker.append(event.delta)
           yield { type: 'reasoning-delta', delta: event.delta, replayed: true }
         } else {
           const started = closingReasoningTracker.start()
           if (started) yield started
+          closingReasoningTracker.append(event.delta)
           yield { type: 'reasoning-delta', delta: event.delta }
         }
+      } else if (event.type === 'reasoning-signature') {
+        closingReasoningTracker.sign(event.signature)
       } else if (event.type === 'reasoning-end') {
         const closed = closingReasoningTracker.end(event.durationMs)
         if (closed) yield closed
@@ -668,7 +663,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
     } else {
       yield { type: 'text-delta', delta: closing }
     }
-    messages.push({ role: 'assistant', content: [{ type: 'text', text: closing }] })
+    messages.push({ role: 'assistant', content: [...closingThoughts, { type: 'text', text: closing }] })
   }
 
   yield {
@@ -685,22 +680,44 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
   }
 }
 
-function createReasoningTracker() {
-  let active = false
+function createReasoningTracker(parts: ReasoningPart[]) {
+  let startedAt: number | undefined
+  let block: ReasoningPart | undefined
+  let pendingSignature: string | undefined
 
   return {
     start(): AgentEvent | null {
-      if (active) return null
-      active = true
+      if (startedAt !== undefined) return null
+      startedAt = performance.now()
+      block = undefined
       return { type: 'reasoning-start' }
     },
+    append(delta: string) {
+      if (!delta) return
+      if (!block) {
+        block = { type: 'reasoning', text: '' }
+        if (pendingSignature) block.signature = pendingSignature
+        pendingSignature = undefined
+        parts.push(block)
+      }
+      block.text += delta
+    },
+    sign(signature: string) {
+      // Responses can send a signature before the summary it signs.
+      if (block) block.signature = signature
+      else pendingSignature = signature
+    },
     end(durationMs?: number): AgentEvent | null {
-      if (!active) return null
-      active = false
-      // Only carry a duration when explicitly provided by the provider protocol;
-      // client-side SSE timing is never presented as model thinking time.
+      if (startedAt === undefined) return null
+      const elapsed = Math.floor(performance.now() - startedAt)
+      startedAt = undefined
+      pendingSignature = undefined
+      // Keep observed stream time separate from provider accounting for the turn.
       const ms = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : undefined
-      return ms !== undefined ? { type: 'reasoning-end', ms } : { type: 'reasoning-end' }
+      const observedMs = block && ms === undefined && elapsed >= 1000 ? elapsed : undefined
+      if (block && (ms !== undefined || observedMs !== undefined)) block.durationMs = ms ?? observedMs
+      block = undefined
+      return { type: 'reasoning-end', ...(ms !== undefined ? { ms } : {}), ...(observedMs !== undefined ? { observedMs } : {}) }
     },
   }
 }

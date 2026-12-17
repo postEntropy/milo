@@ -322,6 +322,34 @@ describe('runAgent', () => {
     expect(provider.last?.thinkingBudget).toBe(1024)
   })
 
+  it('keeps consecutive thoughts separate with their own timing and signatures', async () => {
+    const provider = new ScriptedProvider([[
+      { type: 'reasoning', delta: 'first' },
+      { type: 'reasoning-signature', signature: 'a' },
+      { type: 'reasoning-end', durationMs: 1250 },
+      { type: 'reasoning', delta: 'second' },
+      { type: 'reasoning-end', durationMs: 900 },
+      { type: 'reasoning-signature', signature: 'b' },
+      { type: 'reasoning', delta: 'summary', replayed: true },
+      { type: 'text', delta: 'done' },
+      { type: 'done', finishReason: 'stop' },
+    ]])
+    const registry = new ToolRegistry()
+    const messages: Message[] = [{ role: 'user', content: [{ type: 'text', text: 'go' }] }]
+    for await (const _event of runAgent({
+      provider, model: 'm', tools: [], registry, messages,
+      context: { cwd: process.cwd(), signal: new AbortController().signal },
+    })) {
+      // Drain the turn so it reaches the transcript.
+    }
+    expect(messages[1]?.content).toEqual([
+      { type: 'reasoning', text: 'first', signature: 'a', durationMs: 1250 },
+      { type: 'reasoning', text: 'second', durationMs: 900 },
+      { type: 'reasoning', text: 'summary', signature: 'b' },
+      { type: 'text', text: 'done' },
+    ])
+  })
+
   it('carries a thought signature onto the transcript', async () => {
     const provider = new ScriptedProvider([
       [
@@ -984,7 +1012,7 @@ describe('runAgent — concurrent tool error & abort pairing', () => {
     expect(answered).toEqual(['c1', 'c2'])
   })
 
-  it('emits response-waiting per call and omits client-measured duration unless the provider gives explicit durationMs', async () => {
+  it('measures each thought without counting provider latency or tool execution', async () => {
     vi.useFakeTimers()
     try {
       let step = 0
@@ -1035,7 +1063,7 @@ describe('runAgent — concurrent tool error & abort pairing', () => {
 
       expect(events.filter((e) => e.type === 'response-waiting')).toHaveLength(2)
       const reasoningEnd = events.find((e): e is Extract<AgentEvent, { type: 'reasoning-end' }> => e.type === 'reasoning-end')
-      expect(reasoningEnd).toEqual({ type: 'reasoning-end' })
+      expect(reasoningEnd).toEqual({ type: 'reasoning-end', observedMs: 1200 })
     } finally {
       vi.useRealTimers()
     }
@@ -1111,7 +1139,7 @@ describe('runAgent — concurrent tool error & abort pairing', () => {
     }
   })
 
-  it('streams Anthropic and Responses reasoning in runAgent with live Thinking boundaries and no client-clock duration', async () => {
+  it('keeps observed Anthropic and Responses block times separate from provider totals', async () => {
     vi.useFakeTimers()
     try {
       const anthropicStream = new ReadableStream<Uint8Array>({
@@ -1156,9 +1184,9 @@ describe('runAgent — concurrent tool error & abort pairing', () => {
         'text-delta',
         'done',
       ])
-      expect(aEvents.find((e) => e.type === 'reasoning-end')).toEqual({ type: 'reasoning-end' })
+      expect(aEvents.find((e) => e.type === 'reasoning-end')).toEqual({ type: 'reasoning-end', observedMs: 1200 })
       expect(finalThoughtMs(aState)).toBeUndefined()
-      expect(anthropicMessages[1]?.content).toContainEqual({ type: 'reasoning', text: 'pondering' })
+      expect(anthropicMessages[1]?.content).toContainEqual({ type: 'reasoning', text: 'pondering', durationMs: 1200 })
 
       const responsesStream = new ReadableStream<Uint8Array>({
         async start(controller) {
@@ -1189,7 +1217,7 @@ describe('runAgent — concurrent tool error & abort pairing', () => {
       await vi.advanceTimersByTimeAsync(1200)
       await runR
       expect(rEvents).toContainEqual({ type: 'reasoning-start' })
-      expect(rEvents.find((e) => e.type === 'reasoning-end')).toEqual({ type: 'reasoning-end' })
+      expect(rEvents.find((e) => e.type === 'reasoning-end')).toEqual({ type: 'reasoning-end', observedMs: 1200 })
     } finally {
       vi.unstubAllGlobals()
       vi.useRealTimers()

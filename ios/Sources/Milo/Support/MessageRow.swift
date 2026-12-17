@@ -73,30 +73,6 @@ struct MessageRow: View, Equatable {
             && lhs.canQuoteMessage == rhs.canQuoteMessage
     }
 
-    /// The answer's thinking, when it thought at all. Read off the parts rather than the
-    /// turn's own clock, so a thought read back from a session still has its line and its
-    /// block — the clock is only known for the turn this app watched.
-    private var reasoning: String? {
-        let said = message.parts.compactMap { part -> String? in
-            if case .reasoning(let text) = part { return text }
-            return nil
-        }
-        return said.isEmpty ? nil : said.joined(separator: "\n\n")
-    }
-
-    /// The answer's parts as they are drawn: a run of consecutive calls is one chain,
-    /// and everything else stands on its own. A turn's work arrives as those runs, so
-    /// this is where the screen decides how much of it is worth its height.
-    ///
-    /// What a part draws decides whether it breaks the run: thinking is not on the screen
-    /// — it is the line above the answer, and the whole of it behind that press — so a
-    /// call either side of it is still one piece of work, and a chain of four does not
-    /// come out as two with two strangers.
-    ///
-    /// The browser differs here on purpose, and this is not the copy drifting: it draws the
-    /// thought in the flow, so a thought between two calls ends the run there
-    /// (`web/src/chat/tool-runs.ts`). Same rule, over two drawings that put the thought in
-    /// different places.
     private var drawn: [Drawn] { Self.drawn(of: message) }
 
     /// How many pieces an answer draws: one per run of consecutive calls and one per other
@@ -107,14 +83,14 @@ struct MessageRow: View, Equatable {
         var inToolRun = false
         for part in message.parts {
             switch part {
-            case .reasoning, .other:
+            case .other:
                 continue
             case .tool:
                 if !inToolRun {
                     count += 1
                     inToolRun = true
                 }
-            case .text, .todo, .ui, .verification:
+            case .text, .reasoning, .todo, .ui, .verification:
                 count += 1
                 inToolRun = false
             }
@@ -131,7 +107,7 @@ struct MessageRow: View, Equatable {
         var out: [Drawn] = []
         for part in message.parts {
             switch part {
-            case .reasoning, .other:
+            case .other:
                 continue
             case .tool(let call):
                 if case .calls(var earlier)? = out.last {
@@ -141,7 +117,7 @@ struct MessageRow: View, Equatable {
                 } else {
                     out.append(.calls([call]))
                 }
-            case .text, .todo, .ui, .verification:
+            case .text, .reasoning, .todo, .ui, .verification:
                 out.append(.one(part))
             }
         }
@@ -261,12 +237,6 @@ struct MessageRow: View, Equatable {
                             .font(MiloTheme.Text.meta)
                             .foregroundStyle(MiloTheme.muted)
                     }
-                }
-                // The line is the handle to the thought: it stands when there is one to open,
-                // and not otherwise. A "Thought for Xs" that answers a press with nothing is a
-                // promise the turn cannot keep.
-                if head, let reasoning {
-                    Reasoning(text: reasoning, seconds: message.thought)
                 }
                 // A `/sessions` answer is its cards: the words the command replied with are
                 // the same list in text, and drawing both would say it twice. The parts and
@@ -897,7 +867,9 @@ struct PartView: View {
             GenUiView(widget: widget) { words in
                 withAnimation(SettlesIn.motion) { model.send(words) }
             }
-        case .tool, .reasoning, .other:
+        case .reasoning(let text, let label):
+            Reasoning(text: text, label: label ?? "Thought")
+        case .tool, .other:
             EmptyView()
         }
     }
@@ -909,14 +881,11 @@ struct PartView: View {
  press is what decides.
 
  Unlike a chain of calls, the display in Settings is the rule here rather than a starting
- point: a change to it reaches every thought on screen, including one opened by hand. And
- the line stands whenever there is a thought to read — a session read back has no clock to
- say how long it took, and still gets a line that opens it.
+ point: a change to it reaches every thought on screen, including one opened by hand.
  */
 struct Reasoning: View {
     let text: String
-    /// How long the turn took, when this app watched it. Absent for a thought read back.
-    let seconds: Double?
+    let label: String
     @Environment(AppModel.self) private var model
     /// Nothing until the person touches it; the display answers until then.
     @State private var toggled: Bool?
@@ -950,12 +919,6 @@ struct Reasoning: View {
         .onChange(of: model.thinking) { _, _ in toggled = nil }
     }
 
-    /// How long it thought, when the clock is known and worth saying — the thought's own
-    /// name otherwise, the same rule the browser's own label follows.
-    private var label: String {
-        guard let seconds, seconds >= 1 else { return "Thought" }
-        return "Thought for \(Int(seconds.rounded()))s"
-    }
 }
 
 /**

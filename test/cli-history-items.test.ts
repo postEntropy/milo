@@ -104,6 +104,16 @@ describe('itemsFromMessages', () => {
     ])
   })
 
+  it('shows each collapsed thought with its own duration', () => {
+    expect(itemsFromMessages([{ role: 'assistant', thoughtMs: 3900, content: [
+      { type: 'reasoning', text: 'first', durationMs: 3000 },
+      { type: 'reasoning', text: 'second', durationMs: 900 },
+    ] }], { tools: 'full', thinking: 'collapsed' })).toEqual([
+      { kind: 'reasoning', header: '✻ Thought for 3s', text: '' },
+      { kind: 'reasoning', header: '✻ Thought', text: '' },
+    ])
+  })
+
   it('respects thinking display and thoughtMs, plus genui fences, panel, and verification', () => {
     const messages: Message[] = [
       {

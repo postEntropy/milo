@@ -227,7 +227,7 @@ struct FrameAttachment: Decodable, Identifiable, Hashable {
 /// decodes to `other` rather than failing the message.
 enum WirePart: Decodable, Equatable {
     case text(String)
-    case reasoning(String)
+    case reasoning(String, label: String? = nil)
     case tool(ToolMark)
     case todo([TodoItem])
     /// The project's checks after a turn that wrote: the core's own words, and
@@ -240,13 +240,13 @@ enum WirePart: Decodable, Equatable {
     case ui(GenUi, draft: Bool)
     case other
 
-    private enum CodingKeys: String, CodingKey { case kind, text, tool, items, render, draft, ok }
+    private enum CodingKeys: String, CodingKey { case kind, text, tool, items, render, draft, ok, label }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         switch try container.decode(String.self, forKey: .kind) {
         case "text": self = .text(try container.decode(String.self, forKey: .text))
-        case "reasoning": self = .reasoning(try container.decode(String.self, forKey: .text))
+        case "reasoning": self = .reasoning(try container.decode(String.self, forKey: .text), label: try container.decodeIfPresent(String.self, forKey: .label))
         case "tool": self = .tool(try container.decode(ToolMark.self, forKey: .tool))
         case "todo": self = .todo(try container.decode([TodoItem].self, forKey: .items))
         case "verification":
@@ -473,7 +473,7 @@ enum PanelInput {
 enum AgentEvent: Decodable {
     case responseWaiting
     case reasoningStart
-    case reasoningEnd(ms: Double?)
+    case reasoningEnd(ms: Double?, label: String?)
     case textDelta(String)
     case reasoningDelta(String, replayed: Bool)
     case toolStart(id: String, name: String, text: String?, input: String?)
@@ -507,7 +507,7 @@ enum AgentEvent: Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case input, type, delta, replayed, id, name, isError, drawFailure, items, message, render, draft, text, finishReason, result, ok, change, preview
-        case inputTokens, outputTokens, ms, added, removed, compacted
+        case inputTokens, outputTokens, ms, added, removed, compacted, label
         case folded, tokens, summarized, ids
         case bot, status, error
     }
@@ -525,7 +525,7 @@ enum AgentEvent: Decodable {
         switch (try? container.decode(String.self, forKey: .type)) ?? "" {
         case "response-waiting": self = .responseWaiting
         case "reasoning-start": self = .reasoningStart
-        case "reasoning-end": self = .reasoningEnd(ms: (try? container.decodeIfPresent(Double.self, forKey: .ms)) ?? nil)
+        case "reasoning-end": self = .reasoningEnd(ms: try container.decodeIfPresent(Double.self, forKey: .ms), label: try container.decodeIfPresent(String.self, forKey: .label))
         case "text-delta": self = .textDelta(read(.delta, ""))
         case "reasoning-delta": self = .reasoningDelta(read(.delta, ""), replayed: read(.replayed, false))
         case "tool-start":
