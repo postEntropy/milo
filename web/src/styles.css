@@ -638,8 +638,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .tool-change-line.remove .tool-change-mark { color: var(--danger); }
 .tool-change-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-change-more { color: var(--muted); font: var(--text-xs) var(--font-mono); }
-.tool-run { position: relative; display: flex; flex-direction: column; gap: var(--space-6); }
-.tool-run::before { content: ''; position: absolute; inset-inline-start: 5.5px; top: 14px; bottom: 14px; width: 1px; background: var(--border); }
+.tool-run { display: flex; flex-direction: column; gap: var(--space-2); }
 
 .glare {
   --glare-dim: var(--wait-dim);
@@ -1575,10 +1574,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   /* The content starts below the pills: their own line, from the same air the bar
      above them keeps under the status bar. */
   .messages { padding: calc(var(--phone-top) + 36px) 18px 8px; }
-  /* A run of calls is one thing the turn did, so on the phone its steps sit a hair
-     apart instead of a row's worth: the vertical room the small screen is short of is
-     exactly this air. */
-  .tool-run { gap: var(--space-2); }
   /* Hug the bottom: the browser's own bar already supplies the breathing room,
      and the safe area only pushes it up when that bar has scrolled away. */
   /* No backdrop: the thread passes behind the dock and reaches the bottom edge, the
