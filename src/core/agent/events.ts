@@ -124,6 +124,7 @@ export type AgentEvent =
   /** That Crew bot finished, failed, or was stopped. */
   | { type: 'bot-end'; bot: BotAuthor; status: 'done' | 'error' | 'stopped'; error?: string }
   | { type: 'done'; finishReason: string }
+  | { type: 'done'; finishReason: 'paused'; message: string }
   /** The turn was stopped (Ctrl+C, shutdown) — not a failure. */
   | { type: 'aborted' }
   | { type: 'error'; message: string }

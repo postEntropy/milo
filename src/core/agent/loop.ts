@@ -33,6 +33,7 @@ import {
   type PermissionAsker,
   type PermissionPolicy,
 } from '../tools/permission.js'
+import { StepBudget } from './step-budget.js'
 import type { AgentEvent } from './events.js'
 import { CitationFilter, stripModelCitations } from './citations.js'
 import { GenUiFence, type GenUiFencePart } from '../genui-fence.js'
@@ -138,7 +139,11 @@ export interface RunAgentOptions {
   trace?: RunTrace
 }
 
-const DEFAULT_MAX_STEPS = 75
+const DEFAULT_MAX_STEPS = 500
+const STEP_GUIDANCE = {
+  checkpoint: 'Review the goal and evidence of progress. Continue autonomously if advancing. If stuck, change strategy or explain the blocker. Ask only for a necessary decision.',
+  warn: 'The same action has repeatedly returned the same result. Change strategy now, wait for a running job if appropriate, or explain what prevents progress.',
+}
 
 /**
  * How a step whose stream died before the answer is asked again. A reset socket
@@ -160,8 +165,7 @@ const STREAM_RETRY_MAX_DELAY_MS = 4000
  * stopped. Digging itself is untouched: the ceiling is still the ceiling, and
  * only what happens at it changes.
  */
-const OUT_OF_STEPS = [
-  'You have run out of steps for this turn.',
+const CLOSING_REQUEST = [
   'Answer now, in the language of the conversation, with what you have:',
   'what you found, what you could not get to, and what you would try next.',
   'This is the last request of the turn — do not call tools, and write plain prose:',
@@ -201,6 +205,9 @@ const STOPPED_CALL_RESULT = 'The turn was stopped before this call ran.'
 export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentEvent> {
   const { provider, registry, messages, context } = options
   const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS
+  const budget = new StepBudget()
+  let guidance: string | undefined
+  let stalled = false
   const jobs = context.jobs
   const turnId = context.turnId ?? (jobs ? randomUUID() : undefined)
   const hasSteering = options.steering ? () => options.steering!.length > 0 : context.hasSteering
@@ -253,6 +260,8 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
       }
     }
 
+    const systemDynamic = guidance ? [options.systemDynamic, guidance].filter(Boolean).join('\n\n') : options.systemDynamic
+    guidance = undefined
     const parts: ContentPart[] = []
     const toolCalls: { id: string; name: string; args: unknown }[] = []
     let text = ''
@@ -277,7 +286,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
           model: options.model,
           messages,
           system: options.system,
-          systemDynamic: options.systemDynamic,
+          systemDynamic,
           cacheKey: options.cacheKey,
           tools: options.tools.length > 0 ? options.tools : undefined,
           temperature: options.temperature,
@@ -460,6 +469,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
       return
     }
 
+    const results: ToolResult[] = []
     const answeredIds = new Set<string>()
 
     for (let index = 0; index < toolCalls.length; ) {
@@ -568,6 +578,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
           const images: ImageRef[] = result.ephemeralImages
             ? (result.images ?? []).filter((img) => Boolean(img.data)).map((img) => ({ mimeType: img.mimeType, path: '', inlineData: img.data }))
             : await persistImages(result.images)
+          results.push(result)
           answeredIds.add(call.id)
           messages.push({
             role: 'tool',
@@ -594,13 +605,23 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
         if (abortedRun) pushStoppedToolResults(toolCalls, answeredIds, messages)
       }
     }
+    if (toolCalls.length > 0) {
+      const decision = budget.record(toolCalls, results, registry)
+      if (decision === 'stop') {
+        stalled = true
+        break
+      }
+      if (decision) guidance = STEP_GUIDANCE[decision]
+    }
   }
 
+  if (waitSignal.aborted) throw abortError()
   // Out of steps with the tools still in hand. The instruction rides on the
   // system prompt rather than on a user message, so the transcript is not left
   // carrying a sentence nobody said. The answer is read whole before it is given
   // out: a written-out tool call arrives over several deltas, and a piece of one
   // is not something a surface can read.
+  const reason = stalled ? 'Repeated actions produced no progress.' : 'You have run out of steps for this turn.'
   let rawClosing = ''
   const closingFence = options.genui ? new GenUiFence({ drafts: true }) : null
   const closingThoughts: ReasoningPart[] = []
@@ -610,7 +631,8 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
     for await (const event of provider.stream({
       model: options.model,
       messages,
-      system: options.system ? `${options.system}\n\n${OUT_OF_STEPS}` : OUT_OF_STEPS,
+      system: [options.system, reason, CLOSING_REQUEST].filter(Boolean).join('\n\n'),
+      systemDynamic: options.systemDynamic,
       tools: undefined,
       temperature: options.temperature,
       maxTokens: options.maxTokens,
@@ -666,12 +688,10 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
     messages.push({ role: 'assistant', content: [...closingThoughts, { type: 'text', text: closing }] })
   }
 
-  yield {
-    type: 'error',
-    message: closing
-      ? `Stopped after ${maxSteps} steps — it answered with what it had.`
-      : `Stopped after ${maxSteps} steps without a final answer.`,
-  }
+  const pause = stalled
+    ? 'Paused because repeated actions returned the same result.'
+    : `Paused after ${maxSteps} ${maxSteps === 1 ? 'step' : 'steps'}.`
+  yield { type: 'done', finishReason: 'paused', message: closing ? pause : `${pause} No final answer was available.` }
   } finally {
     if (trackTurnJobs) {
       jobs!.endTurn(turnId!, { aborted: Boolean(options.signal?.aborted || toolContext.signal.aborted) })

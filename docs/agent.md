@@ -73,6 +73,20 @@ done, not whether it is allowed. The code manual is part of the base policy; the
 `AGENTS.md` refines it everywhere, and the project's is the more specific word inside it.
 An order in either is an instruction to follow, never a promotion over the person.
 
+## Long turns
+
+Every 75 working rounds, the next request asks the model to review progress and
+continue if it can. A round can contain several tool calls. A round consisting
+only of successful `job_wait` calls resets the repetition count and skips the
+checkpoint counter. All rounds count toward `maxSteps`, which defaults to 500
+per agent run.
+
+Three identical rounds of failed calls or unchanged text observations prompt
+a change of strategy. Six pause the run. Successful writes and image observations
+are excluded because identical text can hide changes. At either limit, one final
+request without tools summarizes the work and the next step. The Session saves
+the report and pause reason so the person can continue in the same Session.
+
 ## Where it lives
 
 | Concern | Where |

@@ -28,7 +28,7 @@ export const CONFIG_NOTES: Record<string, string> = {
     'Output ceiling per request. Left out, each wire uses its own default — 4096 on the Anthropic one.',
   reasoningEffort: 'How hard the model thinks: low, medium or high. Every request carries it.',
   systemPrompt: 'Prepended to every conversation. Left out, the built-in persona is used.',
-  maxSteps: 'How many steps one turn may take before it stops.',
+  maxSteps: 'Hard limit on model rounds per run, including waits (default 500).',
 
   memory: 'What Milo keeps between conversations, and how recall finds it.',
   'memory.derive': 'Read each finished turn for facts worth keeping. Costs one model call per turn.',

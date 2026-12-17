@@ -67,6 +67,7 @@ class FlakyProvider implements Provider {
 
 const fakeTool: Tool<{ path: string }> = {
   name: 'fake_read',
+  readOnly: true,
   description: 'fake read',
   schema: z.object({ path: z.string() }),
   async execute(args) {
@@ -407,6 +408,45 @@ describe('runAgent', () => {
     expect(messages[0]?.role).toBe('user')
   })
 
+  async function runRounds(count: number, repeat = false) {
+    const scripts = Array.from({ length: count }, (_, index): StreamEvent[] => [
+      { type: 'tool-call', id: String(index), name: 'fake_read', args: { path: repeat ? 'same' : String(index) } },
+      { type: 'done', finishReason: 'tool_calls' },
+    ])
+    const provider = new ScriptedProvider([...scripts, [{ type: 'text', delta: 'Report' }, { type: 'done', finishReason: 'stop' }]])
+    const requests = vi.spyOn(provider, 'stream')
+    const registry = new ToolRegistry([fakeTool])
+    const events: AgentEvent[] = []
+    for await (const event of runAgent({
+      provider, registry, tools: registry.specs(), model: 'm', systemDynamic: 'Live context',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }],
+      context: { cwd: process.cwd(), signal: new AbortController().signal },
+    })) events.push(event)
+    return { requests: requests.mock.calls.map(([request]) => request), events }
+  }
+
+  it('reviews progress every 75 working rounds without losing tools or live context', async () => {
+    const { requests, events } = await runRounds(150)
+    expect(requests[75].systemDynamic).toContain('Review the goal')
+    expect(requests[75].tools).toHaveLength(1)
+    expect(requests[76].systemDynamic).toBe('Live context')
+    expect(requests[150].systemDynamic).toBe(requests[75].systemDynamic)
+    expect(events.at(-1)).toMatchObject({ type: 'done' })
+  })
+
+  it('warns after three identical reads and closes without tools after six', async () => {
+    const { requests, events } = await runRounds(6, true)
+    expect(requests[3].systemDynamic).toContain('Change strategy')
+    expect(requests[6].tools).toBeUndefined()
+    expect(events.at(-1)).toMatchObject({ type: 'done', finishReason: 'paused', message: expect.stringContaining('repeated actions') })
+  })
+
+  it('allows only a closing report after 500 rounds by default', async () => {
+    const { requests, events } = await runRounds(500)
+    expect(requests[500].tools).toBeUndefined()
+    expect(events.at(-1)).toEqual({ type: 'done', finishReason: 'paused', message: 'Paused after 500 steps.' })
+  })
+
   it('stops after maxSteps when the model keeps calling tools', async () => {
     const provider = new ScriptedProvider([
       [{ type: 'tool-call', id: 'c1', name: 'fake_read', args: { path: 'a' } }, { type: 'done', finishReason: 'tool_calls' }],
@@ -425,10 +465,10 @@ describe('runAgent', () => {
     })) {
       events.push(event)
     }
-    expect(events.at(-1)).toMatchObject({ type: 'error' })
+    expect(events.at(-1)).toMatchObject({ type: 'done', finishReason: 'paused' })
   })
 
-  it('asks for a closing answer when the steps run out, instead of ending on the error alone', async () => {
+  it('asks for a closing answer when the steps run out, before reporting the pause', async () => {
     const provider = new ScriptedProvider([
       [{ type: 'tool-call', id: 'c1', name: 'fake_read', args: { path: 'a' } }, { type: 'done', finishReason: 'tool_calls' }],
       [{ type: 'tool-call', id: 'c2', name: 'fake_read', args: { path: 'b' } }, { type: 'done', finishReason: 'tool_calls' }],
@@ -464,8 +504,8 @@ describe('runAgent', () => {
 
     // The ceiling is still reported: a turn cut short is not a turn that finished.
     const last = events.at(-1) as { type: string; message?: string }
-    expect(last.type).toBe('error')
-    expect(last.message).toContain('answered with what it had')
+    expect(last).toMatchObject({ type: 'done', finishReason: 'paused' })
+    expect(last.message).toContain('Paused after 2 steps.')
   })
 
   it('drops a tool call the model wrote as text when the steps run out', async () => {
@@ -513,8 +553,8 @@ describe('runAgent', () => {
     )
     expect(spoken).toHaveLength(0)
     const last = events.at(-1) as { type: string; message?: string }
-    expect(last.type).toBe('error')
-    expect(last.message).toContain('without a final answer')
+    expect(last).toMatchObject({ type: 'done', finishReason: 'paused' })
+    expect(last.message).toContain('No final answer was available')
   })
 
   it('keeps the prose a model wrote before a call it could not make', async () => {
@@ -553,7 +593,7 @@ describe('runAgent', () => {
       content: [{ type: 'text', text: 'I fixed the glyph.' }],
     })
     const last = events.at(-1) as { type: string; message?: string }
-    expect(last.message).toContain('answered with what it had')
+    expect(last.message).toContain('Paused after 2 steps.')
   })
 })
 
@@ -631,7 +671,7 @@ describe('runAgent — steering', () => {
     // The step, and then the closing request the ceiling makes — the correction is
     // part of neither, which is the contract the CLI relies on.
     expect(provider.calls).toBe(2)
-    expect(events.at(-1)).toMatchObject({ type: 'error' })
+    expect(events.at(-1)).toMatchObject({ type: 'done', finishReason: 'paused' })
     // What is still in the array was never seen.
     expect(steering).toEqual(['one more thing'])
   })

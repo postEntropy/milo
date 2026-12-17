@@ -1614,6 +1614,7 @@ export class Session {
         let runReasoning = ''
         let runWaitState = initialTurnWaitState()
         let runErrored = false
+        let runStopped = false
         let runErrorText: string | undefined
         let runAborted = false
         this.wroteThisTurn = false
@@ -1627,6 +1628,12 @@ export class Session {
               if (event.type === 'error') {
                 runErrored = true
                 runErrorText = event.message
+              } else if (event.type === 'done' && 'message' in event) {
+                runStopped = true
+                const text = `${runAnswer.trim() ? '\n\n' : ''}${event.message}`
+                runAnswer += text
+                runMessages.push({ role: 'assistant', content: [{ type: 'text', text: event.message }], at: Date.now() })
+                yield { type: 'text-delta', delta: text }
               } else if (event.type === 'text-delta') {
                 runAnswer += event.delta
               } else if (event.type === 'reasoning-delta') {
@@ -1702,7 +1709,7 @@ export class Session {
               const landed = runMessages.findLast((message, index) => index >= runStartIndex && message.role === 'assistant')
               if (landed) landed.verification = { ok, text }
               yield { type: 'verification', result, text, ok }
-              if (attempt === 0 && result.kind === 'checks' && !result.ok && !abort.aborted) {
+              if (!runStopped && attempt === 0 && result.kind === 'checks' && !result.ok && !abort.aborted) {
                 runMessages.push({
                   role: 'user',
                   internal: 'verification',
@@ -1780,7 +1787,7 @@ export class Session {
           yield {
             type: 'bot-end',
             bot: botAuthor,
-            status: runAborted ? 'stopped' : runErrored ? 'error' : 'done',
+            status: runAborted ? 'stopped' : runErrored ? 'error' : runStopped ? 'stopped' : 'done',
             ...(!runAborted && runErrorText ? { error: runErrorText } : {}),
           }
           if (runAborted) {

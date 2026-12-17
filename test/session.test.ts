@@ -2004,7 +2004,7 @@ describe('the verification gate', () => {
     }
   }
 
-  async function runGate(options: { project?: boolean; write?: boolean; plan?: boolean; failFirst?: boolean } = {}) {
+  async function runGate(options: { project?: boolean; write?: boolean; plan?: boolean; failFirst?: boolean; maxSteps?: number } = {}) {
     const dir = mkdtempSync(path.join(tmpdir(), 'milo-gate-'))
     const project = { id: 'p1', name: 'Demo', path: dir, createdAt: 0 }
     const store = new MemorySessionStore()
@@ -2022,7 +2022,7 @@ describe('the verification gate', () => {
       record,
       cwd: dir,
       provider,
-      maxSteps: 4,
+      maxSteps: options.maxSteps ?? 4,
       permissionPolicy: new DefaultPermissionPolicy({ mode: 'yolo' }),
       ...(options.project ? { project: { ok: true as const, project } } : {}),
       verify: async (target) => {
@@ -2043,6 +2043,19 @@ describe('the verification gate', () => {
     for await (const event of session.send('go')) events.push(event)
     return { events, verified, provider, saved: await store.load(record.id) }
   }
+
+  it('saves and shows the budget notice without starting a repair turn', async () => {
+    const { events, verified, provider, saved } = await runGate({ project: true, failFirst: true, maxSteps: 1 })
+    const text = events.flatMap((event) => event.type === 'text-delta' ? [event.delta] : []).join('')
+    expect(text).toContain('Paused after 1 step.')
+    expect(events).toContainEqual(expect.objectContaining({ type: 'done', finishReason: 'paused' }))
+    expect(events.some((event) => event.type === 'error')).toBe(false)
+    expect(verified).toEqual(['p1'])
+    expect(provider.calls).toBe(2)
+    expect(provider.sawVerificationFeedback).toBe(false)
+    expect(saved?.messages.at(-1)?.content).toEqual([{ type: 'text', text: 'Paused after 1 step.' }])
+    expect(saved?.messages.at(-1)?.error).toBeUndefined()
+  })
 
   it('runs the checks after a turn that wrote, and says what they answered', async () => {
     const { events, verified } = await runGate({ project: true })
