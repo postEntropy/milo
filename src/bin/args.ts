@@ -89,3 +89,5 @@ export function parseArgs(argv: string[]): Args {
   if (words.length > 0) args.prompt = words.join(' ')
   return args
 }
+
+export const UPDATE_FLAGS = ['--check', '--branch', '--to', '--force', '--no-web', '--rollback', '--verbose'] as const

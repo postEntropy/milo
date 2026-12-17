@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest'
-import { formatUpdateCommitLine } from '../src/bin/update.js'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { formatUpdateCommitLine, runUpdate, type UpdateDeps } from '../src/bin/update.js'
 
 describe('milo update formatting', () => {
   it('highlights commit hash and area prefix when color is enabled', () => {
@@ -18,5 +22,372 @@ describe('milo update formatting', () => {
       false,
     )
     expect(formatted).toBe('  13ea6b5 computer: hydrate linux display env in background service')
+  })
+})
+
+describe('milo update', () => {
+  const dirs: string[] = []
+
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  })
+
+  function temp(): string {
+    const dir = mkdtempSync(path.join(tmpdir(), 'milo-update-test-'))
+    dirs.push(dir)
+    return dir
+  }
+
+  function git(cwd: string, ...args: string[]): string {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  }
+
+  function write(root: string, file: string, content: string): void {
+    const target = path.join(root, file)
+    mkdirSync(path.dirname(target), { recursive: true })
+    writeFileSync(target, content)
+  }
+
+  function read(root: string, file: string): string {
+    return readFileSync(path.join(root, file), 'utf8')
+  }
+
+  function fixture() {
+    const parent = temp()
+    const origin = path.join(parent, 'origin')
+    const root = path.join(parent, 'install')
+    mkdirSync(origin)
+    git(origin, 'init', '-b', 'main')
+    git(origin, 'config', 'user.email', 'test@example.com')
+    git(origin, 'config', 'user.name', 'Milo Tests')
+    write(origin, '.gitignore', 'dist\nnode_modules\n.env\n')
+    write(origin, 'package.json', '{"name":"milo"}')
+    write(origin, 'package-lock.json', '{}')
+    write(origin, 'web/package.json', '{"name":"milo-web"}')
+    write(origin, 'web/package-lock.json', '{}')
+    write(origin, 'web/src/App.tsx', "import { shared } from '../../src/shared.js'\nexport { shared }")
+    write(origin, 'src/shared.ts', 'export const shared = 1')
+    write(origin, 'src/server.ts', 'export const server = 1')
+    git(origin, 'add', '.')
+    git(origin, 'commit', '-m', 'initial')
+    const before = git(origin, 'rev-parse', 'HEAD')
+    git(parent, 'clone', origin, root)
+    write(root, 'node_modules/marker', 'old-cli-deps')
+    write(root, 'web/node_modules/marker', 'old-web-deps')
+    write(root, 'dist/bin/cli.js', 'old-cli')
+    write(root, 'web/dist/index.html', 'old-web')
+    write(root, '.env', 'A=unchanged')
+    const next = (files: Record<string, string>, message = 'release: prepare candidate') => {
+      for (const [file, data] of Object.entries(files)) write(origin, file, data)
+      git(origin, 'add', '.')
+      git(origin, 'commit', '-m', message)
+      return git(origin, 'rev-parse', 'HEAD')
+    }
+    return { root, origin, before, next }
+  }
+
+  function updater(root: string, options: {
+    failBuild?: 'cli' | 'web'
+    restart?: UpdateDeps['restart']
+    onBuild?: () => void | Promise<void>
+  } = {}) {
+    const out: string[] = []
+    const err: string[] = []
+    const npm: Array<{ directory: string; args: string[] }> = []
+    const commands: string[][] = []
+    const deps: UpdateDeps = {
+      installRoot: root,
+      refreshCompletions: () => {},
+      restart: options.restart ?? (() => ({ installed: false, restarted: false })),
+      run: async (command, args, runOptions) => {
+        const { cwd, env, onOutput } = runOptions
+        commands.push([command, ...args])
+        if (command === 'git' || command === process.execPath) {
+          try {
+            const stdout = execFileSync(command, args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+            for (const line of stdout.trim().split('\n').filter(Boolean)) onOutput?.(line, 'stdout')
+            return { code: 0, stdout, stderr: '' }
+          } catch (error) {
+            const result = error as { status?: number; stdout?: string; stderr?: string }
+            return { code: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr || String(error) }
+          }
+        }
+        expect(command).toMatch(/^npm(?:\.cmd)?$/)
+        expect(env.NODE_ENV).toBe('development')
+        expect(path.relative(root, cwd)).toMatch(/milo-update[\\/]stage-/)
+        expect(existsSync(path.join(cwd, '.env'))).toBe(false)
+        const web = path.basename(cwd) === 'web'
+        npm.push({ directory: web ? 'web' : 'cli', args })
+        if (args[0] === 'run') {
+          await options.onBuild?.()
+          const log = web ? 'vite: building web' : 'tsup: building CLI'
+          onOutput?.(log, 'stdout')
+          if (options.failBuild === (web ? 'web' : 'cli')) {
+            return { code: 1, stdout: log, stderr: 'build process ran out of memory' }
+          }
+          expect(existsSync(path.join(cwd, 'node_modules', 'marker'))).toBe(true)
+          if (web) write(cwd, 'dist/index.html', 'new-web')
+          else write(cwd, 'dist/bin/cli.js', 'console.log("new-cli")')
+          return { code: 0, stdout: log, stderr: '' }
+        }
+        write(cwd, 'node_modules/marker', web ? 'new-web-deps' : 'new-cli-deps')
+        return { code: 0, stdout: '', stderr: '' }
+      },
+    }
+    return {
+      run: (...args: string[]) => runUpdate(args, { out: (line) => out.push(line), err: (line) => err.push(line) }, deps),
+      out, err, npm, commands,
+    }
+  }
+
+  it('refuses a non-Git install and reports valid options', async () => {
+    const update = updater(temp())
+    expect(await update.run()).toBe(1)
+    expect(update.err.join('\n')).toContain('not a git checkout')
+    expect(await update.run('--banana')).toBe(1)
+    expect(update.err.join('\n')).toContain('--rollback, --verbose')
+    expect(await update.run('--branch', 'main', '--to', 'abc1234')).toBe(1)
+    expect(update.err.join('\n')).toContain('Use either --branch or --to')
+  })
+
+  it('lists incoming commits without changing the active checkout or build', async () => {
+    const { root, before, next } = fixture()
+    next({ 'src/server.ts': 'export const server = 2' }, 'server: update the gateway')
+    next({ 'src/server.ts': 'export const server = 3' }, 'server: fix an edge case')
+    write(root, 'local.txt', 'keep')
+    const update = updater(root)
+    expect(await update.run('--check')).toBe(0)
+    expect(update.out.join('\n')).toContain('2 new commit(s)')
+    expect(update.out.join('\n')).toContain('server: fix an edge case')
+    expect(update.npm).toEqual([])
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(before)
+    expect(read(root, 'dist/bin/cli.js')).toBe('old-cli')
+    expect(read(root, 'local.txt')).toBe('keep')
+  })
+
+  it('keeps the working CLI if the previous checkout had no build', async () => {
+    const { root, next } = fixture()
+    rmSync(path.join(root, 'dist'), { recursive: true })
+    const after = next({ 'src/server.ts': 'export const server = 2' })
+    const update = updater(root)
+    expect(await update.run()).toBe(0)
+    expect(await update.run('--rollback')).toBe(1)
+    expect(update.err.join('\n')).toContain('no complete CLI build')
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(after)
+    expect(read(root, 'dist/bin/cli.js')).toContain('new-cli')
+  })
+
+  it('keeps the active release intact during staging and rolls back both builds and dependencies later', async () => {
+    const { root, before, next } = fixture()
+    const after = next({ 'package-lock.json': '{"new":true}', 'web/package-lock.json': '{"new":true}' })
+    const update = updater(root, {
+      onBuild: () => {
+        expect(git(root, 'rev-parse', 'HEAD')).toBe(before)
+        expect(read(root, 'dist/bin/cli.js')).toBe('old-cli')
+        expect(read(root, 'node_modules/marker')).toBe('old-cli-deps')
+        expect(read(root, 'web/node_modules/marker')).toBe('old-web-deps')
+      },
+    })
+    expect(await update.run()).toBe(0)
+    expect(update.err).toEqual([])
+    expect(update.out.join('\n')).not.toContain('tsup: building CLI')
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(after)
+    expect(git(root, 'branch', '--show-current')).toBe('main')
+    expect(read(root, 'node_modules/marker')).toBe('new-cli-deps')
+    expect(read(root, 'web/node_modules/marker')).toBe('new-web-deps')
+    expect(read(root, 'web/dist/index.html')).toBe('new-web')
+    expect(update.npm.map(({ directory, args }) => [directory, args[0]])).toEqual([
+      ['cli', 'ci'], ['cli', 'run'], ['web', 'ci'], ['web', 'run'],
+    ])
+
+    const rollback = updater(root)
+    expect(await rollback.run('--rollback')).toBe(0)
+    expect(rollback.err).toEqual([])
+    expect(rollback.npm).toEqual([])
+    expect(git(root, 'rev-parse', 'refs/heads/main')).toBe(before)
+    expect(git(root, 'branch', '--show-current')).toBe('main')
+    expect(read(root, 'dist/bin/cli.js')).toBe('old-cli')
+    expect(read(root, 'web/dist/index.html')).toBe('old-web')
+    expect(read(root, 'node_modules/marker')).toBe('old-cli-deps')
+    expect(read(root, 'web/node_modules/marker')).toBe('old-web-deps')
+    expect(read(root, '.env')).toBe('A=unchanged')
+    expect(git(root, 'status', '--porcelain')).toBe('')
+  })
+
+  it('keeps the live build intact and saves build logs when staging fails', async () => {
+    const { root, before, next } = fixture()
+    next({ 'package-lock.json': '{"new":true}', 'web/package-lock.json': '{"new":true}' })
+    const update = updater(root, { failBuild: 'web' })
+    expect(await update.run()).toBe(1)
+    expect(update.err.join('\n')).toContain('build process ran out of memory')
+    const log = update.err.find((line) => line.startsWith('Update log: '))?.slice('Update log: '.length)
+    expect(log).toBeTruthy()
+    expect(readFileSync(log!, 'utf8')).toContain('tsup: building CLI')
+    expect(readFileSync(log!, 'utf8')).toContain('build process ran out of memory')
+    expect(read(root, 'node_modules/marker')).toBe('old-cli-deps')
+    expect(read(root, 'web/node_modules/marker')).toBe('old-web-deps')
+    expect(read(root, 'dist/bin/cli.js')).toBe('old-cli')
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(before)
+    expect(git(root, 'worktree', 'list', '--porcelain').match(/^worktree /gm)).toHaveLength(1)
+  })
+
+  it('restarts the previous installation when the candidate fails service verification', async () => {
+    const { root, before, next } = fixture()
+    const after = next({ 'package-lock.json': '{"new":true}' })
+    const retry = vi.fn(async () => {
+      expect(git(root, 'rev-parse', 'HEAD')).toBe(before)
+      expect(read(root, 'dist/bin/cli.js')).toBe('old-cli')
+      expect(read(root, 'node_modules/marker')).toBe('old-cli-deps')
+      return { installed: true, restarted: true }
+    })
+    const restart = vi.fn(() => {
+      expect(git(root, 'rev-parse', 'HEAD')).toBe(after)
+      expect(read(root, 'node_modules/marker')).toBe('new-cli-deps')
+      return { installed: true, restarted: false, error: 'service exited', retry }
+    })
+    const update = updater(root, { restart })
+    expect(await update.run()).toBe(1)
+    expect(update.err.join('\n')).toContain('service exited')
+    expect(restart).toHaveBeenCalledOnce()
+    expect(retry).toHaveBeenCalledOnce()
+    expect(update.out.join('\n')).toContain('Restored the previous Git checkout and build')
+    expect(git(root, 'rev-parse', 'refs/heads/main')).toBe(before)
+    expect(git(root, 'branch', '--show-current')).toBe('main')
+    expect(update.commands.some((args) => args.includes('--hard'))).toBe(false)
+  })
+
+  it('skips the web build on server-only changes and displays command output in verbose mode', async () => {
+    const { root, next } = fixture()
+    next({ 'src/server.ts': 'export const server = 2' })
+    const update = updater(root)
+    expect(await update.run('--verbose')).toBe(0)
+    expect(update.npm.map(({ directory, args }) => [directory, args[0]])).toEqual([['cli', 'run']])
+    expect(update.out.join('\n')).toContain('tsup: building CLI')
+    expect(update.out.join('\n')).toContain('Skipped web UI build (no web or shared UI changes)')
+    expect(read(root, 'web/dist/index.html')).toBe('old-web')
+  })
+
+  it('rebuilds the web UI on shared source changes and preserves its installed dependencies', async () => {
+    const { root, next } = fixture()
+    next({ 'src/shared.ts': 'export const shared = 2' })
+    const update = updater(root)
+    expect(await update.run()).toBe(0)
+    expect(update.npm.map(({ directory, args }) => [directory, args[0]])).toEqual([['cli', 'run'], ['web', 'run']])
+    expect(read(root, 'web/dist/index.html')).toBe('new-web')
+    expect(read(root, 'web/node_modules/marker')).toBe('old-web-deps')
+  })
+
+  it('preserves the web output and dependencies with --no-web and rebuilds both targets with --force', async () => {
+    const { root, next } = fixture()
+    next({ 'web/package-lock.json': '{"new":true}' })
+    const skip = updater(root)
+    expect(await skip.run('--no-web')).toBe(0)
+    expect(skip.npm.map(({ directory, args }) => [directory, args[0]])).toEqual([['cli', 'run']])
+    expect(skip.out.join('\n')).toContain('Skipped web UI build (--no-web; web files changed')
+    expect(read(root, 'web/dist/index.html')).toBe('old-web')
+    expect(read(root, 'web/node_modules/marker')).toBe('old-web-deps')
+
+    const rebuild = updater(root)
+    expect(await rebuild.run('--force')).toBe(0)
+    expect(rebuild.npm.map(({ directory, args }) => [directory, args[0]])).toEqual([
+      ['cli', 'ci'], ['cli', 'run'], ['web', 'ci'], ['web', 'run'],
+    ])
+  })
+
+  it('switches branches with no incoming commits and restores the original branch on rollback', async () => {
+    const { root, origin, before } = fixture()
+    git(origin, 'branch', 'stable')
+    const update = updater(root)
+    expect(await update.run('--branch', 'stable')).toBe(0)
+    expect(update.out.join('\n')).toContain('Switched')
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(before)
+    expect(git(root, 'branch', '--show-current')).toBe('stable')
+    expect(await updater(root).run('--rollback')).toBe(0)
+    expect(git(root, 'branch', '--show-current')).toBe('main')
+    expect(git(root, 'branch', '--list', 'stable')).toBe('')
+  })
+
+  it('builds a specific tag from a detached checkout and restores the prior branch on rollback', async () => {
+    const { root, origin, before, next } = fixture()
+    const after = next({ 'src/server.ts': 'export const server = 2' })
+    git(origin, 'tag', 'v1')
+    const update = updater(root)
+    expect(await update.run('--to', 'v1')).toBe(0)
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(after)
+    expect(git(root, 'branch', '--show-current')).toBe('')
+    expect(git(root, 'rev-parse', 'refs/heads/main')).toBe(before)
+    expect(await updater(root).run('--rollback')).toBe(0)
+    expect(git(root, 'branch', '--show-current')).toBe('main')
+  })
+
+  it('rejects concurrent updates while a candidate is building', async () => {
+    const { root, next } = fixture()
+    next({ 'src/server.ts': 'export const server = 2' })
+    let entered!: () => void
+    const building = new Promise<void>((resolve) => { entered = resolve })
+    let finish!: () => void
+    const pause = new Promise<void>((resolve) => { finish = resolve })
+    const update = updater(root, { onBuild: () => { entered(); return pause } })
+    const first = update.run()
+    await building
+    try {
+      const second = updater(root)
+      expect(await second.run()).toBe(1)
+      expect(second.err.join('\n')).toContain('Another Milo update is in progress')
+    } finally {
+      finish()
+      expect(await first).toBe(0)
+    }
+  })
+
+  it('preserves edits made while the candidate builds', async () => {
+    const { root, before, next } = fixture()
+    next({ 'src/server.ts': 'export const server = 2' })
+    const update = updater(root, { onBuild: () => write(root, 'src/server.ts', '// local edits') })
+    expect(await update.run()).toBe(1)
+    expect(update.err.join('\n')).toContain('uncommitted changes')
+    expect(read(root, 'src/server.ts')).toBe('// local edits')
+    expect(read(root, 'dist/bin/cli.js')).toBe('old-cli')
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(before)
+  })
+
+  it('recovers the previous release after interruption between artifact renames', async () => {
+    const { root, before, next } = fixture()
+    next({ 'package-lock.json': '{"new":true}' })
+    const update = updater(root)
+    expect(await update.run()).toBe(0)
+    const state = path.join(root, '.git', 'milo-update')
+    const current = path.join(state, 'current.json')
+    const saved = JSON.parse(readFileSync(current, 'utf8')) as { release: string }
+    // Leave the journal and files as they would be after moving the old dist out,
+    // with the candidate dist still waiting in the staging slot.
+    renameSync(current, path.join(state, 'pending.json'))
+    renameSync(path.join(root, 'dist'), path.join(state, saved.release, 'candidate', 'cli'))
+
+    const recovery = updater(root)
+    expect(await recovery.run('--rollback')).toBe(0)
+    expect(recovery.err).toEqual([])
+    expect(recovery.out.join('\n')).toContain('Restoring an interrupted update')
+    expect(recovery.npm).toEqual([])
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(before)
+    expect(read(root, 'dist/bin/cli.js')).toBe('old-cli')
+    expect(read(root, 'node_modules/marker')).toBe('old-cli-deps')
+  })
+
+  it('refuses to overwrite a branch with diverging local history', async () => {
+    const { root, next } = fixture()
+    next({ 'src/server.ts': 'export const server = 2' })
+    git(root, 'config', 'user.email', 'test@example.com')
+    git(root, 'config', 'user.name', 'Milo Tests')
+    write(root, 'local.txt', 'local commit')
+    git(root, 'add', 'local.txt')
+    git(root, 'commit', '-m', 'local history')
+    const head = git(root, 'rev-parse', 'HEAD')
+    const update = updater(root)
+    expect(await update.run()).toBe(1)
+    expect(update.err.join('\n')).toContain('have diverged')
+    expect(update.npm).toEqual([])
+    expect(git(root, 'rev-parse', 'HEAD')).toBe(head)
+    expect(read(root, 'local.txt')).toBe('local commit')
   })
 })

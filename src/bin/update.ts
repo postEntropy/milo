@@ -1,12 +1,36 @@
 import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import os from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { constants, existsSync, promises as fs, readdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import lockfile from 'proper-lockfile'
 import { findInstallRoot, formatInstallVersion, readInstallVersion } from '../core/version.js'
 import { errorMessage } from '../util/errors.js'
+import { UPDATE_FLAGS } from './args.js'
 import { installShellCompletions } from './completions.js'
-import { restartInstalledServiceIfActive } from './service.js'
+import { restartInstalledServiceIfActive, type RestartOutcome } from './service.js'
+import {
+  activate,
+  checkActivation,
+  clearPendingActivation,
+  createActivation,
+  pathPresent,
+  pinActivation,
+  pruneReleases,
+  readActivation,
+  readCheckout,
+  recoverActivation,
+  requireBranchAvailable,
+  requireCleanCheckout,
+  reverseActivation,
+  UPDATE_ARTIFACTS,
+  type Activation,
+  type Checkout,
+  type ReadRef,
+  type UpdateArtifact,
+  type UpdateGit,
+  writeActivation,
+} from './update-activation.js'
 
 function shouldColorize(): boolean {
   return Boolean(process.stdout.isTTY) && !process.env.NO_COLOR && process.env.TERM !== 'dumb'
@@ -47,6 +71,8 @@ export interface RunCommandOptions {
 
 export interface UpdateDeps {
   installRoot?: string
+  refreshCompletions?: () => unknown
+  restart?: (installRoot: string) => RestartOutcome | Promise<RestartOutcome>
   run?: (
     command: string,
     args: string[],
@@ -57,17 +83,21 @@ export interface UpdateDeps {
 const USAGE = [
   'Usage:',
   '  milo update                 Pull the latest commits from GitHub and rebuild',
-  '  milo update --check         Check for new commits without modifying anything',
+  '  milo update --check         Check for new commits without installing them',
   '  milo update --branch <ref>  Switch to and pull a specific branch',
   '  milo update --to <ref>      Check out and build a specific commit SHA or tag',
   '  milo update --force         Rebuild even when already at the target commit',
   '  milo update --no-web        Skip building the web UI',
+  '  milo update --rollback      Restore the previous installed build',
+  '  milo update --verbose       Show Git and build output',
 ].join('\n')
 
 interface ParsedUpdateArgs {
   check: boolean
   force: boolean
   noWeb: boolean
+  rollback: boolean
+  verbose: boolean
   help: boolean
   branch?: string
   to?: string
@@ -76,7 +106,7 @@ interface ParsedUpdateArgs {
 
 function parseUpdateArgs(argv: string[]): ParsedUpdateArgs {
   const args = argv[0] === 'update' ? argv.slice(1) : argv
-  const parsed: ParsedUpdateArgs = { check: false, force: false, noWeb: false, help: false }
+  const parsed: ParsedUpdateArgs = { check: false, force: false, noWeb: false, rollback: false, verbose: false, help: false }
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!
@@ -86,6 +116,10 @@ function parseUpdateArgs(argv: string[]): ParsedUpdateArgs {
       parsed.force = true
     } else if (arg === '--no-web') {
       parsed.noWeb = true
+    } else if (arg === '--rollback') {
+      parsed.rollback = true
+    } else if (arg === '--verbose') {
+      parsed.verbose = true
     } else if (arg === '--help' || arg === '-h' || arg === 'help') {
       parsed.help = true
     } else if (arg === '--branch') {
@@ -105,11 +139,14 @@ function parseUpdateArgs(argv: string[]): ParsedUpdateArgs {
     } else {
       return {
         ...parsed,
-        error: `Unknown option "${arg}". Valid options: --check, --branch <ref>, --to <ref>, --force, --no-web, --help (-h).`,
+        error: `Unknown option "${arg}". Valid options: ${UPDATE_FLAGS.join(', ')}, --help (-h).`,
       }
     }
   }
 
+  if (parsed.rollback && (parsed.check || parsed.branch || parsed.to || parsed.force || parsed.noWeb)) {
+    return { ...parsed, error: 'Use --rollback on its own or with --verbose.' }
+  }
   if (parsed.branch && parsed.to) {
     return { ...parsed, error: 'Use either --branch or --to, not both.' }
   }
@@ -175,58 +212,6 @@ function defaultRun(
       })
     })
   })
-}
-
-async function execChecked(
-  run: NonNullable<UpdateDeps['run']>,
-  command: string,
-  args: string[],
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  onOutput?: RunCommandOptions['onOutput'],
-): Promise<string> {
-  const result = await run(command, args, { cwd, env, onOutput })
-  if (result.code !== 0) {
-    const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.code}`
-    throw new Error(`${command} ${args.join(' ')} failed: ${detail}`)
-  }
-  return result.stdout.trim()
-}
-
-function buildEnv(): NodeJS.ProcessEnv {
-  // NODE_ENV=production makes npm ci prune devDependencies (tsup, tsc, vite),
-  // breaking the build on VPS setups where NODE_ENV=production is exported globally.
-  return {
-    ...process.env,
-    NODE_ENV: 'development',
-  }
-}
-
-function backupBuildArtifacts(root: string, rollbackRoot: string): { hasRootDist: boolean; hasWebDist: boolean } {
-  const rootDist = path.join(root, 'dist')
-  const webDist = path.join(root, 'web', 'dist')
-  const hasRootDist = existsSync(rootDist)
-  const hasWebDist = existsSync(webDist)
-  if (hasRootDist) {
-    cpSync(rootDist, path.join(rollbackRoot, 'dist'), { recursive: true })
-  }
-  if (hasWebDist) {
-    cpSync(webDist, path.join(rollbackRoot, 'web-dist'), { recursive: true })
-  }
-  return { hasRootDist, hasWebDist }
-}
-
-function restoreBuildArtifacts(root: string, rollbackRoot: string, saved: { hasRootDist: boolean; hasWebDist: boolean }): void {
-  const rootDist = path.join(root, 'dist')
-  const webDist = path.join(root, 'web', 'dist')
-  if (saved.hasRootDist) {
-    rmSync(rootDist, { recursive: true, force: true })
-    cpSync(path.join(rollbackRoot, 'dist'), rootDist, { recursive: true })
-  }
-  if (saved.hasWebDist) {
-    rmSync(webDist, { recursive: true, force: true })
-    cpSync(path.join(rollbackRoot, 'web-dist'), webDist, { recursive: true })
-  }
 }
 
 const SOURCE_FILE_EXT = /\.(ts|tsx|js|jsx|mts|cts)$/
@@ -398,28 +383,6 @@ function collectWebSrcDependencies(root: string): Set<string> | null {
   return deps
 }
 
-async function listChangedFiles(
-  run: NonNullable<UpdateDeps['run']>,
-  root: string,
-  env: NodeJS.ProcessEnv,
-  beforeFull: string,
-): Promise<Set<string> | null> {
-  if (!beforeFull) return null
-  const afterRes = await run('git', ['rev-parse', 'HEAD'], { cwd: root, env })
-  if (afterRes.code !== 0) return null
-  const afterFull = afterRes.stdout.trim()
-  if (!afterFull) return null
-  if (beforeFull === afterFull) return new Set()
-
-  const diffRes = await run('git', ['diff', '--name-only', beforeFull, afterFull], { cwd: root, env })
-  if (diffRes.code !== 0) return null
-  const files = diffRes.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-  return new Set(files)
-}
-
 function hasWebRelevantChanges(root: string, changedFiles: Set<string>): boolean {
   for (const file of changedFiles) {
     if (file.startsWith('web/')) return true
@@ -432,10 +395,291 @@ function hasWebRelevantChanges(root: string, changedFiles: Set<string>): boolean
   return false
 }
 
-/**
- * `milo update`: checks or pulls commits from GitHub and rebuilds the server
- * and web UI in place, with rollback on failure.
- */
+type RunChecked = (command: string, args: string[], cwd: string, allowed?: number[]) => Promise<CommandOutcome>
+
+function commandRunner(
+  run: NonNullable<UpdateDeps['run']>,
+  io: UpdateIo,
+  verbose: boolean,
+  logFile?: string,
+): RunChecked {
+  // Production mode prunes the build tools from npm ci.
+  const env = { ...process.env, NODE_ENV: 'development' }
+  let logFailed = false
+  async function log(message: string): Promise<void> {
+    if (!logFile || logFailed) return
+    try {
+      await fs.appendFile(logFile, message)
+    } catch (error) {
+      logFailed = true
+      io.err(`Could not write to the update log: ${errorMessage(error)}`)
+    }
+  }
+  return async (command, args, cwd, allowed = [0]) => {
+    const heading = `$ ${command} ${args.join(' ')} (in ${cwd})`
+    let result: CommandOutcome
+    try {
+      result = await run(command, args, {
+        cwd,
+        env,
+        onOutput: verbose ? (line, stream) => io[stream === 'stdout' ? 'out' : 'err'](`  ${line}`) : undefined,
+      })
+    } catch (error) {
+      await log(`${heading}\n${errorMessage(error)}\n\n`)
+      throw error
+    }
+    await log(`${heading}\n${result.stdout}${result.stderr}\nExit code: ${result.code}\n\n`)
+    if (!allowed.includes(result.code)) {
+      const lines = (result.stderr.trim() || result.stdout.trim()).split(/\r?\n/)
+      const detail = lines.filter(Boolean).slice(-3).join('\n') || `exit code ${result.code}`
+      throw new Error(`${command} ${args.join(' ')} failed: ${detail}`)
+    }
+    return result
+  }
+}
+
+interface UpdateTarget {
+  checkout: Checkout
+  branchChange?: { ref: string; from: string | null; to: string }
+  label: string
+  commitList: string
+  incoming: number
+}
+
+async function findTarget(
+  args: ParsedUpdateArgs,
+  before: Checkout,
+  git: UpdateGit,
+  gitResult: (args: string[], allowed?: number[]) => Promise<CommandOutcome>,
+  readRef: ReadRef,
+  out: UpdateIo['out'],
+): Promise<UpdateTarget | null> {
+  const beforeShort = await git(['rev-parse', '--short', before.commit])
+  if (args.to) {
+    out(`Fetching origin refs for ${args.to}…`)
+    await git(['fetch', 'origin', '--tags'])
+    // A SHA or a branch outside the usual fetch refspec may need a direct fetch.
+    const fetched = await gitResult(['fetch', 'origin', args.to], [0, 1, 128])
+    const resolved = await readRef(`${args.to}^{commit}`)
+    const commit = resolved ?? (fetched.code === 0 ? await git(['rev-parse', '--verify', 'FETCH_HEAD^{commit}']) : null)
+    if (!commit) throw new Error(`Could not resolve "${args.to}" to a commit.`)
+    const short = await git(['rev-parse', '--short', commit])
+    if (args.check) {
+      out(before.commit === commit
+        ? `Already at ${short} (${args.to}).`
+        : `Target ${args.to} resolves to ${short} (current: ${beforeShort}).`)
+      return null
+    }
+    const branch = before.commit === commit ? before.branch : null
+    return { checkout: { commit, branch }, label: ` (${args.to})`, commitList: '', incoming: 0 }
+  }
+
+  const currentBranch = before.branch?.slice('refs/heads/'.length)
+  const targetBranch = args.branch ?? currentBranch
+  if (!targetBranch) {
+    throw new Error('Detached HEAD. Specify a branch or commit with `milo update --branch <ref>` or `--to <ref>`.')
+  }
+  const ref = `refs/heads/${targetBranch}`
+  await git(['check-ref-format', ref])
+  out(`Fetching origin/${targetBranch}…`)
+  await git(['fetch', 'origin', '--tags', `+${ref}:refs/remotes/origin/${targetBranch}`])
+  const remote = await git(['rev-parse', '--verify', `refs/remotes/origin/${targetBranch}`])
+  const range = `${before.commit}..${remote}`
+  const incoming = Number(await git(['rev-list', '--count', range]))
+  const commitList = incoming > 0 ? await git(['log', '--oneline', '-n', '20', range]) : ''
+  if (args.check) {
+    if (incoming === 0 && currentBranch === targetBranch) {
+      out(`Up to date (${beforeShort} on ${targetBranch}).`)
+    } else {
+      out(`Update available: ${incoming} new commit(s) on origin/${targetBranch} (current: ${beforeShort} on ${currentBranch ?? 'detached HEAD'}).`)
+      if (commitList) for (const line of commitList.split('\n')) out(formatUpdateCommitLine(line))
+    }
+    return null
+  }
+
+  const local = await readRef(ref)
+  let commit = remote
+  if (local && local !== remote) {
+    if ((await gitResult(['merge-base', '--is-ancestor', remote, local], [0, 1])).code === 0) {
+      commit = local
+    } else if ((await gitResult(['merge-base', '--is-ancestor', local, remote], [0, 1])).code !== 0) {
+      throw new Error(`Branch "${targetBranch}" and origin/${targetBranch} have diverged. Resolve the branches before updating.`)
+    }
+  }
+  return {
+    checkout: { commit, branch: ref },
+    branchChange: local === commit ? undefined : { ref, from: local, to: commit },
+    label: ` on ${targetBranch}`,
+    commitList,
+    incoming,
+  }
+}
+
+async function buildCandidate(
+  parsed: ParsedUpdateArgs,
+  root: string,
+  stage: string,
+  changed: Set<string>,
+  run: RunChecked,
+  out: UpdateIo['out'],
+): Promise<UpdateArtifact[]> {
+  const files: UpdateArtifact[] = ['cli']
+  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+  const build = async (name: 'Milo' | 'web UI', relative: string, deps: 'cliDeps' | 'webDeps') => {
+    const targetDir = path.join(stage, relative)
+    const depPath = UPDATE_ARTIFACTS[deps]
+    const liveDeps = path.join(root, depPath)
+    const stagedDeps = path.join(stage, depPath)
+    const lock = path.posix.join(relative, 'package-lock.json')
+    const manifest = path.posix.join(relative, 'package.json')
+    const install = parsed.force || changed.has(lock) || changed.has(manifest) || !await pathPresent(liveDeps)
+    if (install) {
+      out(`Installing ${name} dependencies in staging…`)
+      const args = await pathPresent(path.join(stage, lock)) ? ['ci'] : ['install', '--package-lock=false']
+      await run(npm, [...args, '--include=dev', '--no-audit', '--no-fund'], targetDir)
+      files.push(deps)
+    } else {
+      await fs.cp(liveDeps, stagedDeps, {
+        recursive: true,
+        verbatimSymlinks: true,
+        mode: constants.COPYFILE_FICLONE,
+      })
+    }
+    out(`Building ${name} in staging…`)
+    await run(npm, ['run', 'build'], targetDir)
+  }
+
+  await build('Milo', '', 'cliDeps')
+  await run(process.execPath, [path.join(stage, 'dist', 'bin', 'cli.js'), '--version'], stage)
+  const webChanged = hasWebRelevantChanges(stage, changed)
+  if (parsed.noWeb) {
+    out(webChanged
+      ? 'Skipped web UI build (--no-web; web files changed — run `milo update --force` to rebuild later).'
+      : 'Skipped web UI build (--no-web).')
+  } else if (parsed.force || webChanged || !await pathPresent(path.join(root, 'web', 'dist', 'index.html'))) {
+    await build('web UI', 'web', 'webDeps')
+    if (!await pathPresent(path.join(stage, 'web', 'dist', 'index.html'))) {
+      throw new Error('The web UI build did not produce web/dist/index.html.')
+    }
+    files.push('web')
+  } else {
+    out('Skipped web UI build (no web or shared UI changes).')
+  }
+  return files
+}
+
+function reportService(service: RestartOutcome, out: UpdateIo['out']): void {
+  if (service.restarted) out('Restarted the Milo background service.')
+  else if (service.installed) out('Milo background service is installed but stopped; start it with `milo service start`.')
+  else out('If `milo serve` is running, restart it to load the installed build.')
+}
+
+async function applyRelease(
+  root: string,
+  state: string,
+  transaction: Activation,
+  git: UpdateGit,
+  readRef: ReadRef,
+  restart: () => Promise<RestartOutcome>,
+  io: UpdateIo,
+): Promise<RestartOutcome> {
+  await checkActivation(root, state, transaction, git, readRef)
+  await writeActivation(state, 'pending', transaction)
+  let service: RestartOutcome | undefined
+  try {
+    await activate(root, state, transaction, git)
+    service = await restart()
+    if (service.error) throw new Error(`The background service failed to start: ${service.error}`)
+    await writeActivation(state, 'current', transaction)
+  } catch (error) {
+    try {
+      await recoverActivation(root, state, transaction, git, readRef)
+    } catch (recoveryError) {
+      throw new Error(`${errorMessage(error)}\nRestoring the previous build failed: ${errorMessage(recoveryError)}\nRun \`milo update --rollback\` to retry recovery.`)
+    }
+    await clearPendingActivation(state)
+    io.out('Restored the previous Git checkout and build.')
+    if (service?.error || service?.restarted) {
+      const restored = service.retry ? await service.retry() : await restart()
+      if (restored.error || !restored.restarted) {
+        throw new Error(`${errorMessage(error)}\nThe previous build was restored, but the background service did not restart: ${restored.error ?? 'run `milo service start` to start it.'}`)
+      }
+      io.out('Restarted the previous build.')
+    }
+    throw error
+  }
+  try {
+    await clearPendingActivation(state)
+  } catch (error) {
+    io.err(`Could not clear the completed update journal: ${errorMessage(error)}`)
+  }
+  return service
+}
+
+async function prepareRelease(
+  root: string,
+  state: string,
+  args: ParsedUpdateArgs,
+  before: Checkout,
+  target: UpdateTarget,
+  git: UpdateGit,
+  run: RunChecked,
+  out: UpdateIo['out'],
+): Promise<Activation> {
+  if (target.checkout.branch) await requireBranchAvailable(git, root, target.checkout.branch)
+  const diff = await run('git', ['diff', '--name-only', '-z', before.commit, target.checkout.commit], root)
+  const changed = new Set(diff.stdout.split('\0').filter(Boolean))
+
+  const stage = path.join(state, `stage-${randomUUID()}`)
+  out('Preparing the candidate release…')
+  try {
+    await git(['worktree', 'add', '--detach', stage, target.checkout.commit])
+    const files = await buildCandidate(args, root, stage, changed, run, out)
+    const paths = files.map((name) => UPDATE_ARTIFACTS[name])
+    const stagedFiles = await run('git', ['ls-files', '--', ...paths], stage)
+    if (stagedFiles.stdout.trim() || await git(['ls-files', '--', ...paths])) {
+      throw new Error('The build output or dependencies are tracked by Git. Milo cannot safely replace them.')
+    }
+    const transaction = await createActivation(root, state, before, target.checkout, target.branchChange, stage, files)
+    await pinActivation(git, transaction)
+    return transaction
+  } finally {
+    if (await pathPresent(path.join(stage, '.git'))) {
+      await git(['worktree', 'remove', '--force', stage])
+    } else {
+      await fs.rm(stage, { recursive: true, force: true })
+    }
+  }
+}
+
+async function resetPreviousRun(
+  root: string,
+  state: string,
+  current: Activation | null,
+  git: UpdateGit,
+  readRef: ReadRef,
+  out: UpdateIo['out'],
+): Promise<boolean> {
+  const pending = await readActivation(state, 'pending')
+  const needsRecovery = pending && pending.id !== current?.id
+  if (needsRecovery) {
+    out('Restoring an interrupted update…')
+    await recoverActivation(root, state, pending, git, readRef)
+  }
+  if (pending) await clearPendingActivation(state)
+  for (const entry of await fs.readdir(state, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^stage-[\da-f-]{36}$/.test(entry.name)) continue
+    const stage = path.join(state, entry.name)
+    if (await pathPresent(path.join(stage, '.git'))) {
+      await git(['worktree', 'remove', '--force', stage])
+    } else {
+      await fs.rm(stage, { recursive: true, force: true })
+    }
+  }
+  await pruneReleases(state, current, git)
+  return Boolean(needsRecovery)
+}
+
 export async function runUpdate(
   argv: string[] = [],
   io: Partial<UpdateIo> = {},
@@ -443,8 +687,6 @@ export async function runUpdate(
 ): Promise<number> {
   const out = io.out ?? ((line: string) => console.log(line))
   const err = io.err ?? ((line: string) => console.error(line))
-  const run = deps.run ?? defaultRun
-
   const parsed = parseUpdateArgs(argv)
   if (parsed.help) {
     out(USAGE)
@@ -456,247 +698,129 @@ export async function runUpdate(
     return 1
   }
 
-  const root = deps.installRoot ?? findInstallRoot()
-  const env = buildEnv()
-  const streamBuild: RunCommandOptions['onOutput'] = (line, stream) => {
-    if (stream === 'stderr') err(`  ${line}`)
-    else out(`  ${line}`)
-  }
-
-  let rollbackRoot: string | undefined
-
+  const installRoot = deps.installRoot ?? findInstallRoot()
+  const rawRun = deps.run ?? defaultRun
+  const initialRun = commandRunner(rawRun, { out, err }, parsed.verbose)
+  let unlock: (() => Promise<void>) | undefined
+  let logFile: string | undefined
+  let exit = 1
   try {
-    if (!existsSync(path.join(root, '.git'))) {
-      err(`This Milo install (${root}) is not a git checkout. Install via install.sh (Linux/macOS) or install.ps1 (Windows) to update from GitHub.`)
-      return 1
+    if (!existsSync(path.join(installRoot, '.git'))) {
+      throw new Error(`This Milo install (${installRoot}) is not a git checkout. Install via install.sh (Linux/macOS) or install.ps1 (Windows) to update from GitHub.`)
     }
-
-    const inside = await execChecked(run, 'git', ['rev-parse', '--is-inside-work-tree'], root, env)
-    if (inside !== 'true') {
-      err(`This Milo install (${root}) is not a git checkout.`)
-      return 1
-    }
-
-    const dirty = await execChecked(run, 'git', ['status', '--porcelain'], root, env)
-    if (dirty.length > 0 && !parsed.check) {
-      err(`Working tree in ${root} has uncommitted changes. Commit or stash them before updating.`)
-      return 1
-    }
-
-    const currentBranch = await execChecked(run, 'git', ['rev-parse', '--abbrev-ref', 'HEAD'], root, env)
-    const beforeCommit = await execChecked(run, 'git', ['rev-parse', '--short', 'HEAD'], root, env)
-    const beforeFull = await execChecked(run, 'git', ['rev-parse', 'HEAD'], root, env)
-
-    let targetBranch: string | undefined
-    let behind = 0
-    let logOut = ''
-    let targetCommit: string | undefined
-
-    if (parsed.to) {
-      out(`Fetching origin refs for ${parsed.to}…`)
-      await execChecked(run, 'git', ['fetch', 'origin', '--tags'], root, env)
-      // Best-effort direct ref fetch in case `--to` names an un-fetched branch or SHA.
-      await run('git', ['fetch', 'origin', parsed.to], { cwd: root, env })
-
-      targetCommit = await execChecked(run, 'git', ['rev-parse', '--verify', `${parsed.to}^{commit}`], root, env)
-      const targetShort = await execChecked(run, 'git', ['rev-parse', '--short', targetCommit], root, env)
-
-      if (parsed.check) {
-        if (beforeFull === targetCommit) {
-          out(`Already at ${targetShort} (${parsed.to}).`)
-        } else {
-          out(`Target ${parsed.to} resolves to ${targetShort} (current: ${beforeCommit}).`)
-        }
-        return 0
-      }
-
-      if (beforeFull === targetCommit && !parsed.force) {
-        const info = readInstallVersion(root)
-        out(`Already at ${formatInstallVersion(info)}.`)
-        return 0
-      }
-    } else {
-      targetBranch = parsed.branch ?? (currentBranch !== 'HEAD' ? currentBranch : undefined)
-      if (!targetBranch) {
-        err('Detached HEAD: specify which branch or commit to use with `milo update --branch <ref>` or `--to <ref>`.')
-        return 1
-      }
-
-      out(`Fetching origin/${targetBranch}…`)
-      await execChecked(run, 'git', ['fetch', 'origin', targetBranch, '--tags'], root, env)
-
-      const remoteRef = `origin/${targetBranch}`
-      const behindRaw = await execChecked(run, 'git', ['rev-list', '--count', `HEAD..${remoteRef}`], root, env)
-      behind = Number(behindRaw) || 0
-      logOut = behind > 0
-        ? await execChecked(run, 'git', ['log', '--oneline', '-n', '20', `HEAD..${remoteRef}`], root, env)
-        : ''
-
-      if (parsed.check) {
-        if (behind === 0 && currentBranch === targetBranch) {
-          out(`Up to date (${beforeCommit} on ${targetBranch}).`)
-        } else {
-          out(`Update available: ${behind} new commit(s) on ${remoteRef} (current: ${beforeCommit} on ${currentBranch}).`)
-          if (logOut) {
-            for (const line of logOut.split('\n')) out(formatUpdateCommitLine(line))
-          }
-        }
-        return 0
-      }
-
-      const switchingBranch = currentBranch !== targetBranch
-      if (behind === 0 && !switchingBranch && !parsed.force) {
-        const info = readInstallVersion(root)
-        out(`Already up to date (${formatInstallVersion(info)}).`)
-        return 0
-      }
-
-      if (behind > 0) {
-        out(`Found ${behind} new commit${behind === 1 ? '' : 's'} on ${remoteRef}.`)
-      }
-    }
-
-    rollbackRoot = mkdtempSync(path.join(os.tmpdir(), 'milo-update-rollback-'))
-    const savedArtifacts = backupBuildArtifacts(root, rollbackRoot)
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-    const hasRootLock = existsSync(path.join(root, 'package-lock.json'))
-    const hasWebLock = existsSync(path.join(root, 'web', 'package-lock.json'))
-    const webDir = path.join(root, 'web')
-    let rootDepsTouched = false
-    let webDepsTouched = false
-
+    const root = await fs.realpath(installRoot)
+    const cwdGit = (args: string[]) => initialRun('git', args, root).then(({ stdout }) => stdout.trim())
+    const gitDir = await cwdGit(['rev-parse', '--absolute-git-dir'])
+    const state = path.join(gitDir, 'milo-update')
+    await fs.mkdir(state, { recursive: true, mode: 0o700 })
     try {
-      if (parsed.to && targetCommit) {
-        if (beforeFull !== targetCommit) {
-          await execChecked(run, 'git', ['checkout', '--detach', targetCommit], root, env)
-        }
-      } else if (targetBranch) {
-        const remoteRef = `origin/${targetBranch}`
-        const switchingBranch = currentBranch !== targetBranch
-        if (switchingBranch) {
-          const localExists = await run('git', ['show-ref', '--verify', '--quiet', `refs/heads/${targetBranch}`], { cwd: root, env })
-          if (localExists.code === 0) {
-            await execChecked(run, 'git', ['checkout', targetBranch], root, env)
-          } else {
-            await execChecked(run, 'git', ['checkout', '-B', targetBranch, remoteRef], root, env)
-          }
-        }
-
-        if (behind > 0 || switchingBranch) {
-          await execChecked(run, 'git', ['pull', '--ff-only', 'origin', targetBranch], root, env)
-        }
+      unlock = await lockfile.lock(state, { lockfilePath: path.join(state, 'lock'), stale: 120_000 })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ELOCKED') {
+        throw new Error('Another Milo update is in progress. Wait for it to finish before retrying.', { cause: error })
       }
+      throw error
+    }
+    const logPath = path.join(state, `update-${randomUUID()}.log`)
+    try {
+      await fs.writeFile(logPath, '', { mode: 0o600 })
+      logFile = logPath
+    } catch (error) {
+      err(`Could not open the update log: ${errorMessage(error)}`)
+    }
+    const run = commandRunner(rawRun, { out, err }, parsed.verbose, logFile)
+    const gitResult = (args: string[], allowed?: number[]) => run('git', args, root, allowed)
+    const git: UpdateGit = (args) => gitResult(args).then(({ stdout }) => stdout.trim())
+    const readRef: ReadRef = async (ref) => {
+      const result = await gitResult(['rev-parse', '--verify', '--quiet', '--end-of-options', ref], [0, 1])
+      return result.code === 0 ? result.stdout.trim() : null
+    }
+    const restart = async () => deps.restart ? await deps.restart(root) : await restartInstalledServiceIfActive({ installRoot: root })
 
-      const changedFiles = await listChangedFiles(run, root, env, beforeFull)
-      const rootDepsPresent = existsSync(path.join(root, 'node_modules'))
-      const needRootDeps = parsed.force
-        || !rootDepsPresent
-        || changedFiles === null
-        || changedFiles.has('package-lock.json')
-        || changedFiles.has('package.json')
-
-      if (needRootDeps) {
-        out('Installing dependencies and building Milo…')
-        rootDepsTouched = true
-        await execChecked(run, npmCmd, [hasRootLock ? 'ci' : 'install', '--include=dev'], root, env, streamBuild)
-      } else {
-        out('Building Milo (dependencies unchanged)…')
+    const current = await readActivation(state, 'current')
+    if (!parsed.check && await resetPreviousRun(root, state, current, git, readRef, out)) {
+      const service = await restart()
+      reportService(service, out)
+      if (service.error) throw new Error(`Recovered the build, but the background service failed to start: ${service.error}`)
+      if (parsed.rollback) {
+        exit = 0
+        return exit
       }
-      await execChecked(run, npmCmd, ['run', 'build'], root, env, streamBuild)
+    }
+    if (!parsed.check) await requireCleanCheckout(git, root)
 
-      const webChanged = changedFiles === null || hasWebRelevantChanges(root, changedFiles)
-      if (parsed.noWeb) {
-        out(
-          webChanged
-            ? 'Skipped web UI build (--no-web; web files changed — run `milo update --force` to rebuild later).'
-            : 'Skipped web UI build (--no-web).',
-        )
-      } else {
-        const webDistBuilt = existsSync(path.join(webDir, 'dist', 'index.html'))
-        const needWebBuild = parsed.force || !webDistBuilt || webChanged
-        if (!needWebBuild) {
-          out('Skipped web UI build (no web or shared UI changes).')
-        } else {
-          const webDepsPresent = existsSync(path.join(webDir, 'node_modules'))
-          const needWebDeps = parsed.force
-            || !webDepsPresent
-            || changedFiles === null
-            || changedFiles.has('web/package-lock.json')
-            || changedFiles.has('web/package.json')
-          if (needWebDeps) {
-            out('Installing web UI dependencies and building web UI…')
-            webDepsTouched = true
-            await execChecked(run, npmCmd, [hasWebLock ? 'ci' : 'install', '--include=dev'], webDir, env, streamBuild)
-          } else {
-            out('Building web UI (dependencies unchanged)…')
-          }
-          await execChecked(run, npmCmd, ['run', 'build'], webDir, env, streamBuild)
-        }
+    if (parsed.rollback) {
+      if (!current) throw new Error('No previous Milo release is available to restore.')
+      const transaction = reverseActivation(current)
+      const short = await git(['rev-parse', '--short', transaction.to.commit])
+      out('Restoring the previous release…')
+      const service = await applyRelease(root, state, transaction, git, readRef, restart, { out, err })
+      out(`Rolled back to ${short}.`)
+      reportService(service, out)
+    } else {
+      const before = await readCheckout(git)
+      const target = await findTarget(parsed, before, git, gitResult, readRef, out)
+      if (!target) {
+        exit = 0
+        return exit
       }
-    } catch (buildError) {
-      let depsRestored = true
+      const sameCommit = before.commit === target.checkout.commit
+      const sameBranch = before.branch === target.checkout.branch
+      if (sameCommit && sameBranch && !parsed.force) {
+        out(`Already up to date (${formatInstallVersion(readInstallVersion(root))}).`)
+        exit = 0
+        return exit
+      }
+      const after = await git(['rev-parse', '--short', target.checkout.commit])
+      const beforeShort = await git(['rev-parse', '--short', before.commit])
+      if (target.incoming > 0) {
+        out(`Found ${target.incoming} new commit${target.incoming === 1 ? '' : 's'}${target.label}.`)
+      }
+      const transaction = await prepareRelease(root, state, parsed, before, target, git, run, out)
+      out('Activating the candidate release…')
+      const service = await applyRelease(root, state, transaction, git, readRef, restart, { out, err })
+      reportService(service, out)
+      out(sameCommit && sameBranch
+        ? `Rebuilt ${after}${target.label}.`
+        : `${target.incoming > 0 ? 'Updated' : 'Switched'} ${beforeShort} -> ${after}${target.label}.`)
+      if (target.commitList) {
+        for (const line of target.commitList.split('\n')) out(formatUpdateCommitLine(line))
+      }
       try {
-        if (currentBranch !== 'HEAD') {
-          await run('git', ['checkout', currentBranch], { cwd: root, env })
-          await run('git', ['reset', '--hard', beforeFull], { cwd: root, env })
-        } else {
-          await run('git', ['checkout', '--detach', beforeFull], { cwd: root, env })
-        }
-        restoreBuildArtifacts(root, rollbackRoot, savedArtifacts)
-        if (rootDepsTouched) {
-          const res = await run(npmCmd, [hasRootLock ? 'ci' : 'install', '--prefer-offline', '--include=dev'], { cwd: root, env })
-          if (res.code !== 0) depsRestored = false
-        }
-        if (webDepsTouched) {
-          const res = await run(npmCmd, [hasWebLock ? 'ci' : 'install', '--prefer-offline', '--include=dev'], { cwd: webDir, env })
-          if (res.code !== 0) depsRestored = false
-        }
-      } catch {
-        depsRestored = false
+        await pruneReleases(state, transaction, git)
+      } catch (error) {
+        err(`Could not remove outdated update files: ${errorMessage(error)}`)
       }
-      const depsNote = (rootDepsTouched || webDepsTouched) && !depsRestored
-        ? ' Run `milo update --force` to resync dependencies.'
-        : ''
-      err(`${errorMessage(buildError)}\nUpdate failed; restored git state (${beforeCommit}) and previous build.${depsNote}`)
-      return 1
     }
-
-    const afterCommit = await execChecked(run, 'git', ['rev-parse', '--short', 'HEAD'], root, env)
-    const refLabel = parsed.to ? ` (${parsed.to})` : ` on ${targetBranch}`
-
-    const color = shouldColorize()
-    if (beforeCommit === afterCommit) {
-      out(color ? `\x1b[32mRebuilt\x1b[0m \x1b[1m${afterCommit}\x1b[0m${refLabel}.` : `Rebuilt ${afterCommit}${refLabel}.`)
-    } else if (!parsed.to && behind > 0) {
-      out(
-        color
-          ? `\x1b[32m\x1b[1mUpdated\x1b[0m \x1b[2m${beforeCommit}\x1b[0m -> \x1b[32m\x1b[1m${afterCommit}\x1b[0m${refLabel} \x1b[2m(${behind} commit(s))\x1b[0m.`
-          : `Updated ${beforeCommit} -> ${afterCommit}${refLabel} (${behind} commit(s)).`,
-      )
-      if (logOut) {
-        for (const line of logOut.split('\n')) out(formatUpdateCommitLine(line, color))
-      }
-    } else {
-      out(`Switched ${beforeCommit} -> ${afterCommit}${refLabel}.`)
+    try {
+      (deps.refreshCompletions ?? installShellCompletions)()
+    } catch (error) {
+      err(`Could not refresh shell completions: ${errorMessage(error)}`)
     }
-    installShellCompletions()
-    const service = await restartInstalledServiceIfActive()
-    if (service.restarted) {
-      out(color ? '\x1b[32mRestarted the Milo background service.\x1b[0m' : 'Restarted the Milo background service.')
-    } else if (service.error) {
-      err(`Updated build, but failed to restart the background service: ${service.error}`)
-    } else if (service.installed) {
-      out('Milo background service is installed but stopped; start it with `milo service start`.')
-    } else {
-      out('If `milo serve` is running, restart it to load the new build.')
-    }
-    return 0
+    exit = 0
+    return exit
   } catch (error) {
     err(errorMessage(error))
-    return 1
+    if (logFile) {
+      try {
+        await fs.appendFile(logFile, `Failure: ${errorMessage(error)}\n`)
+        err(`Update log: ${logFile}`)
+      } catch (logError) {
+        err(`Could not save the update log: ${errorMessage(logError)}`)
+      }
+    }
+    return exit
   } finally {
-    if (rollbackRoot) {
-      rmSync(rollbackRoot, { recursive: true, force: true })
+    try {
+      if (logFile && exit === 0) await fs.rm(logFile, { force: true })
+    } catch (error) {
+      err(`Could not remove the update log: ${errorMessage(error)}`)
+    } finally {
+      try {
+        await unlock?.()
+      } catch (error) {
+        err(`Could not release the update lock: ${errorMessage(error)}`)
+      }
     }
   }
 }

@@ -1,6 +1,6 @@
 import { isValidSessionId } from '../core/sessions/index.js'
 import type { PermissionMode } from '../core/tools/permission.js'
-import type { Args } from './args.js'
+import { type Args, UPDATE_FLAGS } from './args.js'
 
 export type Command =
   | 'serve'
@@ -75,7 +75,7 @@ const RESOURCE_FLAGS: Record<string, readonly string[]> = {
   routines: ['--every', '--at', '--days', '--day-of-month', '--month', '--gateway', '--to', '--chat', '--limit', '--silent', '--name', '--yes'],
   service: ['--system', '--no-web', '--web-port', '-f', '--follow', '-n', '--lines'],
   skills: ['--skill', '-s', '--yes', '-y'],
-  update: ['--check', '--branch', '--to', '--force', '--no-web'],
+  update: UPDATE_FLAGS,
   web: ['--no-open', '--host', '--port'],
 }
 

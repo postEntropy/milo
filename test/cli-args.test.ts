@@ -116,6 +116,8 @@ describe('parseArgs', () => {
 
 describe('validateArgs', () => {
   it('lets a resource command read its own flags', () => {
+    expect(validateArgs(parseArgs(['update', '--rollback']))).toBeNull()
+    expect(validateArgs(parseArgs(['update', '--verbose']))).toBeNull()
     expect(validateArgs(parseArgs(['chatgpt', 'login', '--device']))).toBeNull()
     expect(validateArgs(parseArgs(['chatgpt', 'login', '--new']))).toBeNull()
     expect(validateArgs(parseArgs(['routines', 'add', 'hi', '--every', '1h', '--gateway', 'none']))).toBeNull()
