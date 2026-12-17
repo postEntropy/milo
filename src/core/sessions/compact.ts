@@ -468,14 +468,14 @@ async function call(
     if (finishReason === 'error') {
       return { ok: false, aborted: null, error: 'summary call returned an error finish reason' }
     }
+    if (finishReason === 'length') {
+      return { ok: false, aborted: null, error: 'summary call hit maxTokens before completing' }
+    }
     if (!text.trim()) {
       return {
         ok: false,
         aborted: null,
-        error:
-          finishReason === 'length'
-            ? 'summary call hit maxTokens before producing text'
-            : 'summary call returned empty text',
+        error: 'summary call returned empty text',
       }
     }
     return { ok: true, text }

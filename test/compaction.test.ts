@@ -58,6 +58,8 @@ class ScriptedProvider implements Provider {
   rejectsEffort = false
   /** Simulates a reasoning model spending the entire output ceiling before emitting visible text. */
   emptyOnLengthBelow = 0
+  /** Emits a partial summary when the output ceiling is too small. */
+  partialOnLengthBelow = 0
   /** Never answers: waits for the caller's budget to cut it off, the way a slow provider does. */
   hanging = false
 
@@ -82,6 +84,11 @@ class ScriptedProvider implements Provider {
       if (this.rejectsEffort && req.reasoningEffort) throw new Error('unknown field: reasoning_effort')
       if (this.emptyOnLengthBelow > 0 && (req.maxTokens ?? 0) < this.emptyOnLengthBelow) {
         yield { type: 'reasoning', delta: 'thinking...' }
+        yield { type: 'done', finishReason: 'length' }
+        return
+      }
+      if (this.partialOnLengthBelow > 0 && (req.maxTokens ?? 0) < this.partialOnLengthBelow) {
+        yield { type: 'text', delta: 'PARTIAL_SUMMARY' }
         yield { type: 'done', finishReason: 'length' }
         return
       }
@@ -445,6 +452,22 @@ describe('summarize', () => {
 
     expect(result).toBeNull()
     expect(provider.efforts).toEqual(['low', undefined])
+  })
+
+  it('retries a truncated summary and returns the completed summary', async () => {
+    const provider = new ScriptedProvider()
+    provider.partialOnLengthBelow = 4096
+
+    expect(await summarize({ provider, model: 'm', dropped: longSeed() })).toBe('OLD_TURNS_SUMMARY')
+    expect(provider.maxTokens).toEqual([2048, 4096])
+  })
+
+  it('returns null when both summary attempts are truncated', async () => {
+    const provider = new ScriptedProvider()
+    provider.partialOnLengthBelow = 10_000
+
+    expect(await summarize({ provider, model: 'm', dropped: longSeed() })).toBeNull()
+    expect(provider.maxTokens).toEqual([2048, 4096])
   })
 })
 
