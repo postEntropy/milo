@@ -173,7 +173,7 @@ describe('incoming media', () => {
     configure({ model: 'ocr-only', models: { 'ocr-only': { vision: false } } })
     const source = path.join(home, 'ocr-test.pdf')
     const target = path.join(home, 'ocr-test')
-    writeFileSync(source, pdfWithText('Annual report'))
+    writeFileSync(source, pdfWithText('Annual  report'))
     execFileSync('pdftoppm', ['-f', '1', '-l', '1', '-r', '200', '-singlefile', '-png', source, target])
     const result = await prepareIncoming([
       { name: 'report.png', mimeType: 'image/png', data: readFileSync(`${target}.png`) },
