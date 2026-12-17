@@ -536,8 +536,11 @@ function logReadiness(file: string): () => boolean {
   }
 }
 
+export type RestartProgress = (phase: 'restart' | 'verify') => void
+
 export async function restartInstalledServiceIfActive(
   deps: ServiceDeps = {},
+  progress?: RestartProgress,
 ): Promise<RestartOutcome> {
   const run = deps.run ?? defaultRun
   const isPidRunning = deps.isPidRunning ?? defaultIsPidRunning
@@ -546,7 +549,9 @@ export async function restartInstalledServiceIfActive(
   // Retry the same unit even if a failed build left it inactive.
   async function restart(start: () => () => boolean): Promise<RestartOutcome> {
     try {
+      progress?.('restart')
       const ready = start()
+      progress?.('verify')
       const deadline = Date.now() + 30_000
       do {
         if (ready()) return { installed: true, restarted: true }

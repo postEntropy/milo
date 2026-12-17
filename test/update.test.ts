@@ -3,27 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { formatUpdateCommitLine, runUpdate, type UpdateDeps } from '../src/bin/update.js'
-
-describe('milo update formatting', () => {
-  it('highlights commit hash and area prefix when color is enabled', () => {
-    const formatted = formatUpdateCommitLine(
-      '13ea6b5 computer: hydrate linux display env in background service',
-      true,
-    )
-    expect(formatted).toContain('\x1b[33m13ea6b5\x1b[0m')
-    expect(formatted).toContain('\x1b[36mcomputer:\x1b[0m')
-    expect(formatted).toContain('hydrate linux display env in background service')
-  })
-
-  it('keeps plain output when color is disabled', () => {
-    const formatted = formatUpdateCommitLine(
-      '13ea6b5 computer: hydrate linux display env in background service',
-      false,
-    )
-    expect(formatted).toBe('  13ea6b5 computer: hydrate linux display env in background service')
-  })
-})
+import { runUpdate, type UpdateDeps } from '../src/bin/update.js'
 
 describe('milo update', () => {
   const dirs: string[] = []
@@ -140,6 +120,33 @@ describe('milo update', () => {
     }
   }
 
+  it('shows only the title and current revision when already up to date', async () => {
+    const { root } = fixture()
+    for (const args of [[], ['--check']]) {
+      const update = updater(root)
+      expect(await update.run(...args)).toBe(0)
+      expect(update.out.join('\n')).toBe(`  Milo update\n\n  ✓ Already up to date  ·  ${git(root, 'rev-parse', '--short', 'HEAD')}`)
+      expect(update.npm).toEqual([])
+    }
+  })
+
+  it('reports failed service verification and a failed retry without claiming readiness', async () => {
+    const { root, next } = fixture()
+    next({ 'src/server.ts': 'export const server = 2' })
+    const update = updater(root, {
+      restart: (_, phase) => {
+        phase('restart')
+        phase('verify')
+        return { installed: true, restarted: false, error: 'no startup message' }
+      },
+    })
+    expect(await update.run()).toBe(1)
+    const output = update.out.join('\n')
+    expect(output.match(/✗ Failed to verify service health/g)).toHaveLength(2)
+    expect(output).not.toMatch(/Still running|Verified service health|Updated in/)
+    expect(update.err.join('\n')).toContain('background service did not restart')
+  })
+
   it('refuses a non-Git install and reports valid options', async () => {
     const update = updater(temp())
     expect(await update.run()).toBe(1)
@@ -157,7 +164,7 @@ describe('milo update', () => {
     write(root, 'local.txt', 'keep')
     const update = updater(root)
     expect(await update.run('--check')).toBe(0)
-    expect(update.out.join('\n')).toContain('2 new commit(s)')
+    expect(update.out.join('\n')).toContain('2 commits')
     expect(update.out.join('\n')).toContain('server: fix an edge case')
     expect(update.npm).toEqual([])
     expect(git(root, 'rev-parse', 'HEAD')).toBe(before)
@@ -173,6 +180,8 @@ describe('milo update', () => {
     expect(await update.run()).toBe(0)
     expect(await update.run('--rollback')).toBe(1)
     expect(update.err.join('\n')).toContain('no complete CLI build')
+    expect(update.out.join('\n')).toContain('✗ Failed to restore previous release')
+    expect(update.out.join('\n')).not.toContain('Rolled back in')
     expect(git(root, 'rev-parse', 'HEAD')).toBe(after)
     expect(read(root, 'dist/bin/cli.js')).toContain('new-cli')
   })
@@ -200,8 +209,18 @@ describe('milo update', () => {
       ['cli', 'ci'], ['cli', 'run'], ['web', 'ci'], ['web', 'run'],
     ])
 
-    const rollback = updater(root)
+    expect(update.out.join('\n')).toMatch(/✓ Fetched changes.*\n.*✓ Prepared release.*\n.*✓ Installed dependencies/)
+    expect(update.out.join('\n')).toMatch(/✓ Built web UI.*\n.*✓ Activated release/)
+    expect(update.out.join('\n')).toMatch(/Updated in \d+\.\ds/)
+    const rollback = updater(root, {
+      restart: (_, phase) => {
+        phase('restart')
+        phase('verify')
+        return { installed: true, restarted: true }
+      },
+    })
     expect(await rollback.run('--rollback')).toBe(0)
+    expect(rollback.out.join('\n')).toMatch(/Milo rollback.*?✓ Restored previous release.*?✓ Restarted service.*?✓ Verified service health.*?Rolled back in/s)
     expect(rollback.err).toEqual([])
     expect(rollback.npm).toEqual([])
     expect(git(root, 'rev-parse', 'refs/heads/main')).toBe(before)
@@ -220,7 +239,9 @@ describe('milo update', () => {
     const update = updater(root, { failBuild: 'web' })
     expect(await update.run()).toBe(1)
     expect(update.err.join('\n')).toContain('build process ran out of memory')
-    const log = update.err.find((line) => line.startsWith('Update log: '))?.slice('Update log: '.length)
+    expect(update.out.join('\n')).toContain('✗ Failed to build web UI')
+    expect(update.out.join('\n')).not.toMatch(/✓ Built web UI|Restored previous|Still running/)
+    const log = update.err.find((line) => line.startsWith('  Log  '))?.slice('  Log  '.length)
     expect(log).toBeTruthy()
     expect(readFileSync(log!, 'utf8')).toContain('tsup: building CLI')
     expect(readFileSync(log!, 'utf8')).toContain('build process ran out of memory')
@@ -250,10 +271,30 @@ describe('milo update', () => {
     expect(update.err.join('\n')).toContain('service exited')
     expect(restart).toHaveBeenCalledOnce()
     expect(retry).toHaveBeenCalledOnce()
-    expect(update.out.join('\n')).toContain('Restored the previous Git checkout and build')
+    expect(update.out.join('\n')).toContain(`Still running ${before.slice(0, 7)}`)
+    expect(update.out.join('\n')).toContain('Restored previous installation')
     expect(git(root, 'rev-parse', 'refs/heads/main')).toBe(before)
     expect(git(root, 'branch', '--show-current')).toBe('main')
     expect(update.commands.some((args) => args.includes('--hard'))).toBe(false)
+  })
+
+  it('keeps the recovery journal and reports a failed restore when a saved artifact is missing', async () => {
+    const { root, next } = fixture()
+    next({ 'src/server.ts': 'export const server = 2' })
+    const state = path.join(root, '.git', 'milo-update')
+    const pending = path.join(state, 'pending.json')
+    const update = updater(root, {
+      restart: () => {
+        const { release } = JSON.parse(readFileSync(pending, 'utf8')) as { release: string }
+        renameSync(path.join(state, release, 'previous', 'cli'), path.join(state, 'missing-cli'))
+        return { installed: true, restarted: false, error: 'service exited' }
+      },
+    })
+    expect(await update.run()).toBe(1)
+    expect(existsSync(pending)).toBe(true)
+    expect(update.out.join('\n')).toContain('✗ Failed to restore previous installation')
+    expect(update.out.join('\n')).not.toMatch(/✓ Restored|Still running|Verified service health/)
+    expect(update.err.join('\n')).toContain('milo update --rollback')
   })
 
   it('skips the web build on server-only changes and displays command output in verbose mode', async () => {
@@ -367,7 +408,7 @@ describe('milo update', () => {
     const recovery = updater(root)
     expect(await recovery.run('--rollback')).toBe(0)
     expect(recovery.err).toEqual([])
-    expect(recovery.out.join('\n')).toContain('Restoring an interrupted update')
+    expect(recovery.out.join('\n')).toContain('Restored interrupted update')
     expect(recovery.npm).toEqual([])
     expect(git(root, 'rev-parse', 'HEAD')).toBe(before)
     expect(read(root, 'dist/bin/cli.js')).toBe('old-cli')
