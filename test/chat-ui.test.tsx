@@ -1123,6 +1123,8 @@ describe('ChatScreen', () => {
 
     stdin.write('\u0013')
     await waitForFrame(lastFrame, 'fox session')
+    // Ink subscribes the mounted picker to keyboard input after painting its first frame.
+    await new Promise<void>((resolve) => setImmediate(resolve))
 
     stdin.write('\r')
     await waitForFrame(lastFrame, 'from swift fox')
