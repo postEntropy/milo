@@ -600,7 +600,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .skeleton-line-meta { width: 20%; }
 .skeleton-mark { width: 44px; height: 16px; border-radius: var(--radius-sm); }
 /* A call is the turn's own activity, drawn as a line rather than an object. */
-.tool-line { position: relative; display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); min-height: var(--control-sm); padding: var(--space-2) var(--control-sm) var(--space-2) 24px; color: var(--fg-2); font-size: var(--text-xs); }
+.tool-line { position: relative; display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); min-height: var(--control-sm); padding: var(--space-2) var(--control-sm) var(--space-2) 0; color: var(--fg-2); font-size: var(--text-xs); }
 .tool-line-toggle { display: flex; min-width: 0; flex: 1; align-items: center; border: 0; background: transparent; padding: 0; color: inherit; text-align: start; cursor: pointer; }
 .tool-line-toggle:hover { color: var(--fg); }
 .tool-computer-chevron { flex: none; align-self: center; color: var(--muted); transition: transform var(--motion-fast); }
@@ -616,16 +616,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 :where(.message-content .tool-line).running code { --glare-dim: var(--muted); }
 .message-content .tool-line.running .tool-name,
 .message-content .tool-line.running .tool-value { color: transparent; }
-.message-content .tool-line code::before { content: ''; box-sizing: border-box; flex: none; align-self: center; width: 10px; height: 10px; margin-inline: -23px 4px; border-radius: 50%; border: 1.5px solid var(--border); background: var(--bg); transition: border-color var(--motion-base) var(--ease-standard), background var(--motion-base) var(--ease-standard), box-shadow var(--motion-base) var(--ease-standard); }
-.message-content .tool-line.done code::before { border-color: var(--muted); background: var(--muted); }
-.message-content .tool-line.running code::before { border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 3px var(--accent-wash); animation: tool-dot-pulse 1.6s ease-in-out infinite; }
-.message-content .tool-line.failed code::before { border-color: var(--danger); background: var(--danger); }
-@keyframes tool-dot-pulse {
-  0%, 100% { box-shadow: 0 0 0 3px var(--accent-wash); transform: scale(1); }
-  50% { box-shadow: 0 0 0 5px color-mix(in oklab, var(--accent) 18%, transparent); transform: scale(1.08); }
-}
 .tool-call { display: flex; flex-direction: column; gap: var(--space-3); }
-.tool-result { padding-inline-start: 24px; }
 .tool-preview { margin-top: var(--space-2); }
 .tool-preview-btn { display: block; width: fit-content; max-width: 100%; border: 0; border-radius: var(--radius-md); padding: 0; background: transparent; }
 .tool-preview-img { display: block; max-width: 100%; height: auto; max-height: 360px; border-radius: var(--radius-md); background: var(--surface-warm); object-fit: contain; }
