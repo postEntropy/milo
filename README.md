@@ -60,12 +60,30 @@ machines:
 milo version                     # print package version + checked-out git commit and branch
 milo service install             # install and start milo serve as a background service
 milo service status              # check the background service (start|stop|restart|logs|uninstall)
-milo update --check              # check for new commits on origin without changing anything
+milo update --check              # fetch refs and compare commits without changing the checkout
 milo update                      # pull commits from GitHub and rebuild CLI + Web UI
+milo update --rollback           # restore the previous local installation
+milo update --verbose            # show dependency and build output
 milo update --to <tag|commit>    # check out and build a specific commit SHA or tag
 milo export                      # back up ~/.milo (config, secrets, sessions, memory, history, skills)
 milo import milo-backup.tar.gz   # restore a backup into ~/.milo (--dry-run to inspect first)
 ```
+
+Updates require a clean Git checkout and enough disk space for a separate build.
+Milo builds in a temporary worktree and keeps one previous release locally.
+Use `milo update --rollback` to switch back. This restores the checkout and build
+artifacts. It leaves Sessions, settings and other data in `~/.milo` untouched.
+
+If Milo was running as a managed service, the updater restarts it and waits up to
+30 seconds for the new startup message in the systemd journal or service log.
+A failed restart or missing readiness message triggers recovery. A manually
+started `milo serve` still needs a manual restart.
+
+Activation moves several directories in sequence. If interrupted, retry
+`milo update --rollback` after the update lock expires (up to two minutes).
+If the CLI build is missing but the source and development dependencies are
+available, run `npm run dev -- update --rollback` from the installation directory.
+Keep the recovery files under the Git directory until recovery succeeds.
 
 ### From a local checkout
 
