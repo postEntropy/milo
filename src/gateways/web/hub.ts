@@ -28,7 +28,7 @@ import { COMMAND_CATALOG } from '../command-catalog.js'
 import type { ClientFrame, FrameAttachment, JobView, PaletteState, PanelInput, PanelKind, PanelState, PanelTab, PanelView, PermissionRequest, SendTarget, ServerFrame, TranscriptMessage } from './protocol.js'
 import { PERMISSION_TIMEOUT_MS, PLAN_APPROVAL, PROTOCOL_VERSION, transcriptChunks } from './protocol.js'
 import { displayEvent, withWords } from './turn.js'
-import { panelsOf, transcriptOf } from './transcript.js'
+import { incomingAttachments, panelsOf, transcriptOf } from './transcript.js'
 import type { PanelFacts } from '../../core/agent/system.js'
 import type { ClientKind } from '../../core/client.js'
 import { resolveToolPath } from '../../core/tools/walk.js'
@@ -1171,6 +1171,8 @@ export class WebHub {
       // queued this turn read `busy` before the queue had registered it, so it still
       // said false. This is the one that turns the sibling's composer busy.
       this.sendState(chatId)
+      let turnAttachments: FrameAttachment[] = []
+      let turnDisplayText: string | undefined
       const emitTurnStart = (): void => {
         if (turnStarted) return
         turnStarted = true
@@ -1181,7 +1183,8 @@ export class WebHub {
         this.emitTurn(sessionId, {
           type: 'turn-start',
           id,
-          text: redactSecrets(turnStartText).text,
+          text: redactSecrets(turnDisplayText ?? turnStartText).text,
+          ...(turnAttachments.length ? { attachments: turnAttachments } : {}),
           ...(pendingRetry ? { retryPendingId: pendingRetry } : {}),
           ...(requestId ? { requestId } : {}),
         })
@@ -1226,12 +1229,14 @@ export class WebHub {
           const hasFiles = Boolean(currentFiles?.length)
           if (currentFiles?.length) {
             const prepared = await prepareTurnMedia(session, currentText, currentFiles, signal)
+            turnAttachments = incomingAttachments([...prepared.images, ...prepared.documents, ...prepared.audio], (file) => this.register(file))
+            turnDisplayText = !text && prepared.images.some((image) => !image.derivedFromDocument) ? '' : prepared.displayText
             currentText = prepared.prompt
             currentImages = [...currentImages, ...prepared.images]
             currentAudio = [...currentAudio, ...prepared.audio]
             currentDocuments = prepared.documents
             imagesForDisplayOnly = prepared.imagesForDisplayOnly
-            displayText = prepared.displayText
+            displayText = turnDisplayText
             mediaNotices = prepared.notices
             currentModel = prepared.model
             if (sessionId && prepared.notices.length) {

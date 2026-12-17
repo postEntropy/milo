@@ -303,6 +303,31 @@ describe('a file a client sends with a message', () => {
     expect(hub.attachment(displayed[0]!.attachments![0]!.id)?.path).toBeTruthy()
   })
 
+  it('shows attached images and documents without an invented caption in live turns and history', async () => {
+    const runtime = build()
+    const hub = new WebHub(runtime)
+    const frames: ServerFrame[] = []
+    const client = { send: (frame: ServerFrame) => frames.push(frame) }
+    const image = hub.stageUpload({ name: 'image.png', mimeType: 'image/png', data: Buffer.from('image bytes') })
+    const document = hub.stageUpload({ name: 'notes.txt', mimeType: 'text/plain', data: Buffer.from('notes') })
+    await hub.connect(client, CHAT)
+    frames.length = 0
+    hub.handle(client, { type: 'send', text: '', uploadIds: [image, document] }, CHAT)
+    expect(await waitFor(() => frames.some((frame) => frame.type === 'turn-end'))).toBe(true)
+    const start = frames.find((frame) => frame.type === 'turn-start')
+    expect(start).toMatchObject({ text: '', attachments: expect.arrayContaining([
+      expect.objectContaining({ name: 'image.png', image: true }),
+      expect.objectContaining({ name: 'notes.txt', image: false }),
+    ]) })
+    const session = await runtime.getSession({ gateway: 'web', chatId: CHAT })
+    const displayed = transcriptOf(session.messages, (file) => hub.register(file))
+    expect(displayed[0]?.parts).toEqual([])
+    expect(displayed[0]?.attachments).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'image.png', image: true }),
+      expect.objectContaining({ name: 'notes.txt', image: false }),
+    ]))
+  })
+
   it('shows an extraction failure before the model answers', async () => {
     const runtime = build()
     const hub = new WebHub(runtime)

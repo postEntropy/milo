@@ -23,5 +23,6 @@ export interface ChatMessage extends TranscriptMessage {
   actions?: ActionRow[]
   cards?: SessionCardItem[]
   /** A local submission awaiting the server, or one that needs attention. */
+  localImages?: File[]
   delivery?: { state: 'sending' | 'queued' | 'failed'; detail?: string }
 }

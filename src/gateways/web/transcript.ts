@@ -14,6 +14,14 @@ import type { FrameAttachment, ToolState, TranscriptMessage, TranscriptPart } fr
 /** Notes a file a transcript drew and describes it for the browser. */
 export type RegisterFile = (file: OutgoingFile) => FrameAttachment
 
+/** The incoming files shown with a user message, in live turns and history. */
+export function incomingAttachments(content: Message['content'], register: RegisterFile): FrameAttachment[] {
+  return content.flatMap((part) =>
+    (part.type === 'image' && !part.derivedFromDocument) || part.type === 'document' || part.type === 'audio'
+      ? [register({ path: part.path, name: part.name, mimeType: part.mimeType })]
+      : [])
+}
+
 /**
  * A session's history as the page renders it. The one place a transcript is
  * turned into frames, shared by the live socket and by the read-only view of a
@@ -105,10 +113,7 @@ export function transcriptOf(
     if (message.role === 'user') {
       closeAssistant()
       const shown = message.displayText ?? text
-      const attachments = message.content.flatMap((part) =>
-        (part.type === 'image' && !part.derivedFromDocument) || part.type === 'document' || part.type === 'audio'
-          ? [register({ path: part.path, name: part.name, mimeType: part.mimeType })]
-          : [])
+      const attachments = incomingAttachments(message.content, register)
       if (shown || attachments.length) {
         transcript.push({ role: 'user', parts: shown ? [{ kind: 'text', text: shown }] : [], ...(attachments.length ? { attachments } : {}), ...(message.at !== undefined ? { at: message.at } : {}) })
       }

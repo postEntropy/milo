@@ -1,3 +1,4 @@
+import { isImage } from '../../src/core/media-kinds.js'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api, uploadFile, withToken } from './lib/api.js'
 import { copyText } from './lib/clipboard.js'
@@ -857,7 +858,7 @@ export default function App() {
               : message,
           )
         }
-        const user = { id: `user-${frame.id}`, role: 'user' as const, parts: [{ kind: 'text' as const, text: frame.text }], at: now }
+        const user = { id: `user-${frame.id}`, role: 'user' as const, parts: frame.text ? [{ kind: 'text' as const, text: frame.text }] : [], ...(frame.attachments?.length ? { attachments: frame.attachments } : {}), at: now }
         return [...current, user, { id: frame.id, role: 'assistant', parts: [], waitPhase: 'waiting-response', at: now }]
       })
       setBusy(true)
@@ -1676,11 +1677,18 @@ export default function App() {
 
   /** The main chat's thread: prose, tools, the plan and anything the model drew. */
   const thread = <>
-    <MessageList messages={[...messages, ...pendingMessages.filter((item) => item.session === (sessionId || chatId)).map((item): ChatMessage => ({
-      id: item.id, role: 'user', at: item.at,
-      parts: [{ kind: 'text', text: [item.text, item.fileNames.length ? `Attached: ${item.fileNames.join(', ')}` : ''].filter(Boolean).join('\n') }],
-      delivery: { state: item.state, detail: item.detail },
-    }))]} thinking={thinking} busy={busy} onPrompt={send} onAction={handleAction} onFork={forkSession} onQuote={quoteIntoComposer} onEdit={editMessage} onRegenerate={regenerate} onRestorePending={(id) => {
+    <MessageList messages={[...messages, ...pendingMessages.filter((item) => item.session === (sessionId || chatId)).map((item): ChatMessage => {
+      const files = pendingFiles.current.get(item.id)
+      const localImages = files?.filter((file) => isImage(file.type))
+      const names = files ? files.filter((file) => !isImage(file.type)).map((file) => file.name) : item.fileNames
+      const text = [item.text, names.length ? `Attached: ${names.join(', ')}` : ''].filter(Boolean).join('\n')
+      return {
+        id: item.id, role: 'user', at: item.at,
+        parts: text ? [{ kind: 'text', text }] : [],
+        localImages,
+        delivery: { state: item.state, detail: item.detail },
+      }
+    })]} thinking={thinking} busy={busy} onPrompt={send} onAction={handleAction} onFork={forkSession} onQuote={quoteIntoComposer} onEdit={editMessage} onRegenerate={regenerate} onRestorePending={(id) => {
       const item = pendingMessagesRef.current.find((entry) => entry.id === id)
       if (!item || !composerRef.current?.restore(item.text, pendingFiles.current.get(id) ?? [])) return
       try { changePending((items) => items.filter((entry) => entry.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) }

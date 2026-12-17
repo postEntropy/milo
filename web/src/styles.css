@@ -518,6 +518,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 }
 .message-content { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: var(--space-5); }
 .message.user .message-content { flex: initial; max-width: 82%; border: 0; border-radius: var(--radius-xl); background: var(--accent); padding: var(--space-6) var(--space-7); }
+.message.user.image-only .message-content { padding: var(--space-3); }
 .message-status { margin-top: var(--space-2); color: var(--muted); font-size: var(--text-2xs); }
 .message-delivery { display: flex; max-width: 82%; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--space-2); color: var(--muted); font-size: var(--text-xs); }
 .message-prose { max-width: 100%; color: var(--fg-2); font-size: var(--text-md); line-height: 1.65; overflow-wrap: anywhere; }
@@ -800,9 +801,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .composer-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) var(--space-4) var(--space-3); }
 .composer-lead, .composer-trail { display: flex; flex: none; min-height: var(--control-md); align-items: center; gap: var(--space-3); }
 .composer-box textarea { display: block; width: 100%; min-width: 0; min-height: var(--control-lg); max-height: min(40vh, 360px); resize: none; border: 0; outline: 0; background: none; padding: var(--space-5) var(--space-6) var(--space-2); font-size: var(--text-md); line-height: 1.5; }
-.composer-files { display: flex; flex-wrap: wrap; gap: var(--space-3); padding: var(--space-4) var(--space-6) 0; }
+.composer-files { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); padding: var(--space-4) var(--space-6) 0; }
 .composer-upload-error { padding: var(--space-4) var(--space-7) 0; color: var(--danger); font-size: var(--text-xs); }
 .composer-file { display: inline-flex; align-items: center; gap: var(--space-3); border: 0; border-radius: var(--radius-sm); background: var(--surface-warm); padding: var(--space-3) var(--space-4); color: var(--muted); font-size: var(--text-xs); }
+.composer-file .local-image img { width: 72px; height: 72px; object-fit: cover; border: 0; border-radius: var(--radius-sm); }
+.composer-file .local-image { padding: 0; background: transparent; }
 .composer-file button { display: inline-flex; border: 0; border-radius: 50%; background: var(--surface); padding: var(--space-2); color: var(--fg); cursor: pointer; }
 /* Leading attach control balanced with the trailing send button. */
 .composer-pill.attach-button { display: inline-flex; width: var(--control-md); height: var(--control-md); flex: none; align-items: center; justify-content: center; border: 0; border-radius: 50%; background: transparent; padding: 0; color: var(--fg-2); }

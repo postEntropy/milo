@@ -25,6 +25,7 @@ import { isAudio, isVideo } from '../../../src/core/media-kinds.js'
 import { BotAvatar, botAvatarOf, botToneOf, type CrewAvatar } from '../crew/BotAvatar.js'
 import type { Suggestion } from './suggestions.js'
 import type { ChatMessage } from './message.js'
+import { LocalImage } from './LocalImage.js'
 
 function AttachmentMeta({ item }: { item: FrameAttachment }) {
   return (
@@ -838,9 +839,11 @@ const MessageRow = memo(function MessageRow({ message, thinking, sessionId, crew
       })
     )}
     {message.attachments && message.attachments.length > 0 && <Attachments items={message.attachments} />}
+    {Boolean(message.localImages?.length) && <div className="attachments">{message.localImages?.map((file) => <LocalImage key={`${file.name}-${file.size}-${file.lastModified}`} file={file} />)}</div>}
     {message.error && <div className="message-bot-error" role="alert">{message.error}</div>}
   </>
-  return <article className={`message ${message.role}${message.loaded ? ' is-loaded' : ''}${running && !waiting ? ' is-streaming' : ''}`}>
+  const imageOnly = message.role === 'user' && !message.parts.some((part) => part.kind === 'text' && part.text.trim()) && ((message.attachments?.length && message.attachments.every((item) => item.image)) || message.localImages?.length)
+  return <article className={`message ${message.role}${imageOnly ? ' image-only' : ''}${message.loaded ? ' is-loaded' : ''}${running && !waiting ? ' is-streaming' : ''}`}>
     <div className="message-content">
       {message.bot && !message.routine && (() => {
         const liveBot = crewBots?.find((entry) => entry.id === message.bot?.id) ?? message.bot
@@ -1383,6 +1386,7 @@ function hasContent(message: ChatMessage): boolean {
   if (message.parts.some((part) => part.kind === 'ui')) return true
   if (message.parts.some((part) => part.kind === 'reasoning')) return true
   if (message.attachments && message.attachments.length > 0) return true
+  if (message.localImages?.length) return true
   if (message.cards && message.cards.length > 0) return true
   if (message.actions && message.actions.length > 0) return true
   if (message.waitPhase !== undefined) return true

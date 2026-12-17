@@ -333,7 +333,7 @@ export type ServerFrame =
   | { type: 'history'; messages: TranscriptMessage[] }
   /** The session's planning turn went on or off, for every screen watching it. */
   | { type: 'plan'; plan: boolean }
-  | { type: 'turn-start'; id: string; text: string; retryPendingId?: string; requestId?: string }
+  | { type: 'turn-start'; id: string; text: string; attachments?: FrameAttachment[]; retryPendingId?: string; requestId?: string }
   /**
    * A step of the turn. `says` is what the turn's own row shows about the step, in the
    * daemon's words (`statusText` in `src/core/sessions/format.ts`): a surface that cannot
