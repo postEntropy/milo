@@ -20,7 +20,7 @@ import type { AgentRuntime } from '../../../core/runtime.js'
 import { probeComputerStatus } from '../../../core/computer/index.js'
 import { redactSecrets } from '../../../core/secrets.js'
 import { formatSourcesFooter, sourcesOfTurn } from '../../../core/sources.js'
-import { formatBotAvatarBadge, normalizeBotHandle, resolveBotAvatar } from '../../../core/crew.js'
+import { normalizeBotHandle } from '../../../core/crew.js'
 import { incomingMime, MAX_INCOMING_BYTES, MAX_INCOMING_TOTAL_BYTES } from '../../../core/media.js'
 import { prepareTurnMedia } from '../../media.js'
 import {
@@ -32,13 +32,12 @@ import {
 } from '../../../core/sessions/index.js'
 import { formatWhen } from '../../../core/time.js'
 import type { TodoItem } from '../../../core/todos.js'
-import {
-  PERMISSION_LABELS,
-  type PermissionAsker,
-  type PermissionMode,
-  type PermissionPolicy,
-  type PermissionRequest,
-  type PermissionResult,
+import type {
+  PermissionAsker,
+  PermissionMode,
+  PermissionPolicy,
+  PermissionRequest,
+  PermissionResult,
 } from '../../../core/tools/permission.js'
 import { resolveToolPath, walk } from '../../../core/tools/walk.js'
 import type { FileChange } from '../../../core/change.js'
@@ -61,11 +60,12 @@ import { Composer, truncateLine, wrapComposerLines } from '../components/compose
 import { FolderPicker, type RecentFolder } from '../components/folder-picker.js'
 import { miloMarkRows } from '../components/milo-mark.js'
 import { SessionPicker } from '../components/session-picker.js'
+import { buildFooterLayout, formatContextStatus } from '../footer.js'
 import { describePanelRequest, itemsFromMessages, summarizeGenUi } from '../history-items.js'
 import { appendInputHistory, readInputHistory, saveInputHistory } from '../input-history.js'
 import { isCopyKey, isCtrlC, isExpandToolKey, isMouseToggleKey } from '../keys.js'
 import { theme as defaultTheme, type ThemeColor, type TuiTheme } from '../theme.js'
-import { buildLines, padToBottom, visibleWindow, wrapText, type Item, type Line, type LineSegment } from '../transcript.js'
+import { buildLines, padToBottom, truncateVisual, visibleWindow, visualWidth, wrapText, type Item, type Line, type LineSegment } from '../transcript.js'
 import {
   cliStatusLabel,
   initialTurnWaitState,
@@ -88,26 +88,26 @@ const FLASH_NOTICE_MS = 2500
 function BusyStatus({
   label,
   startedAt,
-  queued,
   theme,
   width,
 }: {
   label: string
   startedAt: number
-  queued: number
   theme: TuiTheme
   width: number
 }) {
   const elapsed = useElapsed(true, startedAt)
   const time = formatSeconds(elapsed)
-  const queue = queued > 0 ? ` · ${queued} queued` : ''
-  const available = width - time.length - queue.length - 3
+  const showFullTimer = width >= time.length + 7
+  const showCompactTimer = !showFullTimer && width >= time.length + 4
+  const timerWidth = showFullTimer ? time.length + 3 : showCompactTimer ? time.length + 1 : 0
+  const available = width - timerWidth - 2
   return (
     <Text wrap="truncate-end">
-      <Text color={theme.secondary}><Spinner type="dots" /></Text>
-      {' '}{truncateLine(label, Math.max(1, available))}
-      <Text color={theme.muted}> {time}</Text>
-      {queue && <Text color={theme.secondary}>{queue}</Text>}
+      <Text color={theme.accent}><Spinner type="dots" /></Text>
+      {' '}{truncateVisual(label, Math.max(1, available))}
+      {showFullTimer ? <Text color={theme.muted}> · {time}</Text> : null}
+      {showCompactTimer ? <Text color={theme.muted}> {time}</Text> : null}
     </Text>
   )
 }
@@ -121,18 +121,6 @@ export interface ModelInfo {
   provider: string
   model: string
   effort: ReasoningEffort
-}
-
-/**
- * One field of the band under the composer: an optional muted label, and the value
- * that carries the colour. `effort` is the label and `medium` is the value, so the
- * eye lands on what is set rather than on the word naming it.
- */
-interface FooterPart {
-  label?: string
-  text: string
-  color: ThemeColor
-  bold?: boolean
 }
 
 export interface ChatScreenProps {
@@ -263,7 +251,6 @@ export function ChatScreen({
    * count the same transcript once per step.
    */
   const [contextTokens, setContextTokens] = useState(0)
-  const [lastDuration, setLastDuration] = useState<number | null>(null)
   const [scrollOffset, setScrollOffset] = useState(0)
   const [startedAt, setStartedAt] = useState(0)
   const [permission, setPermission] = useState<PermissionRequest | null>(null)
@@ -463,12 +450,13 @@ export function ChatScreen({
   const folderLabel = activeFolder ? path.basename(activeFolder) || activeFolder : null
 
   // Dynamically size the composer/picker/footer so total rows never exceed `rows`.
-  const maxComposerLines = Math.max(1, Math.min(6, rows - 5))
+  const showActivityRow = Boolean(busy || jobNotice || flashNotice || scrollOffset > 0 || queued > 0 || runningJobs > 0)
+  const maxComposerLines = Math.max(1, Math.min(6, rows - (showActivityRow ? 5 : 4)))
   const composerTextWidth = Math.max(1, columns - 7)
   const composerVisualCount = input === '' ? 1 : wrapComposerLines(input, composerTextWidth).length
   const composerLines = Math.min(maxComposerLines, Math.max(1, composerVisualCount))
   const composerRows = composerLines + 2
-  const maxPopupRows = Math.max(0, Math.min(6, rows - composerRows - 3))
+  const maxPopupRows = Math.max(0, Math.min(6, rows - composerRows - (showActivityRow ? 3 : 2)))
   const activePopupRows = Math.min(popupRows, maxPopupRows)
   const pickerHeight = Math.max(4, Math.min(12, rows - 4))
 
@@ -480,13 +468,13 @@ export function ChatScreen({
     : 0
 
   // Everything below the transcript: whichever footer mode is active, plus the
-  // status line above it and the metadata band under it.
+  // optional activity row above it when active and the footer band under it.
   const footerRows =
     (activePicker
       ? pickerHeight
       : permission
         ? permissionRows
-        : composerRows + activePopupRows) + 2
+        : composerRows + activePopupRows) + (showActivityRow ? 2 : 1)
   // A floor of 1, not 3: on a short viewport the old floor made the frame one
   // row taller than the screen, and the composer at the bottom is what it ate.
   const chatHeight = Math.max(1, rows - HEADER_ROWS - footerRows)
@@ -729,7 +717,6 @@ export function ChatScreen({
   ) => {
     onSessionChange?.(nextSession.id)
     setContextTokens(0)
-    setLastDuration(null)
     setScrollOffset(0)
     const loadedMessages = nextSession.messages
     const nextFolder = nextSession.project?.ok ? nextSession.project.project.path : null
@@ -957,7 +944,6 @@ export function ChatScreen({
     // This turn's inbox. The surface writes into it, the loop empties it.
     const steering: string[] = []
     steeringRef.current = steering
-    const startedAtMs = Date.now()
     let waitState = initialTurnWaitState()
     /** Whether anything arrived in the answer channel at all. */
     let answered = false
@@ -1221,7 +1207,6 @@ export function ChatScreen({
     setReasoning('')
     setToolName('')
     setPermission(null)
-    setLastDuration((Date.now() - startedAtMs) / 1000)
     steeringRef.current = null
     abortRef.current = null
   }
@@ -1456,91 +1441,42 @@ export function ChatScreen({
 
   const statusLabel = cliStatusLabel(phase, { toolName })
 
-  const statusText = `${statusLabel} 00.0s${queued > 0 ? ` · ${queued} queued` : ''}`
   const scrolled = window.offset > 0 ? `▲ scrolled (${window.offset}/${window.maxOffset})` : ''
-  const idleText = flashNotice || scrolled
-  const contextRatio =
-    contextTokens > 0 && budgetTokens && budgetTokens > 0 ? contextTokens / budgetTokens : 0
-  const contextColor =
-    contextRatio >= 0.9
-      ? activeTheme.danger
-      : contextRatio >= 0.7
-        ? activeTheme.warning
-        : activeTheme.muted
-  const contextMeter = '○◔◑◕●'[Math.min(4, Math.round(contextRatio * 4))]
-  const contextText =
-    contextTokens > 0
-      ? budgetTokens
-        ? `${contextMeter} ${formatTokens(contextTokens)}/${formatTokens(budgetTokens)} tok`
-        : `${formatTokens(contextTokens)} tok`
-      : ''
-  const counterParts: Array<{ text: string; color: ThemeColor }> = [
+  const footerWidth = Math.max(1, columns - 4)
+  const contextStatus = formatContextStatus(contextTokens, budgetTokens, activeTheme)
+  const footerLayout = buildFooterLayout({
+    width: footerWidth,
+    theme: activeTheme,
+    model,
+    mode,
+    backend: activeBackend,
+    bot: activeBot,
+    display,
+    mouseOff,
+    folderLabel: folderLabel && !fullWelcome ? folderLabel : null,
+    context: contextStatus,
+  })
+  const activityRightParts: Array<{ text: string; color: ThemeColor }> = [
     ...(runningJobs > 0
       ? [{ text: `↻ ${runningJobs} job${runningJobs === 1 ? '' : 's'}`, color: activeTheme.muted }]
       : []),
-    ...(!busy && lastDuration !== null
-      ? [{ text: `last ${formatSeconds(lastDuration)}`, color: activeTheme.muted }]
-      : []),
-    ...(contextText ? [{ text: contextText, color: contextColor }] : []),
+    ...(queued > 0 ? [{ text: `${queued} queued`, color: activeTheme.secondary }] : []),
   ]
-  const countersWidth = counterParts.reduce(
-    (total, part, index) => total + part.text.length + (index > 0 ? 3 : 0),
+  const activityRightWidth = activityRightParts.reduce(
+    (total, part, index) => total + visualWidth(part.text) + (index > 0 ? 3 : 0),
     0,
   )
-  // One band under the composer: what the request runs on, and where it is going,
-  // said once. Each field is a muted label and a value that carries the colour, so
-  // the eye lands on what is set rather than on the word naming it. The model's own
-  // name already says where the request goes, so the provider is not repeated; a
-  // flag that takes something away wears the warning or danger tone; and the fields
-  // drop from the end when the line does not fit, the session id first — the state
-  // that takes something away outlives the id nobody has to read twice.
-  const footerParts: FooterPart[] = [
-    ...(model
-      ? [
-          { text: model.model, color: activeTheme.secondary, bold: true },
-          { label: 'effort', text: model.effort, color: activeTheme.secondary },
-        ]
-      : [{ text: 'Milo', color: activeTheme.muted }]),
-    ...(activeBackend && activeBackend !== 'milo'
-      ? [{ text: activeBackend, color: activeTheme.secondary }]
-      : []),
-    ...(activeBot
-      ? [{ text: `${formatBotAvatarBadge(resolveBotAvatar(activeBot))} ${activeBot.name}`, color: activeTheme.accent, bold: true }]
-      : []),
-    ...(mode !== 'ask'
-      ? [
-          {
-            text: PERMISSION_LABELS[mode],
-            color: mode === 'yolo' ? activeTheme.danger : activeTheme.warning,
-            bold: mode === 'yolo',
-          },
-        ]
-      : []),
-    ...(display.tools !== 'full' ? [{ label: 'tools', text: display.tools, color: activeTheme.warning }] : []),
-    ...(display.thinking === 'collapsed' ? [{ label: 'thinking', text: 'collapsed', color: activeTheme.warning }] : []),
-    ...(mouseOff ? [{ text: 'mouse off', color: activeTheme.warning }] : []),
-    ...(folderLabel && !fullWelcome ? [{ label: 'folder', text: folderLabel, color: activeTheme.secondary }] : []),
-    ...(sessionId ? [{ label: 'session', text: sessionId, color: activeTheme.muted }] : []),
-  ]
-  const footerWidth = Math.max(1, columns - 4)
-  const partWidth = (part: FooterPart) => (part.label ? part.label.length + 1 : 0) + part.text.length
-  const footerWidthOf = (parts: FooterPart[]) =>
-    parts.reduce((total, part, index) => total + partWidth(part) + (index > 0 ? 3 : 0), 0)
-  while (footerWidthOf(footerParts) > footerWidth && footerParts.length > 1) footerParts.pop()
-  if (footerWidthOf(footerParts) > footerWidth) {
-    const last = footerParts[footerParts.length - 1]
-    if (last) {
-      const label = last.label ? last.label.length + 1 : 0
-      last.text = `${last.text.slice(0, Math.max(1, footerWidth - label - 1))}…`
-    }
-  }
   const jobText = jobNotice ? `job ${jobNotice} finished — Milo is on it…` : ''
-  const statusWidth = busy
-    ? statusText.length + 2
-    : jobNotice
-      ? jobText.length + 2
-      : idleText ? idleText.length + 2 : 0
-  const showCounters = counterParts.length > 0 && statusWidth + countersWidth + (statusWidth ? 2 : 0) <= columns - 4
+  const idleActivityText = flashNotice || scrolled
+  const showActivityRight =
+    activityRightParts.length > 0 &&
+    (busy
+      ? footerWidth >= activityRightWidth + 10
+      : footerWidth >= activityRightWidth + (jobNotice || idleActivityText ? 6 : 0))
+  const activityLeftWidth = Math.max(
+    1,
+    footerWidth - (showActivityRight ? activityRightWidth + 2 : 0),
+  )
 
   const thumbHeight = scrollable
     ? Math.max(1, Math.min(chatHeight, Math.round((chatHeight / allLines.length) * chatHeight)))
@@ -1586,38 +1522,40 @@ export function ChatScreen({
         })}
       </Box>
 
-      <Box paddingX={2} width={columns} justifyContent="space-between">
-        {busy ? (
-          <BusyStatus
-            label={statusLabel}
-            startedAt={startedAt}
-            queued={queued}
-            theme={activeTheme}
-            width={footerWidth - (showCounters ? countersWidth + 2 : 0)}
-          />
-        ) : jobNotice ? (
-          <Text color={activeTheme.warning}>
-            <Spinner type="dots" /> {jobText}
-          </Text>
-        ) : flashNotice ? (
-          <Text color={activeTheme.secondary}>{flashNotice}</Text>
-        ) : scrolled ? (
-          <Text color={activeTheme.secondary}>{scrolled}</Text>
-        ) : (
-          <Text> </Text>
-        )}
-        {showCounters ? (
-          <Text>
-            {counterParts.map((part, index) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: counter parts are rebuilt every frame
-              <Text key={index}>
-                {index > 0 ? <Text color={activeTheme.muted}> · </Text> : null}
-                <Text color={part.color}>{part.text}</Text>
-              </Text>
-            ))}
-          </Text>
-        ) : null}
-      </Box>
+      {showActivityRow ? (
+        <Box paddingX={2} width={columns} justifyContent="space-between">
+          {busy ? (
+            <BusyStatus
+              label={statusLabel}
+              startedAt={startedAt}
+              theme={activeTheme}
+              width={activityLeftWidth}
+            />
+          ) : jobNotice ? (
+            <Text color={activeTheme.warning} wrap="truncate-end">
+              <Text color={activeTheme.accent}><Spinner type="dots" /></Text>
+              {' '}{truncateVisual(jobText, Math.max(1, activityLeftWidth - 2))}
+            </Text>
+          ) : idleActivityText ? (
+            <Text color={activeTheme.secondary} wrap="truncate-end">
+              {truncateVisual(idleActivityText, activityLeftWidth)}
+            </Text>
+          ) : (
+            <Text> </Text>
+          )}
+          {showActivityRight ? (
+            <Text wrap="truncate-end">
+              {activityRightParts.map((part, index) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: activity counters are rebuilt every frame
+                <Text key={index}>
+                  {index > 0 ? <Text color={activeTheme.muted}> · </Text> : null}
+                  <Text color={part.color}>{part.text}</Text>
+                </Text>
+              ))}
+            </Text>
+          ) : null}
+        </Box>
+      ) : null}
 
       {activePicker === 'sessions' ? (
         <SessionPicker
@@ -1699,16 +1637,31 @@ export function ChatScreen({
         />
       )}
 
-      <Box paddingX={2} width={columns}>
-        {footerParts.map((part, index) => (
-          <Text key={`${part.label ?? ''}:${part.text}`}>
-            {index > 0 ? <Text color={activeTheme.muted}> · </Text> : null}
-            {part.label ? <Text color={activeTheme.muted}>{part.label} </Text> : null}
-            <Text color={part.color} bold={part.bold}>
-              {part.text}
+      <Box paddingX={2} width={columns} justifyContent="space-between">
+        <Text wrap="truncate-end">
+          {footerLayout.left.map((part, index) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: footer segments are rebuilt every frame
+            <Text key={index}>
+              {index > 0 ? <Text color={activeTheme.muted}> · </Text> : null}
+              <Text color={part.color} bold={part.bold}>
+                {part.text}
+              </Text>
             </Text>
+          ))}
+        </Text>
+        {footerLayout.right.length > 0 ? (
+          <Text wrap="truncate-end">
+            {footerLayout.right.map((part, index) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: footer segments are rebuilt every frame
+              <Text key={index}>
+                {index > 0 ? '  ' : null}
+                <Text color={part.color} bold={part.bold}>
+                  {part.text}
+                </Text>
+              </Text>
+            ))}
           </Text>
-        ))}
+        ) : null}
       </Box>
     </Box>
   )

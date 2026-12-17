@@ -102,9 +102,10 @@ describe('Shell', () => {
 
   /**
    * One `milo` launch, far enough to know which conversation it is in: the
-   * wizard hands over, and the band under the composer names the session.
-   * With `say`, the conversation is spoken in, so it is written to disk and can
-   * be continued — a run that is opened and never used leaves nothing behind.
+   * wizard hands over, the footer keeps the session id off the surface, and
+   * `/stats` reports which session is active. With `say`, the conversation is
+   * spoken in, so it is written to disk and can be continued — a run that is
+   * opened and never used leaves nothing behind.
    */
   async function launch(continueSession: boolean, say?: string): Promise<string> {
     const app = render(
@@ -117,6 +118,14 @@ describe('Shell', () => {
       />,
     )
     app.stdin.write('\r')
+    await waitFor(app.lastFrame, '› ')
+
+    // Session ID is no longer shown in the footer band.
+    expect(app.lastFrame() ?? '').not.toMatch(/([a-z]+-[a-z]+-\d{1,3})/)
+
+    app.stdin.write('/stats')
+    await tick(20)
+    app.stdin.write('\r')
 
     let id: string | undefined
     const started = Date.now()
@@ -128,7 +137,7 @@ describe('Shell', () => {
       }
       await tick(20)
     }
-    if (!id) throw new Error('no session id in the status band')
+    if (!id) throw new Error('no session id from /stats')
 
     if (say) {
       app.stdin.write(say)

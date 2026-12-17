@@ -762,7 +762,7 @@ export function Composer({
   )
 
   const placeholderText =
-    placeholder ?? (busy ? 'Queue a message — Ctrl+Enter to steer…' : 'Type a message or @file…')
+    placeholder ?? (busy ? 'Queue a message…' : 'Type a message or @file…')
   const visibleSlice = visualLines.slice(nextScrollRow, nextScrollRow + visibleRowCount)
   const innerWidth = Math.max(1, columns - 4)
   const popupWidth = Math.max(10, columns - 4)

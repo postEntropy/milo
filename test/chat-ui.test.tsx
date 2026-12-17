@@ -100,6 +100,7 @@ interface RenderOptions {
   onOpenSettings?: () => void
   onSessionChange?: (id: string) => void
   model?: { provider: string; model: string; effort: ReasoningEffort }
+  sessionId?: string | null
   sessionFolder?: string | null
   maxInputTokens?: number
 }
@@ -122,6 +123,7 @@ function Harness({ runtime, options }: { runtime: AgentRuntime; options: RenderO
       onExit={() => {}}
       onSessionChange={options.onSessionChange}
       model={options.model}
+      sessionId={options.sessionId}
       sessionFolder={options.sessionFolder}
       maxInputTokens={options.maxInputTokens}
     />
@@ -977,7 +979,7 @@ describe('ChatScreen', () => {
 
     await submit(stdin, '/folder /tmp/workspace-alpha')
     await waitForFrame(lastFrame, 'Session folder: /tmp/workspace-alpha.')
-    expect(lastFrame()).toContain('folder workspace-alpha')
+    expect(lastFrame()).toContain('⌂ workspace-alpha')
 
     await submit(stdin, '/status')
     await waitForFrame(lastFrame, 'Permission mode: ask')
@@ -1276,33 +1278,61 @@ describe('ChatScreen', () => {
     expect(plainInitial).toContain('Unrestricted')
     expect(plainInitial).toContain('folder alpha-repo')
     if (initial.includes('\u001b[')) {
-      // danger (#DA392F) on Unrestricted, secondary (#508080) on alpha-repo
+      // danger (#DA392F) on Unrestricted, secondary (#508080) on hero folder
       expect(initial).toContain('\u001b[38;2;218;57;47mUnrestricted')
       expect(initial).toContain('\u001b[38;2;80;128;128malpha-repo')
     }
 
     await submit(stdin, 'first')
-    const lowUsage = await waitForFrame(lastFrame, '○ 12k/200k tok')
+    const lowUsage = await waitForFrame(lastFrame, '○ 6%')
+    expect(stripAnsi(lowUsage)).toContain('⌂ alpha-repo')
     if (lowUsage.includes('\u001b[')) {
-      const statusRow = lowUsage.split('\n').find((row) => row.includes('○ 12k/200k tok')) ?? ''
-      expect(statusRow).toContain('\u001b[38;2;125;115;115m')
-      expect(statusRow).not.toContain('\u001b[38;2;151;108;12m')
-      expect(statusRow).not.toContain('\u001b[38;2;218;57;47m')
+      const footerRow = lowUsage.split('\n').find((row) => row.includes('○ 6%')) ?? ''
+      expect(footerRow).toContain('\u001b[38;2;125;115;115m○ 6%')
+      expect(footerRow).toContain('\u001b[38;2;125;115;115m⌂ alpha-repo')
+      expect(footerRow).not.toContain('\u001b[38;2;151;108;12m')
+      expect(footerRow).not.toContain('\u001b[38;2;218;57;47m○')
     }
 
     usageTokens = 150_000
     await submit(stdin, 'second')
-    const warnUsage = await waitForFrame(lastFrame, '◕ 150k/200k tok')
+    const warnUsage = await waitForFrame(lastFrame, '◕ 75%')
     if (warnUsage.includes('\u001b[')) {
-      expect(warnUsage).toContain('\u001b[38;2;151;108;12m◕ 150k/200k tok')
+      expect(warnUsage).toContain('\u001b[38;2;151;108;12m◕ 75%')
     }
 
     usageTokens = 185_000
     await submit(stdin, 'third')
-    const highUsage = await waitForFrame(lastFrame, '● 185k/200k tok')
+    const highUsage = await waitForFrame(lastFrame, '● 93%')
     if (highUsage.includes('\u001b[')) {
-      expect(highUsage).toContain('\u001b[38;2;218;57;47m● 185k/200k tok')
+      expect(highUsage).toContain('\u001b[38;2;218;57;47m● 93%')
     }
+  })
+
+  it('keeps Unrestricted and context percentage on one footer row at 36 columns when the model name is long', async () => {
+    async function* stream(): AsyncGenerator<AgentEvent> {
+      yield { type: 'usage', inputTokens: 96_000, outputTokens: 10 }
+      yield { type: 'text-delta', delta: 'ok' }
+      yield { type: 'done', finishReason: 'stop' }
+    }
+
+    const app = renderChat(makeRuntime(stream), {
+      mode: 'yolo',
+      model: { provider: 'commandcode', model: 'claude-sonnet-4-5-20250929', effort: 'high' },
+      sessionFolder: '/tmp/milo',
+      maxInputTokens: 200_000,
+    })
+
+    Object.defineProperty(app.stdout, 'columns', { value: 36, configurable: true })
+    app.stdout.emit('resize')
+    await tick()
+
+    await submit(app.stdin, 'check width')
+    const frame = stripAnsi(await waitForFrame(app.lastFrame, '◑ 48%'))
+    const footerRow = frame.split('\n').at(-1) ?? ''
+    expect(footerRow).toContain('Unrestricted')
+    expect(footerRow).toContain('◑ 48%')
+    expect(footerRow).toContain('…')
   })
 
   it('returns from tool execution to subtle ellipsis waiting instead of thinking…', async () => {
@@ -1409,7 +1439,10 @@ describe('ChatScreen — queue and steer', () => {
     expect(lastFrame()).toContain('Queue a message')
 
     await submit(stdin, 'second')
-    expect(lastFrame()).toContain('· 1 queued')
+    const busyFrame = stripAnsi(lastFrame() ?? '')
+    const activityLine = busyFrame.split('\n').find((line) => line.includes('1 queued')) ?? ''
+    expect(activityLine).toContain('1 queued')
+    expect(activityLine).not.toContain('· 1 queued')
     // Still one turn: the second message waits its turn.
     expect(sent.map((turn) => turn.text)).toEqual(['first'])
 
@@ -1418,6 +1451,41 @@ describe('ChatScreen — queue and steer', () => {
 
     expect(sent.map((turn) => turn.text)).toEqual(['first', 'second'])
     expect(lastFrame()).toContain('answer to second')
+  })
+
+  it('hides the activity row when idle so the composer sits directly above the footer', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+
+    async function* stream(): AsyncGenerator<AgentEvent> {
+      await gate
+      yield { type: 'text-delta', delta: 'done' }
+      yield { type: 'done', finishReason: 'stop' }
+    }
+
+    const app = renderChat(makeRuntime(stream), {
+      model: { provider: 'commandcode', model: 'claude-sonnet-4', effort: 'high' },
+      sessionId: 'keen-yak-83',
+    })
+
+    const idleLines = stripAnsi(app.lastFrame() ?? '').split('\n')
+    const idleComposerBottom = idleLines.findIndex((line) => line.includes('Type a message')) + 1
+    expect(idleLines[idleComposerBottom + 1]).toContain('claude-sonnet-4 · high')
+    expect(idleLines.join('\n')).not.toContain('keen-yak-83')
+    // No blank activity row above the composer when idle.
+    const idleComposerTop = idleLines.findIndex((line) => line.includes('Type a message')) - 1
+    expect(idleLines[idleComposerTop - 1]).toContain('/help')
+
+    await submit(app.stdin, 'hello')
+    const busyLines = stripAnsi(app.lastFrame() ?? '').split('\n')
+    const busyComposerTop = busyLines.findIndex((line) => line.includes('Queue a message')) - 1
+    expect(busyLines[busyComposerTop - 1]).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏].*· \d+(?:\.\d+)?s/)
+
+    release()
+    await waitForFrame(app.lastFrame, 'done')
+    const settledLines = stripAnsi(app.lastFrame() ?? '').split('\n')
+    const settledComposerTop = settledLines.findIndex((line) => line.includes('Type a message')) - 1
+    expect(settledLines[settledComposerTop - 1]?.trim()).toBe('done')
   })
 
   it('hands a Ctrl+Enter message to the turn in flight', async () => {
@@ -1474,11 +1542,11 @@ describe('ChatScreen — queue and steer', () => {
 
     await submit(stdin, 'first')
     await submit(stdin, 'second')
-    expect(lastFrame()).toContain('· 1 queued')
+    expect(lastFrame()).toContain('1 queued')
 
     stdin.write('\u0003')
     await tick()
-    expect(lastFrame()).not.toContain('· 1 queued')
+    expect(lastFrame()).not.toContain('1 queued')
 
     // The turn the stub was holding ends; the queued message must not run.
     release()

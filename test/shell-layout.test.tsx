@@ -65,23 +65,23 @@ describe('Shell layout on small terminals', () => {
   it('keeps the status band on the last row, with the effort beside the model', async () => {
     const app = render(<Shell initial={loadConfig()} cwd={home} startScreen="chat" />)
     resize(app, 60, 20)
-    const initial = await waitForFrame(app, (frame) => frame.includes('effort medium'))
+    const initial = await waitForFrame(app, (frame) => frame.includes('deepseek-v4.1-flash · medium'))
 
     const lines = initial.split('\n')
     // The chat has no header: the knobs live in the band under the composer, the
     // frame's last row — so the transcript keeps the top of the screen.
     const band = lines.at(-1) ?? ''
     // Without the vendor prefix: the provider beside it already says enough.
-    expect(band).toContain('deepseek-v4.1-flash')
+    expect(band).toContain('deepseek-v4.1-flash · medium')
     expect(band).not.toContain('deepseek/deepseek')
-    expect(band).toContain('effort medium')
+    expect(band).not.toContain('effort ')
 
     app.stdin.write('/effort low')
     await waitForFrame(app, (frame) => frame.includes('/effort low'))
     app.stdin.write('\r')
-    const updated = await waitForFrame(app, (frame) => (frame.split('\n').at(-1) ?? '').includes('effort low'))
+    const updated = await waitForFrame(app, (frame) => (frame.split('\n').at(-1) ?? '').includes('deepseek-v4.1-flash · low'))
 
-    expect(updated.split('\n').at(-1)).toContain('effort low')
+    expect(updated.split('\n').at(-1)).toContain('deepseek-v4.1-flash · low')
   })
 
   it('keeps the filled composer intact while a turn runs on a tiny viewport', async () => {

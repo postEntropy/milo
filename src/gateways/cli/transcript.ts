@@ -143,10 +143,19 @@ function codePointWidth(cp: number): number {
   return 1
 }
 
-function visualWidth(text: string): number {
+export function visualWidth(text: string): number {
   let width = 0
   for (const ch of text) width += codePointWidth(ch.codePointAt(0) ?? 0)
   return width
+}
+
+/** Truncates `text` to fit within `maxWidth` terminal columns, appending `…` when clipped. */
+export function truncateVisual(text: string, maxWidth: number): string {
+  if (maxWidth <= 0) return ''
+  if (visualWidth(text) <= maxWidth) return text
+  if (maxWidth === 1) return '…'
+  const { head } = splitByVisualWidth(text, maxWidth - 1)
+  return visualWidth(head) <= maxWidth - 1 ? `${head}…` : '…'
 }
 
 function splitByVisualWidth(text: string, limit: number): { head: string; rest: string } {
