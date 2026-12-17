@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import { EFFORT_LEVELS } from '@protocol'
 import { EFFORT_LABELS } from '../lib/labels.js'
 
@@ -14,21 +15,21 @@ export function ReasoningSlider({ id, value, onChange }: {
   value: Effort
   onChange(value: Effort): void
 }) {
+  const name = useId()
   return <div id={id} className="reasoning-slider" role="radiogroup" aria-label="Reasoning effort">
     {EFFORT_LEVELS.map((level) => {
       const active = level === value
-      return <button
-        key={level}
-        type="button"
-        role="radio"
-        aria-checked={active}
-        className={`reasoning-slider-option${active ? ' is-active' : ''}`}
-        onClick={() => {
-          if (!active) onChange(level)
-        }}
-      >
+      return <label key={level} className={`reasoning-slider-option${active ? ' is-active' : ''}`}>
+        <input
+          className="sr-only"
+          type="radio"
+          name={name}
+          value={level}
+          checked={active}
+          onChange={() => onChange(level)}
+        />
         {EFFORT_LABELS[level]}
-      </button>
+      </label>
     })}
   </div>
 }
