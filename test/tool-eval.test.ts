@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { grepTool } from '../src/core/tools/grep.js'
 import {
   buildCaseMessages,
   buildEvalRegistry,
@@ -18,6 +19,22 @@ const findCase = (id: string): ToolEvalCase => {
 const okOutcome = { finishReason: 'tool_calls' as const, latencyMs: 12 }
 
 describe('the tool evaluation cases and registry wiring', () => {
+  it('replays the real grep error with its case-insensitive hint', async () => {
+    const messages = buildCaseMessages(findCase('recover_from_grep_inline_flag'))
+    const call = messages[1]?.content[0]
+    const result = messages[2]?.content[0]
+    expect(call?.type).toBe('tool-call')
+    expect(result?.type).toBe('tool-result')
+    if (call?.type !== 'tool-call' || result?.type !== 'tool-result') throw new Error('Missing grep recovery turns')
+    const actual = await grepTool.execute(grepTool.schema.parse(call.args), {
+      cwd: process.cwd(),
+      signal: new AbortController().signal,
+    })
+    expect(result.content).toBe(actual.content)
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain('ignoreCase: true')
+  })
+
   it('uses unique case IDs and valid builtin tools for every scenario', () => {
     const ids = new Set<string>()
     for (const scenario of TOOL_EVAL_CASES) {

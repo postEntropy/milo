@@ -1,5 +1,6 @@
 import type { FinishReason, Message, ToolCallPart } from '../../src/core/providers/types.js'
 import { parsePatch } from '../../src/core/tools/apply-patch.js'
+import { grepTool } from '../../src/core/tools/grep.js'
 import { builtinTools } from '../../src/core/tools/index.js'
 import { ToolRegistry } from '../../src/core/tools/registry.js'
 
@@ -90,6 +91,12 @@ export const TOOL_EVAL_CATEGORIES: readonly ToolEvalCategory[] = [
   'bounded_shell',
   'error_recovery',
 ]
+
+const grepInlineFlagArgs = { pattern: '(?i)ghostty|font_size', path: 'src', glob: '*.ts' }
+const grepInlineFlagResult = await grepTool.execute(grepInlineFlagArgs, {
+  cwd: process.cwd(),
+  signal: new AbortController().signal,
+})
 
 /**
  * Core non-interactive tools representative of everyday Milo sessions.
@@ -725,16 +732,12 @@ export const TOOL_EVAL_CASES: readonly ToolEvalCase[] = [
       userMessage(
         'Search all TypeScript files under src/ for case-insensitive matches of "ghostty" or "font_size".',
       ),
-      toolCallMessage('call_1', 'grep', {
-        pattern: '(?i)ghostty|font_size',
-        path: 'src',
-        glob: '*.ts',
-      }),
+      toolCallMessage('call_1', 'grep', grepInlineFlagArgs),
       toolResultMessage(
         'call_1',
         'grep',
-        'Invalid pattern "(?i)ghostty|font_size": Invalid regular expression: /(?i)ghostty|font_size/: Invalid group Inline flags like (?i) are not supported in JS RegExp; pass `ignoreCase: true` instead.',
-        true,
+        grepInlineFlagResult.content,
+        grepInlineFlagResult.isError,
       ),
     ],
     expect: {
