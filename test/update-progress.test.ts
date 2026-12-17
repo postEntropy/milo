@@ -43,13 +43,27 @@ describe('update progress', () => {
     vi.advanceTimersByTime(1200)
     progress.done('Built Milo')
     progress.finish('Updated')
-    progress.commits('13ea6b5 computer: hydrate linux display env\na second\nb third\nc fourth', 5)
+    const commits = [
+      '13ea6b5 computer: hydrate linux display env',
+      '6fc5b69 web: use native radio controls for reasoning effort',
+      '2437b69 cli: let the session picker subscribe before sending enter in the test',
+      'f421169 media: separate words clearly in the ocr test image',
+      '0dbc359 browser: check the interactive approval message for password fields',
+      '6b78cca agent: review progress every 75 rounds and pause repeated actions',
+      '97be1f2 web: show running tool labels and hide the redundant streaming dot',
+      '90aff0d web: preview images before and after sending',
+      'f760c01 cli: streamline help, chat status and model selection',
+      '84956c7 update: show timed progress and report recovery outcomes',
+      'fb276cd docs: explain update rollback and interrupted builds',
+    ]
+    progress.commits(commits.join('\n'), 12)
     const output = chunks.join('')
     expect(output).toContain('\x1b[33m13ea6b5\x1b[0m')
     expect(output).toContain('\x1b[36mcomputer:\x1b[0m')
+    expect(output).toContain('84956c7')
     expect(stripVTControlCharacters(output)).toMatch(/✓ Built Milo +1\.2s\n\n {2}Updated in 1\.7s/)
     expect(output).toContain('… and 2 more commits')
-    expect(output).not.toContain('fourth')
+    expect(output).not.toContain('fb276cd')
     expect(vi.getTimerCount()).toBe(0)
   })
 

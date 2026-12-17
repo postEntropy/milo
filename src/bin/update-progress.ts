@@ -51,7 +51,7 @@ export class UpdateProgress {
   commits(list: string, count: number) {
     if (!list) return
     this.io.out('')
-    const lines = list.split('\n').slice(0, 3)
+    const lines = list.split('\n').filter(Boolean).slice(0, 10)
     for (const line of lines) this.io.out(formatUpdateCommitLine(line, this.color))
     const rest = count - lines.length
     if (rest > 0) this.note(`… and ${rest} more commit${rest === 1 ? '' : 's'}`)
