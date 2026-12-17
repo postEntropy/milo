@@ -368,7 +368,30 @@ describe('job_wait and turn-scoped job coordination', () => {
     )
     expect(result.content).toContain('done')
     expect(result.content).toContain('early-done')
+    expect(result.waited).toBeUndefined()
     expect(jobs.isConsumed(started.job.id)).toBe(true)
+
+    const repeated = await waitTool.execute(
+      { id: started.job.id },
+      { ...ctx(jobs), sessionId: 'sess-early', turnId: 'turn-early' },
+    )
+    expect(repeated.waited).toBe(false)
+
+    const running = jobs.start({
+      command: 'sleep 10',
+      cwd: process.cwd(),
+      origin,
+      sessionId: 'sess-early',
+      turnId: 'turn-early',
+    })
+    expect(running.ok).toBe(true)
+    if (running.ok) {
+      const mixedAny = await waitTool.execute(
+        { ids: [started.job.id, running.job.id], mode: 'any' },
+        { ...ctx(jobs), sessionId: 'sess-early', turnId: 'turn-early' },
+      )
+      expect(mixedAny.waited).toBe(false)
+    }
     await jobs.close()
   })
 

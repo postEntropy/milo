@@ -14,6 +14,10 @@ export interface ReasoningEnd {
   observedMs?: number
 }
 
+export type AgentDoneEvent =
+  | { type: 'done'; finishReason: string }
+  | { type: 'done'; finishReason: 'paused'; message: string }
+
 export type AgentEvent =
   | { type: 'response-waiting' }
   | { type: 'reasoning-start' }
@@ -123,8 +127,7 @@ export type AgentEvent =
   | { type: 'bot-start'; bot: BotAuthor }
   /** That Crew bot finished, failed, or was stopped. */
   | { type: 'bot-end'; bot: BotAuthor; status: 'done' | 'error' | 'stopped'; error?: string }
-  | { type: 'done'; finishReason: string }
-  | { type: 'done'; finishReason: 'paused'; message: string }
+  | AgentDoneEvent
   /** The turn was stopped (Ctrl+C, shutdown) — not a failure. */
   | { type: 'aborted' }
   | { type: 'error'; message: string }

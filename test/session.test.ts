@@ -2057,6 +2057,49 @@ describe('the verification gate', () => {
     expect(saved?.messages.at(-1)?.error).toBeUndefined()
   })
 
+  it('does not insert an extra blank line in stored history before the pause notice after a tool paragraph break', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'milo-pause-gap-'))
+    const store = new MemorySessionStore()
+    const record = await store.create()
+    const appended: unknown[][] = []
+    let calls = 0
+    const provider: Provider = {
+      id: 'pause-gap',
+      async *stream(): AsyncGenerator<StreamEvent> {
+        if (calls++ === 0) {
+          yield { type: 'text', delta: 'Checking files.' }
+          yield { type: 'tool-call', id: 'c1', name: 'read_file', args: { path: 'missing.txt' } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+    const session = new Session({
+      model: 'test-model',
+      system: 'BASE',
+      registry: createToolRegistry(),
+      memory: new SqliteMemory({ dir }),
+      history: { append: (entries: unknown[]) => appended.push(entries) } as unknown as NonNullable<ConstructorParameters<typeof Session>[0]['history']>,
+      store,
+      scope: { gateway: 'cli', chatId: 'pause-gap' },
+      record,
+      cwd: dir,
+      provider,
+      maxSteps: 1,
+    })
+
+    const deltas: string[] = []
+    for await (const event of session.send('go')) {
+      if (event.type === 'text-delta') deltas.push(event.delta)
+    }
+    expect(deltas.join('')).toBe('Checking files.\n\nPaused after 1 step. No final answer was available.')
+    expect(appended[0]?.at(-1)).toMatchObject({
+      kind: 'assistant',
+      text: 'Checking files.\n\nPaused after 1 step. No final answer was available.',
+    })
+  })
+
   it('runs the checks after a turn that wrote, and says what they answered', async () => {
     const { events, verified } = await runGate({ project: true })
 

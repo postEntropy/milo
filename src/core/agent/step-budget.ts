@@ -1,3 +1,4 @@
+import { NO_RUNNING_JOBS_NOTICE } from '../tools/jobs.js'
 import { actsOnSomething } from '../tools/permission.js'
 import type { ToolRegistry, ToolResult } from '../tools/index.js'
 
@@ -17,7 +18,15 @@ export class StepBudget {
   record(calls: { name: string; args: unknown }[], results: ToolResult[], registry: ToolRegistry): 'checkpoint' | 'warn' | 'stop' | undefined {
     const paired = calls.map((call, index) => ({ call, result: results[index] }))
     const complete = calls.length > 0 && calls.length === results.length && paired.every(({ result }) => result !== undefined)
-    const waiting = complete && paired.every(({ call, result }) => call.name === 'job_wait' && !result?.isError)
+    const waiting =
+      complete &&
+      paired.every(
+        ({ call, result }) =>
+          call.name === 'job_wait' &&
+          !result?.isError &&
+          result?.waited !== false &&
+          result?.content !== NO_RUNNING_JOBS_NOTICE,
+      )
     if (waiting) {
       this.previous = undefined
       this.repetitions = 0

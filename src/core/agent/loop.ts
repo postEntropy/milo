@@ -518,7 +518,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
             ? await withTraceContext({ turn: tag.turn, session: tag.session, surface: tag.surface, callId: call.id, ...(parentCallId ? { parentCallId } : {}) }, () => executeCall(options.permission, registry, call, toolContext))
             : await executeCall(options.permission, registry, call, toolContext)
           const tracedOutput: ToolResult =
-            result.persistedContent !== undefined || result.ephemeralImages || result.previewImage
+            result.persistedContent !== undefined || result.ephemeralImages || result.previewImage || result.waited !== undefined
               ? {
                   content: result.persistedContent ?? result.content,
                   ...(result.isError ? { isError: true } : {}),
@@ -622,17 +622,20 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
   // out: a written-out tool call arrives over several deltas, and a piece of one
   // is not something a surface can read.
   const reason = stalled ? 'Repeated actions produced no progress.' : 'You have run out of steps for this turn.'
+  const closingDynamic = [options.systemDynamic, reason, CLOSING_REQUEST].filter(Boolean).join('\n\n')
   let rawClosing = ''
   const closingFence = options.genui ? new GenUiFence({ drafts: true }) : null
   const closingThoughts: ReasoningPart[] = []
   const closingReasoningTracker = createReasoningTracker(closingThoughts)
+  dropOldSnapshots(messages, options.keepSnapshots)
   yield { type: 'response-waiting' }
   try {
     for await (const event of provider.stream({
       model: options.model,
       messages,
-      system: [options.system, reason, CLOSING_REQUEST].filter(Boolean).join('\n\n'),
-      systemDynamic: options.systemDynamic,
+      system: options.system,
+      systemDynamic: closingDynamic,
+      cacheKey: options.cacheKey,
       tools: undefined,
       temperature: options.temperature,
       maxTokens: options.maxTokens,

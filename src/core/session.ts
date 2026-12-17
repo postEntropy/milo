@@ -1630,10 +1630,10 @@ export class Session {
                 runErrorText = event.message
               } else if (event.type === 'done' && 'message' in event) {
                 runStopped = true
-                const text = `${runAnswer.trim() ? '\n\n' : ''}${event.message}`
-                runAnswer += text
+                const hadText = Boolean(runAnswer.trim())
+                runAnswer = hadText ? `${closeParagraph(runAnswer)}${event.message}` : event.message
                 runMessages.push({ role: 'assistant', content: [{ type: 'text', text: event.message }], at: Date.now() })
-                yield { type: 'text-delta', delta: text }
+                yield { type: 'text-delta', delta: hadText ? `\n\n${event.message}` : event.message }
               } else if (event.type === 'text-delta') {
                 runAnswer += event.delta
               } else if (event.type === 'reasoning-delta') {

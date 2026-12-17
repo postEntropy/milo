@@ -481,6 +481,8 @@ describe('runAgent', () => {
     for await (const event of runAgent({
       provider,
       model: 'm',
+      system: 'Base system',
+      systemDynamic: 'Live context',
       tools: registry.specs(),
       registry,
       messages,
@@ -491,11 +493,14 @@ describe('runAgent', () => {
     }
 
     // The closing request carries no tools: with nothing to call there is nothing
-    // left to loop on, and the instruction rides on the system prompt so the
-    // transcript is not left carrying a sentence nobody said.
+    // left to loop on, and the instruction rides on the dynamic system prompt so
+    // the cached base system stays intact and the transcript is not left carrying
+    // a sentence nobody said.
     expect(provider.calls).toBe(3)
     expect(provider.last?.tools).toBeUndefined()
-    expect(provider.last?.system).toContain('run out of steps')
+    expect(provider.last?.system).toBe('Base system')
+    expect(provider.last?.systemDynamic).toContain('Live context')
+    expect(provider.last?.systemDynamic).toContain('run out of steps')
 
     // What it says reaches the caller, and it is kept in the transcript.
     const streamed = events.flatMap((event) => (event.type === 'text-delta' ? [event.delta] : []))

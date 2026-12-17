@@ -183,7 +183,7 @@ export async function runSubagent(options: SubagentRun): Promise<ToolResult> {
       if (event.type === 'text-delta') { confirmSteers(); text += event.delta }
       else if (event.type === 'reasoning-delta' || event.type === 'usage') confirmSteers()
       else if (event.type === 'done') {
-        if ('message' in event) failure = event.message
+        if ('message' in event) { confirmSteers(); failure = event.message }
         else if (event.finishReason === 'error') failure = 'The model ended with an error.'
         else confirmSteers()
       }

@@ -233,6 +233,12 @@ export interface ToolResult {
    * wrote" mark and out of the tool's own side effects.
    */
   blocked?: boolean
+  /**
+   * Internal to the loop: false when `job_wait` neither waited on a running job
+   * nor consumed a newly settled one, so repetition tracking treats repeats as
+   * idle polling rather than a real wait.
+   */
+  waited?: boolean
   images?: ToolImage[]
   /** When true, images stay in active-turn memory only and are never written to disk or traces. */
   ephemeralImages?: boolean

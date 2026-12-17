@@ -1,4 +1,4 @@
-import type { ReasoningEnd } from '../../core/agent/events.js'
+import type { AgentDoneEvent, ReasoningEnd } from '../../core/agent/events.js'
 import type { GenUiRender } from '../../core/genui.js'
 import type { Idea } from '../../core/ideas.js'
 import type { RoutineDelivery } from '../../core/outgoing.js'
@@ -163,7 +163,7 @@ export type AgentEvent =
   | { type: 'verification'; result: VerificationResult; text: string; ok: boolean }
   | { type: 'bot-start'; bot: BotAuthor }
   | { type: 'bot-end'; bot: BotAuthor; status: 'done' | 'error' | 'stopped'; error?: string }
-  | { type: 'done'; finishReason: string }
+  | AgentDoneEvent
   | { type: 'aborted' }
   | { type: 'error'; message: string }
 

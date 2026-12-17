@@ -73,6 +73,8 @@ const waitSchema = z.object({
     .describe('Wait until `all` target jobs finish (default) or `any` one finishes.'),
 })
 
+export const NO_RUNNING_JOBS_NOTICE = 'No running background jobs to wait for.'
+
 /**
  * Waits for one or more background jobs to finish inside the same turn.
  * Read-only so it never prompts for confirmation again, and responsive to
@@ -89,10 +91,12 @@ export function createJobWaitTool(jobs: JobManager): Tool<z.infer<typeof waitSch
     async execute(args, ctx): Promise<ToolResult> {
       const requested = [...new Set([...(args.id ? [args.id] : []), ...(args.ids ?? [])])]
       let targetIds: string[] = []
+      const initiallyRunning = new Set<string>()
       if (requested.length > 0) {
         for (const id of requested) {
           const job = jobs.get(id)
           if (!job || !isMine(job, ctx.sessionId)) return { content: `No job "${id}".`, isError: true }
+          if (job.state === 'running') initiallyRunning.add(id)
           targetIds.push(id)
         }
       } else {
@@ -102,6 +106,7 @@ export function createJobWaitTool(jobs: JobManager): Tool<z.infer<typeof waitSch
             ? turnRunning
             : jobs.list(ctx.sessionId).filter((job) => job.state === 'running')
         if (sessionRunning.length > 0) {
+          for (const job of sessionRunning) initiallyRunning.add(job.id)
           targetIds = sessionRunning.map((job) => job.id)
         } else {
           const settled = ctx.turnId ? jobs.unconsumedSettledForTurn(ctx.turnId, { includeDetached: true }) : []
@@ -109,7 +114,7 @@ export function createJobWaitTool(jobs: JobManager): Tool<z.infer<typeof waitSch
             for (const job of settled) jobs.consume(job.id)
             return { content: settled.map((job) => describeJob(job, 40).trimEnd()).join('\n\n') }
           }
-          return { content: 'No running background jobs to wait for.' }
+          return { content: NO_RUNNING_JOBS_NOTICE, waited: false }
         }
       }
 
@@ -126,8 +131,12 @@ export function createJobWaitTool(jobs: JobManager): Tool<z.infer<typeof waitSch
         for (const job of outcome.settled) jobs.consume(job.id)
         return { content: formatSteeredJobWait(outcome.settled, outcome.running) }
       }
+      const progressed = outcome.jobs.some((job) => initiallyRunning.has(job.id) || !jobs.isConsumed(job.id))
       for (const job of outcome.jobs) jobs.consume(job.id)
-      return { content: outcome.jobs.map((job) => describeJob(job, 40).trimEnd()).join('\n\n') }
+      return {
+        content: outcome.jobs.map((job) => describeJob(job, 40).trimEnd()).join('\n\n'),
+        ...(progressed ? {} : { waited: false }),
+      }
     },
   }
 }

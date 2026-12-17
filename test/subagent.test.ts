@@ -278,6 +278,31 @@ describe('runSubagent', () => {
     expect(result.content).toContain('could not finish')
   })
 
+  it('surfaces a paused subagent notice with its partial report and confirms steers', async () => {
+    const provider = new ScriptedProvider([
+      [
+        { type: 'tool-call', id: 'c1', name: 'fake_read', args: { path: 'a' } },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      [
+        { type: 'text', delta: 'Checked a.txt before pausing.' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ])
+    const confirmed: string[] = []
+    const result = await run({
+      provider,
+      maxSteps: 1,
+      steering: ['also check b.txt'],
+      onSteer: (text) => confirmed.push(text),
+    })
+
+    expect(confirmed).toEqual(['also check b.txt'])
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain('The subagent could not finish: Paused after 1 step.')
+    expect(result.content).toContain('Partial report:\nChecked a.txt before pausing.')
+  })
+
   it('carries the family brief into a delegated task too', async () => {
     const provider = new ScriptedProvider([
       [
