@@ -42,6 +42,7 @@ const TOOL_ICONS: Record<string, IconName> = {
   task_lists: 'list-check',
   job_status: 'clock',
   job_wait: 'clock',
+  job_input: 'terminal',
   job_kill: 'stop',
   git: 'branch',
   git_commit: 'branch',
