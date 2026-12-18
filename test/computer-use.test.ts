@@ -3247,4 +3247,114 @@ describe('Computer Use capability', () => {
       { deliveryMode: 'foreground' },
     )
   })
+
+  it('tolerates leading dirty-indicator title drift on a bound window while rejecting real title changes', async () => {
+    let currentTitle = '* note.md - Write'
+    const adapter = makeFakeAdapter({
+      listWindows: async () => [sampleWindow({ appName: 'omawrite', title: currentTitle })],
+      getWindowState: async (win) => ({
+        snapshotId: 's-dirty',
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: currentTitle,
+        elements: [
+          {
+            role: 'text',
+            label: 'Editor',
+            value: '',
+            enabled: true,
+            depth: 0,
+            elementIndex: 0n,
+            elementToken: 'tok-editor',
+            actions: ['set-text'],
+          },
+        ],
+        degraded: false,
+        truncated: false,
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    const turnId = 'turn-dirty-title'
+    const opened = await manager.openWindow({
+      turnId,
+      expectedWindow: sampleWindow({ appName: 'omawrite', title: '* note.md - Write' }),
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+
+    // Stage an action while the title still has the dirty marker, then auto-save clears it.
+    const planned = await manager.planAction(turnId, {
+      action: 'type',
+      ref: 'c1',
+      text: 'hello',
+      captureId: 's-dirty',
+    })
+    expect(planned.ok).toBe(true)
+    if (!planned.ok) return
+    manager.stagePendingAction(turnId, planned)
+
+    currentTitle = 'note.md - Write'
+    const savedAct = await manager.act({
+      turnId,
+      input: { action: 'type', ref: 'c1', text: 'hello', captureId: 's-dirty' },
+      visionConfirmed: false,
+    })
+    expect(savedAct.ok).toBe(true)
+    if (savedAct.ok) {
+      expect(savedAct.result.window.title).toBe('note.md - Write')
+    }
+
+    // A real document/tab switch while approval is pending is still rejected.
+    const nextPlan = await manager.planAction(turnId, {
+      action: 'type',
+      ref: 'c2',
+      text: 'world',
+      captureId: 's-dirty',
+    })
+    expect(nextPlan.ok).toBe(true)
+    if (!nextPlan.ok) return
+    manager.stagePendingAction(turnId, nextPlan)
+
+    currentTitle = 'other.md - Write'
+    const switchedAct = await manager.act({
+      turnId,
+      input: { action: 'type', ref: 'c2', text: 'world', captureId: 's-dirty' },
+      visionConfirmed: false,
+    })
+    expect(switchedAct.ok).toBe(false)
+    if (!switchedAct.ok) {
+      expect(switchedAct.error).toContain('Authorized window changed while approval was pending')
+    }
+  })
+
+  it('clarifies in Input limitations that AT-SPI direct type on an editable ref works in the background', async () => {
+    const adapter = makeFakeAdapter({
+      probe: async () =>
+        readyStatus({
+          hyprlandPluginState: 'loaded_discovery_only',
+          atspiAvailable: true,
+          inputModes: { accessibility: true, windowScopedPointer: false, xsendEvent: false, hyprlandPlugin: false },
+          limitations: ['Hyprland plugin loaded. Background input unavailable.'],
+          summary: 'Ready (discovery only)',
+        }),
+    })
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+    const openTool = registry.get('computer_open')!
+    const ctx = {
+      cwd: process.cwd(),
+      surface: 'cli' as const,
+      turnId: 'turn-atspi-note',
+      visionConfirmed: false,
+      computer: manager,
+      signal: new AbortController().signal,
+    }
+
+    const openRes = await openTool.execute({ windowId: '94321041156240' }, ctx)
+    expect(openRes.isError).toBeUndefined()
+    expect(openRes.content).toContain('Input limitations:')
+    expect(openRes.content).toContain('direct `type` on an editable `ref` works in the background without foreground permission')
+    expect(openRes.content).toContain('only synthetic key/pointer input requires the Hyprland input plugin or approved `foreground` delivery')
+  })
 })

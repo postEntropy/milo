@@ -195,6 +195,11 @@ function windowLabel(win: Pick<DiscoveredWindow, 'appName' | 'title' | 'pid' | '
   return `${title} (${win.appName}, pid ${win.pid}, id ${win.windowId})`
 }
 
+/** Strips leading unsaved/dirty marker prefixes (e.g. `* `, `• `, `● `) for bound-window identity checks. */
+function normalizeWindowTitleForIdentity(title: string): string {
+  return title.trim().replace(/^(?:[*•●]\s*)+/, '').trim()
+}
+
 function isUserApp(app: DiscoveredApp): boolean {
   if (app.launchPath) return true
   if (app.kind && app.kind !== 'kernel') return true
@@ -1280,7 +1285,12 @@ export class ComputerManager {
         error: `Authorized window identity changed (expected ${lease.window.appName}, found ${liveWindow.appName}). Authorization revoked.`,
       }
     }
-    if (approvedWindow && (liveWindow.title !== approvedWindow.title || liveWindow.windowId !== approvedWindow.windowId)) {
+    if (
+      approvedWindow &&
+      (liveWindow.windowId !== approvedWindow.windowId ||
+        normalizeWindowTitleForIdentity(liveWindow.title) !==
+          normalizeWindowTitleForIdentity(approvedWindow.title))
+    ) {
       return {
         ok: false,
         error: `Authorized window changed while approval was pending (expected ${windowLabel(approvedWindow)}, found ${windowLabel(liveWindow)}). Inspect with computer_snapshot and re-approve.`,
@@ -1349,12 +1359,27 @@ export class ComputerManager {
     }
     const hasSyntheticInput =
       status.inputModes.windowScopedPointer || status.inputModes.xsendEvent || status.inputModes.hyprlandPlugin
+    const hyprLimited =
+      Boolean(status.hyprlandPluginState) &&
+      status.hyprlandPluginState !== 'not_applicable' &&
+      status.hyprlandPluginState !== 'input_available'
     if (!hasSyntheticInput) {
       const hyprNote = status.hyprlandPluginState ? hyprlandPluginLimitation(status.hyprlandPluginState) : null
-      const note =
-        hyprNote ??
-        'Background synthetic input (pixel clicks, key presses, scroll) is unavailable; use AT-SPI element refs or request delivery_mode: "foreground" if the user allows bringing the window forward.'
-      if (!inputLimitations.includes(note)) inputLimitations.push(note)
+      if (hyprNote) {
+        if (!inputLimitations.includes(hyprNote)) inputLimitations.push(hyprNote)
+      } else if (!status.atspiAvailable) {
+        const note =
+          'Background synthetic input (pixel clicks, key presses, scroll) is unavailable; request delivery_mode: "foreground" if the user allows bringing the window forward.'
+        if (!inputLimitations.includes(note)) inputLimitations.push(note)
+      }
+    }
+    if (status.atspiAvailable && (!hasSyntheticInput || hyprLimited)) {
+      const syntheticRequirement =
+        status.hyprlandPluginState && status.hyprlandPluginState !== 'not_applicable'
+          ? 'the Hyprland input plugin'
+          : 'compositor background input'
+      const atspiNote = `Accessibility (AT-SPI) is ready: direct \`type\` on an editable \`ref\` works in the background without foreground permission; only synthetic key/pointer input requires ${syntheticRequirement} or approved \`foreground\` delivery.`
+      if (!inputLimitations.includes(atspiNote)) inputLimitations.push(atspiNote)
     }
 
     return {
