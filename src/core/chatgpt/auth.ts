@@ -15,6 +15,7 @@ import {
   CHATGPT_TOKEN_URL,
   accountFromTokens,
   buildAuthorizeUrl,
+  chatGptAccountKey,
   codexAuthFile,
   readCodexAccount,
   tokenFailure,
@@ -72,30 +73,36 @@ function resolveChatGptState(auth: Auth): { accounts: ChatGptAccount[]; active: 
   const seen = new Set<string>()
   const accounts: ChatGptAccount[] = []
   for (const entry of auth.chatgptAccounts ?? []) {
-    if (seen.has(entry.accountId)) continue
-    seen.add(entry.accountId)
+    const key = chatGptAccountKey(entry)
+    if (seen.has(key)) continue
+    seen.add(key)
     accounts.push(entry)
   }
-  if (auth.chatgpt && !seen.has(auth.chatgpt.accountId)) {
-    seen.add(auth.chatgpt.accountId)
-    accounts.push(auth.chatgpt)
+  if (auth.chatgpt) {
+    const key = chatGptAccountKey(auth.chatgpt)
+    if (!seen.has(key)) {
+      seen.add(key)
+      accounts.push(auth.chatgpt)
+    }
   }
   if (accounts.length === 0) return { accounts: [], active: null }
+  const activeId = auth.chatgptActiveAccountId
+  const byLegacyWorkspace = activeId ? accounts.filter((entry) => entry.accountId === activeId) : []
   const active =
-    (auth.chatgptActiveAccountId
-      ? accounts.find((entry) => entry.accountId === auth.chatgptActiveAccountId)
-      : undefined) ??
-    (auth.chatgpt ? accounts.find((entry) => entry.accountId === auth.chatgpt?.accountId) : undefined) ??
+    (activeId ? accounts.find((entry) => chatGptAccountKey(entry) === activeId) : undefined) ??
+    (byLegacyWorkspace.length === 1 ? byLegacyWorkspace[0] : undefined) ??
+    (auth.chatgpt ? accounts.find((entry) => chatGptAccountKey(entry) === chatGptAccountKey(auth.chatgpt!)) : undefined) ??
     accounts[0]!
   return { accounts, active }
 }
 
-function syncChatGptAuth(auth: Auth, accounts: ChatGptAccount[], activeAccountId?: string): ChatGptAccount | null {
+function syncChatGptAuth(auth: Auth, accounts: ChatGptAccount[], activeAccountKey?: string): ChatGptAccount | null {
   const seen = new Set<string>()
   const deduped: ChatGptAccount[] = []
   for (const entry of accounts) {
-    if (seen.has(entry.accountId)) continue
-    seen.add(entry.accountId)
+    const key = chatGptAccountKey(entry)
+    if (seen.has(key)) continue
+    seen.add(key)
     deduped.push(entry)
   }
   if (deduped.length === 0) {
@@ -105,11 +112,21 @@ function syncChatGptAuth(auth: Auth, accounts: ChatGptAccount[], activeAccountId
     return null
   }
   const active =
-    (activeAccountId ? deduped.find((entry) => entry.accountId === activeAccountId) : undefined) ?? deduped[0]!
+    (activeAccountKey ? deduped.find((entry) => chatGptAccountKey(entry) === activeAccountKey) : undefined) ??
+    deduped[0]!
   auth.chatgptAccounts = deduped
-  auth.chatgptActiveAccountId = active.accountId
+  auth.chatgptActiveAccountId = chatGptAccountKey(active)
   auth.chatgpt = active
   return active
+}
+
+function findChatGptAccountMatches(accounts: readonly ChatGptAccount[], target: string): ChatGptAccount[] {
+  const exact = accounts.find((entry) => chatGptAccountKey(entry) === target)
+  if (exact) return [exact]
+  const byWorkspace = accounts.filter((entry) => entry.accountId === target)
+  if (byWorkspace.length > 0) return byWorkspace
+  const lower = target.toLowerCase()
+  return accounts.filter((entry) => entry.email?.toLowerCase() === lower)
 }
 
 /** All stored ChatGPT accounts, migrating a legacy single-account `auth.chatgpt` on read. */
@@ -124,23 +141,25 @@ export function loadChatGptAccount(): ChatGptAccount | null {
 
 export function chatGptStatus(): ChatGptStatus {
   const { accounts, active } = resolveChatGptState(readAuth())
+  const activeKey = active ? chatGptAccountKey(active) : undefined
   const summaries: ChatGptAccountSummary[] = accounts.map((item) => {
+    const key = chatGptAccountKey(item)
     const planName = chatGptPlanName(item.planType)
     return {
-      accountId: item.accountId,
+      accountId: key,
       ...(item.email ? { email: item.email } : {}),
       ...(item.planType ? { planType: item.planType } : {}),
       ...(planName ? { planName } : {}),
       ...(item.expiresAt ? { expiresAt: item.expiresAt } : {}),
-      active: active?.accountId === item.accountId,
+      active: activeKey === key,
     }
   })
-  if (active) {
+  if (active && activeKey) {
     const planName = chatGptPlanName(active.planType)
-    const error = lastRefreshErrors.get(active.accountId)
+    const error = lastRefreshErrors.get(activeKey)
     return {
       signedIn: true,
-      activeAccountId: active.accountId,
+      activeAccountId: activeKey,
       ...(active.email ? { email: active.email } : {}),
       ...(active.planType ? { planType: active.planType } : {}),
       ...(planName ? { planName } : {}),
@@ -153,22 +172,23 @@ export function chatGptStatus(): ChatGptStatus {
 }
 
 /**
- * Upserts a grant by `accountId`, activates it unless `activate: false` is
+ * Upserts a grant by its account key, activates it unless `activate: false` is
  * passed, and keeps Codex's own file in step when it holds the same account.
  * A Codex login for another account is left alone: switching it would log
  * that tool out of the account its person chose.
  */
 export function saveChatGptAccount(account: ChatGptAccount, options?: { activate?: boolean }): void {
-  lastRefreshErrors.delete(account.accountId)
+  const key = chatGptAccountKey(account)
+  lastRefreshErrors.delete(key)
   const auth = readAuth()
   const { accounts: existing, active } = resolveChatGptState(auth)
-  const index = existing.findIndex((entry) => entry.accountId === account.accountId)
+  const index = existing.findIndex((entry) => chatGptAccountKey(entry) === key)
   const nextAccounts =
     index >= 0
       ? existing.map((entry, idx) => (idx === index ? account : entry))
       : [...existing, account]
-  const nextActiveId = options?.activate === false ? (active?.accountId ?? account.accountId) : account.accountId
-  syncChatGptAuth(auth, nextAccounts, nextActiveId)
+  const nextActiveKey = options?.activate === false ? (active ? chatGptAccountKey(active) : key) : key
+  syncChatGptAuth(auth, nextAccounts, nextActiveKey)
   saveAuth(auth)
   mirrorToCodex(account)
 }
@@ -183,15 +203,24 @@ export function switchChatGptAccount(
   if (accounts.length === 0) {
     return { ok: false, error: 'No ChatGPT accounts are signed in.' }
   }
-  const match = accounts.find((entry) => entry.accountId === target)
-  if (!match) {
+  const matches = findChatGptAccountMatches(accounts, target)
+  if (matches.length !== 1) {
     const valid = accounts
-      .map((entry) => (entry.email ? `${entry.email} (${entry.accountId})` : entry.accountId))
+      .map((entry) => {
+        const key = chatGptAccountKey(entry)
+        return entry.email ? `${entry.email} (${key})` : key
+      })
       .join(', ')
-    return { ok: false, error: `Unknown ChatGPT account "${accountId}". Signed-in accounts: ${valid}.` }
+    const reason =
+      matches.length > 1
+        ? `Multiple ChatGPT accounts match "${accountId}". Signed-in accounts: ${valid}.`
+        : `Unknown ChatGPT account "${accountId}". Signed-in accounts: ${valid}.`
+    return { ok: false, error: reason }
   }
-  lastRefreshErrors.delete(match.accountId)
-  syncChatGptAuth(auth, accounts, match.accountId)
+  const match = matches[0]!
+  const matchKey = chatGptAccountKey(match)
+  lastRefreshErrors.delete(matchKey)
+  syncChatGptAuth(auth, accounts, matchKey)
   saveAuth(auth)
   mirrorToCodex(match)
   return { ok: true, account: match }
@@ -214,14 +243,28 @@ export function forgetChatGptAccount(
     saveAuth(auth)
     return { removed: accounts, active: null }
   }
-  const targetId = accountId?.trim() || active?.accountId
-  if (!targetId) return { removed: [], active: null }
-  const removed = accounts.filter((entry) => entry.accountId === targetId)
+  const target = accountId?.trim()
+  let targetKey: string | undefined
+  if (target) {
+    const matches = findChatGptAccountMatches(accounts, target)
+    if (matches.length !== 1) return { removed: [], active }
+    targetKey = chatGptAccountKey(matches[0]!)
+  } else if (active) {
+    targetKey = chatGptAccountKey(active)
+  }
+  if (!targetKey) return { removed: [], active: null }
+  const removed = accounts.filter((entry) => chatGptAccountKey(entry) === targetKey)
   if (removed.length === 0) return { removed: [], active }
-  lastRefreshErrors.delete(targetId)
-  const remaining = accounts.filter((entry) => entry.accountId !== targetId)
-  const nextActiveId = active && active.accountId !== targetId ? active.accountId : remaining[0]?.accountId
-  const nextActive = syncChatGptAuth(auth, remaining, nextActiveId)
+  lastRefreshErrors.delete(targetKey)
+  const remaining = accounts.filter((entry) => chatGptAccountKey(entry) !== targetKey)
+  const activeKey = active ? chatGptAccountKey(active) : undefined
+  const nextActiveKey =
+    activeKey && activeKey !== targetKey
+      ? activeKey
+      : remaining[0]
+        ? chatGptAccountKey(remaining[0])
+        : undefined
+  const nextActive = syncChatGptAuth(auth, remaining, nextActiveKey)
   saveAuth(auth)
   return { removed, active: nextActive }
 }
@@ -260,7 +303,7 @@ function mirrorToCodex(account: ChatGptAccount): void {
   const file = codexAuthFile()
   if (!existsSync(path.dirname(file))) return
   const existing = readCodexAccount()
-  if (existing && existing.accountId !== account.accountId) return
+  if (existing && chatGptAccountKey(existing) !== chatGptAccountKey(account)) return
   const payload = {
     auth_mode: 'chatgpt',
     OPENAI_API_KEY: null,
@@ -303,16 +346,17 @@ export async function chatGptAccessToken(options: { force?: boolean } = {}): Pro
 }
 
 export async function refreshChatGpt(account: ChatGptAccount): Promise<ChatGptAccount> {
-  const existing = refreshingByAccount.get(account.accountId)
+  const key = chatGptAccountKey(account)
+  const existing = refreshingByAccount.get(key)
   if (existing) return existing
-  const promise = doRefresh(account).finally(() => {
-    refreshingByAccount.delete(account.accountId)
+  const promise = doRefresh(account, key).finally(() => {
+    refreshingByAccount.delete(key)
   })
-  refreshingByAccount.set(account.accountId, promise)
+  refreshingByAccount.set(key, promise)
   return promise
 }
 
-async function doRefresh(account: ChatGptAccount): Promise<ChatGptAccount> {
+async function doRefresh(account: ChatGptAccount, key: string): Promise<ChatGptAccount> {
   const response = await fetch(CHATGPT_TOKEN_URL, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
@@ -326,13 +370,13 @@ async function doRefresh(account: ChatGptAccount): Promise<ChatGptAccount> {
   if (!response.ok) {
     const detail = await response.text().catch(() => '')
     const message = tokenFailure(response.status, response.statusText, detail)
-    lastRefreshErrors.set(account.accountId, message)
+    lastRefreshErrors.set(key, message)
     throw new Error(message)
   }
   const tokens = (await response.json()) as ChatGptTokenResponse
   const next = accountFromTokens(tokens, account)
   const active = loadChatGptAccount()
-  saveChatGptAccount(next, { activate: !active || active.accountId === next.accountId })
+  saveChatGptAccount(next, { activate: !active || chatGptAccountKey(active) === chatGptAccountKey(next) })
   return next
 }
 

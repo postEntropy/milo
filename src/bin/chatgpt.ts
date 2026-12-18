@@ -131,7 +131,7 @@ function status(): number {
     for (const account of current.accounts) {
       const marker = account.active ? '*' : ' '
       const tag = account.active ? ' (active)' : ''
-      console.log(`  ${marker} ${who(account)} [${shortId(account.accountId)}]${tag}`)
+      console.log(`  ${marker} ${who(account)} [${shortId(account.accountId, current.accounts)}]${tag}`)
     }
   }
   if (current.expiresAt) {
@@ -222,6 +222,9 @@ function resolveAccountTarget(
     return { ok: false, error: `Multiple accounts match "${target}": ${ids}. Pass the full account id.` }
   }
 
+  const byShortId = accounts.filter((entry) => shortId(entry.accountId, accounts).toLowerCase() === lower)
+  if (byShortId.length === 1) return { ok: true, account: byShortId[0]! }
+
   return {
     ok: false,
     error: `Unknown ChatGPT account "${target}". Signed-in accounts: ${formatAccountChoices(accounts)}.`,
@@ -229,11 +232,17 @@ function resolveAccountTarget(
 }
 
 function formatAccountChoices(accounts: ChatGptAccountSummary[]): string {
-  return accounts.map((entry) => `${who(entry)} [${shortId(entry.accountId)}]`).join(', ')
+  return accounts.map((entry) => `${who(entry)} [${shortId(entry.accountId, accounts)}]`).join(', ')
 }
 
-function shortId(accountId: string): string {
-  return accountId.slice(0, 8)
+function shortId(accountId: string, accounts?: readonly ChatGptAccountSummary[]): string {
+  const prefix = accountId.slice(0, 8)
+  const colon = accountId.indexOf(':')
+  if (colon < 0) return prefix
+  const collides = accounts?.some((entry) => entry.accountId !== accountId && entry.accountId.slice(0, 8) === prefix)
+  if (!collides) return prefix
+  const suffix = accountId.slice(colon + 1)
+  return `${prefix}:${suffix.slice(0, 12)}`
 }
 
 function who(account: { email?: string; planType?: string }): string {

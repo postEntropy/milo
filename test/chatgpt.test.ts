@@ -7,6 +7,7 @@ import { beginChatGptBrowserLogin, chatGptPlanName } from '../src/core/chatgpt/a
 import {
   accountFromTokens,
   buildAuthorizeUrl,
+  chatGptAccountKey,
   readCodexAccount,
   tokenClaims,
   tokenFailure,
@@ -152,5 +153,45 @@ describe('ChatGPT token handling', () => {
     expect(body.get('code')).toBe('code_1')
     expect(body.get('client_id')).toBe('app_EMoamEEZ73f0CkXaXp7hrann')
     expect(body.get('code_verifier')).toBeTruthy()
+  })
+
+  it('extracts userId from JWT claims and builds distinct account keys for same-workspace users', () => {
+    const sharedWorkspace = '4c210be0-cc68-4049-af39-101dc2360f3c'
+    const userAToken = jwt({
+      email: 'alice@example.com',
+      sub: 'google-oauth2|111',
+      'https://api.openai.com/auth': {
+        chatgpt_account_id: sharedWorkspace,
+        chatgpt_user_id: 'user-alice',
+      },
+    })
+    const userBToken = jwt({
+      email: 'bob@example.com',
+      sub: 'google-oauth2|222',
+      'https://api.openai.com/auth': {
+        chatgpt_account_id: sharedWorkspace,
+        user_id: 'user-bob',
+      },
+    })
+
+    const alice = accountFromTokens({ access_token: accessToken, refresh_token: 'ref-a', id_token: userAToken })
+    const bob = accountFromTokens({ access_token: accessToken, refresh_token: 'ref-b', id_token: userBToken })
+
+    expect(alice.userId).toBe('user-alice')
+    expect(bob.userId).toBe('user-bob')
+    expect(chatGptAccountKey(alice)).toBe(`${sharedWorkspace}:user-alice`)
+    expect(chatGptAccountKey(bob)).toBe(`${sharedWorkspace}:user-bob`)
+
+    const refreshedAlice = accountFromTokens({ access_token: accessToken }, alice)
+    expect(refreshedAlice.userId).toBe('user-alice')
+
+    expect(
+      chatGptAccountKey({
+        accountId: sharedWorkspace,
+        email: 'Fallback@Example.com',
+        accessToken: 'opaque',
+      }),
+    ).toBe(`${sharedWorkspace}:fallback@example.com`)
+    expect(chatGptAccountKey({ accountId: sharedWorkspace, accessToken: 'opaque' })).toBe(sharedWorkspace)
   })
 })

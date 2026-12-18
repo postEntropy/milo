@@ -533,6 +533,8 @@ export const ChatGptAccountSchema = z.object({
   refreshToken: z.string(),
   idToken: z.string().optional(),
   accountId: z.string(),
+  /** Per-user claim (`chatgpt_user_id`, `user_id`, or `sub`); never sent in HTTP headers. */
+  userId: z.string().optional(),
   email: z.string().optional(),
   planType: z.string().optional(),
   /** Epoch milliseconds. Absent when the token carried no expiry of its own. */

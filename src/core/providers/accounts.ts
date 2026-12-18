@@ -187,8 +187,11 @@ function matchChatGptAccount(
   if (!trimmed) return undefined
   const byId = accounts.find((item) => item.accountId === trimmed)
   if (byId) return byId
+  const byWorkspace = accounts.filter((item) => item.accountId.split(':')[0] === trimmed)
+  if (byWorkspace.length === 1) return byWorkspace[0]
   const lower = trimmed.toLowerCase()
-  return accounts.find((item) => item.email?.toLowerCase() === lower)
+  const byEmail = accounts.filter((item) => item.email?.toLowerCase() === lower)
+  return byEmail.length === 1 ? byEmail[0] : undefined
 }
 
 function formatKeyAccountChoices(accounts: readonly ProviderKeyAccount[]): string {

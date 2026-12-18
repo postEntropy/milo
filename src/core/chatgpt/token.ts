@@ -57,12 +57,46 @@ export function tokenClaims(token: string | undefined): Record<string, unknown> 
 interface OpenAiAuthClaims {
   chatgpt_account_id?: string
   chatgpt_plan_type?: string
+  chatgpt_user_id?: string
+  user_id?: string
 }
 
 function openAiAuthClaims(token: string | undefined): OpenAiAuthClaims {
   const claims = tokenClaims(token)
   const auth = claims?.['https://api.openai.com/auth']
   return auth && typeof auth === 'object' ? (auth as OpenAiAuthClaims) : {}
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+function extractUserId(idToken?: string, accessToken?: string): string | undefined {
+  const idAuth = openAiAuthClaims(idToken)
+  const accessAuth = openAiAuthClaims(accessToken)
+  return (
+    nonEmptyString(idAuth.chatgpt_user_id) ??
+    nonEmptyString(accessAuth.chatgpt_user_id) ??
+    nonEmptyString(idAuth.user_id) ??
+    nonEmptyString(accessAuth.user_id) ??
+    nonEmptyString(tokenClaims(idToken)?.sub) ??
+    nonEmptyString(tokenClaims(accessToken)?.sub)
+  )
+}
+
+/**
+ * Stable key for storing and switching ChatGPT accounts. Two users in the same
+ * Team workspace share `accountId`, so the per-user claim (or email fallback)
+ * keeps them distinct while leaving `accountId` intact for API headers.
+ */
+export function chatGptAccountKey(
+  account: Pick<ChatGptAccount, 'accountId' | 'userId' | 'email' | 'idToken' | 'accessToken'>,
+): string {
+  const uid = nonEmptyString(account.userId) ?? extractUserId(account.idToken, account.accessToken)
+  if (uid) return `${account.accountId}:${uid}`
+  const email = account.email?.trim().toLowerCase()
+  if (email) return `${account.accountId}:${email}`
+  return account.accountId
 }
 
 function numericDate(value: unknown): number | undefined {
@@ -94,6 +128,7 @@ export function accountFromTokens(
   if (!accountId) throw new Error('ChatGPT returned a token with no account id.')
 
   const claims = tokenClaims(idToken)
+  const userId = extractUserId(idToken, accessToken) ?? previous?.userId
   const email = typeof claims?.email === 'string' ? claims.email : previous?.email
   const planType = accountClaims.chatgpt_plan_type || previous?.planType
   const expiresAt = tokens.expires_in
@@ -105,6 +140,7 @@ export function accountFromTokens(
     refreshToken,
     ...(idToken ? { idToken } : {}),
     accountId,
+    ...(userId ? { userId } : {}),
     ...(email ? { email } : {}),
     ...(planType ? { planType } : {}),
     ...(expiresAt ? { expiresAt } : {}),
