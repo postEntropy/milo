@@ -453,11 +453,18 @@ private struct ProviderAccountRow: View {
             .buttonStyle(.plain)
             .disabled(busy)
 
-            Button(actionTitle, role: .destructive, action: onAction)
-                .font(MiloTheme.Text.small)
-                .buttonStyle(.borderless)
-                .disabled(busy)
-                .accessibilityLabel(actionAccessibilityLabel)
+            Button(role: .destructive, action: onAction) {
+                Text(actionTitle)
+                    .font(MiloTheme.Text.small.weight(.medium))
+                    .foregroundStyle(MiloTheme.danger)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(MiloTheme.danger.opacity(0.10), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.borderless)
+            .disabled(busy)
+            .accessibilityLabel(actionAccessibilityLabel)
         }
     }
 }
