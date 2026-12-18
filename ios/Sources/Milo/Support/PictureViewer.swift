@@ -85,14 +85,14 @@ struct PictureViewer: View {
     let initialImage: UIImage?
     var alt: String = ""
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppModel.self) private var model
     @State private var read: Read = .waiting
-    /// How far the picture has been pulled down, as the share of the travel that puts it
-    /// away: the page behind comes back as it is pulled, and goes again if it is let go.
-    @State private var pulled: CGFloat = 0
     @State private var chromeVisible = true
     @State private var zoomScale: CGFloat = 1
     @State private var resetToken = 0
     @State private var sharing = false
+    @State private var copied = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     init(url: URL, alt: String = "") {
         self.url = url
@@ -108,54 +108,37 @@ struct PictureViewer: View {
 
     private enum Read {
         case waiting
-        case picture(UIImage)
+        case picture(UIImage, data: Data?, mimeType: String?)
         case failed
     }
 
     private var activePicture: UIImage? {
         if let initialImage { return initialImage }
-        if case .picture(let picture) = read { return picture }
+        if case .picture(let picture, _, _) = read { return picture }
         return nil
-    }
-
-    private var chromeOpacity: CGFloat {
-        (chromeVisible ? 1 : 0) * (1 - pulled)
     }
 
     var body: some View {
         ZStack {
-            // The page behind comes back exactly as far as the picture is pulled, so letting
-            // go of a picture that was not carried far enough simply puts the dark back.
             Color.black
-                .opacity(1 - pulled)
                 .ignoresSafeArea()
             content
         }
         .overlay(alignment: .top) {
             topBar
-                .opacity(chromeOpacity)
-                .allowsHitTesting(chromeVisible && pulled < 0.05)
+                .opacity(chromeVisible ? 1 : 0)
+                .allowsHitTesting(chromeVisible)
         }
         .overlay(alignment: .bottom) {
-            if !alt.isEmpty, activePicture != nil {
-                Text(alt)
-                    .font(MiloTheme.Text.small)
-                    .foregroundStyle(.white.opacity(0.9))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .padding(.horizontal, MiloTheme.Space.three)
-                    .padding(.vertical, MiloTheme.Space.two)
-                    .glassEffect(.regular, in: Capsule())
-                    .padding(.horizontal, MiloTheme.Space.three)
-                    .padding(.bottom, MiloTheme.Space.three)
-                    .opacity(chromeOpacity)
-                    .allowsHitTesting(false)
+            if let picture = activePicture {
+                bottomBar(for: picture)
+                    .opacity(chromeVisible ? 1 : 0)
+                    .allowsHitTesting(chromeVisible)
             }
         }
         // The viewer is its own world: a picture is looked at, and what is drawn over it is
         // white whichever appearance the page behind wears.
         .preferredColorScheme(.dark)
-        .statusBarHidden(!chromeVisible)
         .sheet(isPresented: $sharing) {
             if let picture = activePicture {
                 ActivitySheet(items: [picture])
@@ -172,33 +155,78 @@ struct PictureViewer: View {
                     resetToken += 1
                 } label: {
                     Text(String(format: "%.1f×", zoomScale))
-                        .font(MiloTheme.Text.small.monospacedDigit())
+                        .font(MiloTheme.Text.base.monospacedDigit())
                         .fontWeight(.semibold)
                         .foregroundStyle(MiloTheme.foreground)
-                        .padding(.horizontal, MiloTheme.Space.three)
-                        .frame(height: 38)
+                        .padding(.horizontal, MiloTheme.Space.four)
+                        .frame(height: 44)
                         .glassEffect(.regular.interactive(), in: Capsule())
                 }
                 .buttonStyle(PressableStyle())
                 .accessibilityLabel("Reset zoom")
                 .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            } else if !alt.isEmpty {
+                Text(alt)
+                    .font(MiloTheme.Text.base)
+                    .fontWeight(.medium)
+                    .foregroundStyle(MiloTheme.foreground)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, MiloTheme.Space.four)
+                    .frame(height: 44)
+                    .glassEffect(.regular, in: Capsule())
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
             }
 
-            Spacer()
+            Spacer(minLength: 0)
 
             if activePicture != nil {
-                MiloIconButton(systemName: "square.and.arrow.up", size: 15, span: 38, glass: true) {
+                MiloIconButton(systemName: "square.and.arrow.up", size: 17, span: 44, glass: true) {
                     sharing = true
                 }
                 .accessibilityLabel("Share picture")
             }
 
-            MiloIconButton(systemName: "xmark", size: 15, span: 38, glass: true) { dismiss() }
+            MiloIconButton(systemName: "xmark", size: 17, span: 44, glass: true) { dismiss() }
                 .accessibilityLabel("Close the picture")
         }
         .padding(.horizontal, MiloTheme.Space.three)
         .padding(.top, MiloTheme.Space.two)
         .animation(.easeInOut(duration: 0.2), value: zoomScale > PictureZoom.zoomedThreshold)
+    }
+
+    @ViewBuilder
+    private func bottomBar(for picture: UIImage) -> some View {
+        HStack(spacing: MiloTheme.Space.two) {
+            Button {
+                addToPrompt(picture)
+            } label: {
+                Label("Add to prompt", systemImage: "plus.bubble")
+                    .font(MiloTheme.Text.base)
+                    .fontWeight(.medium)
+                    .foregroundStyle(MiloTheme.foreground)
+                    .padding(.horizontal, MiloTheme.Space.four)
+                    .frame(height: 44)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            }
+            .buttonStyle(PressableStyle())
+
+            Button {
+                copyPicture(picture)
+            } label: {
+                Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .font(MiloTheme.Text.base)
+                    .fontWeight(.medium)
+                    .foregroundStyle(MiloTheme.foreground)
+                    .padding(.horizontal, MiloTheme.Space.four)
+                    .frame(height: 44)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            }
+            .buttonStyle(PressableStyle())
+        }
+        .padding(.horizontal, MiloTheme.Space.three)
+        .padding(.bottom, MiloTheme.Space.three)
     }
 
     @ViewBuilder
@@ -217,7 +245,7 @@ struct PictureViewer: View {
                     .foregroundStyle(.white.opacity(0.75))
                     .multilineTextAlignment(.center)
                     .padding(MiloTheme.margin)
-            case .picture(let picture):
+            case .picture(let picture, _, _):
                 zoomView(for: picture)
             }
         }
@@ -227,34 +255,82 @@ struct PictureViewer: View {
         ZoomingPicture(
             image: picture,
             resetToken: resetToken,
-            onPull: pulled(by:),
-            onSettle: { withAnimation(.easeOut(duration: 0.32)) { pulled = 0 } },
-            onLeave: { withAnimation(.easeOut(duration: 0.3)) { pulled = 1 } },
             onTap: { withAnimation(.easeInOut(duration: 0.2)) { chromeVisible.toggle() } },
-            onZoomChange: { zoomScale = $0 },
-            onGone: gone
+            onZoomChange: { zoomScale = $0 }
         )
         .ignoresSafeArea()
         .accessibilityLabel(alt.isEmpty ? "Picture" : alt)
     }
 
-    /// The picture follows the hand exactly: what is animated is only the way back, and the
-    /// way out, which has its own clock.
-    private func pulled(by share: CGFloat) {
-        pulled = share
+    private func addToPrompt(_ picture: UIImage) {
+        let draft: AttachmentDraft?
+        if case .picture(_, let data?, let mimeType) = read,
+           data.count <= AttachmentDraft.maxBytes,
+           let resolved = Self.resolvedImageFormat(data: data, mimeType: mimeType) {
+            let name = Self.attachmentName(from: alt, defaultExtension: resolved.ext)
+            draft = AttachmentDraft(name: name, mimeType: resolved.mimeType, data: data)
+        } else if let png = picture.pngData(), png.count <= AttachmentDraft.maxBytes {
+            let name = Self.attachmentName(from: alt, defaultExtension: "png")
+            draft = AttachmentDraft(name: name, mimeType: "image/png", data: png)
+        } else if let jpeg = picture.jpegData(compressionQuality: 0.9), jpeg.count <= AttachmentDraft.maxBytes {
+            let name = Self.attachmentName(from: alt, defaultExtension: "jpg")
+            draft = AttachmentDraft(name: name, mimeType: "image/jpeg", data: jpeg)
+        } else {
+            draft = nil
+        }
+
+        model.attachToPrompt(draft)
+        dismiss()
     }
 
-    /// The picture has been carried off the screen by the drag, so the cover goes without an
-    /// animation of its own: the zoom back to the thread would draw nothing but the wait.
-    private func gone() {
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { dismiss() }
+    private static func resolvedImageFormat(data: Data, mimeType: String?) -> (mimeType: String, ext: String)? {
+        if let mime = mimeType?.lowercased(), mime.hasPrefix("image/") {
+            let rawExt = String(mime.split(separator: "/").last ?? "png")
+            let ext = rawExt == "jpeg" ? "jpg" : rawExt
+            return (mime, ext)
+        }
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
+            return ("image/png", "png")
+        }
+        if bytes.starts(with: [0xFF, 0xD8, 0xFF]) {
+            return ("image/jpeg", "jpg")
+        }
+        if bytes.starts(with: [0x47, 0x49, 0x46, 0x38]) {
+            return ("image/gif", "gif")
+        }
+        if bytes.count >= 12,
+           bytes[0...3] == [0x52, 0x49, 0x46, 0x46],
+           bytes[8...11] == [0x57, 0x45, 0x42, 0x50] {
+            return ("image/webp", "webp")
+        }
+        return nil
+    }
+
+    private static func attachmentName(from alt: String, defaultExtension ext: String) -> String {
+        let trimmed = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let imageExtensions = ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif"]
+        let currentExt = (trimmed as NSString).pathExtension.lowercased()
+        if !trimmed.isEmpty, imageExtensions.contains(currentExt), !trimmed.contains("/") {
+            return trimmed
+        }
+        return "picture.\(ext)"
+    }
+
+    private func copyPicture(_ picture: UIImage) {
+        UIPasteboard.general.image = picture
+        copyResetTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.15)) { copied = true }
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.15)) { copied = false }
+        }
     }
 
     private func load() async {
         if let initialImage {
-            read = .picture(initialImage)
+            read = .picture(initialImage, data: nil, mimeType: nil)
             return
         }
         guard let url else {
@@ -270,7 +346,7 @@ struct PictureViewer: View {
                 read = .failed
                 return
             }
-            read = .picture(picture)
+            read = .picture(picture, data: data, mimeType: response.mimeType)
         } catch {
             // A picture still loading is not a failure when the viewer is the thing going
             // away: the task is cancelled as the cover closes.
@@ -281,34 +357,21 @@ struct PictureViewer: View {
 }
 
 /// The picture under the fingers. `UIScrollView` is the platform's own zooming, so the
-/// pinch, the pan around it once zoomed and the bounce at the edges are its own. The one
-/// gesture it has no notion of — the drag down that puts the picture away — is a second
-/// pan that stands aside while the picture is zoomed, because there a finger on it is
-/// moving around the picture rather than leaving it.
+/// pinch, the pan around it once zoomed and the bounce at the edges are its own. While
+/// unzoomed, scrolling stays disabled so the system zoom transition's interactive
+/// swipe-to-dismiss gesture handles pulling the picture back into its thumbnail.
 private struct ZoomingPicture: UIViewRepresentable {
     let image: UIImage
     let resetToken: Int
-    /// The share of the way down the picture has been carried, while the hand is on it.
-    let onPull: (CGFloat) -> Void
-    /// Let go short of the way out: the picture springs back.
-    let onSettle: () -> Void
-    /// Let go past it: the picture is on its way off the screen.
-    let onLeave: () -> Void
     let onTap: () -> Void
     let onZoomChange: (CGFloat) -> Void
-    /// The picture has finished leaving, and the cover can go.
-    let onGone: () -> Void
 
     func makeUIView(context: Context) -> PictureZoom {
         let view = PictureZoom()
         view.show(image)
         view.resetToken = resetToken
-        view.onPull = onPull
-        view.onSettle = onSettle
-        view.onLeave = onLeave
         view.onTap = onTap
         view.onZoomChange = onZoomChange
-        view.onGone = onGone
         return view
     }
 
@@ -318,12 +381,8 @@ private struct ZoomingPicture: UIViewRepresentable {
             view.resetToken = resetToken
             view.resetZoom(animated: true)
         }
-        view.onPull = onPull
-        view.onSettle = onSettle
-        view.onLeave = onLeave
         view.onTap = onTap
         view.onZoomChange = onZoomChange
-        view.onGone = onGone
     }
 }
 
@@ -332,25 +391,13 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
 
     private let scroll = UIScrollView()
     private let photo = UIImageView()
-    private let pull = UIPanGestureRecognizer()
-    /// Decides whether a drag on the picture is the way out. A delegate of its own rather
-    /// than this view, because the touch lands on the scroll view and the decision is about
-    /// the picture's own state, not about who was touched.
-    private let gate = PullGate()
-    /// How far the picture travels down before letting go puts it away.
-    private let threshold: CGFloat = 150
     /// The size the photo takes before any zoom, kept apart from its frame: zooming writes
     /// the frame through the transform, so reading it back would look like a new fit.
     private var fitted: CGSize = .zero
 
     var resetToken = 0
-    var onPull: ((CGFloat) -> Void)?
-    var onSettle: (() -> Void)?
-    var onLeave: (() -> Void)?
     var onTap: (() -> Void)?
     var onZoomChange: ((CGFloat) -> Void)?
-    var onGone: (() -> Void)?
-    var zoomScale: CGFloat { scroll.zoomScale }
 
     init() {
         super.init(frame: .zero)
@@ -378,12 +425,6 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
         tap.require(toFail: doubleTap)
         addGestureRecognizer(tap)
-
-        pull.addTarget(self, action: #selector(pulled(_:)))
-        pull.maximumNumberOfTouches = 1
-        gate.zoom = self
-        pull.delegate = gate
-        addGestureRecognizer(pull)
     }
 
     @available(*, unavailable)
@@ -439,8 +480,10 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
-        // A finger on a zoomed picture is moving around it, not leaving it.
-        scrollView.panGestureRecognizer.isEnabled = scrollView.zoomScale > Self.zoomedThreshold
+        // A finger on a zoomed picture is moving around it; at 1x, let the system
+        // zoom-transition pan gesture handle interactive dismissal.
+        let zoomed = scrollView.zoomScale > Self.zoomedThreshold
+        scrollView.panGestureRecognizer.isEnabled = zoomed
         centre()
         onZoomChange?(scrollView.zoomScale)
     }
@@ -466,82 +509,6 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
 
     @objc private func tapped() {
         onTap?()
-    }
-
-    @objc private func pulled(_ gesture: UIPanGestureRecognizer) {
-        let travel = gesture.translation(in: self)
-        let drift = travel.x * 0.35
-        switch gesture.state {
-        case .changed:
-            let down = max(0, travel.y)
-            let share = min(1, down / threshold)
-            scroll.transform = CGAffineTransform(translationX: drift, y: down)
-                .scaledBy(x: 1 - 0.2 * share, y: 1 - 0.2 * share)
-            onPull?(share)
-        case .ended:
-            let speed = gesture.velocity(in: self).y
-            if travel.y > threshold || speed > 900 {
-                leave(drift: drift)
-            } else {
-                settle()
-            }
-        case .cancelled, .failed:
-            settle()
-        default:
-            break
-        }
-    }
-
-    private func settle() {
-        UIView.animate(
-            withDuration: 0.32,
-            delay: 0,
-            usingSpringWithDamping: 0.86,
-            initialSpringVelocity: 0,
-            options: [.beginFromCurrentState]
-        ) {
-            self.scroll.transform = .identity
-        }
-        onSettle?()
-    }
-
-    /// The picture finishes what the hand started: it carries on down and off the screen,
-    /// and only then does the cover go. Handing a half-dragged picture to the zoom back into
-    /// the thread is what made the way out read as two motions.
-    ///
-    /// It leaves by a whole screen, so it is gone from sight before the cover is lifted —
-    /// a picture still showing when the cover goes would vanish in a frame. The easing
-    /// starts at the speed the hand let it go and only slows, which is the way something
-    /// let go of the finger moves.
-    private func leave(drift: CGFloat) {
-        isUserInteractionEnabled = false
-        pull.isEnabled = false
-        onLeave?()
-        UIView.animate(
-            withDuration: 0.3,
-            delay: 0,
-            options: [.curveEaseOut, .beginFromCurrentState]
-        ) {
-            self.scroll.transform = CGAffineTransform(
-                translationX: drift,
-                y: self.bounds.height
-            ).scaledBy(x: 0.8, y: 0.8)
-        } completion: { _ in
-            self.onGone?()
-        }
-    }
-}
-
-/// A drag puts the picture away only while the picture is whole: a zoomed picture is being
-/// looked around, so there a finger on it is not leaving it.
-private final class PullGate: NSObject, UIGestureRecognizerDelegate {
-    weak var zoom: PictureZoom?
-
-    func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
-        guard let zoom, zoom.zoomScale <= PictureZoom.zoomedThreshold else { return false }
-        guard let pan = gesture as? UIPanGestureRecognizer else { return true }
-        let velocity = pan.velocity(in: zoom)
-        return velocity.y > 0 && abs(velocity.y) >= abs(velocity.x)
     }
 }
 

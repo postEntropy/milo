@@ -220,6 +220,14 @@ final class AppModel {
         return pendingShare
     }
 
+    func attachToPrompt(_ draft: AttachmentDraft?) {
+        guard let draft else {
+            note = Note("That picture could not be attached.", failed: true)
+            return
+        }
+        pendingShare = SharedPayload(text: "", attachments: [draft])
+    }
+
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "milo", url.host?.lowercased() == "share" else { return }
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
