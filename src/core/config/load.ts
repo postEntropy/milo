@@ -27,7 +27,7 @@ import {
   type ProviderEntry,
 } from './schema.js'
 
-const PROVIDER_ENV: Record<string, string[]> = {
+export const PROVIDER_ENV: Record<string, string[]> = {
   commandcode: ['COMMANDCODE_API_KEY', 'CMD_API_KEY'],
   opencode: ['OPENCODE_API_KEY'],
   openrouter: ['OPENROUTER_API_KEY'],
@@ -35,7 +35,7 @@ const PROVIDER_ENV: Record<string, string[]> = {
   anthropic: ['ANTHROPIC_API_KEY'],
 }
 
-const GATEWAY_ENV: Record<string, string> = {
+export const GATEWAY_ENV: Record<string, string> = {
   telegram: 'TELEGRAM_BOT_TOKEN',
   discord: 'DISCORD_BOT_TOKEN',
   // Not a chat bot, but the same shape: the string the surface authenticates
@@ -257,7 +257,7 @@ export function resolveSearchKey(
 }
 
 /** The env var each backend falls back to when the config names none. */
-const CLASSIFIER_KEY_ENV: Partial<Record<ClassifierBackend, string>> = {
+export const CLASSIFIER_KEY_ENV: Partial<Record<ClassifierBackend, string>> = {
   openai: 'OPENAI_API_KEY',
   openrouter: 'OPENROUTER_API_KEY',
 }

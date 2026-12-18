@@ -19,6 +19,8 @@ import {
   type ComputerManager,
 } from './computer/index.js'
 import type { GoogleState } from './google/state.js'
+import type { SearchState } from './search/state.js'
+import type { CredentialStatus } from './config/credentials.js'
 import type { McpFacts } from './mcp/servers.js'
 import type { HistoryEntry, HistoryWriter } from './history.js'
 import { MAX_BATCH_CHARS, MAX_BATCH_TURNS, MEMORY_IDLE_MS, memoryTiming } from './memory/frequency.js'
@@ -312,7 +314,11 @@ export interface SessionOptions {
   /** The external tool servers as they are, read per turn. Absent when there are none. */
   mcp?: () => McpFacts | null
   /** The Google grant as this run sees it. Absent when the runtime was built without it. */
+  /** Web search configuration state as this run sees it. Absent when built without it. */
+  search?: SearchState | null
   google?: GoogleState | null
+  /** Credential readiness for all configured capabilities as this run sees it. */
+  credentials?: readonly CredentialStatus[] | null
   /**
    * The background jobs of this process. Read per turn for the prompt's live-state
    * line, and handed to `shell_command` so a turn may leave a command running.
@@ -1154,7 +1160,9 @@ export class Session {
       browser: this.browserFacts(),
       computer: computerAllowed ? this.computerFacts(turnId) : null,
       mcp: this.mcpFacts(),
+      search: this.options.search ?? null,
       google: this.options.google ?? null,
+      credentials: this.options.credentials ?? null,
     })
     // An instruction a turn is given rather than said — a notice with no message
     // behind it, or an aside beside one — rides the volatile system tail, so the
@@ -1545,7 +1553,9 @@ export class Session {
               // task can answer about the browser, the servers and Google too.
               browser: this.browserFacts(),
               mcp: this.mcpFacts(),
+              search: this.options.search ?? null,
               google: this.options.google ?? null,
+              credentials: this.options.credentials ?? null,
               signal: botSignal,
               steering: botSteering,
               onSteer: () => { const id = queuedGuidance.shift(); if (id) appliedGuidance.push(id) },
@@ -1646,7 +1656,9 @@ export class Session {
               summary: this.summary,
               browser: this.browserFacts(),
               mcp: this.mcpFacts(),
+              search: this.options.search ?? null,
               google: this.options.google ?? null,
+              credentials: this.options.credentials ?? null,
             })
           : promptParts
         const botDynamic = targetBot
@@ -2434,7 +2446,7 @@ export class Session {
     // and reused, because folding changes only the transcript and the summary's
     // own length — and this reading already has the summary in it.
     const fixed =
-      estimateText(buildSystemPrompt({ ...prompt, summary: this.summary, browser: this.browserFacts(), mcp: this.mcpFacts(), google: this.options.google ?? null })) +
+      estimateText(buildSystemPrompt({ ...prompt, summary: this.summary, browser: this.browserFacts(), mcp: this.mcpFacts(), search: this.options.search ?? null, google: this.options.google ?? null, credentials: this.options.credentials ?? null })) +
       estimateTools(prompt.tools)
     const incomingTokens = estimateTokens(incoming)
     if (estimateTokens(this.messages) + fixed + incomingTokens <= ceiling) return
@@ -2519,7 +2531,7 @@ export class Session {
     // No second call — this is a report, not a retry.
     const after =
       estimateTokens(this.messages) +
-      estimateText(buildSystemPrompt({ ...prompt, summary: this.summary, browser: this.browserFacts(), mcp: this.mcpFacts(), google: this.options.google ?? null })) +
+      estimateText(buildSystemPrompt({ ...prompt, summary: this.summary, browser: this.browserFacts(), mcp: this.mcpFacts(), search: this.options.search ?? null, google: this.options.google ?? null, credentials: this.options.credentials ?? null })) +
       estimateTools(prompt.tools)
     if (after > ceiling) logDebug(`compaction left the request over its ceiling (${after} > ${ceiling})`)
 

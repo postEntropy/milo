@@ -132,6 +132,8 @@ export {
   searchProviderOption,
   type SearchProviderOption,
 } from '../../core/search/types.js'
+export type { SearchState } from '../../core/search/state.js'
+export type { CredentialStatus } from '../../core/config/credentials.js'
 
 export interface ToolPreviewRef {
   id: string

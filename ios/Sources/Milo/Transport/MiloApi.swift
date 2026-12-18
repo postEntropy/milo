@@ -980,6 +980,8 @@ struct SettingsOverview: Decodable {
     let memoryStats: MemoryStats?
     let mcp: McpReport?
     let google: GoogleReport?
+    let search: SearchReport?
+    let credentials: [CredentialStatus]?
     let computer: ComputerStatus?
     /**
      The values a settings screen may offer, sent by the daemon so a client draws
@@ -1130,6 +1132,23 @@ struct GoogleTier: Decodable, Identifiable, Equatable {
     let id: String
     let label: String
     let description: String
+}
+
+struct SearchReport: Decodable, Equatable {
+    let kind: String
+    let provider: String?
+    let env: String?
+}
+
+struct CredentialStatus: Decodable, Equatable, Identifiable {
+    let id: String
+    let area: String
+    let label: String
+    let provider: String?
+    let env: String?
+    let state: String
+    let reason: String?
+    let fix: String?
 }
 
 struct GoogleReport: Decodable, Equatable {

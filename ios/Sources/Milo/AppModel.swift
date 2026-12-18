@@ -2079,6 +2079,28 @@ final class AppModel {
 
     // Tools
     private(set) var searchProvider = "off"
+    private(set) var searchReport: SearchReport?
+    private(set) var credentials: [CredentialStatus] = []
+
+    func missingCredential(_ id: String) -> CredentialStatus? {
+        credentials.first { $0.id == id && $0.state == "missing" }
+    }
+
+    func hasMissingCredential(in areas: Set<String>) -> Bool {
+        if credentials.contains(where: { areas.contains($0.area) && $0.state == "missing" }) {
+            return true
+        }
+        if areas.contains("search"), searchMissingKey { return true }
+        if areas.contains("google"), googleReport?.kind == "wanted" { return true }
+        return false
+    }
+
+    var searchMissingKey: Bool {
+        if let report = searchReport, report.provider == searchProvider {
+            return report.kind == "missing-key"
+        }
+        return searchProvider != "off" && auth?.search[searchProvider]?.set != true
+    }
     private(set) var googleEnabled = false
     private(set) var googleReport: GoogleReport?
     private(set) var browserEnabled = false
@@ -2203,6 +2225,8 @@ final class AppModel {
             memoryStats = overview.memoryStats
 
             searchProvider = overview.config?.search?.provider ?? "off"
+            searchReport = overview.search
+            credentials = overview.credentials ?? []
             googleEnabled = overview.config?.google?.enabled ?? false
             googleReport = overview.google
 
@@ -2468,6 +2492,7 @@ final class AppModel {
         guard !section.isEmpty else { return true }
         guard await write({ try await MiloApi.saveConfig($0, ["gateways": [name: section]]) }) else { return false }
         gateways[name] = next
+        await loadSettings()
         return true
     }
 
@@ -2526,6 +2551,7 @@ final class AppModel {
         guard await write({ try await MiloApi.saveConfig($0, ["permissions": section]) }) else { return }
         permissions = next
         permissionMode = next.mode
+        if section["mode"] != nil { await loadSettings() }
     }
 
     /// The decision model a review is asked of. An empty field clears the key, so the
@@ -2541,6 +2567,7 @@ final class AppModel {
         guard !section.isEmpty else { return }
         guard await write({ try await MiloApi.saveConfig($0, ["classifier": section]) }) else { return }
         classifier = next
+        await loadSettings()
     }
 
     func setMemoryRecallLimit(_ value: Int?) async {
@@ -2560,12 +2587,14 @@ final class AppModel {
         guard await write({ try await MiloApi.saveConfig($0, ["memory": ["embedding": ["provider": "openrouter"]]]) })
         else { return }
         memoryEmbedding = SettingsOverview.Embedding(provider: "openrouter", model: nil, url: nil)
+        await loadSettings()
     }
 
     func clearMemoryEmbedding() async {
         guard await write({ try await MiloApi.saveConfig($0, ["memory": ["embedding": NSNull()]]) })
         else { return }
         memoryEmbedding = nil
+        await loadSettings()
     }
 
     func loadMemoryNotes(query: String = "", offset: Int = 0) async {
@@ -2605,12 +2634,14 @@ final class AppModel {
         guard await write({ try await MiloApi.saveConfig($0, ["search": payload]) })
         else { return }
         searchProvider = value
+        await loadSettings()
     }
 
     func setGoogleEnabled(_ value: Bool) async {
         guard await write({ try await MiloApi.saveConfig($0, ["google": ["enabled": value]]) })
         else { return }
         googleEnabled = value
+        await loadSettings()
     }
 
     func setBrowserEnabled(_ value: Bool) async {

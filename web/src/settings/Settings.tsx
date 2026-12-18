@@ -26,7 +26,7 @@ import {
   type ColorPaletteId,
   type PaletteState,
 } from '../theme/palettes.js'
-import { CLASSIFIER_BACKENDS, PERMISSION_MODES, SEARCH_PROVIDERS, THINKING_LEVELS, TOOL_LEVELS, searchProviderOption, type ThinkingDisplay } from '@protocol'
+import { CLASSIFIER_BACKENDS, PERMISSION_MODES, SEARCH_PROVIDERS, THINKING_LEVELS, TOOL_LEVELS, searchProviderOption, type CredentialStatus, type SearchState, type ThinkingDisplay } from '@protocol'
 import { GOOGLE_SHORTCUT, GOOGLE_STEPS } from '../../../src/core/google/walkthrough.ts'
 import { chatGptPlanName } from '../../../src/core/chatgpt/plan.ts'
 import { computerSetupHelp, type ComputerStatusWithHelp } from '../../../src/core/computer/setup-help.ts'
@@ -135,6 +135,7 @@ function restartReasonsFor(keys: ReadonlyArray<keyof SettingsConfig>, draft: Set
   if (keys.includes('web') && JSON.stringify(draft.web) !== JSON.stringify(saved.web)) reasons.push('Web host and port')
   if (keys.includes('classifier') && JSON.stringify(draft.classifier) !== JSON.stringify(saved.classifier)) reasons.push('Reviewer model')
   if (keys.includes('google') && JSON.stringify(draft.google) !== JSON.stringify(saved.google)) reasons.push('Google tools')
+  if (keys.includes('search') && JSON.stringify(draft.search) !== JSON.stringify(saved.search)) reasons.push('Web search')
   return reasons
 }
 
@@ -184,6 +185,8 @@ type SettingsData = {
   live: { model: string; effort: string; permissionMode: string; skills: Skill[]; browser: boolean; computer?: boolean }
   computer?: ComputerStatus
   google: GoogleReport
+  search?: SearchState
+  credentials?: CredentialStatus[]
 }
 type JobView = { id: string; kind: string; status: 'running' | 'done' | 'error'; lines: string[]; result?: Record<string, unknown>; error?: string }
 type McpServer = {
@@ -897,7 +900,14 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
             {(() => {
               const activeMeta = allProviders.find((item) => item.id === currentProvider)
               const needsKey = Boolean(activeMeta && !('keyless' in activeMeta && activeMeta.keyless) && !('oauth' in activeMeta && activeMeta.oauth) && activeMeta.id !== 'chatgpt')
-              if (!needsKey || data.auth.providers?.[currentProvider]?.set) return null
+              const activeCred =
+                currentProvider === data.config.provider
+                  ? data.credentials?.find((item) => item.id === 'provider')
+                  : undefined
+              const isMissing = activeCred
+                ? activeCred.state === 'missing'
+                : !data.auth.providers?.[currentProvider]?.set
+              if (!needsKey || !isMissing) return null
               return (
                 <SettingsGroup>
                   <div className="settings-row">
@@ -934,8 +944,9 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                 </div>
               )}
               {customProviders.map((item) => {
-                const keySet = Boolean(data.auth.providers?.[item.id]?.set)
                 const isActive = item.id === data.config.provider
+                const activeCred = isActive ? data.credentials?.find((cred) => cred.id === 'provider') : undefined
+                const keySet = activeCred ? activeCred.state === 'ready' : Boolean(data.auth.providers?.[item.id]?.set)
                 const statusLabel = item.keyless ? 'No key required' : keySet ? 'Key set' : 'No key'
                 return (
                   <SettingRow
@@ -1409,40 +1420,53 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
           {/* ── Tools ────────────────────────────────────────────────── */}
           <Section title="Tools" description="Optional capabilities Milo can use during a session." active={current === 'tools'}>
             <div className="settings-groups-stack">
-              <SettingsGroup title="Web search">
-                <SettingRow
-                  label="Search provider"
-                  description={searchProviderOption(draft.search?.provider ?? 'off')?.note ?? 'Off removes the web search tool from Milo’s catalog.'}
-                >
-                  <div className="settings-select-wrap">
-                    <Select
-                      label="Web search"
-                      value={draft.search?.provider ?? 'off'}
-                      choices={SEARCH_PROVIDERS.map((value) => {
-                        const note = value === 'off' ? undefined : searchProviderOption(value)?.note
-                        return {
-                          value,
-                          label: SEARCH_LABELS[value],
-                          meta: note ? <span className="settings-select-note">{note}</span> : undefined,
-                        }
-                      })}
-                      onChange={(next) => update(['search'], next === 'off' ? undefined : { provider: next })}
-                    />
-                  </div>
-                </SettingRow>
-                {draft.search?.provider && !data.auth.search?.[draft.search.provider]?.set && (
-                  <div className="settings-row">
-                    <div className="settings-row-info">
-                      <p className="settings-row-desc">
-                        No {SEARCH_LABELS[draft.search.provider]} key configured yet.
-                      </p>
-                    </div>
-                    <button className="button settings-btn-sm" type="button" onClick={() => onSection('keys')}>
-                      Add API key
-                    </button>
-                  </div>
-                )}
-              </SettingsGroup>
+              {(() => {
+                const draftProvider = draft.search?.provider
+                const missingKey = draftProvider
+                  ? data.search && data.search.kind !== 'off' && data.search.provider === draftProvider
+                    ? data.search.kind === 'missing-key'
+                    : !data.auth.search?.[draftProvider]?.set
+                  : false
+                return (
+                  <SettingsGroup
+                    title="Web search"
+                    meta={draftProvider ? (missingKey ? 'Missing API key' : 'Ready') : 'Off'}
+                  >
+                    <SettingRow
+                      label="Search provider"
+                      description={searchProviderOption(draftProvider ?? 'off')?.note ?? 'Off removes the web search tool from Milo’s catalog.'}
+                    >
+                      <div className="settings-select-wrap">
+                        <Select
+                          label="Web search"
+                          value={draftProvider ?? 'off'}
+                          choices={SEARCH_PROVIDERS.map((value) => {
+                            const note = value === 'off' ? undefined : searchProviderOption(value)?.note
+                            return {
+                              value,
+                              label: SEARCH_LABELS[value],
+                              meta: note ? <span className="settings-select-note">{note}</span> : undefined,
+                            }
+                          })}
+                          onChange={(next) => update(['search'], next === 'off' ? undefined : { provider: next })}
+                        />
+                      </div>
+                    </SettingRow>
+                    {draftProvider && missingKey && (
+                      <div className="settings-row">
+                        <div className="settings-row-info">
+                          <p className="settings-row-desc">
+                            No {SEARCH_LABELS[draftProvider]} key configured yet.
+                          </p>
+                        </div>
+                        <button className="button settings-btn-sm" type="button" onClick={() => onSection('keys')}>
+                          Add API key
+                        </button>
+                      </div>
+                    )}
+                  </SettingsGroup>
+                )
+              })()}
 
               <SettingsGroup
                 title="Google"
@@ -1894,13 +1918,21 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                 </SettingRow>
               </SettingsGroup>
 
+              {(() => {
+                const embedCred = data.credentials?.find((item) => item.id === 'embedding')
+                const missingEmbed =
+                  draft.memory.embedding?.provider === 'openrouter' &&
+                  (embedCred ? embedCred.state === 'missing' : !data.auth.providers?.openrouter?.set)
+                const embeddingMeta = !draft.memory.embedding
+                  ? 'Off'
+                  : (() => {
+                      const base = `${draft.memory.embedding.provider === 'ollama' ? 'Local' : 'OpenRouter'}${draft.memory.embedding.model ? ` · ${draft.memory.embedding.model}` : ''}`
+                      return missingEmbed ? `${base} · Missing API key` : base
+                    })()
+                return (
               <SettingsGroup
                 title="Recall by meaning"
-                meta={
-                  draft.memory.embedding
-                    ? `${draft.memory.embedding.provider === 'ollama' ? 'Local' : 'OpenRouter'}${draft.memory.embedding.model ? ` · ${draft.memory.embedding.model}` : ''}`
-                    : 'Off'
-                }
+                meta={embeddingMeta}
               >
                 <button className={`settings-choice-row-btn${embeddingMode === 'ollama' ? ' is-selected' : ''}`} type="button" disabled={saving} onClick={() => void startJob('embed-provision')}>
                   <span className="settings-choice-info">
@@ -1923,7 +1955,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                   </span>
                   {embeddingMode === 'off' && <Icon name="check" size={15} />}
                 </button>
-                {!data.auth.providers?.openrouter?.set && (
+                {embeddingMode === 'openrouter' && missingEmbed && (
                   <div className="settings-row">
                     <div className="settings-row-info">
                       <p className="settings-row-desc">OpenRouter embedding requires an OpenRouter key.</p>
@@ -1932,6 +1964,8 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                   </div>
                 )}
               </SettingsGroup>
+                )
+              })()}
 
               <SettingsGroup
                 title="Notes"
@@ -2114,6 +2148,22 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                       onChange={(event) => update(['classifier', 'url'], event.target.value || undefined)}
                     />
                   </SettingStack>
+                  {(() => {
+                    const missing = data.credentials?.find((item) => item.id === 'classifier' && item.state === 'missing')
+                    if (!missing) return null
+                    return (
+                      <div className="settings-row">
+                        <div className="settings-row-info">
+                          <p className="settings-row-desc">{missing.reason}</p>
+                        </div>
+                        {missing.env && missing.provider !== 'custom' && (
+                          <button className="button settings-btn-sm" type="button" onClick={() => onSection('keys')}>
+                            Add API key
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })()}
                 </SettingsGroup>
               </Disclosure>
             </div>
@@ -2274,18 +2324,22 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
               {(['telegram', 'discord'] as const).map((gateway) => {
                 const name = gateway === 'telegram' ? 'Telegram' : 'Discord'
                 const enabled = Boolean(draft.gateways[gateway]?.enabled)
+                const cred = data.credentials?.find((item) => item.id === `gateway:${gateway}`)
+                const tokenReady = cred ? cred.state === 'ready' : Boolean(data.auth.gateways?.[gateway]?.set)
                 return (
-                  <SettingsGroup key={gateway} title={name} meta={enabled ? 'Enabled' : 'Off'}>
+                  <SettingsGroup key={gateway} title={name} meta={enabled ? (tokenReady ? 'Enabled' : 'Missing token') : 'Off'}>
                     <SettingRow
                       label={`Enable ${name}`}
                       description={
-                        data.auth.gateways?.[gateway]?.set
-                          ? `Bot token configured under API keys.`
-                          : `Add your ${name} bot token under API keys.`
+                        !enabled
+                          ? `Connect Milo to ${name} using a bot token.`
+                          : tokenReady
+                            ? 'Bot token configured.'
+                            : `Add your ${name} bot token under API keys.`
                       }
                     >
                       <div className="settings-inline-actions">
-                        {!data.auth.gateways?.[gateway]?.set && (
+                        {enabled && !tokenReady && (
                           <button className="button settings-btn-sm" type="button" onClick={() => onSection('keys')}>
                             Add token
                           </button>

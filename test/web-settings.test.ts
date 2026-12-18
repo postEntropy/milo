@@ -243,6 +243,36 @@ describe('web Settings secret handling', () => {
     expect(overview.google.kind).toBe('wanted')
   })
 
+  it('reports web search as missing-key when a provider is set without an API key', async () => {
+    const prev = process.env.EXA_API_KEY
+    delete process.env.EXA_API_KEY
+    try {
+      writeFileSync(path.join(home, 'config.yml'), stringify({
+        provider: 'test',
+        model: 'test-model',
+        providers: { test: { baseURL: 'https://provider.example/v1' } },
+        search: { provider: 'exa' },
+      }))
+      const settings = new WebSettings(build({}), home)
+      const overview = (await settings.handle('overview')) as {
+        search: { kind: string; provider?: string; env?: string }
+        credentials: Array<{ id: string; state: string; env?: string }>
+      }
+      expect(overview.search).toEqual({
+        kind: 'missing-key',
+        provider: 'exa',
+        env: 'EXA_API_KEY',
+      })
+      expect(overview.credentials).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: 'search', state: 'missing', env: 'EXA_API_KEY' }),
+        ]),
+      )
+    } finally {
+      if (prev !== undefined) process.env.EXA_API_KEY = prev
+    }
+  })
+
   it('reports the live model and effort, not the effort twice', async () => {
     writeConfig()
     const settings = new WebSettings(build({}), home)

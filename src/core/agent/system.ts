@@ -12,6 +12,9 @@ import type { SkillSummary } from '../skills/index.js'
 import type { BrowserFacts } from '../browser/index.js'
 import type { ComputerFacts } from '../computer/index.js'
 import type { GoogleState } from '../google/state.js'
+import type { SearchState } from '../search/state.js'
+import type { CredentialStatus } from '../config/credentials.js'
+import { searchProviderOption } from '../search/types.js'
 import { accessLabel } from '../google/tiers.js'
 import type { McpFacts } from '../mcp/servers.js'
 import type { JobFacts } from '../jobs/index.js'
@@ -294,7 +297,11 @@ export interface SystemPromptInput {
   /** The external tool servers as they are; absent only when this install has none built in. */
   mcp?: McpFacts | null
   /** The Google grant, as this run sees it; absent only when the runtime was built without it. */
+  /** Web search configuration state as this run sees it; absent only when built without it. */
+  search?: SearchState | null
   google?: GoogleState | null
+  /** Credential readiness for all configured capabilities as this run sees it. */
+  credentials?: readonly CredentialStatus[] | null
   /** What the surface's panel is showing right now; absent on a surface that has none. */
   panel?: PanelFacts | null
   /** The background jobs as they stand, for the live-state line; absent when none can run. */
@@ -449,6 +456,41 @@ function mcpLine(facts: McpFacts): string {
     `show. Written in \`${facts.file}\`; \`milo mcp\` lists, checks and toggles them.` +
     (cua.length > 0 ? `\n${cua.join('\n')}` : '')
   )
+}
+
+/**
+ * Surfaces any other configured capability missing a key, token or account
+ * grant (`search` and `google` already have their own dedicated lines above,
+ * and `provider` is excluded because it can switch live during a Session).
+ */
+function missingCredentialsLines(items: readonly CredentialStatus[], hasDedicatedSearch: boolean, hasDedicatedGoogle: boolean): string[] {
+  const missing = items.filter(
+    (item) =>
+      item.state === 'missing' &&
+      item.area !== 'provider' &&
+      !(item.area === 'search' && hasDedicatedSearch) &&
+      !(item.area === 'google' && hasDedicatedGoogle),
+  )
+  return missing.map((item) => {
+    const parts = [item.reason ?? `${item.label} is missing its required credential.`]
+    if (item.fix) parts.push(item.fix)
+    return `- Missing credential (${item.label}): ${parts.join(' ')}`
+  })
+}
+
+function searchLine(state: SearchState): string {
+  if (state.kind === 'off') {
+    return '- Web search: off — choose a provider and add its API key in Settings → Tools (or `milo setup` → Tools).'
+  }
+  const label = searchProviderOption(state.provider)?.label ?? state.provider
+  if (state.kind === 'missing-key') {
+    return (
+      `- Web search: set to ${label} in the config, but no API key is configured (stored or \`${state.env}\`) — ` +
+      '`web_search` is not registered until the key is added in Settings → API keys (or `milo setup` → API keys) ' +
+      'and Milo is restarted. Say that plainly instead of saying web search is turned off.'
+    )
+  }
+  return `- Web search right now: ready (${label}).`
 }
 
 /**
@@ -633,8 +675,8 @@ function setupSection(input: SystemPromptInput): string {
     '  picture. That is the whole of "screenshot the screen and send it", in a routine or in a live chat.',
     '- An optional capability is off when it is absent from the tool catalog: that is what "off" means',
     '  here, not a tool that fails. If a missing capability (such as `web_search`) is absent or',
-    '  fails as unknown, tell the user it is off — do not retry it or work around it by guessing URLs',
-    '  with `fetch_url` or other tools.',
+    '  fails as unknown — unless a line below says it is missing a key or connection — tell the user',
+    '  it is off; do not retry it or work around it by guessing URLs with `fetch_url` or other tools.',
     ...(input.tools.some((tool) => tool.name === 'panel')
       ? [
           '- The **Panel** is the surface beside the chat, and `panel` shows things on it — a document or HTML',
@@ -654,7 +696,9 @@ function setupSection(input: SystemPromptInput): string {
     '  means acting as that person. Someone who would rather not simply keeps it on its own profile,',
     '  signed in nowhere.',
     ...(input.mcp ? [mcpLine(input.mcp)] : []),
+    ...(input.search ? [searchLine(input.search)] : []),
     ...(input.google ? [googleLine(input.google)] : []),
+    ...(input.credentials ? missingCredentialsLines(input.credentials, Boolean(input.search), Boolean(input.google)) : []),
     `- On right now: ${on.length > 0 ? on.join(', ') : 'no optional capability'}, and ${plural(skills, 'skill')} installed.`,
   ].join('\n')
 }

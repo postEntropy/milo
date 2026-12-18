@@ -7,6 +7,8 @@ import type { RunTrace } from './loop.js'
 import type { ToolContext, ToolEffect, ToolRegistry, ToolResult } from '../tools/index.js'
 import type { BrowserFacts } from '../browser/index.js'
 import type { GoogleState } from '../google/state.js'
+import type { SearchState } from '../search/state.js'
+import type { CredentialStatus } from '../config/credentials.js'
 import type { McpFacts } from '../mcp/servers.js'
 import { isPlanTool } from '../tools/permission.js'
 import { isComputerToolName } from '../computer/tools.js'
@@ -54,7 +56,9 @@ export interface SubagentRun {
    */
   browser?: BrowserFacts | null
   mcp?: McpFacts | null
+  search?: SearchState | null
   google?: GoogleState | null
+  credentials?: readonly CredentialStatus[] | null
   signal: AbortSignal
   steering?: string[]
   onSteer?: (text: string) => void
@@ -130,7 +134,9 @@ export async function runSubagent(options: SubagentRun): Promise<ToolResult> {
     project: options.project,
     browser: options.browser ?? null,
     mcp: options.mcp ?? null,
+    search: options.search ?? null,
     google: options.google ?? null,
+    credentials: options.credentials ?? null,
     memories: [],
     plan: options.plan,
     sandbox: options.sandbox,

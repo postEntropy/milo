@@ -57,13 +57,13 @@ struct SettingsView: View {
                 // category, an icon and its name. The value each one holds is read on
                 // its own page, not previewed here.
                 Section {
-                    category("Provider & model", icon: "cpu") {
+                    category("Provider & model", icon: "cpu", warning: model.hasMissingCredential(in: ["provider"])) {
                         ProviderSettingsView()
                     }
                     category("API keys", icon: "key") {
                         ApiKeysSettingsView()
                     }
-                    category("Memory", icon: "cylinder") {
+                    category("Memory", icon: "cylinder", warning: model.hasMissingCredential(in: ["embedding"])) {
                         MemorySettingsView(onOpenSession: { id in
                             dismiss()
                             onOpenSession?()
@@ -72,13 +72,13 @@ struct SettingsView: View {
                             }
                         })
                     }
-                    category("Gateways", icon: "server.rack") {
+                    category("Gateways", icon: "server.rack", warning: model.hasMissingCredential(in: ["gateway"])) {
                         GatewaysSettingsView()
                     }
                     category("Web", icon: "globe") {
                         WebSettingsView()
                     }
-                    category("Tools", icon: "wrench.and.screwdriver") {
+                    category("Tools", icon: "wrench.and.screwdriver", warning: model.hasMissingCredential(in: ["search", "google"])) {
                         ToolsSettingsView(onOpenSession: {
                             dismiss()
                             onOpenSession?()
@@ -87,7 +87,7 @@ struct SettingsView: View {
                     category("MCP", icon: "puzzlepiece.extension") {
                         McpSettingsView()
                     }
-                    category("Permissions", icon: "shield") {
+                    category("Permissions", icon: "shield", warning: model.hasMissingCredential(in: ["classifier"])) {
                         PermissionsSettingsView()
                     }
                     category("Appearance", icon: "paintpalette") {
@@ -165,6 +165,7 @@ struct SettingsView: View {
     private func category<Destination: View>(
         _ title: String,
         icon: String,
+        warning: Bool = false,
         @ViewBuilder destination: () -> Destination
     ) -> some View {
         NavigationLink {
@@ -179,6 +180,13 @@ struct SettingsView: View {
                     .foregroundStyle(MiloTheme.foreground)
                     .frame(width: 24, alignment: .center)
                 Text(title)
+                if warning {
+                    Spacer(minLength: 0)
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.warning)
+                        .accessibilityLabel("Missing credential")
+                }
             }
         }
     }
@@ -591,12 +599,34 @@ private struct ToolsSettingsView: View {
                 NavigationLink {
                     WebSearchSettingsView()
                 } label: {
-                    LabeledContent("Web search", value: SettingsWording.searchProvider(model.searchProvider))
+                    LabeledContent("Web search") {
+                        HStack(spacing: 6) {
+                            if model.searchMissingKey {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(MiloTheme.Text.small)
+                                    .foregroundStyle(MiloTheme.warning)
+                                    .accessibilityLabel("Missing API key")
+                            }
+                            Text(SettingsWording.searchProvider(model.searchProvider))
+                                .foregroundStyle(MiloTheme.muted)
+                        }
+                    }
                 }
                 NavigationLink {
                     GoogleSettingsView()
                 } label: {
-                    LabeledContent("Google", value: googleSummary)
+                    LabeledContent("Google") {
+                        HStack(spacing: 6) {
+                            if model.googleReport?.kind == "wanted" {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(MiloTheme.Text.small)
+                                    .foregroundStyle(MiloTheme.warning)
+                                    .accessibilityLabel("Not connected")
+                            }
+                            Text(googleSummary)
+                                .foregroundStyle(MiloTheme.muted)
+                        }
+                    }
                 }
                 NavigationLink {
                     BrowserSettingsView()
@@ -647,8 +677,7 @@ private struct WebSearchSettingsView: View {
                     optionRow(option)
                 }
             }
-            if model.searchProvider != "off",
-               model.auth?.search[model.searchProvider]?.set != true {
+            if model.searchMissingKey {
                 Section {
                     NavigationLink {
                         ApiKeysSettingsView()
@@ -684,8 +713,14 @@ private struct WebSearchSettingsView: View {
                 }
                 Spacer(minLength: 0)
                 if selected {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(MiloTheme.accent)
+                    if model.searchMissingKey {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(MiloTheme.warning)
+                            .accessibilityLabel("Missing API key")
+                    } else {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(MiloTheme.accent)
+                    }
                 }
             }
             .contentShape(Rectangle())
@@ -887,6 +922,25 @@ private struct MemorySettingsView: View {
             } footer: {
                 if model.memoryEmbedding != nil {
                     Text("Restart Milo to apply embedding changes.")
+                }
+            }
+
+            if embeddingMode == "openrouter",
+               model.missingCredential("embedding") != nil || (model.credentials.allSatisfy({ $0.id != "embedding" }) && model.auth?.providers["openrouter"]?.set != true) {
+                Section {
+                    NavigationLink {
+                        ApiKeysSettingsView()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(MiloTheme.Text.small)
+                                .foregroundStyle(MiloTheme.warning)
+                                .accessibilityLabel("Missing API key")
+                            Text("Add OpenRouter API key")
+                        }
+                    }
+                } footer: {
+                    Text("OpenRouter embeddings need an OpenRouter key; recall keeps to words until it is added.")
                 }
             }
 
@@ -1868,6 +1922,29 @@ private struct PermissionsSettingsView: View {
                 Text("The decision model a review is asked of. Applies on the next start.")
             }
 
+            if let missing = model.missingCredential("classifier") {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(MiloTheme.Text.small)
+                                .foregroundStyle(MiloTheme.warning)
+                                .accessibilityLabel("Missing credential")
+                            Text(missing.reason ?? "Reviewer model is missing its credential.")
+                                .font(MiloTheme.Text.small)
+                                .foregroundStyle(MiloTheme.foreground)
+                        }
+                    }
+                    if missing.env != nil, missing.provider != "custom" {
+                        NavigationLink {
+                            ApiKeysSettingsView()
+                        } label: {
+                            Text("Add API key")
+                        }
+                    }
+                }
+            }
+
             SettingsErrorSection()
         }
         .navigationTitle("Permissions")
@@ -2254,6 +2331,21 @@ private struct GatewaysSettingsView: View {
             ForEach(names, id: \.self) { name in
                 Section {
                     Toggle("Enable \(SettingsWording.of(name))", isOn: enabled(name))
+                    if model.gateways[name]?.enabled == true,
+                       model.missingCredential("gateway:\(name)") != nil
+                        || (model.credentials.allSatisfy({ $0.id != "gateway:\(name)" }) && model.auth?.gateways[name]?.set != true) {
+                        NavigationLink {
+                            ApiKeysSettingsView()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(MiloTheme.Text.small)
+                                    .foregroundStyle(MiloTheme.warning)
+                                    .accessibilityLabel("Missing token")
+                                Text("Add \(SettingsWording.of(name)) bot token")
+                            }
+                        }
+                    }
                     HStack {
                         Text("Allowed people")
                         Spacer()

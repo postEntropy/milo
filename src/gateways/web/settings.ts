@@ -39,6 +39,8 @@ import {
   type ComputerStatusWithHelp,
 } from '../../core/computer/index.js'
 import { googleState } from '../../core/google/state.js'
+import { searchState } from '../../core/search/state.js'
+import { credentialStatuses } from '../../core/config/credentials.js'
 import { GOOGLE_TIERS } from '../../core/google/tiers.js'
 import {
   listProviders,
@@ -480,6 +482,10 @@ export class WebSettings {
         computer: Boolean(this.runtime.computer),
       },
       computer: await this.probeComputer(),
+      // Same single source of truth as the CLI, prompt and iPhone, so an env-var
+      // key counts as ready and a missing one is reported everywhere alike.
+      search: searchState(config, auth),
+      credentials: credentialStatuses(config, auth),
       // The grant, never the secret: the state, and the names of what it bought.
       // `googleState` is the same function `milo google status` and the setup
       // screen read, so the three cannot disagree about it.

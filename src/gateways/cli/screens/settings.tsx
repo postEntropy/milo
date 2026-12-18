@@ -42,6 +42,8 @@ import { googleStepsInWords } from '../../../core/google/walkthrough.js'
 import { historyStatus } from '../../../core/history.js'
 import { DEFAULT_RECALL_LIMIT, memoryStatus } from '../../../core/memory/index.js'
 import { provisionEmbedding } from '../../../core/memory/provision.js'
+import { credentialFor, credentialStatuses } from '../../../core/config/credentials.js'
+import { searchState } from '../../../core/search/state.js'
 import { SEARCH_PROVIDER_OPTIONS, searchProviderOption } from '../../../core/search/types.js'
 import {
   CLASSIFIER_BACKENDS,
@@ -726,12 +728,32 @@ export function SettingsScreen({
    * policy that says which tools may run without asking.
    */
   const google = googleState(config, auth)
+  const search = searchState(config, auth)
+  const credentials = credentialStatuses(config, auth)
+  const providerMissing = credentialFor(credentials, 'provider')?.state === 'missing'
+  const embeddingMissing = credentialFor(credentials, 'embedding')?.state === 'missing'
+  const classifierMissing = credentialFor(credentials, 'classifier')?.state === 'missing'
+  const toolsMissing =
+    search.kind === 'missing-key' || google.kind === 'wanted'
+  const gatewaysMissing = GATEWAYS.some(
+    (id) => credentialFor(credentials, `gateway:${id}`)?.state === 'missing',
+  )
 
   const toolsItems: MenuItem[] = [
     {
       label: 'Web search',
-      hint: config.search ? config.search.provider : 'off',
-      hintColor: config.search ? theme.success : theme.accent,
+      hint:
+        search.kind === 'off'
+          ? 'off'
+          : search.kind === 'missing-key'
+            ? `${search.provider} (no API key)`
+            : search.provider,
+      hintColor:
+        search.kind === 'off'
+          ? theme.accent
+          : search.kind === 'missing-key'
+            ? theme.danger
+            : theme.success,
     },
     {
       label: 'Browser',
@@ -776,7 +798,9 @@ export function SettingsScreen({
 
   /** What is set up, for the hub to say without opening the section. */
   const optionalTools = [
-    ...(config.search ? [`web search ${config.search.provider}`] : []),
+    ...(search.kind === 'off'
+      ? []
+      : [search.kind === 'missing-key' ? `web search ${search.provider} (no key)` : `web search ${search.provider}`]),
     ...(config.browser.enabled ? ['browser'] : []),
     ...(config.computer?.enabled ? ['computer use'] : []),
     ...(config.google.enabled ? ['google'] : []),
@@ -787,8 +811,10 @@ export function SettingsScreen({
     {
       icon: '🤖',
       label: 'Provider & model',
-      hint: `${config.provider} · ${config.model}`,
-      hintColor: theme.success,
+      hint: providerMissing
+        ? `${config.provider} · ${config.model} (missing key)`
+        : `${config.provider} · ${config.model}`,
+      hintColor: providerMissing ? theme.danger : theme.success,
     },
     { icon: '🔑',
       label: 'API keys / tokens', hint: 'providers, search, bots' },
@@ -799,7 +825,7 @@ export function SettingsScreen({
       icon: '🧰',
       label: 'Tools',
       hint: toolsHint,
-      hintColor: optionalTools.length > 0 ? theme.success : undefined,
+      hintColor: toolsMissing ? theme.danger : optionalTools.length > 0 ? theme.success : undefined,
     },
     {
       icon: '🛡️',
@@ -812,10 +838,13 @@ export function SettingsScreen({
       // of, and where it lives. Both are about what may run, so they sit together.
       icon: '🧭',
       label: 'Classifier',
-      hint: config.classifier.model
-        ? `${config.classifier.backend} · ${config.classifier.model}`
-        : config.classifier.backend,
-      hintColor: theme.success,
+      hint: (() => {
+        const base = config.classifier.model
+          ? `${config.classifier.backend} · ${config.classifier.model}`
+          : config.classifier.backend
+        return classifierMissing ? `${base} (missing credential)` : base
+      })(),
+      hintColor: classifierMissing ? theme.danger : theme.success,
     },
     {
       icon: '👁️',
@@ -826,7 +855,7 @@ export function SettingsScreen({
       icon: '📡',
       label: 'Gateways',
       hint: enabledGateways.join(', ') || 'none enabled',
-      hintColor: enabledGateways.length > 0 ? theme.success : undefined,
+      hintColor: gatewaysMissing ? theme.danger : enabledGateways.length > 0 ? theme.success : undefined,
     },
     {
       // The fourth surface. It is here rather than in the Gateways list because
@@ -1047,11 +1076,14 @@ export function SettingsScreen({
     }))
   }
 
-  const gatewayItems: MenuItem[] = GATEWAYS.map((id) => ({
-    label: id,
-    hint: `${config.gateways[id]?.enabled ? 'enabled' : 'disabled'} · token ${gatewayTokenState(id)} · ${describeAccess(gatewayBase(id).allowlist)}`,
-    hintColor: config.gateways[id]?.enabled ? theme.success : theme.danger,
-  }))
+  const gatewayItems: MenuItem[] = GATEWAYS.map((id) => {
+    const missing = credentialFor(credentials, `gateway:${id}`)?.state === 'missing'
+    return {
+      label: id,
+      hint: `${config.gateways[id]?.enabled ? 'enabled' : 'disabled'} · token ${gatewayTokenState(id)} · ${describeAccess(gatewayBase(id).allowlist)}`,
+      hintColor: missing || !config.gateways[id]?.enabled ? theme.danger : theme.success,
+    }
+  })
 
   /** The web UI: a server here, not a bot out there — so it is told where to listen, not who may talk. */
   const webItems: MenuItem[] = [
@@ -2328,8 +2360,10 @@ export function SettingsScreen({
                 embedding
                   ? {
                       label: 'Recall by meaning',
-                      hint: `${embeddingModel} ${embeddingSource}`,
-                      hintColor: theme.success,
+                      hint: embeddingMissing
+                        ? `${embeddingModel} ${embeddingSource} (no OpenRouter key)`
+                        : `${embeddingModel} ${embeddingSource}`,
+                      hintColor: embeddingMissing ? theme.danger : theme.success,
                     }
                   : { label: 'Recall by meaning', hint: 'off' },
               ]}

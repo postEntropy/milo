@@ -5,6 +5,8 @@ import type { ComputerManager } from './computer/index.js'
 import type { JobManager } from './jobs/index.js'
 import type { Classifier } from './classifier/index.js'
 import type { GoogleState } from './google/state.js'
+import type { SearchState } from './search/state.js'
+import type { CredentialStatus } from './config/credentials.js'
 import { mcpFacts, type McpServers } from './mcp/servers.js'
 import type { HistoryWriter } from './history.js'
 import type { TraceWriter } from './traces.js'
@@ -178,7 +180,14 @@ export interface RuntimeOptions {
    * account needs a restart for the tools to appear, so the line that describes
    * them is fixed for the life of the process with it.
    */
+  /**
+   * Web search configuration state as this run sees it. A value, not a getter:
+   * adding a key or changing the provider needs a restart for `web_search` to appear.
+   */
+  search?: SearchState | null
   google?: GoogleState | null
+  /** Credential readiness for all configured capabilities as this run sees it. */
+  credentials?: readonly CredentialStatus[] | null
   /** How many page snapshots a request may carry; from the browser's config. */
   keepSnapshots?: number
   /** Maximum number of idle sessions kept in memory before older ones are evicted. */
@@ -964,7 +973,9 @@ export class AgentRuntime {
       mcp: () => (this.mcp ? mcpFacts(this.mcp) : null),
       // A plain value: the grant does not move under a running process — a new
       // one needs a restart for its tools to appear, and this says the same.
+      search: this.options.search ?? null,
       google: this.options.google ?? null,
+      credentials: this.options.credentials ?? null,
       // The manager, not its facts: a session reads the live state per turn, and
       // hands it to `shell_command` so a turn may leave a command running.
       jobs: this.options.jobs ?? null,

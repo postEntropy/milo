@@ -6,7 +6,8 @@ import { BrowserSession } from './browser/index.js'
 import { ComputerManager, CuaDriverAdapter } from './computer/index.js'
 import { chatGptModels } from './chatgpt/models.js'
 import { browserProfileDir, embedEngineDir, historyDir, memoryDir, recapsDir, sessionsDir, scratchDir, skillsDir } from './config/paths.js'
-import { readAuth, readConfig, resolveClassifierKey, resolveProvider, resolveSearchKey, type LoadedConfig, type ResolvedProvider } from './config/load.js'
+import { readAuth, readConfig, resolveProvider, resolveSearchKey, type LoadedConfig, type ResolvedProvider } from './config/load.js'
+import { credentialStatuses, resolveClassifier } from './config/credentials.js'
 import { findPreset } from './config/presets.js'
 import { fileHistory } from './history.js'
 import { tokenSource } from './google/access.js'
@@ -31,9 +32,10 @@ import { listModels } from './providers/models.js'
 import { AgentRuntime } from './runtime.js'
 import { FileRecapStore, FileSessionStore, pruneSessions } from './sessions/index.js'
 import { createSearchProvider } from './search/index.js'
+import { searchState } from './search/state.js'
 import { ensureSkillsDir, SkillLibrary } from './skills/index.js'
 import { createClassifier, dangerousReviewer, type Classifier } from './classifier/index.js'
-import { OLLAYA_DEFAULT_MODEL, OLLAYA_URL, OPENAI_DECISIONS_MODEL, OPENAI_DECISIONS_URL, OPENROUTER_DECISIONS_MODEL, OPENROUTER_URL, type Auth } from './config/schema.js'
+import type { Auth } from './config/schema.js'
 import { resolveToolPath } from './tools/walk.js'
 import { loadRules } from './tools/rule-file.js'
 import { verifyProject } from './verification.js'
@@ -59,6 +61,20 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
   // tools, and an account that has not been granted yet is a state the tools and
   // the setup screen both speak about.
   const google = loaded.config.google.enabled ? { account: auth.google ?? null } : null
+  const credentials = credentialStatuses(loaded.config, auth)
+  // `embedderFor` logs the OpenRouter embedding warning, and `serve.ts` logs
+  // missing gateway tokens when actually starting those gateways.
+  for (const item of credentials) {
+    if (
+      item.state === 'missing' &&
+      item.area !== 'embedding' &&
+      item.area !== 'gateway' &&
+      item.reason
+    ) {
+      logWarn(`${item.reason}${item.fix ? ` ${item.fix}` : ''}`)
+    }
+  }
+  const searchStatus = searchState(loaded.config, auth)
   const search = createSearchProvider(
     loaded.config.search,
     resolveSearchKey(loaded.config.search, auth),
@@ -250,7 +266,11 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
     // The grant as this run sees it, from the same function the CLI, the setup
     // screen and the web panel read — so the prompt cannot describe the
     // connection a fourth way. A grant made later needs a restart anyway.
+    // Same single source of truth as the CLI, web panel and iPhone, so the prompt
+    // knows when search is configured without an API key instead of calling it off.
+    search: searchStatus,
     google: googleState(loaded.config, auth),
+    credentials,
     browser,
     computer,
     computerFastModel: loaded.config.computer.fastModel,
@@ -351,71 +371,10 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
  * the permission layer then asks instead of guessing, and the inbox goes unlabelled.
  */
 function buildClassifier(loaded: LoadedConfig, auth: Auth, traces: TraceWriter | null): Classifier | null {
-  const config = loaded.config.classifier
-  // The classifier's own timeout wins; a file that only set the old permission
-  // key keeps working, hence the fallback.
-  const timeoutMs = config.timeoutMs ?? loaded.config.permissions.jevTimeoutMs
-
-  if (config.backend === 'commandcode') {
-    if (!loaded.provider.baseURL.includes('commandcode.ai')) return null
-    const apiKey = typeof loaded.provider.apiKey === 'string' ? loaded.provider.apiKey : undefined
-    if (!apiKey) return null
-
-    return createClassifier({
-      baseURL: loaded.provider.baseURL,
-      apiKey,
-      headers: loaded.provider.headers,
-      model: config.model,
-      timeoutMs,
-      backend: config.backend,
-      traces: traces ?? undefined,
-    })
-  }
-
-  // openai: the Decisions API, a hosted classifier of its own, on the OpenAI
-  // wire. It needs a key even though it does not ride on the chat provider.
-  if (config.backend === 'openai') {
-    const apiKey = resolveClassifierKey(config, auth)
-    if (!apiKey) return null
-
-    return createClassifier({
-      baseURL: config.url ?? OPENAI_DECISIONS_URL,
-      apiKey,
-      model: config.model ?? OPENAI_DECISIONS_MODEL,
-      wire: 'openai',
-      timeoutMs,
-      backend: config.backend,
-      traces: traces ?? undefined,
-    })
-  }
-
-  // openrouter | ollaya | custom: a TypeSafe-compatible endpoint of its own, so
-  // the reviewer no longer has to live where the chat does. OpenRouter serves its
-  // decision models over the same wire, so it is a preset over this branch.
-  const baseURL =
-    config.url ??
-    (config.backend === 'openrouter'
-      ? OPENROUTER_URL
-      : config.backend === 'ollaya'
-        ? OLLAYA_URL
-        : undefined)
-  if (!baseURL) return null
-
-  const defaultModel =
-    config.backend === 'openrouter'
-      ? OPENROUTER_DECISIONS_MODEL
-      : config.backend === 'ollaya'
-        ? OLLAYA_DEFAULT_MODEL
-        : undefined
-
+  const resolved = resolveClassifier(loaded.config, auth, loaded.provider)
+  if (!resolved.ok) return null
   return createClassifier({
-    baseURL,
-    // Ollaya accepts any value; it is a local daemon, not a keyed service.
-    apiKey:
-      resolveClassifierKey(config, auth) || (config.backend === 'ollaya' ? 'local' : undefined),
-    model: config.model ?? defaultModel,
-    timeoutMs,
-    backend: config.backend,
+    ...resolved.spec,
     traces: traces ?? undefined,
   })
 }
