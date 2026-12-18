@@ -77,6 +77,7 @@ const TOOLS: Record<string, { icon: string; label: string; brand?: ToolBrand }> 
   computer_open: { icon: '🪟', label: 'Opened window' },
   computer_snapshot: { icon: '👁️', label: 'Observed window' },
   computer_act: { icon: '🖱️', label: 'Desktop' },
+  computer_run: { icon: '⚡', label: 'Desktop task' },
   // Every email tool wears the one envelope — the browser draws the same mail mark,
   // and a chat client, which can only draw a character, wears this one.
   gmail_search: { icon: '📧', label: 'Searched email' },
@@ -116,6 +117,7 @@ export function toolDisplayName(name: string): string {
 const APPROVAL_TITLES: Record<string, string> = {
   computer_open: 'Allow window access',
   computer_act: 'Allow desktop action',
+  computer_run: 'Allow desktop task',
   shell_command: 'Allow shell command',
   write_file: 'Allow writing file',
   edit_file: 'Allow editing file',
@@ -498,7 +500,15 @@ export function toolDetail(args: unknown): string {
     const botId = typeof record.botId === 'string' && record.botId.trim() ? record.botId.trim() : ''
     return gist([base, modelTag, botId].filter(Boolean).join(' · '))
   }
-  for (const key of ['command', 'query', 'pattern', 'path', 'url', 'description', 'name', 'to', 'app', 'windowId', 'message', 'mode']) {
+  if (Array.isArray(record.steps) && record.steps.length > 0) {
+    const actions = record.steps
+      .map((step) => (step && typeof step === 'object' && typeof (step as Record<string, unknown>).action === 'string'
+        ? ((step as Record<string, unknown>).action as string).trim()
+        : ''))
+      .filter(Boolean)
+    return gist(`${record.steps.length} steps${actions.length > 0 ? `: ${actions.join(', ')}` : ''}`)
+  }
+  for (const key of ['command', 'query', 'pattern', 'path', 'url', 'description', 'goal', 'name', 'to', 'app', 'windowId', 'message', 'mode']) {
     const value = record[key]
     if (typeof value === 'string' && value.trim()) return gist(value)
   }

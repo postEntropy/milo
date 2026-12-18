@@ -247,7 +247,7 @@ export function dropOldSnapshots(messages: Message[], keep = KEEP_SNAPSHOTS_IN_C
   for (const message of messages) {
     for (const part of message.content) {
       if (part.type !== 'tool-result' || !isSnapshot(part.name)) continue
-      if (part.content.length <= SNAPSHOT_CHARS) continue
+      if (part.content.length <= SNAPSHOT_CHARS && !part.images?.length) continue
       snapshots.push(part)
     }
   }

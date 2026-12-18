@@ -349,6 +349,8 @@ export const DEFAULT_BROWSER: BrowserConfig = {
  * Native desktop Computer Use. Off until explicitly enabled, so the four desktop
  * tools stay out of the catalog when unused.
  */
+  /** Optional faster/lighter model id used by `computer_run` inner loops. */
+  fastModel: z.string().optional(),
 export const ComputerSchema = z.object({
   enabled: z.boolean().default(false),
 })

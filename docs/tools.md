@@ -47,7 +47,8 @@
 | `computer_list` | yes | Lists open desktop windows and running applications. Only when Computer Use is on. |
 | `computer_open` | no | Binds a desktop window or launches an application for this turn; asks. |
 | `computer_snapshot` | yes | Captures the bound desktop window's accessibility tree or screenshot. |
-| `computer_act` | no | Clicks, types, presses keys, or scrolls inside the bound desktop window; asks. |
+| `computer_act` | no | Clicks, types, presses keys, or scrolls (single or batched `steps`) inside the bound desktop window; asks. |
+| `computer_run` | no | Runs a fixed task on the bound desktop window in a lean-context inner loop with one upfront approval; asks. |
 | `providers` | no | Lists, tests, saves, removes, or switches configured LLM providers; `save`, `remove`, and `use` ask. |
 | `settings` | no | Reads or updates `config.yml` sections; `set` asks. |
 | `shell_command` | no | Runs with `/bin/sh`; asks for confirmation first. |

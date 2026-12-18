@@ -19,6 +19,8 @@ import {
   PREVIEW_MAX_BYTES,
   PREVIEW_MAX_LONG_EDGE,
   probeHyprlandPluginStatus,
+  sanitizeToolArgsForPersistence,
+  isComputerToolName,
   withComputerSetupHelp,
   type ComputerActionOutcome,
   type ComputerCapabilityStatus,
@@ -2777,5 +2779,472 @@ describe('Computer Use capability', () => {
       { kind: 'single', item: { name: 'shell_command', id: 5 } },
       { kind: 'single', item: { name: 'computer_snapshot', id: 6 } },
     ])
+  })
+
+  it('executes batched computer_act steps in one round-trip with a single final snapshot and redacts step text', async () => {
+    const adapter = makeFakeAdapter()
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+
+    const openTool = registry.get('computer_open')!
+    const actTool = registry.get('computer_act')!
+    const ctx = {
+      cwd: process.cwd(),
+      turnId: 'turn-batch-ok',
+      computer: manager,
+      computerAllowed: true,
+      visionConfirmed: true,
+      signal: new AbortController().signal,
+    }
+
+    await openTool.execute({ windowId: '94321041156240' }, ctx)
+    // One initial snapshot from open; batched act should add only one more snapshot at the end.
+    expect(adapter.getWindowState).toHaveBeenCalledTimes(1)
+
+    const res = await actTool.execute(
+      {
+        steps: [
+          { action: 'click', ref: 'c3' },
+          { action: 'type', ref: 'c3', text: '2+2' },
+          { action: 'press', key: 'Return' },
+        ],
+      },
+      ctx,
+    )
+
+    expect(res.isError).toBe(false)
+    expect(adapter.clickElement).toHaveBeenCalledTimes(1)
+    expect(adapter.setElementValue).toHaveBeenCalledTimes(1)
+    expect(adapter.pressKey).toHaveBeenCalledTimes(1)
+    expect(adapter.getWindowState).toHaveBeenCalledTimes(2)
+    expect(res.content).toContain('Batch (3/3 steps): confirmed')
+    expect(res.content).toContain('1. click: confirmed')
+    expect(res.content).toContain('2. type: confirmed')
+    expect(res.content).toContain('3. press: confirmed')
+
+    const sanitized = sanitizeToolArgsForPersistence('computer_act', {
+      steps: [
+        { action: 'click', ref: 'c1' },
+        { action: 'type', ref: 'c3', text: 'TOP_SECRET_BATCH_TEXT' },
+      ],
+    }) as { steps: Array<Record<string, unknown>> }
+    expect(sanitized.steps[1]?.text).toBe('[redacted, 21 chars]')
+  })
+
+  it('stops batched computer_act early on refusal or uncertain delivery and validates batches upfront', async () => {
+    const adapter = makeFakeAdapter({
+      pressKey: async () => ({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'hyprland-plugin',
+        summary: 'Key injection refused.',
+        uncertain: false,
+        errorCode: 'unsupported_layout',
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+    const openTool = registry.get('computer_open')!
+    const actTool = registry.get('computer_act')!
+    const ctx = {
+      cwd: process.cwd(),
+      turnId: 'turn-batch-stop',
+      computer: manager,
+      computerAllowed: true,
+      visionConfirmed: true,
+      signal: new AbortController().signal,
+    }
+
+    await openTool.execute({ windowId: '94321041156240' }, ctx)
+
+    // Upfront validation blocks password ref in batch before running any step.
+    const plannedPw = await manager.planAction('turn-batch-stop', {
+      steps: [
+        { action: 'press', key: 'Tab' },
+        { action: 'type', ref: 'c2', text: 'secret' },
+      ],
+    })
+    expect(plannedPw.ok).toBe(false)
+    if (!plannedPw.ok) expect(plannedPw.error).toContain('Step 2')
+
+    // Step 2 refuses -> step 3 must not run, and fresh window state is still captured.
+    const res = await actTool.execute(
+      {
+        steps: [
+          { action: 'click', ref: 'c3' },
+          { action: 'press', key: 'Return' },
+          { action: 'type', ref: 'c3', text: 'never-typed' },
+        ],
+      },
+      ctx,
+    )
+    expect(res.isError).toBe(true)
+    expect(adapter.clickElement).toHaveBeenCalledTimes(1)
+    expect(adapter.pressKey).toHaveBeenCalledTimes(1)
+    expect(adapter.setElementValue).not.toHaveBeenCalled()
+    expect(res.content).toContain('Batch (2/3 steps, stopped early): refused')
+    expect(adapter.getWindowState).toHaveBeenCalledTimes(2)
+  })
+
+  it('skips redundant model images on healthy computer_act while preserving previewImage and honoring include_screenshot', async () => {
+    const adapter = makeFakeAdapter()
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+    const openTool = registry.get('computer_open')!
+    const actTool = registry.get('computer_act')!
+    const ctx = {
+      cwd: process.cwd(),
+      turnId: 'turn-a11y-first',
+      computer: manager,
+      computerAllowed: true,
+      visionConfirmed: true,
+      signal: new AbortController().signal,
+    }
+
+    const openRes = await openTool.execute({ windowId: '94321041156240' }, ctx)
+    expect(openRes.images).toHaveLength(1)
+    expect(openRes.previewImage?.data).toBe(FAKE_PNG_B64)
+
+    // Healthy a11y tree + clean click -> no model images, but previewImage is preserved.
+    const healthyAct = await actTool.execute({ action: 'click', ref: 'c1' }, ctx)
+    expect(healthyAct.images).toBeUndefined()
+    expect(healthyAct.previewImage?.data).toBe(FAKE_PNG_B64)
+
+    // Explicit include_screenshot: true -> model receives image.
+    const forcedAct = await actTool.execute({ action: 'click', ref: 'c4', include_screenshot: true }, ctx)
+    expect(forcedAct.images).toHaveLength(1)
+    expect(forcedAct.previewImage?.data).toBe(FAKE_PNG_B64)
+  })
+
+  it('runs computer_run with one upfront approval, lean context, and enforces safety and eligibility rules', async () => {
+    expect(isComputerToolName('computer_run')).toBe(true)
+    expect(toolDisplayName('computer_run')).toBe('Desktop task')
+    expect(toolApprovalTitle('computer_run')).toBe('Allow desktop task')
+    expect(approvalKey('computer_run', { goal: 'compute 2+2' }, process.cwd())).toBeNull()
+    expect(toolDetail({ goal: 'compute 2+2' })).toBe('compute 2+2')
+    expect(toolDetail({ steps: [{ action: 'click', ref: 'c1' }, { action: 'press', key: 'Return' }] })).toBe('2 steps: click, press')
+
+    const adapter = makeFakeAdapter()
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+
+    // Subagent and Plan mode must exclude computer_run.
+    expect(isPlanTool(registry.get('computer_run'))).toBe(false)
+    const planPolicy = withPlan(new DefaultPermissionPolicy({ mode: 'yolo' }))
+    expect(await planPolicy.decide(registry.get('computer_run')!, {})).toBe('deny')
+
+    const subagentPromptedTools: string[] = []
+    await runSubagent({
+      provider: {
+        id: 'test',
+        stream: async function* (req): AsyncIterable<StreamEvent> {
+          subagentPromptedTools.push(...(req.tools?.map((t) => t.name) ?? []))
+          yield { type: 'text', delta: 'done' }
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      },
+      model: 'fake',
+      registry,
+      cwd: process.cwd(),
+      signal: new AbortController().signal,
+      input: { description: 'sub', prompt: 'hi' },
+      context: {},
+    })
+    expect(subagentPromptedTools).not.toContain('computer_run')
+
+    // Outer provider calls computer_open -> computer_run; inner provider executes batched computer_act -> stops.
+    let callIdx = 0
+    const seenSystems: string[] = []
+    const ask = vi.fn(async () => ({ allowed: true }))
+    const provider: Provider = {
+      id: 'test',
+      stream: async function* (req: ChatRequest): AsyncIterable<StreamEvent> {
+        callIdx += 1
+        seenSystems.push(req.system ?? '')
+        if (callIdx === 1) {
+          yield { type: 'tool-call', id: 'tc-open', name: 'computer_open', args: { windowId: '94321041156240' } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 2) {
+          yield { type: 'tool-call', id: 'tc-run', name: 'computer_run', args: { goal: 'Type 2+2 and press Return', max_steps: 5 } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 3) {
+          // Inside computer_run inner loop: only computer_snapshot and computer_act are exposed.
+          const innerTools = (req.tools ?? []).map((t) => t.name)
+          expect(innerTools).toEqual(['computer_snapshot', 'computer_act'])
+          yield {
+            type: 'tool-call',
+            id: 'tc-inner-batch',
+            name: 'computer_act',
+            args: {
+              steps: [
+                { action: 'type', ref: 'c3', text: '2+2' },
+                { action: 'press', key: 'Return' },
+              ],
+            },
+          }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 4) {
+          yield { type: 'text', delta: 'Typed 2+2 and pressed Return.' }
+          yield { type: 'done', finishReason: 'stop' }
+          return
+        }
+        yield { type: 'text', delta: 'Completed via computer_run.' }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+
+    const messages: Message[] = [{ role: 'user', content: [{ type: 'text', text: 'Calculate 2+2' }] }]
+    let finalDelta = ''
+    for await (const ev of runAgent({
+      provider,
+      model: 'fake',
+      system: 'Outer system prompt',
+      tools: registry.specs(),
+      registry,
+      messages,
+      permission: { policy: new DefaultPermissionPolicy({ mode: 'ask' }), ask },
+      context: {
+        cwd: process.cwd(),
+        turnId: 'turn-computer-run',
+        computer: manager,
+        computerAllowed: true,
+        visionConfirmed: true,
+        signal: new AbortController().signal,
+      },
+    })) {
+      if (ev.type === 'text-delta') finalDelta += ev.delta
+    }
+
+    // Only 2 prompts in Ask mode: one for computer_open and one upfront for computer_run.
+    expect(ask).toHaveBeenCalledTimes(2)
+    expect(adapter.setElementValue).toHaveBeenCalledTimes(1)
+    expect(adapter.pressKey).toHaveBeenCalledTimes(1)
+    expect(finalDelta).toBe('Completed via computer_run.')
+    // Inner loop used its own lean system prompt, not the outer one.
+    expect(seenSystems[2]).toContain('executing a single fixed desktop task')
+    expect(seenSystems[2]).not.toContain('Outer system prompt')
+  })
+
+  it('enforces password safety, window-change revocation, and max_steps budget inside computer_run', async () => {
+    let windowAlive = true
+    const adapter = makeFakeAdapter({
+      windows: () => (windowAlive ? [sampleWindow()] : []),
+    })
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+
+    let callIdx = 0
+    const provider: Provider = {
+      id: 'test',
+      stream: async function* (): AsyncIterable<StreamEvent> {
+        callIdx += 1
+        if (callIdx === 1) {
+          yield { type: 'tool-call', id: 'tc-open', name: 'computer_open', args: { windowId: '94321041156240' } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 2) {
+          yield { type: 'tool-call', id: 'tc-run-budget', name: 'computer_run', args: { goal: 'Keep clicking', max_steps: 2 } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        // Inside computer_run (max_steps: 2): step 1 tries password field (blocked by ComputerManager), step 2 clicks valid button.
+        if (callIdx === 3) {
+          yield { type: 'tool-call', id: 'tc-pw', name: 'computer_act', args: { action: 'type', ref: 'c2', text: 'secret' } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 4) {
+          // Simulate window closing after step 2.
+          windowAlive = false
+          yield { type: 'tool-call', id: 'tc-snap', name: 'computer_snapshot', args: {} }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        yield { type: 'text', delta: 'Finished outer turn.' }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+
+    const messages: Message[] = [{ role: 'user', content: [{ type: 'text', text: 'Test safety in computer_run' }] }]
+    for await (const _ of runAgent({
+      provider,
+      model: 'fake',
+      tools: registry.specs(),
+      registry,
+      messages,
+      permission: { policy: new DefaultPermissionPolicy({ mode: 'yolo' }), ask: async () => ({ allowed: true }) },
+      context: {
+        cwd: process.cwd(),
+        turnId: 'turn-run-safety',
+        computer: manager,
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      },
+    })) {
+      // drain
+    }
+
+    expect(adapter.setElementValue).not.toHaveBeenCalled()
+    expect(manager.boundWindow('turn-run-safety')).toBeNull()
+    const runResultMsg = messages.find(
+      (m) => m.role === 'tool' && m.content.some((p) => p.type === 'tool-result' && p.name === 'computer_run'),
+    )
+    const runPart = runResultMsg?.content.find((p) => p.type === 'tool-result' && p.name === 'computer_run')
+    expect(runPart && runPart.type === 'tool-result' ? runPart.content : '').toContain('stopped_early')
+  })
+
+  it('blocks foreground escalation, enforces round budget, and handles cancellation in computer_run', async () => {
+    const adapter = makeFakeAdapter()
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+
+    let callIdx = 0
+    const provider: Provider = {
+      id: 'test',
+      stream: async function* (): AsyncIterable<StreamEvent> {
+        callIdx += 1
+        if (callIdx === 1) {
+          yield { type: 'tool-call', id: 'tc-open', name: 'computer_open', args: { windowId: '94321041156240' } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 2) {
+          yield { type: 'tool-call', id: 'tc-run-bg', name: 'computer_run', args: { goal: 'Click submit', max_steps: 2, delivery_mode: 'background' } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        // Inside computer_run (background-only): tries to escalate to foreground.
+        if (callIdx === 3) {
+          yield { type: 'tool-call', id: 'tc-fg', name: 'computer_act', args: { action: 'click', ref: 'c1', delivery_mode: 'foreground' } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 4) {
+          yield { type: 'text', delta: 'Foreground was blocked.' }
+          yield { type: 'done', finishReason: 'stop' }
+          return
+        }
+        if (callIdx === 5) {
+          // Second run: exhausts round budget independently while window remains open.
+          yield { type: 'tool-call', id: 'tc-run-budget', name: 'computer_run', args: { goal: 'Keep checking', max_steps: 1 } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 6) {
+          yield { type: 'tool-call', id: 'tc-snap-1', name: 'computer_snapshot', args: {} }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        yield { type: 'text', delta: 'Done.' }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+
+    const messages: Message[] = [{ role: 'user', content: [{ type: 'text', text: 'Test foreground and budget' }] }]
+    for await (const _ of runAgent({
+      provider,
+      model: 'fake',
+      tools: registry.specs(),
+      registry,
+      messages,
+      permission: { policy: new DefaultPermissionPolicy({ mode: 'yolo' }), ask: async () => ({ allowed: true }) },
+      context: {
+        cwd: process.cwd(),
+        turnId: 'turn-run-fg-budget',
+        computer: manager,
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      },
+    })) {
+      // drain
+    }
+
+    expect(adapter.clickElement).not.toHaveBeenCalled()
+    const runResults = messages
+      .filter((m) => m.role === 'tool')
+      .flatMap((m) => m.content)
+      .filter((p): p is Extract<Message['content'][number], { type: 'tool-result' }> => p.type === 'tool-result' && p.name === 'computer_run')
+    expect(runResults).toHaveLength(2)
+    expect(runResults[0]?.content).toContain('stopped_early (action refused or uncertain delivery)')
+    expect(runResults[0]?.isError).toBe(true)
+    expect(runResults[1]?.content).toContain('budget_exhausted (1 round limit reached)')
+    expect(runResults[1]?.isError).toBe(true)
+  })
+
+  it('rejects targeting a different element after a click in the same batch and inherits batch delivery_mode', async () => {
+    const adapter = makeFakeAdapter()
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+    const openTool = registry.get('computer_open')!
+    const actTool = registry.get('computer_act')!
+
+    const ctx = {
+      cwd: process.cwd(),
+      turnId: 'turn-batch-stale',
+      computerAllowed: true,
+      visionConfirmed: false,
+      signal: new AbortController().signal,
+    }
+    await openTool.execute({ windowId: '94321041156240' }, ctx)
+
+    // Clicking c1 then typing into a DIFFERENT ref c3 is rejected because c1 may have changed the UI.
+    const unsafePlan = await manager.planAction(
+      ctx.turnId,
+      {
+        steps: [
+          { action: 'click', ref: 'c1' },
+          { action: 'type', ref: 'c3', text: 'hello' },
+        ],
+      },
+      ctx.signal,
+    )
+    expect(unsafePlan.ok).toBe(false)
+    if (!unsafePlan.ok) {
+      expect(unsafePlan.error).toContain('after a click')
+    }
+
+    // Batch-level delivery_mode is inherited by steps and surfaced in the approval summary.
+    const batchPlan = await manager.planAction(
+      ctx.turnId,
+      {
+        steps: [
+          { action: 'press', key: 'Tab', deliveryMode: 'foreground' },
+          { action: 'press', key: 'Return', deliveryMode: 'foreground' },
+        ],
+      },
+      ctx.signal,
+    )
+    expect(batchPlan.ok).toBe(true)
+    if (batchPlan.ok) {
+      expect(batchPlan.summary).toContain('includes foreground')
+    }
+
+    const res = await actTool.execute(
+      {
+        delivery_mode: 'foreground',
+        steps: [
+          { action: 'press', key: 'Tab' },
+          { action: 'press', key: 'Return' },
+        ],
+      },
+      ctx,
+    )
+    expect(res.isError).toBe(false)
+    expect(adapter.pressKey).toHaveBeenCalledWith(
+      expect.anything(),
+      'Tab',
+      undefined,
+      expect.anything(),
+      { deliveryMode: 'foreground' },
+    )
   })
 })

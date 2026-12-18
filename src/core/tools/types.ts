@@ -204,6 +204,13 @@ export interface ToolContext {
   computerAllowed?: boolean
   /** Shared desktop manager, when Computer Use is enabled. */
   computer?: ComputerManager
+  /** Runs a scoped `computer_run` inner loop against the currently bound window. */
+  runComputerTask?: (input: {
+    turnId: string
+    goal: string
+    maxSteps: number
+    deliveryMode: 'background' | 'foreground'
+  }) => Promise<ToolResult>
 }
 
 /**

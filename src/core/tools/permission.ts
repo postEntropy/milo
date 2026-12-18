@@ -273,7 +273,8 @@ export function approvalKey(tool: string, args: unknown, cwd: string): string | 
     tool === 'providers' ||
     tool === 'settings' ||
     tool === 'computer_open' ||
-    tool === 'computer_act'
+    tool === 'computer_act' ||
+    tool === 'computer_run'
   ) return null
 
   if (tool === 'shell_command') {
@@ -475,6 +476,13 @@ export function summarizeToolCall(args: unknown, tool?: string): string {
       }
       const action = typeof record.action === 'string' ? record.action : 'act'
       return `Desktop action: ${action}`
+    }
+    if (tool === 'computer_run') {
+      if (typeof record.__approvalSummary === 'string' && record.__approvalSummary.trim()) {
+        return record.__approvalSummary.trim()
+      }
+      const goal = typeof record.goal === 'string' && record.goal.trim() ? record.goal.trim() : 'desktop task'
+      return `Run desktop task: ${goal}`
     }
     if (tool === 'settings') {
       const patch = record.patch && typeof record.patch === 'object' && !Array.isArray(record.patch)

@@ -159,6 +159,8 @@ export interface RuntimeOptions {
   browser?: BrowserSession | null
   /** Native desktop Computer Use manager, when enabled. */
   computer?: ComputerManager | null
+  /** Optional faster/lighter model id for `computer_run` inner loops. */
+  computerFastModel?: string
   /**
    * The external tool servers. They are processes with lifetimes, like the
    * browser, so they are let go on the way out instead of being left for the
@@ -955,6 +957,7 @@ export class AgentRuntime {
       // was when the runtime was built.
       browser: () => this.browser?.facts() ?? null,
       computer: this.computer,
+      computerFastModel: this.options.computerFastModel,
       // Likewise the servers, and for the reason the catalog cannot cover: a
       // server toggled, reloaded or reconnected since the runtime was built is in
       // the report, and one that is off or failed is in it too.

@@ -31,21 +31,27 @@ export {
 } from './preview-store.js'
 export type { PreviewEntry, PreviewLookupResult, PreviewPutInput } from './preview-store.js'
 export { sanitizeMessagesForPersistence, sanitizeToolArgsForPersistence } from './sanitize.js'
-export { ComputerManager } from './session.js'
+export type { ExecuteComputerRunOptions } from './runner.js'
+export { ComputerManager, MAX_ACT_BATCH_STEPS } from './session.js'
 export type {
   BoundSnapshot,
   ComputerActInput,
   ComputerActResult,
+  ComputerActStepInput,
+  ComputerActStepOutcome,
   ComputerObservationResult,
   OpenTargetResolution,
   PendingOpenTarget,
   PlannedActionCheck,
   PlannedActionFailure,
+  PlannedActionStepCheck,
 } from './session.js'
 export {
   COMPUTER_ACTIONS,
   createComputerTools,
+  DEFAULT_COMPUTER_RUN_MAX_STEPS,
   isComputerToolName,
+  MAX_COMPUTER_RUN_STEPS,
   toActInput,
 } from './tools.js'
 export type {
@@ -53,6 +59,7 @@ export type {
   ComputerAction,
   ComputerListArgs,
   ComputerOpenArgs,
+  ComputerRunArgs,
   ComputerSnapshotArgs,
 } from './tools.js'
 export type {

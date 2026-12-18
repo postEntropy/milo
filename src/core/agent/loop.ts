@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { errorMessage, isAbort } from '../../util/errors.js'
+import { executeComputerRun } from '../computer/runner.js'
 import { sanitizeToolArgsForPersistence } from '../computer/sanitize.js'
-import { isComputerToolName, toActInput, type ComputerActArgs } from '../computer/tools.js'
+import { DEFAULT_COMPUTER_RUN_MAX_STEPS, isComputerToolName, toActInput, type ComputerActArgs } from '../computer/tools.js'
 import { saveImage } from '../images.js'
 import { SECRET_REDACTED_NOTICE, redactSecrets, redactSecretsInValue } from '../secrets.js'
 import {
@@ -215,6 +216,26 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
     ...context,
     ...(turnId !== undefined ? { turnId } : {}),
     ...(hasSteering !== undefined ? { hasSteering } : {}),
+    ...(context.computer && !context.runComputerTask && context.computerAllowed !== false
+      ? {
+          runComputerTask: (input) =>
+            executeComputerRun({
+              manager: context.computer!,
+              provider,
+              model: options.model,
+              reasoningEffort: options.reasoningEffort,
+              visionConfirmed: context.visionConfirmed === true,
+              cwd: context.cwd,
+              turnId: input.turnId,
+              sessionId: context.sessionId,
+              goal: input.goal,
+              maxSteps: input.maxSteps,
+              deliveryMode: input.deliveryMode,
+              signal: options.signal ?? context.signal,
+              trace: options.trace,
+            }),
+        }
+      : {}),
   }
   const trackTurnJobs = Boolean(jobs && turnId)
   const waitSignal =
@@ -1009,6 +1030,36 @@ async function executeCall(
       ...(call.args as Record<string, unknown>),
       __approvalSummary: planned.summary,
     }
+  } else if (call.name === 'computer_run' && call.args && typeof call.args === 'object' && context.computer && context.turnId) {
+    if (context.computerAllowed === false) {
+      return {
+        content: 'Computer Use is unavailable in this turn (disabled in Plan mode, routines, unattended delegation, and shared chats).',
+        isError: true,
+        blocked: true,
+      }
+    }
+    const bound = context.computer.boundWindow(context.turnId)
+    if (!bound) {
+      return {
+        content: 'No desktop window is authorized for this turn. Call computer_open first.',
+        isError: true,
+      }
+    }
+    const args = call.args as { goal?: string; max_steps?: number; delivery_mode?: string }
+    const goal = typeof args.goal === 'string' ? args.goal.trim() : ''
+    if (!goal) {
+      return {
+        content: 'computer_run requires a non-empty goal.',
+        isError: true,
+      }
+    }
+    const label = bound.title.trim() ? `"${bound.title.trim()}"` : '(untitled window)'
+    const maxSteps = typeof args.max_steps === 'number' ? args.max_steps : DEFAULT_COMPUTER_RUN_MAX_STEPS
+    const fgTag = args.delivery_mode === 'foreground' ? ', foreground — brings window forward' : ''
+    approvalArgs = {
+      ...(call.args as Record<string, unknown>),
+      __approvalSummary: `Run desktop task on ${label} (${bound.appName}, pid ${bound.pid}, id ${bound.windowId}) [up to ${maxSteps} rounds${fgTag}]: ${goal}`,
+    }
   }
   const blocked = await checkPermission(permission, registry, call.name, approvalArgs, context)
   if (blocked) {
@@ -1062,7 +1113,7 @@ async function checkPermission(
     permission?.policy.mode === 'yolo' &&
     Boolean(permission.ask) &&
     context.computerAllowed !== false &&
-    (name === 'computer_open' || name === 'computer_act')
+    (name === 'computer_open' || name === 'computer_act' || name === 'computer_run')
   const mustConfirm = tool.requiresConfirmation?.(args) === true && !standing && !yoloCrewRemove && !yoloComputer
   if (!permission) return mustConfirm ? `Tool "${name}" requires confirmation, but this surface cannot ask the user.` : null
 

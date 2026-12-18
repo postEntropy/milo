@@ -19,6 +19,22 @@ export function sanitizeToolArgsForPersistence(name: string, args: unknown): unk
       out.text = `[redacted, ${value.length} chars]`
       continue
     }
+    if (name === 'computer_act' && key === 'steps' && Array.isArray(value)) {
+      out.steps = value.map((step) => {
+        if (!step || typeof step !== 'object' || Array.isArray(step)) return step
+        const stepOut: Record<string, unknown> = {}
+        for (const [sKey, sVal] of Object.entries(step as Record<string, unknown>)) {
+          if (sKey.startsWith('__')) continue
+          if (sKey === 'text' && typeof sVal === 'string') {
+            stepOut.text = `[redacted, ${sVal.length} chars]`
+            continue
+          }
+          stepOut[sKey] = sVal
+        }
+        return stepOut
+      })
+      continue
+    }
     if (name === 'computer_list' && key === 'query' && typeof value === 'string') {
       out.query = '[redacted]'
       continue

@@ -10,6 +10,7 @@ import { readImageBase64 } from './images.js'
 import { readFile } from 'node:fs/promises'
 import type { MediaModelsConfig } from './config/schema.js'
 import type { BrowserFacts } from './browser/index.js'
+import { executeComputerRun } from './computer/runner.js'
 import {
   isComputerToolName,
   sanitizeMessagesForPersistence,
@@ -306,6 +307,8 @@ export interface SessionOptions {
   browser?: () => BrowserFacts | null
   /** Native desktop Computer Use manager, when enabled. */
   computer?: ComputerManager | null
+  /** Optional faster/lighter model id for `computer_run` inner loops. */
+  computerFastModel?: string
   /** The external tool servers as they are, read per turn. Absent when there are none. */
   mcp?: () => McpFacts | null
   /** The Google grant as this run sees it. Absent when the runtime was built without it. */
@@ -1355,6 +1358,48 @@ export class Session {
           visionConfirmed: profile?.vision === true,
           computerAllowed,
           computer: computerAllowed ? (this.options.computer ?? undefined) : undefined,
+          runComputerTask:
+            computerAllowed && this.options.computer
+              ? async (input) => {
+                  const fastId = this.options.computerFastModel?.trim()
+                  if (fastId && !this.options.providerFor) {
+                    return {
+                      content: `Configured computer.fastModel "${fastId}" cannot be resolved because no provider resolver is available.`,
+                      isError: true,
+                    }
+                  }
+                  const targetModel = fastId && this.options.providerFor ? fastId : model
+                  const rawFastProvider =
+                    targetModel !== model && this.options.providerFor
+                      ? this.options.providerFor(targetModel)
+                      : chosenProvider
+                  const fastProfile =
+                    targetModel !== model
+                      ? await this.options.modelProfile?.(targetModel, rawFastProvider.id)
+                      : profile
+                  const { provider: wrappedFastProvider } = this.wrapProviderForModel(
+                    rawFastProvider,
+                    targetModel,
+                    fastProfile,
+                    displayOnly,
+                  )
+                  return executeComputerRun({
+                    manager: this.options.computer!,
+                    provider: wrappedFastProvider,
+                    model: targetModel,
+                    reasoningEffort: fastProfile?.reasoning === false ? undefined : 'low',
+                    visionConfirmed: fastProfile?.vision === true,
+                    cwd: this.options.cwd,
+                    turnId: input.turnId,
+                    sessionId: this.id,
+                    goal: input.goal,
+                    maxSteps: input.maxSteps,
+                    deliveryMode: input.deliveryMode,
+                    signal,
+                    trace: this.runTrace('computer_run', turnId),
+                  })
+                }
+              : undefined,
           // A subtask runs in its own context, but under this turn's model,
           // tools, permissions and stop: the same `ask` puts the subagent's
           // confirmations to the user, and the same signal stops both.

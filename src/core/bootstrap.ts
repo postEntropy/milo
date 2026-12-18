@@ -253,6 +253,7 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
     google: googleState(loaded.config, auth),
     browser,
     computer,
+    computerFastModel: loaded.config.computer.fastModel,
     jobs,
     keepSnapshots: loaded.config.browser.keepSnapshots,
     memory,

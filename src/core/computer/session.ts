@@ -51,6 +51,14 @@ export type PendingOpenTarget =
   | { kind: 'exact'; window: DiscoveredWindow }
   | { kind: 'launch'; app: string; launchPath?: string }
 
+export interface PlannedActionStepCheck {
+  captureId: string | null
+  elementRef?: string
+  elementToken?: string
+  elementRole?: string
+  elementLabel?: string
+}
+
 export interface PlannedActionCheck {
   ok: true
   window: DiscoveredWindow
@@ -59,6 +67,7 @@ export interface PlannedActionCheck {
   elementToken?: string
   elementRole?: string
   elementLabel?: string
+  stepChecks?: PlannedActionStepCheck[]
   summary: string
 }
 
@@ -67,7 +76,9 @@ export interface PlannedActionFailure {
   error: string
 }
 
-export interface ComputerActInput {
+export const MAX_ACT_BATCH_STEPS = 10
+
+export interface ComputerActStepInput {
   action: 'click' | 'type' | 'press' | 'scroll'
   ref?: string
   x?: number
@@ -83,6 +94,11 @@ export interface ComputerActInput {
   deliveryMode?: ComputerInputDeliveryMode
 }
 
+export interface ComputerActInput extends Partial<ComputerActStepInput> {
+  steps?: ComputerActStepInput[]
+  includeScreenshot?: boolean
+}
+
 export interface ComputerObservationResult {
   window: DiscoveredWindow
   snapshot: BoundSnapshot
@@ -90,9 +106,18 @@ export interface ComputerObservationResult {
   inputLimitations?: string[]
 }
 
+export interface ComputerActStepOutcome {
+  step: number
+  action: ComputerActStepInput['action']
+  outcome: ComputerActionOutcome
+}
+
 export interface ComputerActResult {
   window: DiscoveredWindow
   outcome: ComputerActionOutcome
+  stepOutcomes?: ComputerActStepOutcome[]
+  stoppedEarly?: boolean
+  usedPixelCoords?: boolean
   snapshot: BoundSnapshot | null
   insufficientEvidence?: string
 }
@@ -100,7 +125,28 @@ export interface ComputerActResult {
 const PASSWORD_PATTERN = /\b(password|passcode|pin|secret|otp|one[- ]time|cvv|cvc|card number)\b/i
 const INPUT_ROUTE_REFUSAL_RE = /background|input[_ -]?route|hyprland|wayland|compositor|plugin|unsupported|no[_ -]?route|shortcut|synthetic/i
 
-function isRelevantInputRefusal(outcome: ComputerActionOutcome, input: ComputerActInput): boolean {
+function normalizeActSteps(
+  input: ComputerActInput,
+): { ok: true; steps: ComputerActStepInput[] } | { ok: false; error: string } {
+  if (input.steps !== undefined) {
+    if (input.action !== undefined) {
+      return { ok: false, error: 'Provide either action or steps, not both.' }
+    }
+    if (!Array.isArray(input.steps) || input.steps.length === 0) {
+      return { ok: false, error: 'steps must contain at least one action.' }
+    }
+    if (input.steps.length > MAX_ACT_BATCH_STEPS) {
+      return { ok: false, error: `Batched computer_act supports at most ${MAX_ACT_BATCH_STEPS} steps (received ${input.steps.length}).` }
+    }
+    return { ok: true, steps: input.steps }
+  }
+  if (input.action !== undefined) {
+    return { ok: true, steps: [input as ComputerActStepInput] }
+  }
+  return { ok: false, error: 'Provide either action or steps.' }
+}
+
+function isRelevantInputRefusal(outcome: ComputerActionOutcome, input: ComputerActStepInput): boolean {
   if (outcome.effect !== 'refused') return false
   if (input.action === 'press' || input.action === 'scroll' || (input.action === 'click' && typeof input.x === 'number')) {
     return true
@@ -310,6 +356,13 @@ export class ComputerManager {
     return lease.window
   }
 
+  /** Reads the current active snapshot for a turn, if one is still valid. */
+  currentSnapshot(turnId: string): BoundSnapshot | null {
+    const lease = this.leases.get(turnId)
+    if (!lease || lease.revoked) return null
+    return lease.snapshot
+  }
+
   async list(
     query: string | undefined,
     signal?: AbortSignal,
@@ -412,8 +465,9 @@ export class ComputerManager {
   }
 
   /**
-   * Validates and summarizes a planned `computer_act` BEFORE prompting the user,
-   * so stale refs or invalid coordinates fail immediately without nagging the user.
+   * Validates and summarizes a planned `computer_act` (single or batched) BEFORE
+   * prompting the user, so stale refs or invalid coordinates fail immediately
+   * without nagging the user.
    */
   async planAction(
     turnId: string,
@@ -424,11 +478,84 @@ export class ComputerManager {
     if (!lease || lease.revoked) {
       return { ok: false, error: 'No desktop window is authorized for this turn. Call computer_open first.' }
     }
+    const normalized = normalizeActSteps(args)
+    if (!normalized.ok) return normalized
+    const steps = normalized.steps
+
     const win = lease.window
     const targetName = windowLabel(win)
     const snap = lease.snapshot
+
+    if (steps.length === 1) {
+      const single = await this.planSingleStep(snap, steps[0]!, targetName, signal)
+      if (!single.ok) return single
+      return {
+        ok: true,
+        window: win,
+        captureId: single.check.captureId,
+        ...(single.check.elementRef ? { elementRef: single.check.elementRef } : {}),
+        ...(single.check.elementToken ? { elementToken: single.check.elementToken } : {}),
+        ...(single.check.elementRole ? { elementRole: single.check.elementRole } : {}),
+        ...(single.check.elementLabel ? { elementLabel: single.check.elementLabel } : {}),
+        stepChecks: [single.check],
+        summary: single.shortSummary,
+      }
+    }
+
+    const stepChecks: PlannedActionStepCheck[] = []
+    const stepSummaries: string[] = []
+    let sawClick = false
+    let clickedRef: string | undefined
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = steps[i]!
+      if (sawClick) {
+        const targetsSameClickedRef =
+          step.action === 'type' && Boolean(clickedRef) && step.ref === clickedRef
+        const targetsNewUiLocation =
+          step.action === 'click' ||
+          (step.action === 'type' && !targetsSameClickedRef) ||
+          (step.action === 'scroll' && (typeof step.x === 'number' || typeof step.y === 'number'))
+        if (targetsNewUiLocation) {
+          return {
+            ok: false,
+            error: `Step ${i + 1}: cannot target a different element or pixel coordinate after a click in the same batch because the UI may have changed. Split into a separate computer_act call after inspecting the refreshed snapshot.`,
+          }
+        }
+      }
+      const planned = await this.planSingleStep(snap, step, targetName, signal, true)
+      if (!planned.ok) {
+        return { ok: false, error: `Step ${i + 1}: ${planned.error}` }
+      }
+      if (step.action === 'click') {
+        sawClick = true
+        clickedRef = step.ref
+      }
+      stepChecks.push(planned.check)
+      stepSummaries.push(`${i + 1}. ${planned.shortSummary}`)
+    }
+
+    const anyForeground = steps.some((s) => s.deliveryMode === 'foreground')
+    const fgHeader = anyForeground ? ' (includes foreground — brings window forward)' : ''
+    const joined = stepSummaries.join('; ')
+    return {
+      ok: true,
+      window: win,
+      captureId: snap?.captureId ?? null,
+      stepChecks,
+      summary: `Run ${steps.length} actions in ${targetName}${fgHeader}: ${joined}`,
+    }
+  }
+
+  private async planSingleStep(
+    snap: BoundSnapshot | null,
+    args: ComputerActStepInput,
+    targetName: string,
+    signal?: AbortSignal,
+    omitTargetInSummary = false,
+  ): Promise<{ ok: true; check: PlannedActionStepCheck; shortSummary: string } | PlannedActionFailure> {
     const deliveryMode: ComputerInputDeliveryMode = args.deliveryMode === 'foreground' ? 'foreground' : 'background'
     const fgTag = deliveryMode === 'foreground' ? ' (foreground — brings window forward)' : ''
+    const inTarget = omitTargetInSummary ? '' : ` in ${targetName}`
 
     if (args.action === 'click') {
       if (args.ref) {
@@ -449,13 +576,14 @@ export class ComputerManager {
         const clickKind = args.count && args.count > 1 ? `Double-click` : args.button === 'right' ? 'Right-click' : 'Click'
         return {
           ok: true,
-          window: win,
-          captureId: snap.captureId,
-          elementRef: el.ref,
-          ...(el.elementToken ? { elementToken: el.elementToken } : {}),
-          elementRole: el.role,
-          ...(el.label ? { elementLabel: el.label } : {}),
-          summary: `${clickKind} ${desc || el.ref} (${el.ref}) in ${targetName}${fgTag}`,
+          check: {
+            captureId: snap.captureId,
+            elementRef: el.ref,
+            ...(el.elementToken ? { elementToken: el.elementToken } : {}),
+            elementRole: el.role,
+            ...(el.label ? { elementLabel: el.label } : {}),
+          },
+          shortSummary: `${clickKind} ${desc || el.ref} (${el.ref})${inTarget}${fgTag}`,
         }
       }
       if (typeof args.x === 'number' && typeof args.y === 'number') {
@@ -464,9 +592,8 @@ export class ComputerManager {
         const clickKind = args.count && args.count > 1 ? `Double-click` : args.button === 'right' ? 'Right-click' : 'Click'
         return {
           ok: true,
-          window: win,
-          captureId: snap!.captureId,
-          summary: `${clickKind} at (${Math.round(args.x)}, ${Math.round(args.y)}) in ${targetName}${fgTag}`,
+          check: { captureId: snap!.captureId },
+          shortSummary: `${clickKind} at (${Math.round(args.x)}, ${Math.round(args.y)})${inTarget}${fgTag}`,
         }
       }
       return { ok: false, error: 'click requires either an element ref from the latest snapshot or pixel coordinates (x, y) with capture_id from the latest screenshot.' }
@@ -504,20 +631,25 @@ export class ComputerManager {
       const targetEl = ` into ${el.role}${el.label ? ` "${el.label}"` : ''} (${el.ref})`
       return {
         ok: true,
-        window: win,
-        captureId: snap.captureId,
-        elementRef: el.ref,
-        elementRole: el.role,
-        ...(el.elementToken ? { elementToken: el.elementToken } : {}),
-        ...(el.label ? { elementLabel: el.label } : {}),
-        summary: `Type "${preview}"${targetEl} in ${targetName}${fgTag}`,
+        check: {
+          captureId: snap.captureId,
+          elementRef: el.ref,
+          elementRole: el.role,
+          ...(el.elementToken ? { elementToken: el.elementToken } : {}),
+          ...(el.label ? { elementLabel: el.label } : {}),
+        },
+        shortSummary: `Type "${preview}"${targetEl}${inTarget}${fgTag}`,
       }
     }
 
     if (args.action === 'press') {
       if (!args.key?.trim()) return { ok: false, error: 'press requires a key name (for example "Return", "Tab", or "Escape").' }
       const combo = args.modifiers && args.modifiers.length > 0 ? `${args.modifiers.join('+')}+${args.key}` : args.key
-      return { ok: true, window: win, captureId: snap?.captureId ?? null, summary: `Press ${combo} in ${targetName}${fgTag}` }
+      return {
+        ok: true,
+        check: { captureId: snap?.captureId ?? null },
+        shortSummary: `Press ${combo}${inTarget}${fgTag}`,
+      }
     }
 
     if (args.action === 'scroll') {
@@ -533,9 +665,8 @@ export class ComputerManager {
       }
       return {
         ok: true,
-        window: win,
-        captureId: snap?.captureId ?? null,
-        summary: `Scroll ${args.direction} (${args.amount ?? 3} lines) in ${targetName}${fgTag}`,
+        check: { captureId: snap?.captureId ?? null },
+        shortSummary: `Scroll ${args.direction} (${args.amount ?? 3} lines)${inTarget}${fgTag}`,
       }
     }
 
@@ -776,11 +907,15 @@ export class ComputerManager {
       if (!check.ok) return check
       const { lease, status, liveWindow } = check
 
-      // Re-validate planned action against the current snapshot before dispatch.
+      const normalized = normalizeActSteps(options.input)
+      if (!normalized.ok) return normalized
+      const steps = normalized.steps
+
+      // Re-validate planned action(s) against the current snapshot before dispatch.
       const planned = await this.planAction(options.turnId, options.input, options.signal)
       if (!planned.ok) return planned
 
-      // If an approval was staged, verify the snapshot and resolved element did not drift while approval was pending.
+      // If an approval was staged, verify the snapshot and resolved element(s) did not drift while approval was pending.
       if (staged) {
         if (staged.captureId !== null && planned.captureId !== staged.captureId) {
           return {
@@ -794,202 +929,128 @@ export class ComputerManager {
             error: `Target element ${staged.elementRef} changed while approval was pending. Call computer_snapshot and re-approve.`,
           }
         }
+        if (staged.stepChecks && planned.stepChecks) {
+          for (let i = 0; i < staged.stepChecks.length; i += 1) {
+            const exp = staged.stepChecks[i]!
+            const cur = planned.stepChecks[i]
+            if (exp.elementRef && (!cur || cur.elementToken !== exp.elementToken || cur.elementLabel !== exp.elementLabel)) {
+              return {
+                ok: false,
+                error: `Target element ${exp.elementRef} changed while approval was pending. Call computer_snapshot and re-approve.`,
+              }
+            }
+          }
+        }
       }
 
       const prevSnapshot = lease.snapshot
-      const trimmedRef = options.input.ref?.trim()
-      const resolvedElement = trimmedRef && prevSnapshot ? prevSnapshot.elements.get(trimmedRef) : undefined
 
-      // Expire all action references immediately before dispatching the action.
+      // Expire all action references immediately before dispatching the action(s).
       lease.snapshot = null
 
-      const deliveryMode: ComputerInputDeliveryMode =
-        options.input.deliveryMode === 'foreground' ? 'foreground' : 'background'
+      let effectiveStatus = status
+      let currentWindow = liveWindow
+      const stepOutcomes: ComputerActStepOutcome[] = []
+      let stoppedEarly = false
+      let usedPixelCoords = false
 
-      let outcome: ComputerActionOutcome
-      try {
-        if (options.input.action === 'click') {
-          if (resolvedElement) {
-            if (resolvedElement.elementToken) {
-              outcome = await this.adapter.clickElement(
-                liveWindow,
-                resolvedElement.elementToken,
-                { button: options.input.button, count: options.input.count, deliveryMode },
-                options.signal,
-              )
-            } else if (resolvedElement.frame && prevSnapshot?.screenshot?.frameValid) {
-              const cx = Math.round(resolvedElement.frame.x + resolvedElement.frame.width / 2)
-              const cy = Math.round(resolvedElement.frame.y + resolvedElement.frame.height / 2)
-              outcome = await this.adapter.clickCoordinates(
-                liveWindow,
-                cx,
-                cy,
-                prevSnapshot.captureId,
-                { button: options.input.button, count: options.input.count, deliveryMode },
-                options.signal,
-              )
-            } else {
-              return {
-                ok: false,
-                error: `Element ${resolvedElement.ref} has no accessibility action token and no valid capture coordinates.`,
-              }
-            }
-          } else {
-            outcome = await this.adapter.clickCoordinates(
-              liveWindow,
-              Math.round(options.input.x!),
-              Math.round(options.input.y!),
-              options.input.captureId!,
-              { button: options.input.button, count: options.input.count, deliveryMode },
-              options.signal,
-            )
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i]!
+        if (i > 0) {
+          if (options.signal?.aborted || lease.revoked) {
+            stoppedEarly = true
+            break
           }
-        } else if (options.input.action === 'type') {
-          if (!resolvedElement) {
-            return {
-              ok: false,
-              error: 'type requires a current editable element ref from the latest snapshot. Call computer_snapshot and pass ref.',
-            }
-          }
-          if (!resolvedElement.elementToken) {
-            outcome = {
-              effect: 'refused',
-              completion: 'not_started',
-              route: 'accessibility',
-              summary: `Refused to type into ${resolvedElement.ref}: element has no accessibility token for direct typing or non-activating focus.`,
-              uncertain: false,
-            }
-          } else if (this.adapter.setElementValue) {
-            // Route typing directly to the approved editable accessibility element first.
-            const setRes = await this.adapter.setElementValue(
-              liveWindow,
-              resolvedElement.elementToken,
-              options.input.text!,
-              options.signal,
-              { deliveryMode },
-            )
-            // Only consider fallback when the SDK positively reports the action never started.
-            if (setRes.effect !== 'refused' || setRes.completion !== 'not_started') {
-              outcome = setRes
-            } else if (this.adapter.focusElement) {
-              // Backend supports non-activating focus + focus verification before sending keys.
-              const focusOutcome = await this.adapter.focusElement(
-                liveWindow,
-                resolvedElement.elementToken,
-                options.signal,
-              )
-              if (focusOutcome.effect !== 'confirmed' || focusOutcome.completion !== 'completed' || focusOutcome.uncertain) {
-                outcome = {
-                  ...focusOutcome,
-                  summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
-                }
-              } else {
-                outcome = await this.adapter.typeText(liveWindow, options.input.text!, options.signal, { deliveryMode })
-              }
-            } else if (deliveryMode === 'foreground') {
-              outcome = await this.focusAndTypeForeground(
-                liveWindow,
-                resolvedElement,
-                options.input.text!,
-                options.signal,
-              )
-            } else {
-              // Never click an element to simulate typing in background; clicking can activate controls.
-              outcome = {
+          const betweenCheck = await this.verifyLeaseAndWindow(options.turnId, options.signal)
+          if (!betweenCheck.ok) {
+            stoppedEarly = true
+            stepOutcomes.push({
+              step: i + 1,
+              action: step.action,
+              outcome: {
                 effect: 'refused',
                 completion: 'not_started',
-                route: 'accessibility',
-                summary: `Refused to type into ${resolvedElement.ref}: direct set_value is unsupported (${setRes.summary}) and this backend cannot focus the field without activating it.`,
+                route: 'window-check',
+                summary: betweenCheck.error,
                 uncertain: false,
-                ...(setRes.errorCode ? { errorCode: setRes.errorCode } : {}),
-              }
-            }
-          } else if (this.adapter.focusElement) {
-            const focusOutcome = await this.adapter.focusElement(
-              liveWindow,
-              resolvedElement.elementToken,
-              options.signal,
-            )
-            if (focusOutcome.effect !== 'confirmed' || focusOutcome.completion !== 'completed' || focusOutcome.uncertain) {
-              outcome = {
-                ...focusOutcome,
-                summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
-              }
-            } else {
-              outcome = await this.adapter.typeText(liveWindow, options.input.text!, options.signal, { deliveryMode })
-            }
-          } else if (deliveryMode === 'foreground') {
-            outcome = await this.focusAndTypeForeground(
-              liveWindow,
-              resolvedElement,
-              options.input.text!,
-              options.signal,
-            )
-          } else {
-            outcome = {
+                error: betweenCheck.error,
+              },
+            })
+            break
+          }
+          currentWindow = betweenCheck.liveWindow
+          effectiveStatus = betweenCheck.status
+        }
+
+        const stepResult = await this.dispatchSingleStep(
+          currentWindow,
+          prevSnapshot,
+          step,
+          options.signal,
+        )
+        if (!stepResult.ok) {
+          if (stepOutcomes.length === 0) return stepResult
+          stoppedEarly = true
+          stepOutcomes.push({
+            step: i + 1,
+            action: step.action,
+            outcome: {
               effect: 'refused',
               completion: 'not_started',
-              route: 'accessibility',
-              summary: `Refused to type into ${resolvedElement.ref}: direct set_value is unavailable and this backend cannot focus the field without activating it.`,
+              route: 'driver',
+              summary: stepResult.error,
               uncertain: false,
-            }
-          }
-        } else if (options.input.action === 'press') {
-          outcome = await this.adapter.pressKey(
-            liveWindow,
-            options.input.key!,
-            options.input.modifiers,
-            options.signal,
-            { deliveryMode },
-          )
-        } else {
-          const sx = typeof options.input.x === 'number' ? Math.round(options.input.x) : Math.round(liveWindow.bounds.width / 2)
-          const sy = typeof options.input.y === 'number' ? Math.round(options.input.y) : Math.round(liveWindow.bounds.height / 2)
-          outcome = await this.adapter.scroll(
-            liveWindow,
-            sx,
-            sy,
-            options.input.direction!,
-            options.input.amount ?? 3,
-            options.signal,
-            { deliveryMode },
-          )
+              error: stepResult.error,
+            },
+          })
+          break
         }
-      } catch (error) {
-        return { ok: false, error: `Desktop action failed: ${errorMessage(error)}` }
-      }
 
-      // Refresh status after a relevant refusal so plugin activation takes effect without a restart,
-      // and attach accurate Hyprland guidance when applicable.
-      let effectiveStatus = status
-      if (isRelevantInputRefusal(outcome, options.input)) {
-        try {
-          effectiveStatus = await this.probe(options.signal, { fresh: true })
-        } catch {
-          effectiveStatus = status
-        }
-        const rawRefusal = [outcome.errorCode, outcome.error, outcome.summary].filter(Boolean).join(' ')
-        if (deliveryMode === 'foreground' && /unsupported_layout/i.test(rawRefusal)) {
-          outcome = {
-            ...outcome,
-            hint: 'Foreground keyboard input was refused because the active Hyprland keyboard layout or XKB options (e.g. non-US layout or modifier remaps like caps:super) are unsupported for synthetic key injection. Prefer clicking UI controls with delivery_mode:"foreground" or AT-SPI element refs.',
+        if (stepResult.usedPixelCoords) usedPixelCoords = true
+        let outcome = stepResult.outcome
+        const deliveryMode: ComputerInputDeliveryMode =
+          step.deliveryMode === 'foreground' ? 'foreground' : 'background'
+
+        // Refresh status after a relevant refusal so plugin activation takes effect without a restart,
+        // and attach accurate Hyprland guidance when applicable.
+        if (isRelevantInputRefusal(outcome, step)) {
+          try {
+            effectiveStatus = await this.probe(options.signal, { fresh: true })
+          } catch {
+            // Keep prior status when re-probe fails.
           }
-        } else if (deliveryMode !== 'foreground') {
-          const guidance = hyprlandRefusalGuidance(
-            effectiveStatus.hyprlandPluginState,
-            liveWindow.appName,
-            options.input.action,
-          )
-          if (guidance) {
+          const rawRefusal = [outcome.errorCode, outcome.error, outcome.summary].filter(Boolean).join(' ')
+          if (deliveryMode === 'foreground' && /unsupported_layout/i.test(rawRefusal)) {
             outcome = {
               ...outcome,
-              hint: guidance,
+              hint: 'Foreground keyboard input was refused because the active Hyprland keyboard layout or XKB options (e.g. non-US layout or modifier remaps like caps:super) are unsupported for synthetic key injection. Prefer clicking UI controls with delivery_mode:"foreground" or AT-SPI element refs.',
+            }
+          } else if (deliveryMode !== 'foreground') {
+            const guidance = hyprlandRefusalGuidance(
+              effectiveStatus.hyprlandPluginState,
+              currentWindow.appName,
+              step.action,
+            )
+            if (guidance) {
+              outcome = {
+                ...outcome,
+                hint: guidance,
+              }
             }
           }
         }
+
+        stepOutcomes.push({ step: i + 1, action: step.action, outcome })
+
+        if (outcome.effect === 'refused' || outcome.uncertain || outcome.completion !== 'completed') {
+          if (i < steps.length - 1) stoppedEarly = true
+          break
+        }
       }
 
-      // Inspect fresh state after the action (especially when delivery is unknown/uncertain).
+      const finalOutcome = stepOutcomes[stepOutcomes.length - 1]!.outcome
+
+      // Inspect fresh state once after the action (or batch), especially when delivery is unknown/uncertain.
       let fresh: ComputerObservationResult | null = null
       if (!options.signal?.aborted && !lease.revoked) {
         try {
@@ -1006,12 +1067,184 @@ export class ComputerManager {
         ok: true,
         result: {
           window: lease.window,
-          outcome,
+          outcome: finalOutcome,
+          ...(steps.length > 1 ? { stepOutcomes, stoppedEarly } : {}),
+          ...(usedPixelCoords ? { usedPixelCoords: true } : {}),
           snapshot: fresh?.snapshot ?? null,
           ...(fresh?.insufficientEvidence ? { insufficientEvidence: fresh.insufficientEvidence } : {}),
         },
       }
     })
+  }
+
+  private async dispatchSingleStep(
+    liveWindow: DiscoveredWindow,
+    prevSnapshot: BoundSnapshot | null,
+    step: ComputerActStepInput,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true; outcome: ComputerActionOutcome; usedPixelCoords: boolean } | { ok: false; error: string }> {
+    const trimmedRef = step.ref?.trim()
+    const resolvedElement = trimmedRef && prevSnapshot ? prevSnapshot.elements.get(trimmedRef) : undefined
+    const deliveryMode: ComputerInputDeliveryMode =
+      step.deliveryMode === 'foreground' ? 'foreground' : 'background'
+    let usedPixelCoords = false
+    let outcome: ComputerActionOutcome
+
+    try {
+      if (step.action === 'click') {
+        if (resolvedElement) {
+          if (resolvedElement.elementToken) {
+            outcome = await this.adapter.clickElement(
+              liveWindow,
+              resolvedElement.elementToken,
+              { button: step.button, count: step.count, deliveryMode },
+              signal,
+            )
+          } else if (resolvedElement.frame && prevSnapshot?.screenshot?.frameValid) {
+            usedPixelCoords = true
+            const cx = Math.round(resolvedElement.frame.x + resolvedElement.frame.width / 2)
+            const cy = Math.round(resolvedElement.frame.y + resolvedElement.frame.height / 2)
+            outcome = await this.adapter.clickCoordinates(
+              liveWindow,
+              cx,
+              cy,
+              prevSnapshot.captureId,
+              { button: step.button, count: step.count, deliveryMode },
+              signal,
+            )
+          } else {
+            return {
+              ok: false,
+              error: `Element ${resolvedElement.ref} has no accessibility action token and no valid capture coordinates.`,
+            }
+          }
+        } else {
+          usedPixelCoords = true
+          outcome = await this.adapter.clickCoordinates(
+            liveWindow,
+            Math.round(step.x!),
+            Math.round(step.y!),
+            step.captureId!,
+            { button: step.button, count: step.count, deliveryMode },
+            signal,
+          )
+        }
+      } else if (step.action === 'type') {
+        if (!resolvedElement) {
+          return {
+            ok: false,
+            error: 'type requires a current editable element ref from the latest snapshot. Call computer_snapshot and pass ref.',
+          }
+        }
+        if (!resolvedElement.elementToken) {
+          outcome = {
+            effect: 'refused',
+            completion: 'not_started',
+            route: 'accessibility',
+            summary: `Refused to type into ${resolvedElement.ref}: element has no accessibility token for direct typing or non-activating focus.`,
+            uncertain: false,
+          }
+        } else if (this.adapter.setElementValue) {
+          // Route typing directly to the approved editable accessibility element first.
+          const setRes = await this.adapter.setElementValue(
+            liveWindow,
+            resolvedElement.elementToken,
+            step.text!,
+            signal,
+            { deliveryMode },
+          )
+          // Only consider fallback when the SDK positively reports the action never started.
+          if (setRes.effect !== 'refused' || setRes.completion !== 'not_started') {
+            outcome = setRes
+          } else if (this.adapter.focusElement) {
+            const focusOutcome = await this.adapter.focusElement(
+              liveWindow,
+              resolvedElement.elementToken,
+              signal,
+            )
+            if (focusOutcome.effect !== 'confirmed' || focusOutcome.completion !== 'completed' || focusOutcome.uncertain) {
+              outcome = {
+                ...focusOutcome,
+                summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
+              }
+            } else {
+              outcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
+            }
+          } else if (deliveryMode === 'foreground') {
+            outcome = await this.focusAndTypeForeground(
+              liveWindow,
+              resolvedElement,
+              step.text!,
+              signal,
+            )
+          } else {
+            // Never click an element to simulate typing in background; clicking can activate controls.
+            outcome = {
+              effect: 'refused',
+              completion: 'not_started',
+              route: 'accessibility',
+              summary: `Refused to type into ${resolvedElement.ref}: direct set_value is unsupported (${setRes.summary}) and this backend cannot focus the field without activating it.`,
+              uncertain: false,
+              ...(setRes.errorCode ? { errorCode: setRes.errorCode } : {}),
+            }
+          }
+        } else if (this.adapter.focusElement) {
+          const focusOutcome = await this.adapter.focusElement(
+            liveWindow,
+            resolvedElement.elementToken,
+            signal,
+          )
+          if (focusOutcome.effect !== 'confirmed' || focusOutcome.completion !== 'completed' || focusOutcome.uncertain) {
+            outcome = {
+              ...focusOutcome,
+              summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
+            }
+          } else {
+            outcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
+          }
+        } else if (deliveryMode === 'foreground') {
+          outcome = await this.focusAndTypeForeground(
+            liveWindow,
+            resolvedElement,
+            step.text!,
+            signal,
+          )
+        } else {
+          outcome = {
+            effect: 'refused',
+            completion: 'not_started',
+            route: 'accessibility',
+            summary: `Refused to type into ${resolvedElement.ref}: direct set_value is unavailable and this backend cannot focus the field without activating it.`,
+            uncertain: false,
+          }
+        }
+      } else if (step.action === 'press') {
+        outcome = await this.adapter.pressKey(
+          liveWindow,
+          step.key!,
+          step.modifiers,
+          signal,
+          { deliveryMode },
+        )
+      } else {
+        if (typeof step.x === 'number' && typeof step.y === 'number') usedPixelCoords = true
+        const sx = typeof step.x === 'number' ? Math.round(step.x) : Math.round(liveWindow.bounds.width / 2)
+        const sy = typeof step.y === 'number' ? Math.round(step.y) : Math.round(liveWindow.bounds.height / 2)
+        outcome = await this.adapter.scroll(
+          liveWindow,
+          sx,
+          sy,
+          step.direction!,
+          step.amount ?? 3,
+          signal,
+          { deliveryMode },
+        )
+      }
+    } catch (error) {
+      return { ok: false, error: `Desktop action failed: ${errorMessage(error)}` }
+    }
+
+    return { ok: true, outcome, usedPixelCoords }
   }
 
   private async verifyLeaseAndWindow(
