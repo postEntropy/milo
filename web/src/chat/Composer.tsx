@@ -622,7 +622,10 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
       <div className="composer-box">
         {draftStorageError && <div className="composer-upload-error" role="alert">This draft could not be saved on this device.</div>}
         {uploadError && <div className="composer-upload-error" role="alert">{uploadError}</div>}
-        {files.length > 0 && <div className="composer-files" aria-live="polite">{files.map((file, index) => <span className="composer-file" key={`${file.name}-${file.size}-${file.lastModified}`}>{isImage(file.type) ? <LocalImage file={file} /> : file.name}<button type="button" aria-label={`Remove ${file.name}`} title={`Remove ${file.name}`} onClick={() => setFiles((current) => { const next = current.filter((_, item) => item !== index); setBoundedFileDraft(fileDrafts.current, draftKey, next); return next })}><Icon name="x" size={12} /></button></span>)}</div>}
+        {files.length > 0 && <div className="composer-files" aria-live="polite">{files.map((file, index) => {
+          const image = isImage(file.type)
+          return <span className={`composer-file${image ? ' is-image' : ''}`} key={`${file.name}-${file.size}-${file.lastModified}`}>{image ? <LocalImage file={file} /> : file.name}<button type="button" aria-label={`Remove ${file.name}`} title={`Remove ${file.name}`} onClick={() => setFiles((current) => { const next = current.filter((_, item) => item !== index); setBoundedFileDraft(fileDrafts.current, draftKey, next); return next })}><Icon name="x" size={12} /></button></span>
+        })}</div>}
         {palette.length > 0 && <div className="command-menu" role="listbox" aria-label="Commands">
           {palette.map((command, index) => <button className={`command-option ${index === highlight ? 'active' : ''}`} type="button" role="option" aria-selected={index === highlight} key={command.name} onMouseEnter={() => setHighlight(index)} onClick={() => choose(command.name)}><code className="command-name">/{command.name}</code><small>{command.hint}</small></button>)}
         </div>}

@@ -806,9 +806,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .composer-files { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); padding: var(--space-4) var(--space-6) 0; }
 .composer-upload-error { padding: var(--space-4) var(--space-7) 0; color: var(--danger); font-size: var(--text-xs); }
 .composer-file { display: inline-flex; align-items: center; gap: var(--space-3); border: 0; border-radius: var(--radius-sm); background: var(--surface-warm); padding: var(--space-3) var(--space-4); color: var(--muted); font-size: var(--text-xs); }
-.composer-file .local-image img { width: 72px; height: 72px; object-fit: cover; border: 0; border-radius: var(--radius-sm); }
-.composer-file .local-image { padding: 0; background: transparent; }
+.composer-file.is-image { position: relative; overflow: hidden; padding: 0; border-radius: var(--radius-md); background: transparent; }
+.composer-file .local-image { display: block; padding: 0; background: transparent; }
+.composer-file .local-image img { display: block; width: 72px; height: 72px; object-fit: cover; border: 0; border-radius: var(--radius-md); }
 .composer-file button { display: inline-flex; border: 0; border-radius: 50%; background: var(--surface); padding: var(--space-2); color: var(--fg); cursor: pointer; }
+.composer-file.is-image button { position: absolute; top: var(--space-2); right: var(--space-2); display: grid; width: 20px; height: 20px; place-items: center; padding: 0; background: rgb(0 0 0 / 60%); color: #fff; backdrop-filter: blur(6px); transition: background var(--motion-fast); }
+.composer-file.is-image button:hover { background: rgb(0 0 0 / 78%); }
 /* Leading attach control balanced with the trailing send button. */
 .composer-pill.attach-button { display: inline-flex; width: var(--control-md); height: var(--control-md); flex: none; align-items: center; justify-content: center; border: 0; border-radius: 50%; background: transparent; padding: 0; color: var(--fg-2); }
 .composer-pill.attach-button:hover { background: color-mix(in oklab, var(--fg) 8%, transparent); color: var(--fg); }
