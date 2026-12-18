@@ -157,14 +157,6 @@ struct Composer: View {
                     .padding(.horizontal, MiloTheme.margin)
             }
 
-            // The files, above the field they will be sent with: the same place the
-            // quotation takes, so both read as part of the message being written.
-            if !drafts.isEmpty {
-                DraftStrip(drafts: drafts) { draft in
-                    drafts.removeAll { $0.id == draft.id }
-                }
-            }
-
             // What `/` offers, above the field: the browser's own palette, drawn from the
             // daemon's catalog so the two surfaces cannot drift.
             if !palette.isEmpty {
@@ -184,6 +176,12 @@ struct Composer: View {
             // keeps the controls on the field's own line, with the provider mark beside send
             // to open the model picker. One composer, placed two ways.
             VStack(spacing: MiloTheme.Space.one) {
+                if !drafts.isEmpty {
+                    DraftStrip(drafts: drafts) { draft in
+                        drafts.removeAll { $0.id == draft.id }
+                    }
+                }
+
                 if work {
                     field
                         .padding(.leading, MiloTheme.Space.two + Self.markLead)
@@ -211,6 +209,7 @@ struct Composer: View {
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: !palette.isEmpty)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: !mentionOptions.isEmpty)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: drafts.isEmpty)
         .onChange(of: draft) { oldValue, newValue in
             pickedMentions = PickedMention.adjust(from: oldValue, to: newValue, current: pickedMentions)
         }

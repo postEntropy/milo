@@ -138,9 +138,11 @@ struct DraftStrip: View {
                     item(draft)
                 }
             }
-            .padding(.vertical, MiloTheme.Space.one)
+            .padding(.horizontal, MiloTheme.Space.three)
+            .padding(.top, MiloTheme.Space.two)
+            .padding(.bottom, MiloTheme.Space.one)
         }
-        .padding(.horizontal, MiloTheme.margin)
+        .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
     }
 
     @ViewBuilder
@@ -198,7 +200,7 @@ struct DraftStrip: View {
         .padding(.leading, MiloTheme.Space.three)
         .padding(.trailing, MiloTheme.Space.one)
         .padding(.vertical, MiloTheme.Space.one)
-        .glassEffect(.regular, in: Capsule())
+        .background(Capsule().fill(MiloTheme.surface))
     }
 }
 
