@@ -477,7 +477,7 @@ struct MessageToolbar: View {
             }
             // SF's branch arrows each carry a triangle, and at this size the triangle is
             // the whole mark; the branch alone reads as the one thing it says.
-            menuItem("Fork session from here", "arrow.branch", disabled: model.busy) {
+            menuItem("Fork session from here", "arrow.triangle.branch", disabled: model.busy) {
                 Task { await model.fork(from: turn) }
             }
             if let raw = message.raw {

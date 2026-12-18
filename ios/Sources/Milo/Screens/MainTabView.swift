@@ -75,6 +75,7 @@ struct MainTabView: View {
                     }
                 }
                 .padding(.top, -200)
+                .padding(.bottom, showsTabBar ? 0 : -200)
             }
 
             if showsTabBar {
@@ -85,7 +86,7 @@ struct MainTabView: View {
         .miloWallpaperBackground()
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottomSafeArea = $0 }
         .environment(\.symbolVariants, .none)
-        .animation(showsTabBar ? .spring(response: 0.28, dampingFraction: 0.88) : nil, value: showsTabBar)
+        .animation(.spring(response: 0.28, dampingFraction: 0.88), value: showsTabBar)
         .sensoryFeedback(.selection, trigger: selectedTab)
         .task { await model.start(at: account) }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in

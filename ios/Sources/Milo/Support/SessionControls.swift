@@ -108,7 +108,7 @@ func sessionActions(
     onDelete: @escaping () -> Void
 ) -> some View {
     menuItem("Rename", "character.cursor.ibeam", action: onRename)
-    menuItem("Traces", "chart.bar.xaxis", action: onTraces)
+    menuItem("Traces", "waveform.path.ecg", action: onTraces)
     if let onExport {
         menuItem("Export", "arrow.down.doc", action: onExport)
     }
