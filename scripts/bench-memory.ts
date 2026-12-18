@@ -2,7 +2,11 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { SqliteMemory } from '../src/core/memory/sqlite.js'
+import { deepStrictEqual } from 'node:assert'
+import { DatabaseSync } from 'node:sqlite'
+import { toMatchQuery } from '../src/core/memory/sql.js'
+import { scopeKey } from '../src/core/memory/types.js'
+import { RECALL_SQL, sqliteMemoryFile, SqliteMemory } from '../src/core/memory/sqlite.js'
 import { TurnIndex } from '../src/core/memory/turns.js'
 import type { Memory, MemoryInput, MemoryScope } from '../src/core/memory/types.js'
 
@@ -57,6 +61,36 @@ async function writeLatency(memory: Memory, runs: number): Promise<number[]> {
   return samples
 }
 
+// Compare only the reverse conflict lookup on the same synthetic notes.
+function comparePlans(dir: string) {
+  const db = new DatabaseSync(sqliteMemoryFile(dir), { readOnly: true })
+  try {
+    const indexed = RECALL_SQL.replace('other where other.scope', 'other indexed by memories_conflicts where other.scope')
+    if (indexed === RECALL_SQL) throw new Error('Update the benchmark for the current conflict lookup')
+    const at = Number.MAX_SAFE_INTEGER
+    const args = [toMatchQuery(QUERIES[1]!), scopeKey(SCOPE), null, 0, at, at, 5]
+    const current = db.prepare(RECALL_SQL)
+    const candidate = db.prepare(indexed)
+    for (const sql of [RECALL_SQL, indexed]) {
+      console.log(db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(row => row.detail).join(' · '))
+    }
+    const samples = [[], []] as [number[], number[]]
+    for (let i = 0; i < 5; i++) {
+      const [before, after] = [current, candidate].map((stmt, index) => {
+        const start = performance.now()
+        const rows = stmt.all(...args)
+        samples[index]!.push(performance.now() - start)
+        return rows
+      })
+      deepStrictEqual(after, before)
+      if (before?.length !== 5) throw new Error('Expected five matches')
+    }
+    console.log('Broad query, median of 5 (ms), current vs conflict index:', samples.map(values => percentile(values, 50).toFixed(2)))
+  } finally {
+    db.close()
+  }
+}
+
 async function measure(label: string, memory: Memory, size: number) {
   // Seeded in batches: one call per item measures the seed, not the store.
   const items = seed(size)
@@ -64,6 +98,7 @@ async function measure(label: string, memory: Memory, size: number) {
     await memory.remember(SCOPE, items.slice(i, i + 50))
   }
 
+  if (size === 5000) comparePlans(path.join(dir, 'large'))
   const recall = await recallLatency(memory, RUNS)
   const write = await writeLatency(memory, Math.max(20, Math.floor(RUNS / 10)))
 
