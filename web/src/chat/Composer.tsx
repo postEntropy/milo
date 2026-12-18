@@ -596,7 +596,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
 
   return (
     <div className="composer-shell">
-      <div className="queue-list" aria-live="polite">{queued > 0 && <div className="queue-chip"><Icon name="history" size={14} /> {queued} {queued === 1 ? 'message queued' : 'messages queued'}</div>}
+      <div className="queue-list" aria-live="polite">
         {jobs && jobs.length > 0 && <div className="job-strip">
           {jobs.map((job) => {
             const open = openJob === job.id
@@ -620,6 +620,9 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
         <button type="button" className="plan-approve" disabled={!planReady || busy} onClick={onApprovePlan}>Approve plan</button>
       </div>}
       <div className="composer-box">
+        <div role="status" className="composer-queue">
+          {queued > 0 && <><Icon name="clock" size={14} />{queued} {queued === 1 ? 'message queued' : 'messages queued'}</>}
+        </div>
         {draftStorageError && <div className="composer-upload-error" role="alert">This draft could not be saved on this device.</div>}
         {uploadError && <div className="composer-upload-error" role="alert">{uploadError}</div>}
         {files.length > 0 && <div className="composer-files" aria-live="polite">{files.map((file, index) => {
