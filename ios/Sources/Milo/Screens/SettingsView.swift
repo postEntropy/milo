@@ -57,13 +57,21 @@ struct SettingsView: View {
                 // category, an icon and its name. The value each one holds is read on
                 // its own page, not previewed here.
                 Section {
-                    category("Provider & model", icon: "cpu", warning: model.hasMissingCredential(in: ["provider"])) {
+                    category(
+                        "Provider & model",
+                        icon: "cpu",
+                        warning: model.missingCredential("provider").map { $0.provider == "chatgpt" ? "Not signed in" : "Missing key" }
+                    ) {
                         ProviderSettingsView()
                     }
                     category("API keys", icon: "key") {
                         ApiKeysSettingsView()
                     }
-                    category("Memory", icon: "cylinder", warning: model.hasMissingCredential(in: ["embedding"])) {
+                    category(
+                        "Memory",
+                        icon: "cylinder",
+                        warning: model.hasMissingCredential(in: ["embedding"]) ? "Missing key" : nil
+                    ) {
                         MemorySettingsView(onOpenSession: { id in
                             dismiss()
                             onOpenSession?()
@@ -72,13 +80,21 @@ struct SettingsView: View {
                             }
                         })
                     }
-                    category("Gateways", icon: "server.rack", warning: model.hasMissingCredential(in: ["gateway"])) {
+                    category(
+                        "Gateways",
+                        icon: "server.rack",
+                        warning: model.hasMissingCredential(in: ["gateway"]) ? "Missing token" : nil
+                    ) {
                         GatewaysSettingsView()
                     }
                     category("Web", icon: "globe") {
                         WebSettingsView()
                     }
-                    category("Tools", icon: "wrench.and.screwdriver", warning: model.hasMissingCredential(in: ["search", "google"])) {
+                    category(
+                        "Tools",
+                        icon: "wrench.and.screwdriver",
+                        warning: toolsWarningText
+                    ) {
                         ToolsSettingsView(onOpenSession: {
                             dismiss()
                             onOpenSession?()
@@ -87,7 +103,11 @@ struct SettingsView: View {
                     category("MCP", icon: "puzzlepiece.extension") {
                         McpSettingsView()
                     }
-                    category("Permissions", icon: "shield", warning: model.hasMissingCredential(in: ["classifier"])) {
+                    category(
+                        "Permissions",
+                        icon: "shield",
+                        warning: model.missingCredential("classifier").map { $0.env != nil ? "Missing key" : "Reviewer off" }
+                    ) {
                         PermissionsSettingsView()
                     }
                     category("Appearance", icon: "paintpalette") {
@@ -160,12 +180,21 @@ struct SettingsView: View {
             }
     }
 
+    private var toolsWarningText: String? {
+        let searchMissing = model.hasMissingCredential(in: ["search"])
+        let googleMissing = model.hasMissingCredential(in: ["google"])
+        if searchMissing && googleMissing { return "Needs setup" }
+        if searchMissing { return "Missing key" }
+        if googleMissing { return "Not connected" }
+        return nil
+    }
+
     /// One category: its icon, its name, and the page behind it. Nothing about what is
     /// set appears here — the value belongs on the page, once.
     private func category<Destination: View>(
         _ title: String,
         icon: String,
-        warning: Bool = false,
+        warning: String? = nil,
         @ViewBuilder destination: () -> Destination
     ) -> some View {
         NavigationLink {
@@ -180,12 +209,14 @@ struct SettingsView: View {
                     .foregroundStyle(MiloTheme.foreground)
                     .frame(width: 24, alignment: .center)
                 Text(title)
-                if warning {
+                if let warning {
                     Spacer(minLength: 0)
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(MiloTheme.Text.small)
-                        .foregroundStyle(MiloTheme.warning)
-                        .accessibilityLabel("Missing credential")
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text(warning)
+                    }
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.warning)
                 }
             }
         }
@@ -599,30 +630,37 @@ private struct ToolsSettingsView: View {
                 NavigationLink {
                     WebSearchSettingsView()
                 } label: {
-                    LabeledContent("Web search") {
-                        HStack(spacing: 6) {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Web search")
+                                .font(MiloTheme.Text.body)
+                                .foregroundStyle(MiloTheme.foreground)
                             if model.searchMissingKey {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(MiloTheme.Text.small)
-                                    .foregroundStyle(MiloTheme.warning)
-                                    .accessibilityLabel("Missing API key")
+                                HStack(spacing: 4) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                    Text("Missing API key")
+                                }
+                                .font(MiloTheme.Text.small)
+                                .foregroundStyle(MiloTheme.warning)
                             }
-                            Text(SettingsWording.searchProvider(model.searchProvider))
-                                .foregroundStyle(MiloTheme.muted)
                         }
+                        Spacer(minLength: 0)
+                        Text(SettingsWording.searchProvider(model.searchProvider))
+                            .foregroundStyle(MiloTheme.muted)
                     }
                 }
                 NavigationLink {
                     GoogleSettingsView()
                 } label: {
                     LabeledContent("Google") {
-                        HStack(spacing: 6) {
-                            if model.googleReport?.kind == "wanted" {
+                        if model.googleReport?.kind == "wanted" {
+                            HStack(spacing: 4) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(MiloTheme.Text.small)
-                                    .foregroundStyle(MiloTheme.warning)
-                                    .accessibilityLabel("Not connected")
+                                Text("Not connected")
                             }
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.warning)
+                        } else {
                             Text(googleSummary)
                                 .foregroundStyle(MiloTheme.muted)
                         }
@@ -685,7 +723,7 @@ private struct WebSearchSettingsView: View {
                         Text("Add \(SettingsWording.searchProvider(model.searchProvider)) API key")
                     }
                 } footer: {
-                    Text("Web search needs an API key before Milo can call it.")
+                    Text("Web search needs an API key before Milo can call it. Restart Milo after adding it.")
                 }
             }
             SettingsErrorSection()
@@ -710,17 +748,20 @@ private struct WebSearchSettingsView: View {
                             .foregroundStyle(MiloTheme.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if selected, model.searchMissingKey {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                            Text("Missing API key")
+                        }
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.warning)
+                        .padding(.top, 2)
+                    }
                 }
                 Spacer(minLength: 0)
                 if selected {
-                    if model.searchMissingKey {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(MiloTheme.warning)
-                            .accessibilityLabel("Missing API key")
-                    } else {
-                        Image(systemName: "checkmark")
-                            .foregroundStyle(MiloTheme.accent)
-                    }
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(MiloTheme.accent)
                 }
             }
             .contentShape(Rectangle())
