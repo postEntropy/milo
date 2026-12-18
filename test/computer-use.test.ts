@@ -3357,4 +3357,81 @@ describe('Computer Use capability', () => {
     expect(openRes.content).toContain('direct `type` on an editable `ref` works in the background without foreground permission')
     expect(openRes.content).toContain('only synthetic key/pointer input requires the Hyprland input plugin or approved `foreground` delivery')
   })
+
+  it('strips the misleading focus hint on foreground unsupported_layout refusals and tells computer_run to fall back to UI controls', async () => {
+    let innerSystemPrompt = ''
+    const adapter = makeFakeAdapter({
+      pressKey: async () => ({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'global_input',
+        summary: 'Key injection refused.',
+        uncertain: false,
+        errorCode: 'foreground_unavailable',
+        error:
+          "foreground_unavailable (unsupported_layout): unsupported_layout\nNext: The window could not be brought forward, so nothing was sent. List the app's windows, check the window still exists, then retry or act by element instead.",
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+    const openTool = registry.get('computer_open')!
+    const ctx = {
+      cwd: process.cwd(),
+      turnId: 'turn-unsupported-layout',
+      computer: manager,
+      computerAllowed: true,
+      visionConfirmed: false,
+      signal: new AbortController().signal,
+    }
+    const openRes = await openTool.execute({ windowId: '94321041156240' }, ctx)
+    expect(openRes.isError).toBeUndefined()
+
+    const actRes = await manager.act({
+      turnId: 'turn-unsupported-layout',
+      input: { action: 'press', key: 'h', modifiers: ['ctrl'], deliveryMode: 'foreground' },
+      visionConfirmed: false,
+    })
+    expect(actRes.ok).toBe(true)
+    if (actRes.ok) {
+      expect(actRes.result.outcome.effect).toBe('refused')
+      expect(actRes.result.outcome.error).toBe('foreground_unavailable (unsupported_layout): unsupported_layout')
+      expect(actRes.result.outcome.error).not.toContain('could not be brought forward')
+      expect(actRes.result.outcome.hint).toContain('Prefer clicking UI controls with delivery_mode:"foreground" or AT-SPI element refs.')
+    }
+
+    let callIdx = 0
+    const fakeProvider: Provider = {
+      id: 'fake',
+      stream: async function* (req: ChatRequest): AsyncIterable<StreamEvent> {
+        callIdx += 1
+        if (callIdx === 1) {
+          yield { type: 'tool-call', id: 'tc-run-ul', name: 'computer_run', args: { goal: 'Open hidden files', delivery_mode: 'foreground' } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 2) {
+          innerSystemPrompt = req.system ?? ''
+          yield { type: 'text', delta: 'Stopped.' }
+          yield { type: 'done', finishReason: 'stop' }
+          return
+        }
+        yield { type: 'text', delta: 'Done.' }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+    for await (const _ev of runAgent({
+      provider: fakeProvider,
+      model: 'fake',
+      system: 'Outer system prompt',
+      tools: registry.specs(),
+      registry,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Open hidden files' }] }],
+      permission: { policy: new DefaultPermissionPolicy({ mode: 'yolo' }), ask: async () => ({ allowed: true }) },
+      context: ctx,
+    })) {
+      // drain
+    }
+    expect(innerSystemPrompt).toContain('unsupported_layout')
+    expect(innerSystemPrompt).toContain('fall back to clicking UI controls / AT-SPI element refs')
+  })
 })
