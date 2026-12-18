@@ -143,8 +143,8 @@ describe('web protocol', () => {
       { tools: 'name', thinking: 'expanded' },
       send as never,
     )
-    expect(output[0]).toMatchObject({ event: { type: 'tool-end', images } })
-    expect(output[1]).toMatchObject({ event: { type: 'tool-end', images: undefined } })
+    expect(output[0]).toMatchObject({ event: { type: 'tool-end', result: '', images } })
+    expect(output[1]).toMatchObject({ event: { type: 'tool-end', result: '', images: undefined } })
   })
 
   it('keeps failures visible when tool lines are hidden', () => {

@@ -77,7 +77,7 @@ function applyRunEvent(state: ActiveRunState, event: AgentEvent, level: ToolLeve
       const args = state.toolArgs.get(event.id)
       state.toolArgs.delete(event.id)
       const existing = state.toolsById.get(event.id)
-      const outcome = level === 'full' ? toolResult(event.result) : ''
+      const outcome = level === 'full' ? toolResult(event.result, event.name, event.isError) : ''
       const images =
         level === 'full' && event.persistedImages?.length
           ? registerToolImages(event.name, args, event.persistedImages, register)

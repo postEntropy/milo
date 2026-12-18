@@ -415,7 +415,10 @@ export function changeCounts(change: FileChange[] | undefined): string {
  * One function, so the live turn and a session read back from disk hand a surface the
  * same string, and the two drawable surfaces cannot cut it two ways.
  */
-export function toolResult(content: string): string {
+export function toolResult(content: string, name?: string, isError = false): string {
+  // For `view_image`, `input` already shows `path:` and the expanded row draws the image itself;
+  // repeating `Looking at <path>.` adds nothing unless the call failed.
+  if (!isError && name === 'view_image' && content.startsWith('Looking at ')) return ''
   const text = content.replace(/\s+$/, '')
   return text.length > RESULT_LIMIT ? `${text.slice(0, RESULT_LIMIT - 1)}…` : text
 }

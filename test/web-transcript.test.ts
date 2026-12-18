@@ -319,12 +319,15 @@ describe('transcriptOf — the second copy, without the tool output', () => {
       },
     ]
 
-    expect(toolParts(messages)[0]).toMatchObject({
+    const parts = toolParts(messages)
+    expect(parts[0]).toMatchObject({
       tool: {
         name: 'view_image',
+        input: 'path: /tmp/milo-1000/scratch/current.png',
         images: [{ id: '/milo/images/abc.png', name: 'current.png', mimeType: 'image/png' }],
       },
     })
+    expect(parts[0]?.kind === 'tool' ? parts[0].tool.result : undefined).toBeUndefined()
     expect(toolParts(messages, 'name')[0]).not.toMatchObject({ tool: { images: expect.anything() } })
   })
 

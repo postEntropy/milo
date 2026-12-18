@@ -52,7 +52,7 @@ export function displayEvent(event: AgentEvent, turnId: string, display: Display
     // back with, and below it the line is a name alone, so the result is not offered at
     // all. Empty rather than absent, because the event's own shape carries a string — the
     // surfaces read an empty result as "draw nothing".
-    const result = display.tools === 'full' ? toolResult(event.result) : ''
+    const result = display.tools === 'full' ? toolResult(event.result, event.name, event.isError) : ''
     const change = display.tools === 'full' ? event.change : undefined
     const preview = display.tools === 'full' ? event.preview : undefined
     const images = display.tools === 'full' && event.images && event.images.length > 0 ? event.images : undefined

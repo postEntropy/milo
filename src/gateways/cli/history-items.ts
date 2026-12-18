@@ -187,7 +187,7 @@ function pushAssistantMessage(
       if (mark) {
         const { value: detail } = toolParts(part.name, mark.text)
         const counts = display.tools === 'full' ? changeCounts(outcome?.change) : ''
-        const result = display.tools === 'full' && outcome ? toolResult(outcome.result) : ''
+        const result = display.tools === 'full' && outcome ? toolResult(outcome.result, part.name, outcome.failed) : ''
         const change = display.tools === 'full' ? outcome?.change : undefined
         items.push({
           kind: 'tool',
@@ -201,7 +201,7 @@ function pushAssistantMessage(
         })
       } else if (drawsToolFailure(part.name) && outcome?.failed === true) {
         const detail = display.tools === 'name' ? '' : toolDetail(part.args)
-        const result = display.tools === 'full' ? toolResult(outcome.result) : ''
+        const result = display.tools === 'full' ? toolResult(outcome.result, part.name, outcome.failed) : ''
         const change = display.tools === 'full' ? outcome.change : undefined
         items.push({
           kind: 'tool',

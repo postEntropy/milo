@@ -140,7 +140,7 @@ export function transcriptOf(
   ): { state?: ToolState; result?: string; change?: FileChange[]; images?: FrameAttachment[] } => {
     const outcome = outcomes.get(id)
     if (!outcome) return {}
-    const result = level === 'full' ? toolResult(outcome.result) : ''
+    const result = level === 'full' ? toolResult(outcome.result, name, outcome.failed) : ''
     const change = level === 'full' ? outcome.change : undefined
     const images =
       level === 'full' && outcome.images?.length

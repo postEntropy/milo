@@ -229,6 +229,13 @@ describe('toolResult', () => {
     // A result at the ceiling is not cut.
     expect(toolResult('y'.repeat(4000))).toBe('y'.repeat(4000))
   })
+
+  it('drops the redundant Looking at line for successful view_image calls while keeping errors', () => {
+    expect(toolResult('Looking at /tmp/tela.png.', 'view_image', false)).toBe('')
+    expect(toolResult('Could not look at /tmp/tela.png: ENOENT', 'view_image', true)).toBe(
+      'Could not look at /tmp/tela.png: ENOENT',
+    )
+  })
 })
 
 describe('toolResultPreview', () => {
