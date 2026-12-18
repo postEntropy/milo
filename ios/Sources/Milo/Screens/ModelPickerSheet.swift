@@ -58,7 +58,7 @@ struct ModelPickerSheet: View {
                     } label: {
                         HStack(spacing: MiloTheme.Space.two) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(displayTitle(for: entry))
+                                Text(entry.displayTitle)
                                     .foregroundStyle(MiloTheme.foreground)
                                     .lineLimit(sizeCategory.isAccessibilityCategory ? 3 : 1)
                                 if let note = displayNote(for: entry) {
@@ -228,14 +228,6 @@ struct ModelPickerSheet: View {
     /// Why the section is empty: the reason the catalog never came, the field matching
     /// nothing in one that did, or a catalog that holds nothing at all — the browser's own
     /// words for the last.
-    private func displayTitle(for entry: ModelInfo) -> String {
-        guard let name = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !name.isEmpty else {
-            return entry.title
-        }
-        return name.replacingOccurrences(of: "-", with: " ")
-    }
-
     private func displayNote(for entry: ModelInfo) -> String? {
         guard let name = entry.name?.trimmingCharacters(in: .whitespacesAndNewlines),
               !name.isEmpty else {
@@ -243,7 +235,7 @@ struct ModelPickerSheet: View {
         }
         let slug = entry.title
         guard let note = entry.note, !note.isEmpty else {
-            return slug == displayTitle(for: entry) ? nil : slug
+            return slug == entry.displayTitle ? nil : slug
         }
         if note == name {
             return slug

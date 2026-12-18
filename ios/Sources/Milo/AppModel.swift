@@ -283,6 +283,15 @@ final class AppModel {
         return String(modelName[modelName.index(after: slash)...])
     }
 
+    /// Friendly display name for the current model, matching the model picker.
+    var modelDisplayName: String {
+        if modelName.isEmpty { return "—" }
+        if let entry = models.first(where: { $0.id == modelName }) {
+            return entry.displayTitle
+        }
+        return modelLabel
+    }
+
     /// Counters, not flags: a haptic fires on an edge, so what it watches is the
     /// moment the answer begins and the moment it lands. `busy` cannot be the
     /// trigger — it goes up on the send — and neither can `turn-start`, which the

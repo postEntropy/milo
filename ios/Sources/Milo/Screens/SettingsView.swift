@@ -206,9 +206,7 @@ private struct ProviderSettingsView: View {
         List {
             Section("Model") {
                 Button { picker = true } label: {
-                    // The id in full: a settings screen is where the exact name is
-                    // information rather than noise.
-                    LabeledContent("Model", value: model.modelName.isEmpty ? "—" : model.modelName)
+                    LabeledContent("Model", value: model.modelDisplayName)
                 }
             }
             // How hard the model thinks: the same slider the picker carries, so the value
@@ -273,42 +271,23 @@ private struct ProviderSettingsView: View {
                 if model.chatGpt?.signedIn == true {
                     let accounts = chatGptAccounts
                     ForEach(accounts) { account in
-                        HStack(spacing: 12) {
-                            Button {
+                        let title = account.email ?? account.accountId
+                        let plan = account.planName ?? account.planType.map { $0.prefix(1).uppercased() + String($0.dropFirst()) }
+                        ProviderAccountRow(
+                            title: title,
+                            subtitle: accountSubtitle(detail: plan, active: account.active),
+                            active: account.active,
+                            actionTitle: "Sign out",
+                            actionAccessibilityLabel: "Sign out \(title)",
+                            busy: false,
+                            onSelect: {
                                 guard !account.active else { return }
                                 Task { await model.switchProviderAccount(providerId: "chatgpt", accountId: account.accountId) }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(account.email ?? account.accountId)
-                                            .font(MiloTheme.Text.body)
-                                            .foregroundStyle(MiloTheme.foreground)
-                                        if let plan = account.planName ?? account.planType.map({ $0.prefix(1).uppercased() + String($0.dropFirst()) }), !plan.isEmpty {
-                                            Text(account.active ? "\(plan) · Active" : plan)
-                                                .font(MiloTheme.Text.small)
-                                                .foregroundStyle(MiloTheme.muted)
-                                        } else if account.active {
-                                            Text("Active")
-                                                .font(MiloTheme.Text.small)
-                                                .foregroundStyle(MiloTheme.muted)
-                                        }
-                                    }
-                                    Spacer()
-                                    if account.active {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(MiloTheme.accent)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            Button("Sign out", role: .destructive) {
+                            },
+                            onAction: {
                                 Task { await model.signOutChatGpt(accountId: account.accountId) }
                             }
-                            .font(MiloTheme.Text.small)
-                            .buttonStyle(.borderless)
-                        }
+                        )
                     }
                     if let error = model.chatGpt?.error, !error.isEmpty {
                         Text(error)
@@ -392,6 +371,12 @@ private struct ProviderSettingsView: View {
         .sheet(item: $customDraft) { draft in
             CustomProviderSheet(draft: draft)
         }
+        .task(id: model.providerId) {
+            if !model.providerId.isEmpty,
+               model.catalogProvider != model.providerId || model.models.isEmpty {
+                await model.loadModels(from: model.providerId)
+            }
+        }
     }
 
     private var chatGptAccounts: [SettingsOverview.ChatGptAccountSummary] {
@@ -420,6 +405,60 @@ private struct ProviderSettingsView: View {
             keyText = "No key"
         }
         return base.isEmpty ? keyText : "\(base) · \(keyText)"
+    }
+}
+
+private func accountSubtitle(detail: String?, active: Bool) -> String? {
+    let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !trimmed.isEmpty {
+        return active ? "\(trimmed) · Active" : trimmed
+    }
+    return active ? "Active" : nil
+}
+
+private struct ProviderAccountRow: View {
+    let title: String
+    let subtitle: String?
+    let active: Bool
+    let actionTitle: String
+    let actionAccessibilityLabel: String
+    let busy: Bool
+    let onSelect: () -> Void
+    let onAction: () -> Void
+
+    var body: some View {
+        HStack(spacing: MiloTheme.Space.two) {
+            Button(action: onSelect) {
+                HStack(spacing: MiloTheme.Space.two) {
+                    Circle()
+                        .fill(active ? MiloTheme.accent : MiloTheme.muted.opacity(0.4))
+                        .frame(width: 6, height: 6)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(MiloTheme.Text.base)
+                            .foregroundStyle(MiloTheme.foreground)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(MiloTheme.Text.small)
+                                .foregroundStyle(MiloTheme.muted)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: MiloTheme.Space.two)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(busy)
+
+            Button(actionTitle, role: .destructive, action: onAction)
+                .font(MiloTheme.Text.small)
+                .buttonStyle(.borderless)
+                .disabled(busy)
+                .accessibilityLabel(actionAccessibilityLabel)
+        }
     }
 }
 
@@ -2058,47 +2097,30 @@ private struct ApiKeysSettingsView: View {
             if group == .providers, !accounts.isEmpty {
                 VStack(spacing: 6) {
                     ForEach(accounts) { account in
-                        HStack(spacing: 10) {
-                            Button {
+                        ProviderAccountRow(
+                            title: account.label,
+                            subtitle: accountSubtitle(detail: account.detail, active: account.active),
+                            active: account.active,
+                            actionTitle: "Remove",
+                            actionAccessibilityLabel: "Remove \(account.label)",
+                            busy: busy,
+                            onSelect: {
                                 guard !account.active, !busy else { return }
                                 busy = true
                                 Task {
                                     await model.switchProviderAccount(providerId: id, accountId: account.id)
                                     busy = false
                                 }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Circle()
-                                        .fill(account.active ? MiloTheme.accent : MiloTheme.muted.opacity(0.4))
-                                        .frame(width: 6, height: 6)
-                                    Text(account.label)
-                                        .font(MiloTheme.Text.small.weight(.medium))
-                                        .foregroundStyle(MiloTheme.foreground)
-                                    if let detail = account.detail, !detail.isEmpty {
-                                        Text(detail)
-                                            .font(MiloTheme.Text.small)
-                                            .foregroundStyle(MiloTheme.muted)
-                                    }
-                                    Spacer()
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            Button(role: .destructive) {
+                            },
+                            onAction: {
                                 guard !busy else { return }
                                 busy = true
                                 Task {
                                     await model.removeProviderAccount(providerId: id, accountId: account.id)
                                     busy = false
                                 }
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(MiloTheme.danger)
                             }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel("Remove \(account.label)")
-                        }
+                        )
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.sm))

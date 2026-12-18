@@ -150,6 +150,15 @@ struct ModelInfo: Decodable, Identifiable, Hashable {
     /// What the row says, falling back to the id against a daemon that sends no
     /// label at all.
     var title: String { label ?? id }
+
+    /// The friendly display name used by the model picker and settings row.
+    var displayTitle: String {
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else {
+            return title
+        }
+        return name.replacingOccurrences(of: "-", with: " ")
+    }
 }
 
 /// The daemon's `/api` surface. Every call carries this device's token; nothing
