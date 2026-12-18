@@ -270,6 +270,67 @@ private struct ProviderSettingsView: View {
                 Text("Connect any OpenAI-compatible, Anthropic, or local endpoint with its own API key.")
             }
             Section {
+                if model.chatGpt?.signedIn == true {
+                    let accounts = chatGptAccounts
+                    ForEach(accounts) { account in
+                        HStack(spacing: 12) {
+                            Button {
+                                guard !account.active else { return }
+                                Task { await model.switchProviderAccount(providerId: "chatgpt", accountId: account.accountId) }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(account.email ?? account.accountId)
+                                            .font(MiloTheme.Text.body)
+                                            .foregroundStyle(MiloTheme.foreground)
+                                        if let plan = account.planName ?? account.planType.map({ $0.prefix(1).uppercased() + String($0.dropFirst()) }), !plan.isEmpty {
+                                            Text(account.active ? "\(plan) · Active" : plan)
+                                                .font(MiloTheme.Text.small)
+                                                .foregroundStyle(MiloTheme.muted)
+                                        } else if account.active {
+                                            Text("Active")
+                                                .font(MiloTheme.Text.small)
+                                                .foregroundStyle(MiloTheme.muted)
+                                        }
+                                    }
+                                    Spacer()
+                                    if account.active {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(MiloTheme.accent)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Button("Sign out", role: .destructive) {
+                                Task { await model.signOutChatGpt(accountId: account.accountId) }
+                            }
+                            .font(MiloTheme.Text.small)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    if let error = model.chatGpt?.error, !error.isEmpty {
+                        Text(error)
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.danger)
+                        Button("Sign in again") {
+                            Task { await model.signInChatGpt(fresh: true) }
+                        }
+                    }
+                    if model.chatGptLogin == nil {
+                        Button("Add account") {
+                            Task { await model.signInChatGpt(fresh: true) }
+                        }
+                    }
+                } else if model.chatGptLogin == nil {
+                    Button("Sign in with ChatGPT") {
+                        Task { await model.signInChatGpt() }
+                    }
+                    Text("Uses the ChatGPT (Codex) subscription instead of an API key.")
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.muted)
+                }
                 if let prompt = model.chatGptLogin {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Open the sign-in page and enter this code:")
@@ -319,34 +380,6 @@ private struct ProviderSettingsView: View {
                         Button("Cancel") { model.cancelChatGptSignIn() }
                             .font(MiloTheme.Text.small)
                     }
-                } else if model.chatGpt?.signedIn == true {
-                    LabeledContent("Account", value: model.chatGpt?.email ?? "Signed in")
-                    if let plan = model.chatGpt?.planType, !plan.isEmpty {
-                        // The daemon spells the name; the fallback keeps an older daemon's
-                        // claim readable on the phone.
-                        LabeledContent("Plan", value: model.chatGpt?.planName ?? plan.prefix(1).uppercased() + String(plan.dropFirst()))
-                    }
-                    if let error = model.chatGpt?.error, !error.isEmpty {
-                        Text(error)
-                            .font(MiloTheme.Text.small)
-                            .foregroundStyle(MiloTheme.danger)
-                        Button("Sign in again") {
-                            Task { await model.signInChatGpt() }
-                        }
-                    }
-                    Button("Sign out", role: .destructive) {
-                        Task { await model.signOutChatGpt() }
-                    }
-                    Text("Choose a ChatGPT model above to use the subscription.")
-                        .font(MiloTheme.Text.small)
-                        .foregroundStyle(MiloTheme.muted)
-                } else {
-                    Button("Sign in with ChatGPT") {
-                        Task { await model.signInChatGpt() }
-                    }
-                    Text("Uses the ChatGPT (Codex) subscription instead of an API key.")
-                        .font(MiloTheme.Text.small)
-                        .foregroundStyle(MiloTheme.muted)
                 }
             } header: {
                 Text("ChatGPT")
@@ -359,6 +392,21 @@ private struct ProviderSettingsView: View {
         .sheet(item: $customDraft) { draft in
             CustomProviderSheet(draft: draft)
         }
+    }
+
+    private var chatGptAccounts: [SettingsOverview.ChatGptAccountSummary] {
+        if let list = model.chatGpt?.accounts, !list.isEmpty { return list }
+        guard model.chatGpt?.signedIn == true else { return [] }
+        return [
+            SettingsOverview.ChatGptAccountSummary(
+                accountId: model.chatGpt?.activeAccountId ?? "active",
+                email: model.chatGpt?.email,
+                planType: model.chatGpt?.planType,
+                planName: model.chatGpt?.planName,
+                expiresAt: model.chatGpt?.expiresAt,
+                active: true
+            ),
+        ]
     }
 
     private func customSummary(id: String, config: SettingsOverview.ProviderConfig) -> String {
@@ -1911,6 +1959,7 @@ private struct ApiKeysSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var editing: String?
     @State private var draft = ""
+    @State private var labelDraft = ""
     @State private var busy = false
     @State private var removingKey: (group: KeyGroup, id: String, name: String)?
     @FocusState private var typing: Bool
@@ -1979,7 +2028,8 @@ private struct ApiKeysSettingsView: View {
         let configured = state?.set == true
         let slot = "\(group.rawValue):\(id)"
         let open = editing == slot
-        VStack(alignment: .leading, spacing: 6) {
+        let accounts = group == .providers ? (model.providerAccounts[id] ?? []) : []
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 if group == .providers {
                     ProviderMark(id: id, size: 24)
@@ -1987,7 +2037,11 @@ private struct ApiKeysSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name(group: group, id: id))
                         .font(MiloTheme.Text.body)
-                    Text(configured ? (state?.masked ?? "Set") : "Not set")
+                    Text(
+                        group == .providers && accounts.count > 1
+                            ? "\(accounts.count) accounts"
+                            : (configured ? (state?.masked ?? "Set") : "Not set")
+                    )
                         .font(MiloTheme.Text.small)
                         .foregroundStyle(MiloTheme.muted)
                     if group == .search,
@@ -2001,7 +2055,62 @@ private struct ApiKeysSettingsView: View {
                 Spacer()
                 keyActions(group: group, id: id, configured: configured, open: open)
             }
+            if group == .providers, !accounts.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(accounts) { account in
+                        HStack(spacing: 10) {
+                            Button {
+                                guard !account.active, !busy else { return }
+                                busy = true
+                                Task {
+                                    await model.switchProviderAccount(providerId: id, accountId: account.id)
+                                    busy = false
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(account.active ? MiloTheme.accent : MiloTheme.muted.opacity(0.4))
+                                        .frame(width: 6, height: 6)
+                                    Text(account.label)
+                                        .font(MiloTheme.Text.small.weight(.medium))
+                                        .foregroundStyle(MiloTheme.foreground)
+                                    if let detail = account.detail, !detail.isEmpty {
+                                        Text(detail)
+                                            .font(MiloTheme.Text.small)
+                                            .foregroundStyle(MiloTheme.muted)
+                                    }
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Button(role: .destructive) {
+                                guard !busy else { return }
+                                busy = true
+                                Task {
+                                    await model.removeProviderAccount(providerId: id, accountId: account.id)
+                                    busy = false
+                                }
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(MiloTheme.danger)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove \(account.label)")
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.sm))
+                    }
+                }
+            }
             if open {
+                if group == .providers {
+                    TextField(accounts.isEmpty ? "Default" : "Label (e.g. Work)", text: $labelDraft)
+                        .textInputAutocapitalization(.words)
+                        .focused($typing)
+                }
                 SecureField("API key", text: $draft)
                     .textContentType(.password)
                     .textInputAutocapitalization(.never)
@@ -2012,7 +2121,17 @@ private struct ApiKeysSettingsView: View {
                     Button("Save") {
                         busy = true
                         Task {
-                            let saved = await model.saveSecret(group: group.rawValue, id: id, value: draft)
+                            let saved: Bool
+                            if group == .providers {
+                                let label = labelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                saved = await model.addProviderAccount(
+                                    providerId: id,
+                                    label: label.isEmpty ? (accounts.isEmpty ? "Default" : "Account") : label,
+                                    apiKey: draft
+                                )
+                            } else {
+                                saved = await model.saveSecret(group: group.rawValue, id: id, value: draft)
+                            }
                             busy = false
                             if saved { closeEditor() }
                         }
@@ -2035,6 +2154,11 @@ private struct ApiKeysSettingsView: View {
                 closeEditor()
             }
             .accessibilityLabel("Cancel")
+        } else if group == .providers {
+            MiloIconButton(systemName: "plus", size: 13, span: 32, disabled: busy) {
+                beginEditing(group: group, id: id, defaultLabel: (model.providerAccounts[id] ?? []).isEmpty ? "Default" : "")
+            }
+            .accessibilityLabel("Add account")
         } else if configured {
             Menu {
                 menuItem("Replace key", "key") {
@@ -2064,9 +2188,10 @@ private struct ApiKeysSettingsView: View {
         }
     }
 
-    private func beginEditing(group: KeyGroup, id: String) {
+    private func beginEditing(group: KeyGroup, id: String, defaultLabel: String = "") {
         editing = "\(group.rawValue):\(id)"
         draft = ""
+        labelDraft = defaultLabel
         typing = true
     }
 
@@ -2081,6 +2206,7 @@ private struct ApiKeysSettingsView: View {
     private func closeEditor() {
         editing = nil
         draft = ""
+        labelDraft = ""
         typing = false
     }
 }

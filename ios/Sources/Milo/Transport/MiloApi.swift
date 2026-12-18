@@ -410,8 +410,10 @@ enum MiloApi {
     /// Starts a ChatGPT sign-in. The phone always uses the one-time-code flow:
     /// the loopback callback belongs to the machine running the daemon, which a
     /// phone may not be.
-    static func chatGptLogin(_ account: Account) async throws -> SettingsOverview.ChatGptLogin {
-        try await call("chatgpt-login", ["mode": "device"], account: account, as: SettingsOverview.ChatGptLogin.self)
+    static func chatGptLogin(_ account: Account, fresh: Bool = false) async throws -> SettingsOverview.ChatGptLogin {
+        var body: [String: Any] = ["mode": "device"]
+        if fresh { body["new"] = true }
+        return try await call("chatgpt-login", body, account: account, as: SettingsOverview.ChatGptLogin.self)
     }
 
     /// Whether the grant landed yet, for the poll the sign-in screen runs.
@@ -419,8 +421,34 @@ enum MiloApi {
         try await call("chatgpt-status", account: account, as: SettingsOverview.ChatGpt.self)
     }
 
-    static func chatGptLogout(_ account: Account) async throws {
-        _ = try await call("chatgpt-logout", account: account, as: Ack.self)
+    static func chatGptLogout(_ account: Account, accountId: String? = nil) async throws {
+        var body: [String: Any] = [:]
+        if let accountId, !accountId.isEmpty { body["accountId"] = accountId }
+        _ = try await call("chatgpt-logout", body, account: account, as: Ack.self)
+    }
+
+    static func addProviderAccount(_ account: Account, providerId: String, label: String, apiKey: String) async throws {
+        _ = try await call(
+            "provider-account-add",
+            ["providerId": providerId, "label": label, "apiKey": apiKey],
+            account: account,
+            as: Ack.self
+        )
+    }
+
+    static func switchProviderAccount(_ account: Account, providerId: String, accountId: String) async throws {
+        _ = try await call(
+            "provider-account-switch",
+            ["providerId": providerId, "accountId": accountId],
+            account: account,
+            as: Ack.self
+        )
+    }
+
+    static func removeProviderAccount(_ account: Account, providerId: String, accountId: String? = nil) async throws {
+        var body: [String: Any] = ["providerId": providerId]
+        if let accountId, !accountId.isEmpty { body["accountId"] = accountId }
+        _ = try await call("provider-account-remove", body, account: account, as: Ack.self)
     }
 
     /**
@@ -712,16 +740,40 @@ struct SettingsOverview: Decodable {
     }
 
     /// The ChatGPT (Codex) grant, as the settings screen reports it. No token
-    /// ever reaches the phone: the daemon holds it, and this is whether one is
-    /// held and who it belongs to.
-    struct ChatGpt: Decodable, Equatable {
-        let signedIn: Bool?
+    struct ChatGptAccountSummary: Decodable, Equatable, Identifiable {
+        let accountId: String
         let email: String?
         let planType: String?
         let planName: String?
         let expiresAt: Double?
+        let active: Bool
+
+        var id: String { accountId }
+    }
+
+    struct ProviderAccountSummary: Decodable, Equatable, Identifiable {
+        let id: String
+        let providerId: String
+        let kind: String
+        let label: String
+        let detail: String?
+        let active: Bool
+        let expiresAt: Double?
+    }
+
+    /// ever reaches the phone: the daemon holds it, and this is whether one is
+    /// held and who it belongs to.
+    struct ChatGpt: Decodable, Equatable {
+        let signedIn: Bool?
+        let activeAccountId: String?
+        let email: String?
+        let planType: String?
+        let planName: String?
+        let expiresAt: Double?
+        let accounts: [ChatGptAccountSummary]?
         let codexLogin: Bool?
         let error: String?
+        let loginPending: Bool?
     }
 
     /// What a started sign-in hands the phone: the device page and its one-time
@@ -913,6 +965,7 @@ struct SettingsOverview: Decodable {
     let webToken: WebToken?
     let presets: [Preset]?
     let chatgpt: ChatGpt?
+    let providerAccounts: [String: [ProviderAccountSummary]]?
     let live: Live?
     let skills: [InstalledSkill]?
     let memoryStats: MemoryStats?

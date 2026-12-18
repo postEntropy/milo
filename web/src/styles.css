@@ -1103,6 +1103,16 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .settings-key-status { flex: none; border-radius: var(--radius-pill); background: color-mix(in oklab, var(--fg) 6%, transparent); padding: 1px var(--space-4); color: var(--muted); font: var(--text-2xs) var(--font-mono); white-space: nowrap; }
 .settings-key-status.is-set { background: color-mix(in oklab, var(--success) 14%, transparent); color: var(--success); }
 .settings-key-editor { width: 100%; }
+.settings-account-list { display: flex; flex-direction: column; gap: var(--space-3); width: 100%; }
+.settings-account-item { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) var(--space-4); border-radius: var(--radius-sm); background: var(--surface); }
+.settings-account-meta { display: flex; min-width: 0; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
+.settings-account-dot { width: 6px; height: 6px; border-radius: var(--radius-pill); background: var(--muted); flex: none; }
+.settings-account-item.is-active .settings-account-dot { background: var(--accent); }
+.settings-account-label { font: var(--text-sm) var(--font-sans); color: var(--fg); font-weight: 500; }
+.settings-account-detail { font: var(--text-2xs) var(--font-mono); color: var(--muted); }
+.settings-account-form { display: flex; flex-direction: column; gap: var(--space-3); width: 100%; }
+.settings-account-fields { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(180px, 2fr); gap: var(--space-3); }
+@media (max-width: 640px) { .settings-account-fields { grid-template-columns: 1fr; } }
 .settings-token-reveal { border-radius: var(--radius-md); background: var(--surface-warm); padding: var(--space-4) var(--space-5); }
 .settings-token-value { display: block; color: var(--fg); font: 500 var(--text-xs)/1.45 var(--font-mono); overflow-wrap: anywhere; user-select: all; }
 

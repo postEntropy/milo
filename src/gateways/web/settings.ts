@@ -15,12 +15,19 @@ import {
 } from '../../core/settings.js'
 import { PRESETS } from '../../core/config/presets.js'
 import {
+  addProviderKeyAccount,
+  listAllProviderAccounts,
+  removeProviderAccount,
+  switchProviderAccount,
+} from '../../core/providers/accounts.js'
+import {
   beginChatGptBrowserLogin,
   beginChatGptDeviceLogin,
   chatGptStatus,
   enableChatGptProvider,
   forgetChatGptAccount,
   importCodexLogin,
+  switchChatGptAccount,
   type ChatGptDeviceLogin,
   type ChatGptLogin,
 } from '../../core/chatgpt/auth.js'
@@ -110,6 +117,8 @@ export class WebSettings {
 
   /** The sign-in waiting for a browser, so a second click shows the same URL instead of a second server. */
   private chatGpt: ChatGptLogin | ChatGptDeviceLogin | null = null
+  /** Set after an explicit sign-out so the next sign-in opens a fresh flow instead of re-importing Codex. */
+  private skipCodexImport = false
 
   /**
    * The browser is handed the running server's file registry, so a past run's
@@ -152,7 +161,11 @@ export class WebSettings {
       case 'remove-secret': return this.removeSecret(body, context)
       case 'chatgpt-login': return this.chatGptLogin(body)
       case 'chatgpt-status': return this.chatGptReport()
-      case 'chatgpt-logout': return this.chatGptSignOut()
+      case 'chatgpt-switch': return this.chatGptSwitch(body)
+      case 'chatgpt-logout': return this.chatGptSignOut(body)
+      case 'provider-account-add': return this.providerAccountAdd(body)
+      case 'provider-account-switch': return this.providerAccountSwitch(body)
+      case 'provider-account-remove': return this.providerAccountRemove(body)
       case 'models': return this.models(body)
       case 'sessions': return this.work.sessionSummaries()
       case 'new-session': return this.newSession(body)
@@ -436,6 +449,7 @@ export class WebSettings {
     const activeWebToken = this.webToken?.current() ?? resolveGatewayToken('web', auth) ?? ''
     return {
       chatgpt: chatGptStatus(),
+      providerAccounts: listAllProviderAccounts(),
       config: sanitizeConfig(config),
       auth: {
         providers: maskRecord(auth.providers),
@@ -553,15 +567,17 @@ export class WebSettings {
    * landed and a second click cannot bind the callback port twice.
    */
   private async chatGptLogin(body: Record<string, unknown>): Promise<unknown> {
+    const fresh = body.new === true
     const status = chatGptStatus()
-    if (status.signedIn) {
+    if (status.signedIn && !fresh) {
       enableChatGptProvider()
       return status
     }
     if (this.chatGpt) return chatGptPayload(this.chatGpt)
     // The common case: Codex is already signed in on this machine, and the same
-    // grant is what Milo needs. A fresh sign-in is one flag away when it is not.
-    if (body.new !== true) {
+    // grant is what Milo needs. Skip auto-import after an explicit sign-out or
+    // when a fresh sign-in is requested so switching or adding accounts opens the login flow.
+    if (!fresh && !this.skipCodexImport && !status.signedIn) {
       try {
         if (await importCodexLogin()) {
           enableChatGptProvider()
@@ -575,7 +591,10 @@ export class WebSettings {
       body.mode === 'device' ? await beginChatGptDeviceLogin() : await beginChatGptBrowserLogin()
     this.chatGpt = pending
     void pending.wait
-      .then(() => this.serialize(() => enableChatGptProvider()))
+      .then(() => {
+        this.skipCodexImport = false
+        return this.serialize(() => enableChatGptProvider())
+      })
       .catch(() => undefined)
       .finally(() => {
         this.chatGpt = null
@@ -591,14 +610,88 @@ export class WebSettings {
   private chatGptReport(): unknown {
     const status = chatGptStatus()
     if (status.signedIn) enableChatGptProvider()
-    return status
+    return this.chatGpt ? { ...status, loginPending: true } : status
   }
 
-  private chatGptSignOut(): unknown {
+  private reloadRuntimeProviderIfActive(providerId: string): void {
+    if (providerId !== this.runtime.provider.id || !this.runtime.canSwitchProvider) return
+    const config = readConfig()
+    if (config && resolveProvider(config, readAuth(), providerId)?.apiKey !== undefined) {
+      this.runtime.setDefaultProvider(providerId, this.runtime.model)
+    }
+  }
+
+  private chatGptSwitch(body: Record<string, unknown>): unknown {
+    const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+    if (!accountId) throw new Error('Choose a ChatGPT account to switch to.')
+    const res = switchChatGptAccount(accountId)
+    if (!res.ok) throw new Error(res.error)
+    this.skipCodexImport = false
+    enableChatGptProvider()
+    this.reloadRuntimeProviderIfActive('chatgpt')
+    return this.chatGptReport()
+  }
+
+  private chatGptSignOut(body: Record<string, unknown>): unknown {
     this.chatGpt?.cancel()
     this.chatGpt = null
-    forgetChatGptAccount()
-    return { signedIn: false }
+    this.skipCodexImport = true
+    const accountId = typeof body.accountId === 'string' && body.accountId.trim() ? body.accountId.trim() : undefined
+    forgetChatGptAccount(accountId, { all: body.all === true })
+    this.reloadRuntimeProviderIfActive('chatgpt')
+    return this.chatGptReport()
+  }
+
+  private async providerAccountAdd(body: Record<string, unknown>): Promise<unknown> {
+    return this.serialize(() => {
+      const providerId = typeof body.providerId === 'string' ? body.providerId.trim() : ''
+      const label = typeof body.label === 'string' ? body.label : ''
+      const apiKey = typeof body.apiKey === 'string' ? body.apiKey : ''
+      const activate = typeof body.activate === 'boolean' ? body.activate : true
+      const res = addProviderKeyAccount(providerId, { label, apiKey, activate })
+      if (!res.ok) throw new Error(res.error)
+      if (res.account.active) this.reloadRuntimeProviderIfActive(providerId)
+      return { account: res.account, accounts: res.accounts }
+    })
+  }
+
+  private async providerAccountSwitch(body: Record<string, unknown>): Promise<unknown> {
+    return this.serialize(() => {
+      const providerId = typeof body.providerId === 'string' ? body.providerId.trim() : ''
+      const accountId = typeof body.accountId === 'string' ? body.accountId.trim() : ''
+      const res = switchProviderAccount(providerId, accountId)
+      if (!res.ok) throw new Error(res.error)
+      if (providerId === 'chatgpt') {
+        this.skipCodexImport = false
+        enableChatGptProvider()
+      }
+      this.reloadRuntimeProviderIfActive(providerId)
+      return {
+        account: res.account,
+        accounts: res.accounts,
+        ...(providerId === 'chatgpt' ? { chatgpt: this.chatGptReport() } : {}),
+      }
+    })
+  }
+
+  private async providerAccountRemove(body: Record<string, unknown>): Promise<unknown> {
+    return this.serialize(() => {
+      const providerId = typeof body.providerId === 'string' ? body.providerId.trim() : ''
+      const accountId = typeof body.accountId === 'string' && body.accountId.trim() ? body.accountId.trim() : undefined
+      if (providerId === 'chatgpt') {
+        this.chatGpt?.cancel()
+        this.chatGpt = null
+        this.skipCodexImport = true
+      }
+      const res = removeProviderAccount(providerId, accountId)
+      if (!res.ok) throw new Error(res.error)
+      this.reloadRuntimeProviderIfActive(providerId)
+      return {
+        removedId: res.removedId,
+        accounts: res.accounts,
+        ...(providerId === 'chatgpt' ? { chatgpt: this.chatGptReport() } : {}),
+      }
+    })
   }
 
   private readWebToken(): { token: string; source: WebTokenSource } {

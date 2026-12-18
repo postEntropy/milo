@@ -13,6 +13,7 @@ const TOP_COMMANDS = [
   'projects',
   'google',
   'chatgpt',
+  'accounts',
   'pair',
   'devices',
   'mcp',
@@ -35,7 +36,8 @@ const SUBCOMMANDS: Record<string, readonly string[]> = {
   routines: ['list', 'add', 'remove', 'enable', 'run'],
   projects: ['list', 'add', 'rename', 'move', 'remove'],
   google: ['connect', 'status', 'forget'],
-  chatgpt: ['login', 'status', 'logout'],
+  chatgpt: ['login', 'status', 'use', 'switch', 'logout'],
+  accounts: ['list', 'add', 'use', 'switch', 'remove'],
   devices: ['list', 'revoke'],
   mcp: ['list', 'check', 'enable', 'disable'],
   service: ['install', 'uninstall', 'start', 'stop', 'restart', 'status', 'logs'],
@@ -43,7 +45,8 @@ const SUBCOMMANDS: Record<string, readonly string[]> = {
 }
 
 const COMMAND_FLAGS: Record<string, readonly string[]> = {
-  chatgpt: ['--device', '--new'],
+  accounts: ['--key', '--no-activate'],
+  chatgpt: ['--device', '--new', '--all'],
   export: ['--include-browser', '--include-embed', '--include-caches', '--all', '--no-secrets'],
   google: ['--access', '--client-id', '--client-secret', '--credentials'],
   history: ['--older-than', '--before', '--yes', '-y'],

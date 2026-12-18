@@ -288,6 +288,7 @@ export function resolveProvider(config: Config, auth: Auth, id: string): Resolve
   const entry = config.providers[id]
   if (!entry) return undefined
   const oauth = entry.oauth ?? findPreset(id)?.oauth
+  const hasChatGpt = Boolean(auth.chatgpt || (auth.chatgptAccounts && auth.chatgptAccounts.length > 0))
   return {
     id,
     name: entry.name,
@@ -299,7 +300,7 @@ export function resolveProvider(config: Config, auth: Auth, id: string): Resolve
     // provider: the surface that checks for a missing key must not send a
     // ChatGPT install back to the key screen. Before the sign-in exists it is
     // `undefined`, so the terminal opens the model picker and offers the login.
-    apiKey: oauth === 'chatgpt' && !auth.chatgpt ? undefined : oauth ? false : resolveApiKey(id, entry, auth),
+    apiKey: oauth === 'chatgpt' && !hasChatGpt ? undefined : oauth ? false : resolveApiKey(id, entry, auth),
     ...(oauth ? { oauth } : {}),
   }
 }

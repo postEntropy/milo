@@ -55,7 +55,28 @@ const WIRE_CHOICES: ReadonlyArray<{ value: ProviderWire; label: string }> = [
 ]
 
 type ProviderPreset = { id: string; name: string; baseURL: string; wire: string; keyless?: boolean; oauth?: 'chatgpt'; models: string[]; keyURL?: string }
-type ChatGptStatus = { signedIn: boolean; email?: string; planType?: string; planName?: string; expiresAt?: number; codexLogin?: boolean; error?: string }
+type ChatGptAccountSummary = { accountId: string; email?: string; planType?: string; planName?: string; expiresAt?: number; active: boolean }
+type ChatGptStatus = {
+  signedIn: boolean
+  activeAccountId?: string
+  email?: string
+  planType?: string
+  planName?: string
+  expiresAt?: number
+  accounts?: ChatGptAccountSummary[]
+  codexLogin?: boolean
+  error?: string
+  loginPending?: boolean
+}
+type ProviderAccountSummary = {
+  id: string
+  providerId: string
+  kind: 'oauth' | 'key'
+  label: string
+  detail?: string
+  active: boolean
+  expiresAt?: number
+}
 type SettingsConfig = {
   provider: string
   model: string
@@ -155,6 +176,7 @@ type SettingsData = {
   webToken?: { source: WebTokenSource; masked: string }
   presets: ProviderPreset[]
   chatgpt?: ChatGptStatus
+  providerAccounts?: Record<string, ProviderAccountSummary[]>
   skills: Skill[]
   sessions: Array<{ id: string; title?: string; preview: string; updatedAt: number; messageCount: number }>
   memoryStats: MemoryStats
@@ -205,7 +227,7 @@ function ChatGptAccount({ status, onChanged }: { status?: ChatGptStatus; onChang
     const timer = window.setInterval(() => {
       void api<ChatGptStatus>('chatgpt-status')
         .then((next) => {
-          if (!next.signedIn) return
+          if (!next.signedIn || next.loginPending) return
           window.clearInterval(timer)
           setPending(null)
           void onChanged()
@@ -215,12 +237,15 @@ function ChatGptAccount({ status, onChanged }: { status?: ChatGptStatus; onChang
     return () => window.clearInterval(timer)
   }, [pending, onChanged])
 
-  async function start(device: boolean): Promise<void> {
+  async function start(device: boolean, fresh = false): Promise<void> {
     setBusy(true)
     setError(null)
     try {
-      const answer = await api<ChatGptStatus & { url?: string; userCode?: string; device?: boolean }>('chatgpt-login', { mode: device ? 'device' : 'browser' })
-      if (answer.signedIn) {
+      const answer = await api<ChatGptStatus & { url?: string; userCode?: string; device?: boolean }>('chatgpt-login', {
+        mode: device ? 'device' : 'browser',
+        ...(fresh ? { new: true } : {}),
+      })
+      if (answer.signedIn && !fresh) {
         setPending(null)
         await onChanged()
         return
@@ -235,11 +260,24 @@ function ChatGptAccount({ status, onChanged }: { status?: ChatGptStatus; onChang
     }
   }
 
-  async function signOut(): Promise<void> {
+  async function switchTo(accountId: string): Promise<void> {
     setBusy(true)
     setError(null)
     try {
-      await api('chatgpt-logout')
+      await api('provider-account-switch', { providerId: 'chatgpt', accountId })
+      await onChanged()
+    } catch (problem) {
+      setError(message(problem))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function signOut(accountId?: string): Promise<void> {
+    setBusy(true)
+    setError(null)
+    try {
+      await api('chatgpt-logout', accountId ? { accountId } : {})
       setPending(null)
       await onChanged()
     } catch (problem) {
@@ -249,21 +287,69 @@ function ChatGptAccount({ status, onChanged }: { status?: ChatGptStatus; onChang
     }
   }
 
-  if (status?.signedIn && !pending) {
-    const plan = status.planName ?? chatGptPlanName(status.planType) ?? ''
+  const accounts: ChatGptAccountSummary[] = status?.accounts && status.accounts.length > 0
+    ? status.accounts
+    : status?.signedIn
+      ? [{
+          accountId: status.activeAccountId ?? 'active',
+          email: status.email,
+          planType: status.planType,
+          planName: status.planName,
+          expiresAt: status.expiresAt,
+          active: true,
+        }]
+      : []
+
+  const pendingBlock = pending && (
+    <div className="settings-row">
+      <p className="settings-row-desc">
+        {pending.userCode ? (
+          <>Open <a className="settings-link" href={pending.url} target="_blank" rel="noreferrer">{pending.url}</a> and enter <strong>{pending.userCode}</strong>. </>
+        ) : (
+          <>Finish signing in in the tab that opened, or <a className="settings-link" href={pending.url} target="_blank" rel="noreferrer">open it again</a>. </>
+        )}
+        Waiting for sign-in…
+      </p>
+    </div>
+  )
+
+  if (status?.signedIn && accounts.length > 0) {
     return (
-      <SettingsGroup title="ChatGPT account">
-        <SettingRow
-          label={status.email ?? 'Signed in'}
-          description={status.error ? status.error : (plan ? `${plan} · Codex subscription active.` : 'Codex subscription active.')}
-        >
+      <SettingsGroup
+        title="ChatGPT accounts"
+        action={
           <div className="settings-inline-actions">
-            {status.error && (
-              <button className="button primary settings-btn-sm" type="button" onClick={() => void start(false)} disabled={busy}>Sign in again</button>
-            )}
-            <button className="button settings-btn-sm" type="button" onClick={() => void signOut()} disabled={busy}>Sign out</button>
+            <button className="button settings-btn-sm" type="button" onClick={() => void start(false, true)} disabled={busy}>Add account</button>
+            <button className="button settings-btn-sm" type="button" onClick={() => void start(true, true)} disabled={busy}>One-time code</button>
           </div>
-        </SettingRow>
+        }
+      >
+        {accounts.map((account) => {
+          const plan = account.planName ?? chatGptPlanName(account.planType) ?? ''
+          const desc = account.active && status.error
+            ? status.error
+            : account.active
+              ? (plan ? `${plan} · Active account.` : 'Active account.')
+              : (plan ? `${plan} · Signed in.` : 'Signed in.')
+          return (
+            <SettingRow
+              key={account.accountId}
+              label={account.email ?? account.accountId}
+              description={desc}
+            >
+              <div className="settings-inline-actions">
+                {!account.active && (
+                  <button className="button settings-btn-sm" type="button" onClick={() => void switchTo(account.accountId)} disabled={busy}>Use</button>
+                )}
+                {account.active && status.error && (
+                  <button className="button primary settings-btn-sm" type="button" onClick={() => void start(false, true)} disabled={busy}>Sign in again</button>
+                )}
+                <button className="button settings-btn-sm" type="button" onClick={() => void signOut(account.accountId)} disabled={busy}>Sign out</button>
+              </div>
+            </SettingRow>
+          )
+        })}
+        {pendingBlock}
         {(status.error || error) && (
           <div className="settings-row"><p className="settings-row-desc settings-error-text">{error ?? status.error}</p></div>
         )}
@@ -282,18 +368,7 @@ function ChatGptAccount({ status, onChanged }: { status?: ChatGptStatus; onChang
           <button className="button settings-btn-sm" type="button" onClick={() => void start(true)} disabled={busy}>One-time code</button>
         </div>
       </SettingRow>
-      {pending && (
-        <div className="settings-row">
-          <p className="settings-row-desc">
-            {pending.userCode ? (
-              <>Open <a className="settings-link" href={pending.url} target="_blank" rel="noreferrer">{pending.url}</a> and enter <strong>{pending.userCode}</strong>. </>
-            ) : (
-              <>Finish signing in in the tab that opened, or <a className="settings-link" href={pending.url} target="_blank" rel="noreferrer">open it again</a>. </>
-            )}
-            Waiting for sign-in…
-          </p>
-        </div>
-      )}
+      {pendingBlock}
       {error && <div className="settings-row"><p className="settings-row-desc settings-error-text">{error}</p></div>}
     </SettingsGroup>
   )
@@ -333,6 +408,8 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   const [catalog, setCatalog] = useState<ModelInfo[] | null>(null)
   const [browsing, setBrowsing] = useState<string | null>(null)
   const [editingSecret, setEditingSecret] = useState<string | null>(null)
+  const [accountLabels, setAccountLabels] = useState<Record<string, string>>({})
+  const [accountBusy, setAccountBusy] = useState<string | null>(null)
   const [revealedWebToken, setRevealedWebToken] = useState<string | null>(null)
   const [webTokenBusy, setWebTokenBusy] = useState(false)
   const noteRequest = useRef(0)
@@ -1065,6 +1142,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                       const configured = Boolean(data.auth[group]?.[id]?.set)
                       const slot = `${group}:${id}`
                       const editing = editingSecret === slot
+                      const accounts = group === 'providers' ? (data.providerAccounts?.[id] ?? []) : []
                       const serviceName = group === 'providers'
                         ? data.config.providers[id]?.name ?? data.presets.find((preset) => preset.id === id)?.name ?? id
                         : id === 'exa' ? 'Exa' : id.charAt(0).toUpperCase() + id.slice(1)
@@ -1076,7 +1154,9 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                               {group === 'providers' && <ProviderMark id={id} size={16} />}
                               <span className="settings-row-label">{serviceName}</span>
                               <span className={`settings-key-status${configured ? ' is-set' : ''}`}>
-                                {configured ? data.auth[group]?.[id]?.masked : 'Not set'}
+                                {group === 'providers' && accounts.length > 1
+                                  ? `${accounts.length} accounts`
+                                  : configured ? data.auth[group]?.[id]?.masked : 'Not set'}
                               </span>
                             </div>
                             <div className="settings-inline-actions">
@@ -1085,13 +1165,18 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                                 type="button"
                                 aria-expanded={editing}
                                 onClick={() => {
-                                  if (editing) setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
+                                  if (editing) {
+                                    setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
+                                    setAccountLabels((cur) => { const next = { ...cur }; delete next[slot]; return next })
+                                  } else if (group === 'providers' && accounts.length === 0) {
+                                    setAccountLabels((cur) => ({ ...cur, [slot]: cur[slot] ?? 'Default' }))
+                                  }
                                   setEditingSecret(editing ? null : slot)
                                 }}
                               >
-                                {editing ? 'Cancel' : configured ? 'Replace' : 'Add key'}
+                                {editing ? 'Cancel' : group === 'providers' ? (configured ? 'Add account' : 'Add key') : (configured ? 'Replace' : 'Add key')}
                               </button>
-                              {configured && (
+                              {configured && group !== 'providers' && (
                                 <button
                                   className="button danger settings-btn-sm"
                                   type="button"
@@ -1109,7 +1194,111 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                             </div>
                           </div>
                           {note && <p className="settings-row-desc">{note}</p>}
-                          {editing && (
+                          {group === 'providers' && accounts.length > 0 && (
+                            <div className="settings-account-list">
+                              {accounts.map((account) => (
+                                <div className={`settings-account-item${account.active ? ' is-active' : ''}`} key={account.id}>
+                                  <div className="settings-account-meta">
+                                    <span className="settings-account-dot" aria-hidden="true" />
+                                    <span className="settings-account-label">{account.label}</span>
+                                    {account.detail && <span className="settings-account-detail">{account.detail}</span>}
+                                  </div>
+                                  <div className="settings-inline-actions">
+                                    {!account.active && (
+                                      <button
+                                        className="button settings-btn-sm"
+                                        type="button"
+                                        disabled={accountBusy !== null}
+                                        onClick={async () => {
+                                          setAccountBusy(`${id}:${account.id}`)
+                                          try {
+                                            await api('provider-account-switch', { providerId: id, accountId: account.id })
+                                            await load()
+                                          } catch (problem) {
+                                            setNotice({ text: message(problem), error: true })
+                                          } finally {
+                                            setAccountBusy(null)
+                                          }
+                                        }}
+                                      >
+                                        Use
+                                      </button>
+                                    )}
+                                    <button
+                                      className="button danger settings-btn-sm"
+                                      type="button"
+                                      disabled={accountBusy !== null}
+                                      onClick={async () => {
+                                        setAccountBusy(`${id}:${account.id}`)
+                                        try {
+                                          await api('provider-account-remove', { providerId: id, accountId: account.id })
+                                          await load()
+                                        } catch (problem) {
+                                          setNotice({ text: message(problem), error: true })
+                                        } finally {
+                                          setAccountBusy(null)
+                                        }
+                                      }}
+                                    >
+                                      Remove
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {editing && group === 'providers' && (
+                            <div className="settings-account-form">
+                              <div className="settings-account-fields">
+                                <input
+                                  className="settings-input"
+                                  aria-label={`Account label for ${id}`}
+                                  type="text"
+                                  placeholder={accounts.length === 0 ? 'Default' : 'Label (e.g. Work)'}
+                                  value={accountLabels[slot] ?? ''}
+                                  onChange={(event) => setAccountLabels((cur) => ({ ...cur, [slot]: event.target.value }))}
+                                />
+                                <input
+                                  className="settings-input"
+                                  aria-label={`Add ${id} API key`}
+                                  type="password"
+                                  autoComplete="new-password"
+                                  placeholder="Paste API key…"
+                                  value={secrets[slot] ?? ''}
+                                  onChange={(event) => setSecrets((cur) => ({ ...cur, [slot]: event.target.value }))}
+                                />
+                              </div>
+                              <div className="settings-inline-actions">
+                                <button
+                                  className="button primary settings-btn-sm"
+                                  type="button"
+                                  disabled={accountBusy !== null || !(secrets[slot] ?? '').trim()}
+                                  onClick={async () => {
+                                    setAccountBusy(`${id}:add`)
+                                    try {
+                                      const label = (accountLabels[slot] ?? '').trim() || (accounts.length === 0 ? 'Default' : 'Account')
+                                      await api('provider-account-add', {
+                                        providerId: id,
+                                        label,
+                                        apiKey: secrets[slot] ?? '',
+                                      })
+                                      setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
+                                      setAccountLabels((cur) => { const next = { ...cur }; delete next[slot]; return next })
+                                      setEditingSecret(null)
+                                      await load()
+                                    } catch (problem) {
+                                      setNotice({ text: message(problem), error: true })
+                                    } finally {
+                                      setAccountBusy(null)
+                                    }
+                                  }}
+                                >
+                                  Save account
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                          {editing && group !== 'providers' && (
                             <div className="settings-key-editor">
                               <input
                                 className="settings-input"

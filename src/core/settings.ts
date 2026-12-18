@@ -9,6 +9,7 @@ import {
   type ProviderEntry,
   type WireInput,
 } from './config/schema.js'
+import { clearProviderKeysInAuth, syncProviderKeyInAuth } from './providers/accounts.js'
 import { errorMessage } from '../util/errors.js'
 
 export type SettingsResult<T = Config> =
@@ -138,8 +139,8 @@ export function saveCustomProvider(
 
   if (keyless || trimmedKey) {
     const authRes = mutateAuth((nextAuth) => {
-      if (keyless) delete nextAuth.providers[id]
-      else nextAuth.providers[id] = trimmedKey
+      if (keyless) clearProviderKeysInAuth(nextAuth, id)
+      else syncProviderKeyInAuth(nextAuth, id, trimmedKey)
     })
     if (!authRes.ok) return authRes
   }
@@ -168,7 +169,7 @@ export function removeCustomProvider(id: string): SettingsResult<{ id: string }>
   if (!configRes.ok) return configRes
 
   const authRes = mutateAuth((nextAuth) => {
-    delete nextAuth.providers[trimmed]
+    clearProviderKeysInAuth(nextAuth, trimmed)
   })
   if (!authRes.ok) return authRes
 
@@ -331,6 +332,10 @@ export function saveSecret(group: SecretGroup, id: string, value: string): Setti
   if (!trimmed) return { ok: true, value: false }
 
   const result = mutateAuth((auth) => {
+    if (group === 'providers') {
+      syncProviderKeyInAuth(auth, id, trimmed)
+      return
+    }
     const record = auth[group as keyof Auth] as Record<string, string>
     record[id] = trimmed
   })
@@ -343,6 +348,10 @@ export function removeSecret(group: SecretGroup, id: string): SettingsResult<boo
     return { ok: false, error: 'Invalid secret update.' }
   }
   const result = mutateAuth((auth) => {
+    if (group === 'providers') {
+      clearProviderKeysInAuth(auth, id)
+      return
+    }
     delete (auth[group as keyof Auth] as Record<string, string>)[id]
   })
   if (!result.ok) return { ok: false, error: result.error }

@@ -717,6 +717,7 @@ final class AppModel {
         presets = []
         providerEntries = [:]
         chatGpt = nil
+        providerAccounts = [:]
         chatGptLogin = nil
         chatGptPoll?.cancel()
         chatGptPoll = nil
@@ -2035,6 +2036,7 @@ final class AppModel {
     private(set) var webToken: SettingsOverview.WebToken?
     private(set) var presets: [SettingsOverview.Preset] = []
     private(set) var chatGpt: SettingsOverview.ChatGpt?
+    private(set) var providerAccounts: [String: [SettingsOverview.ProviderAccountSummary]] = [:]
     /** The one-time code while a sign-in is waiting, so the screen can draw it. */
     private(set) var chatGptLogin: SettingsOverview.ChatGptLogin?
     private var chatGptPoll: Task<Void, Never>?
@@ -2140,6 +2142,7 @@ final class AppModel {
             webToken = overview.webToken
             presets = overview.presets ?? []
             chatGpt = overview.chatgpt
+            providerAccounts = overview.providerAccounts ?? [:]
             providerEntries = overview.config?.providers ?? [:]
 
             // Only the channels the screen offers, so a name the daemon does not carry
@@ -2334,13 +2337,13 @@ final class AppModel {
      phone shows it, and a poll waits for the grant to land — the browser flow's
      loopback callback is on the daemon's machine, not necessarily this phone's.
      */
-    func signInChatGpt() async {
+    func signInChatGpt(fresh: Bool = false) async {
         guard let account else { return }
         settingsError = nil
         chatGptLogin = nil
         do {
-            let answer = try await MiloApi.chatGptLogin(account)
-            if answer.signedIn == true {
+            let answer = try await MiloApi.chatGptLogin(account, fresh: fresh)
+            if answer.signedIn == true && !fresh {
                 await loadSettings()
                 await enableChatGptProvider()
                 providers = []
@@ -2359,9 +2362,34 @@ final class AppModel {
         chatGptLogin = nil
     }
 
-    func signOutChatGpt() async {
+    func signOutChatGpt(accountId: String? = nil) async {
         cancelChatGptSignIn()
-        guard await write({ try await MiloApi.chatGptLogout($0) }) else { return }
+        guard await write({ try await MiloApi.chatGptLogout($0, accountId: accountId) }) else { return }
+        providers = []
+        await loadSettings()
+    }
+
+    func addProviderAccount(providerId: String, label: String, apiKey: String) async -> Bool {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return false }
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveLabel = trimmedLabel.isEmpty ? "Default" : trimmedLabel
+        guard await write({ try await MiloApi.addProviderAccount($0, providerId: providerId, label: effectiveLabel, apiKey: trimmedKey) }) else {
+            return false
+        }
+        providers = []
+        await loadSettings()
+        return true
+    }
+
+    func switchProviderAccount(providerId: String, accountId: String) async {
+        guard await write({ try await MiloApi.switchProviderAccount($0, providerId: providerId, accountId: accountId) }) else { return }
+        providers = []
+        await loadSettings()
+    }
+
+    func removeProviderAccount(providerId: String, accountId: String) async {
+        guard await write({ try await MiloApi.removeProviderAccount($0, providerId: providerId, accountId: accountId) }) else { return }
         providers = []
         await loadSettings()
     }
@@ -2402,12 +2430,13 @@ final class AppModel {
                 do {
                     let status = try await MiloApi.chatGptStatus(account)
                     self.chatGpt = status
-                    if status.signedIn == true {
+                    if status.signedIn == true && status.loginPending != true {
                         self.chatGptLogin = nil
                         // A daemon that predates the auto-add does not write the
                         // provider entry; this install writes it here instead, so
                         // the next picker opens with ChatGPT in the list.
                         await self.enableChatGptProvider()
+                        await self.loadSettings()
                         self.providers = []
                         return
                     }

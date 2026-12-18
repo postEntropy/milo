@@ -349,10 +349,10 @@ export const DEFAULT_BROWSER: BrowserConfig = {
  * Native desktop Computer Use. Off until explicitly enabled, so the four desktop
  * tools stay out of the catalog when unused.
  */
-  /** Optional faster/lighter model id used by `computer_run` inner loops. */
-  fastModel: z.string().optional(),
 export const ComputerSchema = z.object({
   enabled: z.boolean().default(false),
+  /** Optional faster/lighter model id used by `computer_run` inner loops. */
+  fastModel: z.string().optional(),
 })
 export type ComputerConfig = z.infer<typeof ComputerSchema>
 
@@ -540,8 +540,27 @@ export const ChatGptAccountSchema = z.object({
 })
 export type ChatGptAccount = z.infer<typeof ChatGptAccountSchema>
 
+/**
+ * A named API-key account for a provider (e.g. Work, Personal).
+ * Stored alongside `providers[id]` so multiple keys can be kept and switched
+ * without losing existing single-key readers.
+ */
+export const ProviderKeyAccountSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  apiKey: z.string(),
+})
+export type ProviderKeyAccount = z.infer<typeof ProviderKeyAccountSchema>
+
 export const AuthSchema = z.object({
   providers: z.record(z.string(), z.string()).default({}),
+  /** Named API-key accounts per provider id. */
+  providerAccounts: z
+    .record(z.string(), z.array(ProviderKeyAccountSchema))
+    .optional()
+    .catch(undefined),
+  /** Active account id per API-key provider id. */
+  providerActiveAccount: z.record(z.string(), z.string()).optional().catch(undefined),
   gateways: z.record(z.string(), z.string()).default({}),
   /**
    * One key per search provider, so switching providers does not send the old
@@ -552,11 +571,16 @@ export const AuthSchema = z.object({
   /** The Google grant, when one has been made: `milo google connect` writes it. */
   google: GoogleAccountSchema.optional(),
   /**
-   * The ChatGPT sign-in, when one has been made: `milo chatgpt login` writes it.
+   * The active ChatGPT sign-in, kept in sync with `chatgptActiveAccountId` for
+   * backwards compatibility with older readers and backups.
    * A damaged grant is dropped rather than failing the file, which would take
    * every other key with it.
    */
   chatgpt: ChatGptAccountSchema.optional().catch(undefined),
+  /** All signed-in ChatGPT accounts, keyed by `accountId`. */
+  chatgptAccounts: z.array(ChatGptAccountSchema).optional().catch(undefined),
+  /** The `accountId` of the active ChatGPT account in `chatgptAccounts`. */
+  chatgptActiveAccountId: z.string().optional().catch(undefined),
 })
 export type Auth = z.infer<typeof AuthSchema>
 

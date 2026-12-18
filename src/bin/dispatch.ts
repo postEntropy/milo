@@ -15,6 +15,7 @@ export type Command =
   | 'projects'
   | 'google'
   | 'chatgpt'
+  | 'accounts'
   | 'mcp'
   | 'web'
   | 'spotlight'
@@ -43,6 +44,7 @@ const RESOURCE_COMMANDS = new Set<Command>([
   'mcp',
   'google',
   'chatgpt',
+  'accounts',
   'pair',
   'devices',
   'web',
@@ -65,7 +67,8 @@ export function isResourceCommand(command: Command | null): command is Command {
  * rather than added to every command's vocabulary.
  */
 const RESOURCE_FLAGS: Record<string, readonly string[]> = {
-  chatgpt: ['--device', '--new'],
+  accounts: ['--key', '--no-activate'],
+  chatgpt: ['--device', '--new', '--all'],
   export: ['--include-browser', '--include-embed', '--include-caches', '--all', '--no-secrets'],
   google: ['--access', '--client-id', '--client-secret', '--credentials'],
   history: ['--older-than', '--before', '--yes', '-y'],
@@ -126,6 +129,7 @@ export function resolveCommand(command: string): Command | null {
     case 'projects':
     case 'google':
     case 'chatgpt':
+    case 'accounts':
     case 'mcp':
     case 'web':
     case 'spotlight':

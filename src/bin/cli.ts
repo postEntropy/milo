@@ -54,6 +54,7 @@ function printHelp(): void {
     ['mcp', 'Check, enable or disable tool servers'],
     ['google', 'Manage a Google account connection'],
     ['chatgpt', 'Sign in with a ChatGPT subscription'],
+    ['accounts', 'Manage saved accounts across providers'],
     ['pair', 'Generate a one-time pairing code'],
     ['devices', 'List or revoke paired devices'],
   ])
@@ -219,6 +220,11 @@ async function main(): Promise<void> {
       case 'chatgpt': {
         const { runChatGpt } = await import('./chatgpt.js')
         process.exitCode = await runChatGpt(argv)
+        return
+      }
+      case 'accounts': {
+        const { runAccounts } = await import('./accounts.js')
+        process.exitCode = await runAccounts(argv)
         return
       }
       case 'pair': {
