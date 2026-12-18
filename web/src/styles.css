@@ -809,9 +809,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .composer-file.is-image { position: relative; overflow: hidden; padding: 0; border-radius: var(--radius-md); background: transparent; }
 .composer-file .local-image { display: block; padding: 0; background: transparent; }
 .composer-file .local-image img { display: block; width: 72px; height: 72px; object-fit: cover; border: 0; border-radius: var(--radius-md); }
-.composer-file button { display: inline-flex; border: 0; border-radius: 50%; background: var(--surface); padding: var(--space-2); color: var(--fg); cursor: pointer; }
-.composer-file.is-image button { position: absolute; top: var(--space-2); right: var(--space-2); display: grid; width: 20px; height: 20px; place-items: center; padding: 0; background: rgb(0 0 0 / 60%); color: #fff; backdrop-filter: blur(6px); transition: background var(--motion-fast); }
-.composer-file.is-image button:hover { background: rgb(0 0 0 / 78%); }
+.composer-file .composer-file-remove { display: inline-flex; border: 0; border-radius: 50%; background: var(--surface); padding: var(--space-2); color: var(--fg); cursor: pointer; }
+.composer-file.is-image .composer-file-remove { position: absolute; top: var(--space-2); right: var(--space-2); display: grid; width: 20px; height: 20px; place-items: center; padding: 0; background: rgb(0 0 0 / 60%); color: #fff; backdrop-filter: blur(6px); transition: background var(--motion-fast); }
+.composer-file.is-image .composer-file-remove:hover { background: rgb(0 0 0 / 78%); }
 /* Leading attach control balanced with the trailing send button. */
 .composer-pill.attach-button { display: inline-flex; width: var(--control-md); height: var(--control-md); flex: none; align-items: center; justify-content: center; border: 0; border-radius: 50%; background: transparent; padding: 0; color: var(--fg-2); }
 .composer-pill.attach-button:hover { background: color-mix(in oklab, var(--fg) 8%, transparent); color: var(--fg); }
