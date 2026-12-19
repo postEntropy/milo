@@ -116,6 +116,7 @@ The deep reference lives in `docs/`:
 | [Telegram & Discord](docs/bots.md) | Enabling bots, formatting, allowlists, commands and runner architecture. |
 | [Tools](docs/tools.md) | The tool catalog, the permission policy and its modes, the classifier, web search and subagents. |
 | [Browser](docs/browser.md) | The Chromium toolset: how it starts, what the model is shown, and the guardrails. |
+| [Browser extension](docs/browser-extension.md) | Lend Milo one signed-in Firefox or Chromium tab and revoke access from the toolbar. |
 | [Google](docs/google.md) | Gmail and Drive — connecting, the access levels, and what each tool may do. |
 | [MCP servers](docs/mcp.md) | Calling tools that live in an external server, over stdio. |
 | [Routines](docs/routines.md) | Prompts Milo runs on a timer and delivers to a chat. |

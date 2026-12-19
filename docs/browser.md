@@ -1,10 +1,20 @@
 # Browser
 
-A real Chromium over the DevTools protocol, driven through the page's own DOM — not a picture of a
-browser and not a desktop.
+By default, Milo runs its own Chromium browser and interacts with the page through the DevTools protocol.
 
 It is **off until it is turned on** — `milo setup` → **Tools** → **Browser**, or
 `"browser": { "enabled": true }`. Off means the four tools are not in the catalog at all.
+
+## Use a tab where you’re already signed in
+
+The Milo Browser Bridge extension lets you lend one Firefox or Chromium tab to Milo
+without copying your profile. Once connected, open the tab and choose **Lend this tab** in the
+extension. In a private interactive session, try asking “Summarize the open issues on this page.”
+
+Milo can navigate and act in that tab using your signed-in account. Choose **Stop lending** or
+close the tab to end access. [Install and connect the extension](browser-extension.md).
+
+## Run a separate Chromium browser
 
 **Any Chromium will do.** `milo setup` → Tools → Browser → **Browser to run** enumerates the favourites
 — Chromium, Chrome, Brave, Edge, Vivaldi, Opera, and forks like Helium (on macOS: Chrome, Chromium,

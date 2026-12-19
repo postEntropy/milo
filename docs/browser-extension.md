@@ -4,13 +4,19 @@ The Milo Browser Bridge is an opt-in, **Firefox-first** (and Chromium-compatible
 
 Milo's isolated Chromium browser ([docs/browser.md](browser.md)) remains the default for public links and site testing. Ensure **Browser** is enabled in Milo (`milo setup` → **Tools** → **Browser**, or `"browser": { "enabled": true }`) so the `browser_*` tools are registered.
 
-## Load in Firefox
+## Get the extension
 
-The `extension/` folder is zero-build plain JavaScript and Manifest V3:
+Use the [extension folder](../extension/) in a local copy of the Milo repository. If you installed Milo
+from a package, download and extract the repository ZIP from GitHub using **Code → Download ZIP**.
+The extension needs no build step. Keep the folder in place while using it.
+
+## Load in Firefox 121 or later
 
 1. Open `about:debugging` in Firefox.
 2. Select **This Firefox**.
 3. Click **Load Temporary Add-on…** and pick `extension/manifest.json`.
+
+Firefox removes temporary add-ons when it restarts. Repeat these steps to load the extension again.
 
 ## Load in Chromium 121 or later
 
