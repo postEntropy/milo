@@ -618,7 +618,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-content .tool-line.running .tool-name,
 .message-content .tool-line.running .tool-value { color: transparent; }
 .tool-call { display: flex; flex-direction: column; }
-.tool-collapse { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows var(--motion-fast) var(--ease-standard), opacity var(--motion-fast) var(--ease-standard); }
+.tool-collapse { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows var(--motion-base) var(--ease-standard), opacity var(--motion-base) var(--ease-standard); }
 .tool-collapse.is-open { grid-template-rows: 1fr; opacity: 1; }
 .tool-collapse-clip { overflow: hidden; }
 .tool-collapse-body { display: flex; flex-direction: column; gap: var(--space-3); padding-top: var(--space-3); }

@@ -112,7 +112,7 @@ function ToolCollapse({ open, children }: { open: boolean; children: ReactNode }
       setMounted(false)
       return
     }
-    const timer = window.setTimeout(() => setMounted(false), 200)
+    const timer = window.setTimeout(() => setMounted(false), 280)
     return () => window.clearTimeout(timer)
   }, [open, mounted])
 
