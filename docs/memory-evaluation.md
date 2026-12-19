@@ -119,10 +119,12 @@ current-value selection, long-context temporal reasoning, or cost at large scale
 LongMemEval or LoCoMo run must hold the dataset, answering model, prompts, token budget and
 judging protocol fixed and report extraction, retrieval and answer failures separately.
 
+## Recall plan benchmark
+
+`scripts/bench-memory.ts` (`npm run bench:memory`) includes `comparePlans()`, which compares the
+current recall SQL plan against the `memories_conflicts` index.
+
 ## Validation
 
-The memory integration and regression tests pass, as do root type checking and lint
-(with an existing stylesheet specificity warning). The full suite reports 2,667 passing
-tests and one existing failure: the palette convention parser expects the closing
-parenthesis immediately after `darkAccentOn`, while the unchanged iOS palette entries
-include `userBubbleText`. Neither the convention test nor the iOS theme was changed here.
+Run `npm test`, `npm run typecheck`, and `npm run lint` to verify the memory integration, regression
+tests, and repository conventions on the current checkout.
