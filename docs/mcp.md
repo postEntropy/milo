@@ -49,13 +49,19 @@ else's contract.
    belongs, and the tool line on every surface shows it running while it does.
 
 `tools/list` is asked for once per connection, not once per turn; a `notifications/tools/list_changed`
-re-lists and moves the catalog, taking a tool back out if the server dropped it. The era probe costs
+re-lists and moves the catalog, taking a tool back out if the server dropped it. Hand edits to
+`mcp.json` can also be picked up live via `reload()` without restarting, and a failed server observes a
+1,000 ms restart floor before being respawned by tool calls. The era probe costs
 one round trip on the first connect only: the cache remembers whether a server is modern
 (`2026-07-28`, per-request metadata, `server/discover`) or legacy (`initialize` handshake), and a
 wrong guess falls back to the probe.
 
+Bot triggers (`bot_trigger`) can invoke enabled MCP tools that are explicitly listed in `readOnly` in
+`mcp.json`. If a server named `cua` is enabled, Milo also adds desktop-control guidance to the system
+prompt.
+
 ```bash
-milo mcp                    # the servers, and what the catalog holds from each
+milo mcp                    # the servers, and what the catalog holds from each (alias: milo mcp list)
 milo mcp check github       # connect now and list what it offers
 milo mcp disable github     # out of the catalog, and its process stopped
 milo mcp enable github
