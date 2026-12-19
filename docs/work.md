@@ -23,7 +23,9 @@ remembered directory. Existing Sessions retain their folder and history. No tran
 migration is required.
 
 The folder name in a Session opens Files, Changes and Rules. These inspect the host folder;
-there is no editor. Git remains the source of truth for changes. An unavailable repository,
+there is no editor. Inspection caps listings at 2,000 files, file reads at 8 MB, and diffs at 100
+files or 4,000 lines. Git remains the source of truth for changes; `startTracking` can also track a
+folder baseline when needed. An unavailable repository,
 unreadable rules or truncated listing must be explained with an appropriate recovery path.
 Rules are read from AGENTS.md, or CLAUDE.md when appropriate, by the shared instruction reader.
 
@@ -33,9 +35,10 @@ Rules are read from AGENTS.md, or CLAUDE.md when appropriate, by the shared inst
 - `src/core/runtime.ts`: automatic folder registration/reuse and Session selection.
 - `src/core/session.ts`: leased context changes, notices, approval reset and cross-process adoption.
 - `src/core/agent/instructions.ts`: install and folder rules.
-- `src/core/work.ts`, `src/core/work-diff.ts`: shared inspection operations.
+- `src/core/work.ts`, `src/core/work-diff.ts`, `src/core/work-sessions.ts`: shared inspection operations, folder creation (`createWorkFolder`), diff tracking and work-session helpers.
+- `src/bin/projects.ts`: CLI project/folder management.
 - `src/gateways/commands.ts`: shared `/folder` command.
-- `src/gateways/web/settings.ts`: authenticated Session folder action.
+- `src/gateways/web/settings.ts`, `src/gateways/web/settings/work.ts`: authenticated Session folder actions.
 
 Legacy project IDs remain internal references. The old Chat/Work split is superseded by
 optional folders on ordinary Sessions. The CLI's project references remain compatible.
