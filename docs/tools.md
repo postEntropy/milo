@@ -19,7 +19,7 @@
 | `apply_patch` | no | Changes several files in one call, as one approval; every file and hunk is checked before anything is written. |
 | `format` | no | Runs the formatter the project already has (Biome, Prettier, Ruff, Cargo or gofmt) over the changed files or one path; `check` writes nothing. |
 | `remember` | — | Saves a durable fact; only touches Milo's own memory, so it never asks. |
-| `memories` | — | The notes Milo keeps, the same store `/memory` shows: list, page, forget. Only Milo's own state; forgetting asks. |
+| `memories` | — | The notes Milo keeps, the same store `/memory` shows: list, page, edit, forget. Only Milo's own state; `edit` and `forget` ask. |
 | `instructions` | no | Lists, adds, or removes standing rules in `~/.milo/AGENTS.md` or the project's `AGENTS.md`; `add` and `remove` ask. |
 | `recall` | yes | Which past session a question is about, and what it was about. Each hit also names, by id, what it is tied to — the routine whose run it was, the project it worked in, the jobs it started — so the context is followed a hop at a time instead of searched again. |
 | `search_history` | yes | Term search over Milo's own past turns, reasoning and tool calls included. |
@@ -51,9 +51,10 @@
 | `computer_run` | no | Runs a fixed task on the bound desktop window in a lean-context inner loop with one upfront approval; asks. |
 | `providers` | no | Lists, tests, saves, removes, or switches configured LLM providers; `save`, `remove`, and `use` ask. |
 | `settings` | no | Reads or updates `config.yml` sections; `set` asks. |
-| `shell_command` | no | Runs with `/bin/sh`; asks for confirmation first. |
+| `shell_command` | no | Runs with `/bin/sh` (or `powershell`/`cmd` on Windows, with optional `elevate`); supports `background`, `pty` (interactive pseudo-terminal), `detach` and `notify` (`auto`/`always`/`never`); asks for confirmation first. |
 | `job_status` | yes | A background job's state, exit code and output tail. Only where a job manager exists. |
 | `job_wait` | yes | Waits for a running background job to finish and returns its exit code and output tail. Only where a job manager exists. |
+| `job_input` | no | Sends input to a running interactive PTY job started with `shell_command` `pty: true`. Only where a job manager exists. |
 | `job_kill` | no | Stops a running background job; asks for confirmation. |
 
 Read-only tools never ask, so exploring is free: `glob` and `grep` replace the `ls`, `find` and `rg`
@@ -81,11 +82,13 @@ permissions:
   allow: [shell_command]
   deny: []
   jevThreshold: 0.35
+  jevTimeoutMs: 1500
 
 classifier:
   backend: commandcode              # commandcode · openai · openrouter · ollaya · custom
   model: typesafe/jev               # absent → the backend's own default
   url: http://127.0.0.1:11435/v1    # ollaya/custom, or an OpenAI/OpenRouter base; the hosted jev rides on the provider
+  timeoutMs: 1500                   # optional override for permissions.jevTimeoutMs
 ```
 
 | Mode | Behavior |
@@ -95,15 +98,15 @@ classifier:
 | `yolo` | Everything runs, no prompts. |
 
 `deny` beats everything except `yolo`. Read-only tools never ask, and neither does a tool whose only
-side effect is on Milo's own state (`remember`, `todo`). On a surface that cannot ask, an `ask` decision **fails
+side effect is on Milo's own state (`remember`, `todo`, `crew`, `panel`, `task_lists`). On a surface that cannot ask, an `ask` decision **fails
 closed**.
 
 The deterministic rules cover two shapes: a catastrophic shell command (`rm -rf /`, `mkfs`, a
 `curl … | sh`), and anything writing into a path that is never a legitimate target — a system
 directory (`/etc`, `/usr`, `/bin`, `/boot`, …) or a credential store (`~/.ssh`, `~/.aws`, `~/.gnupg`,
 `~/.netrc`). In `auto` both are refused outright, and a rule that allows a command is still held to
-them. The second follows the *path*, not the tool, and reads the command as text (redirections and
-the commands that take a path to write), which makes it a backstop, not a sandbox.
+them. The check scans shell commands, file write targets, and typed text (such as text entered into
+a desktop or browser field) as a backstop, not a sandbox.
 
 A shell line is read as the commands it runs: quotes, `;`, `&&`, `||`, `|` and newlines are split, and
 `sudo`/`env`/`command`/`nice`/`nohup`/`time` are peeled off. A hidden `rm` after a `;` is therefore
@@ -257,7 +260,21 @@ maxTokens: 16384
 
 Set `maxTokens` (or the **Output limit** row in `milo setup` → Display) to whatever the model really
 supports; leave it out and each wire uses its own default. A turn that ends because of the limit says so
-on both surfaces (`⚠ hit the output limit — the answer was cut off`).
+on every surface (`⚠ hit the output limit — the answer was cut off`).
+
+## Computer Use
+
+Native desktop automation is off by default (`computer.enabled: false`; optional `computer.fastModel`
+picks the inner-loop model for `computer_run`). It is withheld in Plan mode, routines, unattended
+delegation, shared chats, and headless runs, and `computer_*` cannot be granted to a routine.
+
+- `computer_act` supports single actions or batched `steps`, prefers AT-SPI element refs over pixel
+  coordinates with `capture_id`, accepts `delivery_mode` (`background` or `foreground`), and skips
+  follow-up screenshots when the accessibility tree is healthy unless `include_screenshot: true`. On
+  Hyprland (`HYPRLAND_INSTANCE_SIGNATURE`), unsupported keyboard layouts fall back to
+  `hyprctl dispatch hl.dsp.send_shortcut(...)`.
+- `computer_run` binds directly to an `app`, `windowId`, `pid`, or `launch` target and runs a
+  lean-context inner loop (default 12 steps, max 30) under one upfront approval in Ask/Auto.
 
 ## Web search
 
@@ -289,7 +306,7 @@ select a model on another configured provider. Pass `background: true` to run as
 `milo serve` and deliver the final report back to chat; any unattended side-effect tools listed in
 `allow` ask for user confirmation before queuing (and `gmail_send` cannot be granted).
 The subagent does not see the session and cannot ask anything. Its catalog excludes `task`, `crew`,
-`bot_trigger`, `sessions`, `todo`, `panel`, `job_status`, `job_wait`, `job_kill`, and
+`bot_trigger`, `sessions`, `todo`, `panel`, `job_status`, `job_wait`, `job_input`, `job_kill`, and
 `computer_*`, so a delegation is one level deep. Synchronous `task` never asks on its own, while every
 write or command the subagent attempts is put to the user the same way the parent's would be; a `deny`
 entry for `task` blocks the delegation outright. Its own reads and searches are not streamed — only the
