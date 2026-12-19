@@ -15,15 +15,18 @@ milo routines add "check the rate" --every 2h --silent --gateway telegram --to 1
 milo routines add "ping" --every 1m --limit 5 --gateway none   # five runs, then it stops itself
 milo routines list
 milo routines disable calm-otter-7
+milo routines enable calm-otter-7
 milo routines run calm-otter-7        # fire it now, printing the answer
-milo routines remove calm-otter-7
+milo routines remove calm-otter-7     # alias: rm; --yes / -y skips confirmation
 ```
 
-Every routine has a **name**: the `--name` you give, or the first words of the prompt. The name leads
+Every routine has a **name**: the `--name` you give, or the first words of the prompt, and an optional
+`icon` from the shared catalog. The name leads
 in `milo routines list` and signs the message in the chat. The id (`calm-otter-7`) is only for the
 commands. The list is `~/.milo/routines.json`, editable by hand, reread on every tick, up to 50.
 
-A routine's time is an interval (`every 30m`, `every 2h`) counted from the last run, or a wall-clock
+A routine's time is an interval (`every 30m`, `every 2h`, seconds with `s`/`sec`/`seg`, days with
+`d`/`dia`, or a bare number as minutes) counted from the last run, or a wall-clock
 time (`08:00`, `8h`) on the days, dates or months that allow it: days of the week (`--days mon-fri`,
 `mon,wed,fri`, `1-5`), a day of the month (`--day-of-month 1,15`, `1-15`), or a month (`--month dec`,
 `12`, `jul-set`). A month narrows the weekdays — `mon` in `jul` is every Monday in July — and a day of
@@ -50,10 +53,11 @@ Three things to know before relying on one:
 - **Only `milo serve` fires them**, and a time it slept through is **skipped, not caught up**.
 - **Permission is decided when the routine is made, not when it fires.** Reading needs nothing; anything
   that writes, runs or sends a file is a standing grant it carries (`--allow shell_command,send_file`),
-  confirmed at creation. At fire time a granted tool runs and anything else keeps the policy's answer —
+  confirmed at creation. `gmail_send` cannot be granted to a routine. At fire time a granted tool runs and anything else keeps the policy's answer —
   with nobody to ask, a refusal. An explicit deny still denies.
 - **Each run is a new session** (`routine:<id>`), named after the routine, so it shows up in
-  `/sessions` and is searchable.
+  `/sessions` and is searchable. Up to 100 recent routine runs are protected from `sessions.maxSessions`
+  pruning.
 
 The answer is posted at the target when the run finishes, split if long. A run can also deliver
 **files**: `send_file` posts a file to the chat — a picture when it is an image, a document otherwise —
@@ -62,8 +66,9 @@ routine. A failure is posted too (`⚠ routine "…" failed: …`), a run still 
 comes is skipped rather than stacked, and a routine cannot create routines.
 
 The browser and the phone have a **Routines** screen: the list, one routine's own page — the schedule,
-where it delivers, its run history read back as the same thread a session draws — run it now,
-pause or remove it, and a new one made the same conversational way, as a turn. On the phone the screen
+where it delivers, its run history and live-streaming runs read back as the same thread a session draws —
+edit it, run it now, pause or remove it, and a new one made the same conversational way, as a turn. On
+the phone the screen
 also asks to **remind** you: it schedules a local notification at each of a routine's next fire times,
 because the daemon cannot reach a closed phone any other way. That is a reminder that a routine is
 *due*, not its answer — it still comes if `milo serve` is asleep — and a tap opens the app on the
