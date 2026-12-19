@@ -12,6 +12,10 @@ The `extension/` folder is zero-build plain JavaScript and Manifest V3:
 2. Select **This Firefox**.
 3. Click **Load Temporary Add-on…** and pick `extension/manifest.json`.
 
+## Load in Chromium 121 or later
+
+Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, and select the `extension/` directory. Chromium uses the Manifest V3 service worker. Firefox uses the background scripts in the same manifest.
+
 ## Connect and lend a tab
 
 1. Start Milo's web server (`milo serve` or `milo web`), which listens on `127.0.0.1:7717` by default.
@@ -20,14 +24,27 @@ The `extension/` folder is zero-build plain JavaScript and Manifest V3:
 4. Wait for the status dot to show **Connected**.
 5. Switch to the signed-in `http(s)` tab you want to share and click **Lend this tab**. The toolbar badge changes to **ON**.
 
+Use `ws://[::1]:7717/browser-ext/ws` when the server listens on IPv6 loopback. The default IPv4 address and `localhost` also work when the server listens there.
+
 While a tab is lent, interactive private Milo Sessions route `browser_open`, `browser_snapshot`, `browser_screenshot`, and `browser_act` to that tab. Click **Stop lending**, close the tab, or navigate away from `http(s)` to revoke access immediately.
 
 If a cross-origin navigation drops Firefox's temporary `activeTab` grant, click **Lend this tab** again to re-attach.
 
+Keep the lent tab active in its window during screenshots. Milo discards the image if the active tab changes during capture. If an action loses its reply, check the page before trying again. The extension only retries read requests automatically.
+
 ## Security boundary
 
 - **Loopback only:** `/browser-ext/ws` accepts connections only from `127.0.0.1` / `::1`, requires the Milo token (or a valid paired device token), and rejects web page and opaque origins (`http://`, `https://`, `null`).
+- **Connection policy:** Chromium ignores IPv6 literals in CSP host lists. The background script validates the parsed WebSocket URL against `127.0.0.1`, `localhost`, and `[::1]` before adding the token. CSP limits connections to WebSockets in the background and blocks direct connections from the popup.
 - **One tab at a time:** Only the tab where you explicitly clicked **Lend this tab** is accessible. Lending a second tab replaces and clears the previous lease.
 - **Interactive private Sessions only:** Routines, headless `milo run`, delegated subagents, Plan mode, and shared chats cannot access a lent tab and fall back to Milo's isolated browser.
 - **Sensitive fields and uploads:** Password, card, and one-time-code fields keep Milo's one-time confirmation prompt in `browser_act`. Local file `upload` is explicitly refused on lent tabs because content scripts cannot assign local file paths to `<input type="file">`.
 - **No profile tampering:** Milo never enables `browser.cdpUrl` automatically or edits your Firefox profile.
+
+## Browser integration check
+
+Run `node scripts/check-extension.mjs` with Chromium on PATH or set `CHROMIUM` to a test executable that allows unpacked extensions. For Firefox, install Mozilla's `web-ext` CLI on PATH and run `FIREFOX=/path/to/firefox node scripts/check-extension.mjs`.
+
+The check uses two local tabs in a fresh profile and a temporary extension copy with host access to simulate the toolbar grant. It checks a real screenshot, rejection of an inactive tab, a tab switch during capture, and a lost click reply. It does not exercise the toolbar permission prompt.
+
+Set `MILO_CHECK_HOST` to `127.0.0.1` (default), `localhost`, or `[::1]` to test each destination. The IPv6 check binds the test server only to IPv6 loopback.

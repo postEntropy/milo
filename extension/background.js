@@ -24,14 +24,17 @@ function isAllowedTabUrl(rawUrl) {
   }
 }
 
-function isLoopbackWsUrl(rawUrl) {
+// Chromium ignores IPv6 literals in connect-src. Enforce the host on the
+// exact URL used for the socket, before adding any credentials.
+function parseLoopbackWsUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl)
-    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return false
-    const host = parsed.hostname.toLowerCase()
-    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return null
+    if (parsed.username || parsed.password || parsed.hash) return null
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) return null
+    return parsed
   } catch {
-    return false
+    return null
   }
 }
 
@@ -71,11 +74,43 @@ async function sendToTab(tabId, payload) {
   try {
     return await api.tabs.sendMessage(tabId, { source: 'milo-bg', ...payload })
   } catch (error) {
+    // A lost reply does not tell us whether the page already acted.
+    if (payload.method === 'act') {
+      throw new Error(`Action outcome unknown. Check the page before retrying. ${String(error)}`)
+    }
     // Re-inject once in case the tab finished loading before content.js landed.
     await injectContentScript(tabId)
     const retry = await api.tabs.sendMessage(tabId, { source: 'milo-bg', ...payload })
     if (!retry) throw error
     return retry
+  }
+}
+
+async function captureLentTab(tabId) {
+  const { windowId } = await api.tabs.get(tabId)
+  let changed = false
+  const onActivated = (info) => {
+    if (info.windowId === windowId) changed = true
+  }
+  async function checkActive() {
+    const tab = await api.tabs.get(tabId)
+    if (changed || !tab.active || tab.windowId !== windowId || lentTabId !== tabId) {
+      throw new Error('Keep the lent tab active throughout the screenshot.')
+    }
+  }
+
+  // Chromium captures a window's active tab. Discard even a switch away and back.
+  api.tabs.onActivated.addListener(onActivated)
+  try {
+    await checkActive()
+    const options = { format: 'png' }
+    const image = api.tabs.captureTab
+      ? await api.tabs.captureTab(tabId, options)
+      : await api.tabs.captureVisibleTab(windowId, options)
+    await checkActive()
+    return image
+  } finally {
+    api.tabs.onActivated.removeListener(onActivated)
   }
 }
 
@@ -138,8 +173,7 @@ async function handleRequest(message) {
     }
 
     if (method === 'screenshot') {
-      const tab = await api.tabs.get(lentTabId)
-      const dataUrl = await api.tabs.captureVisibleTab(tab.windowId, { format: 'png' })
+      const dataUrl = await captureLentTab(params.tabId)
       sendJson({ type: 'response', id, ok: true, result: dataUrl })
       return
     }
@@ -211,7 +245,7 @@ async function lendActiveTab() {
 
 function scheduleReconnect() {
   if (reconnectTimer !== null) return
-  if (!config.token || !isLoopbackWsUrl(config.serverUrl)) return
+  if (!config.token || !parseLoopbackWsUrl(config.serverUrl)) return
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
     connect()
@@ -231,26 +265,19 @@ function disconnect() {
 }
 
 function connect() {
+  disconnect()
   if (!config.token) {
     connected = false
     lastError = 'Paste your Milo token to connect.'
     return
   }
-  if (!isLoopbackWsUrl(config.serverUrl)) {
+  const url = parseLoopbackWsUrl(config.serverUrl)
+  if (!url) {
     connected = false
     lastError = 'Server URL must point to ws://127.0.0.1, localhost, or [::1].'
     return
   }
-  disconnect()
-
-  let url
-  try {
-    url = new URL(config.serverUrl)
-    url.searchParams.set('t', config.token)
-  } catch {
-    lastError = 'Invalid server URL.'
-    return
-  }
+  url.searchParams.set('t', config.token)
 
   let nextSocket
   try {
@@ -262,10 +289,19 @@ function connect() {
   }
 
   socket = nextSocket
+  // Chromium suspends idle MV3 workers after 30 seconds. Refresh the
+  // handshake while connected so an idle lent tab stays available.
+  const hello = () => sendJson({ type: 'hello', version: PROTOCOL_VERSION, browser: BROWSER_KIND })
+  let heartbeat
   nextSocket.addEventListener('open', () => {
     if (socket !== nextSocket) return
     lastError = ''
-    sendJson({ type: 'hello', version: PROTOCOL_VERSION, browser: BROWSER_KIND })
+    hello()
+    if (BROWSER_KIND === 'chromium') {
+      heartbeat = setInterval(() => {
+        if (socket === nextSocket) hello()
+      }, 20000)
+    }
   })
 
   nextSocket.addEventListener('message', (event) => {
@@ -299,6 +335,7 @@ function connect() {
   })
 
   nextSocket.addEventListener('close', () => {
+    clearInterval(heartbeat)
     if (socket !== nextSocket) return
     socket = null
     connected = false
@@ -342,7 +379,7 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'save_config') {
     const serverUrl = String(message.serverUrl || DEFAULT_SERVER_URL).trim()
     const token = String(message.token || '').trim()
-    if (!isLoopbackWsUrl(serverUrl)) {
+    if (!parseLoopbackWsUrl(serverUrl)) {
       sendResponse({ ok: false, error: 'Server URL must use ws:// or wss:// on 127.0.0.1, localhost, or [::1].' })
       return false
     }

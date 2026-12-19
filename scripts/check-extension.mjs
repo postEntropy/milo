@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { appendFile, cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { WebSocketServer } from 'ws'
+
+// Run inside a disposable copy of the actual background worker.
+async function exercise(url) {
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 50))
+  async function open() {
+    const tab = await api.tabs.create({ url })
+    while (true) {
+      const page = await api.tabs.get(tab.id)
+      if (page.url === `${url}/` && page.status === 'complete') break
+      await wait()
+    }
+    return tab.id
+  }
+  for (const invalid of ['ws://[::2]', 'ws://localhost.example', 'wss://127.0.0.1@example.org', 'http://localhost']) {
+    if (parseLoopbackWsUrl(invalid)) throw new Error(`Unsafe destination accepted: ${invalid}`)
+  }
+  const other = await open()
+  const target = await open()
+  config = { serverUrl: `${url.replace('http:', 'ws:')}/browser-ext/ws`, token: 'test' }
+  connect()
+  while (!connected) {
+    await wait()
+    if (lastError) throw new Error(lastError)
+  }
+  await api.tabs.update(target, { active: true })
+  await lendActiveTab()
+  const request = (id, method, params = {}) =>
+    handleRequest({ id, method, params: { tabId: target, nonce: 'test', ...params } })
+  await request('image', 'screenshot')
+  await api.tabs.update(other, { active: true })
+  await request('inactive', 'screenshot')
+  await api.tabs.update(target, { active: true })
+  // Exercise Chromium's window-based fallback on Firefox as well.
+  const byId = api.tabs.captureTab
+  if (byId) api.tabs.captureTab = undefined
+  await request('visible', 'screenshot')
+  const method = 'captureVisibleTab'
+  const capture = api.tabs[method]
+  api.tabs[method] = async () => {
+    await api.tabs.update(other, { active: true })
+    await api.tabs.update(target, { active: true })
+    return 'discard this'
+  }
+  await request('switched', 'screenshot')
+  api.tabs[method] = capture
+  if (byId) api.tabs.captureTab = byId
+  await request('look', 'snapshot')
+  const send = api.tabs.sendMessage
+  let attempts = 0
+  api.tabs.sendMessage = async (...args) => {
+    attempts++
+    await send(...args)
+    throw new Error('Lost reply')
+  }
+  await request('click', 'act', { request: { action: 'click', ref: 'r1' } })
+  api.tabs.sendMessage = send
+  await request('after', 'text')
+  sendJson({ type: 'done', attempts })
+}
+
+const dir = await mkdtemp(join(tmpdir(), 'milo-extension-'))
+const extension = join(dir, 'extension')
+const server = createServer((_, res) => {
+  res.setHeader('Content-Type', 'text/html')
+  res.end('<button onclick="this.textContent=Number(this.textContent)+1">0</button>')
+})
+const sockets = new WebSocketServer({ server })
+let browser
+try {
+  const host = process.env.MILO_CHECK_HOST || '127.0.0.1'
+  assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(host))
+  server.listen(0, host === '[::1]' ? '::1' : '127.0.0.1')
+  await once(server, 'listening')
+  const url = `http://${host}:${server.address().port}`
+  await cp('extension', extension, { recursive: true })
+  const file = join(extension, 'manifest.json')
+  const manifest = JSON.parse(await readFile(file, 'utf8'))
+  // Only this temporary profile substitutes for the toolbar's activeTab grant.
+  manifest.host_permissions = ['<all_urls>']
+  await writeFile(file, JSON.stringify(manifest))
+  await appendFile(join(extension, 'background.js'),
+    `\n;(${exercise.toString()})("${url}").catch(error => sendJson({type:"failed",error:String(error)}))`)
+  const replies = new Map()
+  const done = new Promise((resolve, reject) => {
+    sockets.on('connection', (ws, req) => {
+      if (req.headers.host !== new URL(url).host || req.url !== '/browser-ext/ws?t=test') {
+        reject(new Error('Unexpected WebSocket destination or token'))
+        return
+      }
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString())
+        if (msg.type === 'hello') ws.send(JSON.stringify({ type: 'welcome', version: 1 }))
+        if (msg.type === 'response') replies.set(msg.id, msg)
+        if (msg.type === 'done') resolve(msg.attempts)
+        if (msg.type === 'failed') reject(new Error(msg.error))
+      })
+    })
+    const firefox = process.env.FIREFOX
+    const args = firefox ? [
+      'run', '--firefox', firefox, '--source-dir', extension, '--no-reload', '--arg=-headless',
+    ] : [
+      '--headless', '--no-first-run', '--disable-background-networking',
+      `--user-data-dir=${join(dir, 'profile')}`, `--load-extension=${extension}`,
+      `--disable-extensions-except=${extension}`,
+    ]
+    browser = spawn(firefox ? 'web-ext' : process.env.CHROMIUM || 'chromium', args, { stdio: 'inherit' })
+    browser.on('error', reject)
+    browser.on('exit', (code) => reject(new Error(`Browser exited: ${code}`)))
+    setTimeout(() => reject(new Error('Extension timed out')), 20000).unref()
+  })
+  assert.equal(await done, 1)
+  assert.match(replies.get('image').result, /^data:image\/png;base64,/)
+  assert.match(replies.get('visible').result, /^data:image\/png;base64,/)
+  for (const id of ['inactive', 'switched']) {
+    assert.equal(replies.get(id).ok, false)
+    assert.match(replies.get(id).error, /active/)
+  }
+  assert.equal(replies.get('look').ok, true)
+  assert.match(replies.get('click').error, /outcome unknown/)
+  assert.equal(replies.get('after').result.text, '1')
+  console.log('Browser passed screenshot isolation and single-click checks.')
+} finally {
+  for (const client of sockets.clients) client.terminate()
+  sockets.close()
+  server.close()
+  if (browser?.exitCode === null && browser.kill('SIGINT')) await once(browser, 'exit')
+  await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+}
