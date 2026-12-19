@@ -916,6 +916,7 @@ export function SettingsScreen({
     },
   ]
 
+  const [extensionBrowser, setExtensionBrowser] = useState<'firefox' | 'chromium'>('firefox')
   const guide = useMemo(() => extensionGuide(config.web), [config.web])
   const browserItems: MenuItem[] = [
     {
@@ -1563,7 +1564,11 @@ export function SettingsScreen({
       }
 
       case 'extensionGuide':
-        if (key.escape || key.return) go({ kind: 'browser' })
+        if (key.leftArrow || key.rightArrow || key.tab) {
+          setExtensionBrowser((current) => (current === 'firefox' ? 'chromium' : 'firefox'))
+        } else if (key.escape || key.return) {
+          go({ kind: 'browser' })
+        }
         break
 
       case 'browserPick': {
@@ -2089,13 +2094,41 @@ export function SettingsScreen({
         )}
 
         {view.kind === 'extensionGuide' && (
-          <Box flexDirection="column">
-            <Text bold>{guide.folder ?? 'Extension missing. Run milo update on this computer.'}</Text>
-            <Text>Enable Browser and start or restart milo serve.</Text>
-            <Text>Firefox · {guide.firefox}</Text>
-            <Text>Chromium · {guide.chromium}</Text>
-            <Text>Connection settings · {guide.address}</Text>
-            {guide.steps.map((step) => <Text key={step.label}>{step.label} · {step.text}</Text>)}
+          <Box flexDirection="column" gap={1}>
+            {!config.browser.enabled && (
+              <Text color={theme.warning}>{guide.prerequisite}</Text>
+            )}
+            <Box flexDirection="column">
+              <Text bold>1  {guide.steps[0]?.label ?? 'Install the extension'}</Text>
+              <Text color={theme.muted}>
+                Browser:{' '}
+                <Text color={extensionBrowser === 'firefox' ? theme.accent : theme.muted} bold={extensionBrowser === 'firefox'}>Firefox</Text>
+                {'  '}
+                <Text color={extensionBrowser === 'chromium' ? theme.accent : theme.muted} bold={extensionBrowser === 'chromium'}>Chromium</Text>
+              </Text>
+              {guide.folder ? (
+                <>
+                  <Text>{extensionBrowser === 'firefox' ? guide.firefox : guide.chromium}</Text>
+                  <Text color={theme.muted}>Folder: {guide.folder}</Text>
+                  {extensionBrowser === 'firefox' && (
+                    <Text color={theme.muted}>{guide.firefoxNote}</Text>
+                  )}
+                </>
+              ) : (
+                <Text color={theme.warning}>{guide.missing}</Text>
+              )}
+            </Box>
+            <Box flexDirection="column">
+              <Text bold>2  {guide.steps[1]?.label ?? 'Connect to Milo'}</Text>
+              <Text>{guide.steps[1]?.text}</Text>
+              <Text color={theme.muted}>Address: {guide.address}</Text>
+            </Box>
+            <Box flexDirection="column">
+              <Text bold>3  {guide.steps[2]?.label ?? 'Lend a tab'}</Text>
+              <Text>{guide.steps[2]?.text}</Text>
+              <Text color={theme.muted}>Milo can act as you in a private Session. Choose Stop lending in the extension to end access.</Text>
+            </Box>
+            <Text color={theme.muted}>←/→ switch browser · Enter or Esc back</Text>
           </Box>
         )}
         {view.kind === 'browserPick' && (

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { api, setApiToken } from '../lib/api.js'
-import { copyText } from '../lib/clipboard.js'
+import { copyText, useCopy } from '../lib/clipboard.js'
 import { message, splitNames } from '../lib/format.js'
 import { formatWhen } from '../../../src/core/time.js'
 import { CLASSIFIER_LABELS, PERMISSION_LABELS, SEARCH_LABELS, skillOriginLabel } from '../lib/labels.js'
@@ -30,6 +30,8 @@ import { CLASSIFIER_BACKENDS, PERMISSION_MODES, SEARCH_PROVIDERS, THINKING_LEVEL
 import { GOOGLE_SHORTCUT, GOOGLE_STEPS } from '../../../src/core/google/walkthrough.ts'
 import { chatGptPlanName } from '../../../src/core/chatgpt/plan.ts'
 import { computerSetupHelp, type ComputerStatusWithHelp } from '../../../src/core/computer/setup-help.ts'
+import type { ExtensionGuide } from '../../../src/core/browser/extension-guide.ts'
+import { extensionStatusLabel, type ExtensionStatus } from '../../../src/core/browser/extension-protocol.ts'
 import { noteAnnotations, type Category } from '../../../src/core/memory/types.ts'
 
 type ProviderWire = 'openai' | 'anthropic' | 'responses' | 'auto'
@@ -171,8 +173,17 @@ type SecretMutationResult = {
   source?: WebTokenSource
   applyToClient?: boolean
 }
+function CopyPathButton({ path, label = 'Copy path', className }: { path: string; label?: string; className: string }) {
+  const { state, copy } = useCopy(path)
+  return (
+    <button className={className} type="button" onClick={copy} aria-live="polite">
+      {state === 'copied' ? 'Copied!' : state === 'failed' ? 'Copy failed · Retry' : label}
+    </button>
+  )
+}
+
 type SettingsData = {
-  extensionGuide?: import('../../../src/core/browser/extension-guide.js').ExtensionGuide
+  extensionGuide?: ExtensionGuide
   config: SettingsConfig
   auth: Record<string, Record<string, { set: boolean; masked?: string }>>
   webToken?: { source: WebTokenSource; masked: string }
@@ -431,6 +442,8 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
     if (agent.includes('Firefox/')) return 'firefox'
     return /(?:Chrome|Chromium)\//.test(agent) ? 'chromium' : ''
   })
+  const [extensionOpen, setExtensionOpen] = useState(false)
+  const [liveExtensionStatus, setLiveExtensionStatus] = useState<ExtensionStatus | undefined>(undefined)
   const [browsers, setBrowsers] = useState<Browser[] | null>(null)
   const [profiles, setProfiles] = useState<Profile[] | null>(null)
   const [modelSheetOpen, setModelSheetOpen] = useState(false)
@@ -580,6 +593,44 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   }, [current, browsedProvider])
 
   const extensionFolder = data?.extensionGuide?.folder
+  const extensionStatus = liveExtensionStatus ?? data?.extensionGuide?.status
+  const hasActiveWebToken = Boolean(data?.webToken?.masked || data?.auth.gateways?.web?.set)
+
+  const copyWebToken = useCallback(async (): Promise<void> => {
+    setWebTokenBusy(true)
+    try {
+      const token = revealedWebToken ?? (await api<{ token: string }>('web-token')).token
+      const ok = await copyText(token)
+      setNotice(ok ? { text: 'Web token copied.', error: false } : { text: 'Could not copy web token. Open Settings → Web to reveal it.', error: true })
+    } catch (error) {
+      setNotice({ text: message(error), error: true })
+    } finally {
+      setWebTokenBusy(false)
+    }
+  }, [revealedWebToken])
+
+  useEffect(() => {
+    if (data?.extensionGuide?.status) setLiveExtensionStatus(data.extensionGuide.status)
+  }, [data?.extensionGuide?.status])
+
+  useEffect(() => {
+    if (current !== 'tools' || !extensionOpen) return
+    let active = true
+    const refresh = () => {
+      void api<{ status: ExtensionStatus }>('extension-status')
+        .then((res) => { if (active && res?.status) setLiveExtensionStatus(res.status) })
+        .catch(() => {})
+    }
+    refresh()
+    const timer = window.setInterval(refresh, 3_000)
+    window.addEventListener('focus', refresh)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+    }
+  }, [current, extensionOpen])
+
   const saved = data?.config
   const restartReasons: string[] = !draft || !saved ? [] : [
     ...(JSON.stringify(draft.browser) !== JSON.stringify(saved.browser) ? ['Browser'] : []),
@@ -1546,35 +1597,145 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                     onChange={(next) => update(['browser', 'enabled'], next)}
                   />
                 </SettingRow>
-                {data.extensionGuide && (
-                  <div className="settings-row settings-row-stack">
-                    <Disclosure label="Lend a tab" meta="Desktop extension">
-                      <div className="settings-subfields">
-                        {extensionFolder ? (
-                          <SettingRow label="Extension folder" description={<span className="mono">{extensionFolder}</span>}>
-                            <button className="button settings-btn-sm" type="button"
-                              onClick={() => void copyText(extensionFolder).then((ok) =>
-                                setNotice({ text: ok ? 'Path copied.' : 'Could not copy path.', error: !ok }))}>
-                              Copy path
-                            </button>
-                          </SettingRow>
-                        ) : <p className="settings-row-desc">Extension missing. Run milo update on the computer running Milo.</p>}
-                        <div className="settings-subfield">
-                          <Segmented<typeof extensionBrowser> label="Desktop browser" value={extensionBrowser}
-                            choices={[{ value: 'firefox', label: 'Firefox' }, { value: 'chromium', label: 'Chromium' }]}
-                            onChange={setExtensionBrowser} />
-                          <p className="settings-row-desc">{extensionBrowser ? data.extensionGuide[extensionBrowser] : 'Choose the desktop browser on the computer running Milo.'}</p>
+                {data.extensionGuide && (() => {
+                  const guide = data.extensionGuide
+                  const statusLabel = extensionStatusLabel(extensionStatus)
+                  const isConnected = extensionStatus?.state === 'connected'
+                  const isLent = extensionStatus?.state === 'lent'
+                  const browserDisabled = !saved?.browser.enabled
+                  const installStep = guide.steps.find((s) => s.id === 'install')
+                  const connectStep = guide.steps.find((s) => s.id === 'connect')
+                  const lendStep = guide.steps.find((s) => s.id === 'lend')
+                  const dotClass = isLent ? 'settings-dot is-ok' : isConnected ? 'settings-dot is-ok' : 'settings-dot is-off'
+
+                  const setupContent = (
+                    <ol className="settings-ext-steps">
+                      <li className="settings-ext-step">
+                        <span className="settings-ext-num" aria-hidden="true">1</span>
+                        <div className="settings-ext-body">
+                          <div className="settings-ext-title">{installStep?.label ?? 'Install the extension'}</div>
+                          {extensionFolder ? (
+                            <>
+                              <Segmented<typeof extensionBrowser>
+                                label="Desktop browser"
+                                value={extensionBrowser}
+                                choices={[{ value: 'firefox', label: 'Firefox' }, { value: 'chromium', label: 'Chromium' }]}
+                                onChange={setExtensionBrowser}
+                              />
+                              <p className="settings-row-desc">
+                                {extensionBrowser ? guide[extensionBrowser] : 'Choose the desktop browser on the computer running Milo.'}
+                              </p>
+                              <div className="settings-ext-copy-row">
+                                <span className="settings-ext-value mono">{extensionFolder}</span>
+                                <CopyPathButton path={extensionFolder} label="Copy path" className="button settings-btn-sm" />
+                              </div>
+                              {extensionBrowser === 'firefox' && (
+                                <p className="settings-row-desc">{guide.firefoxNote}</p>
+                              )}
+                            </>
+                          ) : (
+                            <p className="settings-row-desc">{guide.missing}</p>
+                          )}
                         </div>
-                        {data.extensionGuide.steps.map((step) => (
-                          <p key={step.label} className="settings-row-desc"><strong>{step.label}</strong> · {step.text}</p>
-                        ))}
-                        <Disclosure label="Connection settings">
-                          <p className="settings-row-desc mono">{data.extensionGuide.address}</p>
-                        </Disclosure>
-                      </div>
-                    </Disclosure>
-                  </div>
-                )}
+                      </li>
+
+                      <li className="settings-ext-step">
+                        <span className="settings-ext-num" aria-hidden="true">2</span>
+                        <div className="settings-ext-body">
+                          <div className="settings-ext-title">{connectStep?.label ?? 'Connect to Milo'}</div>
+                          <p className="settings-row-desc">{connectStep?.text ?? 'Open Milo Browser Bridge → Connection settings. Paste the Web token and choose Save & connect.'}</p>
+                          <div className="settings-ext-copy-row">
+                            <span className="settings-ext-value">Web token</span>
+                            {hasActiveWebToken ? (
+                              <button
+                                className="button settings-btn-sm"
+                                type="button"
+                                disabled={webTokenBusy}
+                                onClick={() => void copyWebToken()}
+                              >
+                                Copy token
+                              </button>
+                            ) : (
+                              <button
+                                className="settings-inline-link"
+                                type="button"
+                                onClick={() => onSection('web')}
+                              >
+                                Set in Settings → Web
+                              </button>
+                            )}
+                          </div>
+                          <div className="settings-ext-copy-row">
+                            <span className="settings-ext-value mono">{guide.address}</span>
+                            <CopyPathButton path={guide.address} label="Copy address" className="button settings-btn-sm" />
+                          </div>
+                          <p className="settings-row-desc">
+                            {data.webToken?.source === 'ephemeral' && 'This token changes when Milo restarts. '}
+                            <button className="settings-inline-link" type="button" onClick={() => onSection('web')}>
+                              Manage token in Settings → Web
+                            </button>
+                          </p>
+                        </div>
+                      </li>
+
+                      {!isConnected && !isLent && (
+                        <li className="settings-ext-step">
+                          <span className="settings-ext-num" aria-hidden="true">3</span>
+                          <div className="settings-ext-body">
+                            <div className="settings-ext-title">{lendStep?.label ?? 'Lend a tab'}</div>
+                            <p className="settings-row-desc">{lendStep?.text ?? 'Open the site, then choose Lend this tab in the extension.'}</p>
+                          </div>
+                        </li>
+                      )}
+                    </ol>
+                  )
+
+                  return (
+                    <div className="settings-row settings-row-stack">
+                      <Disclosure
+                        label="Lend a tab"
+                        onToggle={setExtensionOpen}
+                        meta={
+                          statusLabel ? (
+                            <span className="settings-status-label">
+                              <span className={dotClass} aria-hidden="true" />
+                              <span>{statusLabel}</span>
+                            </span>
+                          ) : 'Desktop extension'
+                        }
+                      >
+                        <div className="settings-subfields">
+                          {browserDisabled && (
+                            <p className="settings-row-desc settings-ext-prereq">{guide.prerequisite}</p>
+                          )}
+                          {isLent ? (
+                            <>
+                              <p className="settings-row-desc">
+                                Active on <strong className="mono">{extensionStatus.host}</strong>. Choose <strong>Stop lending</strong> in the extension to end access.
+                              </p>
+                              <Disclosure label="Setup">{setupContent}</Disclosure>
+                            </>
+                          ) : isConnected ? (
+                            <>
+                              <p className="settings-row-desc">{lendStep?.text ?? 'Open the site, then choose Lend this tab in the extension.'}</p>
+                              <Disclosure label="Setup">{setupContent}</Disclosure>
+                            </>
+                          ) : (
+                            <>
+                              <p className="settings-row-desc">Use a signed-in tab on the computer running Milo.</p>
+                              {setupContent}
+                            </>
+                          )}
+                          <p className="settings-row-desc">
+                            {isLent
+                              ? 'Milo can act as you in a private Session.'
+                              : 'Milo can act as you in a private Session. Choose Stop lending in the extension to end access.'}
+                          </p>
+                        </div>
+                      </Disclosure>
+                    </div>
+                  )
+                })()}
                 <SettingRow
                   label="Headless mode"
                   description="Run without a visible browser window."
@@ -1766,13 +1927,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
               footer={
                 <>
                   Configured in <code className="mono">{mcp?.file ?? '~/.milo/mcp.json'}</code>. Save changes does not touch this file.{' '}
-                  <button
-                    className="settings-inline-link"
-                    type="button"
-                    onClick={() => void copyText(mcp?.file ?? '~/.milo/mcp.json').then((ok) => setNotice(ok ? { text: 'Path copied.', error: false } : { text: 'Could not copy path.', error: true }))}
-                  >
-                    Copy path
-                  </button>
+                  <CopyPathButton path={mcp?.file ?? '~/.milo/mcp.json'} className="settings-inline-link" />
                 </>
               }
             >
@@ -2511,18 +2666,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                                 className="button settings-btn-sm"
                                 type="button"
                                 disabled={webTokenBusy}
-                                onClick={async () => {
-                                  setWebTokenBusy(true)
-                                  try {
-                                    const token = revealedWebToken ?? (await api<{ token: string }>('web-token')).token
-                                    const ok = await copyText(token)
-                                    setNotice(ok ? { text: 'Web token copied.', error: false } : { text: 'Could not copy web token.', error: true })
-                                  } catch (error) {
-                                    setNotice({ text: message(error), error: true })
-                                  } finally {
-                                    setWebTokenBusy(false)
-                                  }
-                                }}
+                                onClick={() => void copyWebToken()}
                               >
                                 Copy
                               </button>

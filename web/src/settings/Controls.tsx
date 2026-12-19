@@ -161,15 +161,21 @@ export function Disclosure({
   label,
   meta,
   defaultOpen = false,
+  onToggle,
   children,
 }: {
   label: string
   meta?: ReactNode
   defaultOpen?: boolean
+  onToggle?(open: boolean): void
   children: ReactNode
 }) {
   return (
-    <details className="settings-disclosure" open={defaultOpen || undefined}>
+    <details
+      className="settings-disclosure"
+      open={defaultOpen || undefined}
+      onToggle={onToggle ? (event) => onToggle(event.currentTarget.open) : undefined}
+    >
       <summary className="settings-disclosure-summary">
         <span className="settings-disclosure-label">{label}</span>
         {meta && <span className="settings-disclosure-meta">{meta}</span>}

@@ -39,7 +39,9 @@ Use `ws://[::1]:7717/browser-ext/ws` when the server listens on IPv6 loopback. T
 
 While a tab is lent, interactive private Milo Sessions route `browser_open`, `browser_snapshot`, `browser_screenshot`, and `browser_act` to that tab. Click **Stop lending**, close the tab, or navigate away from `http(s)` to revoke access immediately.
 
-If a cross-origin navigation drops Firefox's temporary `activeTab` grant, click **Lend this tab** again to re-attach.
+On a new tab, open the target site first. If changing sites ends access, the badge changes
+from **ON** to **!**. Stay on the page Milo opened, including the exact subdomain. Open the
+extension, choose **Lend this tab** again, then tell Milo to continue in the same Session.
 
 Keep the lent tab active in its window during screenshots. Milo discards the image if the active tab changes during capture. If an action loses its reply, check the page before trying again. The extension only retries read requests automatically.
 

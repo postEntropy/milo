@@ -1144,6 +1144,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .settings-inline-link:hover { text-decoration: underline; }
 .settings-steps { margin: 0; padding-inline-start: var(--space-7); color: var(--fg-2); font-size: var(--text-xs); line-height: 1.65; display: flex; flex-direction: column; gap: var(--space-2); }
 .settings-steps-foot { margin-top: var(--space-4); }
+.settings-ext-prereq { color: var(--fg); font-weight: 500; }
+.settings-ext-steps { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--space-6); }
+.settings-ext-step { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: var(--space-3); align-items: start; }
+.settings-ext-num { color: var(--muted); font: 600 var(--text-xs)/1.5 var(--font-mono); text-align: center; }
+.settings-ext-body { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.settings-ext-title { color: var(--fg); font-size: var(--text-sm); font-weight: 500; line-height: 1.4; }
+.settings-ext-copy-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); border-radius: var(--radius-sm); background: var(--surface); padding: var(--space-3) var(--space-4); }
+.settings-ext-value { min-width: 0; color: var(--fg-2); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .settings-subfields { display: flex; flex-direction: column; gap: var(--space-5); }
 .settings-subfield { display: flex; flex-direction: column; gap: var(--space-2); }
 .settings-search-field { display: flex; align-items: center; gap: var(--space-4); width: 100%; border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--bg); padding: 0 var(--space-5); color: var(--muted); transition: border-color var(--motion-fast), box-shadow var(--motion-fast); }

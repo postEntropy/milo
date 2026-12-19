@@ -973,14 +973,39 @@ struct SettingsOverview: Decodable {
     let auth: Auth?
     struct ExtensionGuide: Decodable {
         let folder: String?
+        let missing: String?
+        let prerequisite: String?
         struct Step: Decodable {
+            let id: String?
             let label: String
             let text: String
         }
+        struct Status: Decodable {
+            let state: String
+            let browser: String?
+            let host: String?
+
+            var displayLabel: String {
+                switch state {
+                case "lent":
+                    if let host, !host.isEmpty { return "Lending · \(host)" }
+                    return "Lending"
+                case "connected":
+                    if let browser, !browser.isEmpty {
+                        return "Connected · \(browser == "firefox" ? "Firefox" : "Chromium")"
+                    }
+                    return "Connected"
+                default:
+                    return "Disconnected"
+                }
+            }
+        }
         let firefox: String
+        let firefoxNote: String?
         let chromium: String
         let steps: [Step]
         let address: String
+        let status: Status?
     }
     let extensionGuide: ExtensionGuide?
     let webToken: WebToken?

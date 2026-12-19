@@ -17,6 +17,26 @@ export const EXTENSION_MAX_REASON_LENGTH = 512
 
 export type ExtensionBrowser = 'firefox' | 'chromium'
 
+/**
+ * Sanitized view of the bridge for settings surfaces: never exposes tab titles,
+ * full URLs, query strings, or internal tab IDs.
+ */
+export type ExtensionStatus =
+  | { state: 'disconnected' }
+  | { state: 'connected'; browser: ExtensionBrowser }
+  | { state: 'lent'; browser: ExtensionBrowser; host: string }
+
+export function extensionBrowserLabel(browser: ExtensionBrowser): string {
+  return browser === 'firefox' ? 'Firefox' : 'Chromium'
+}
+
+export function extensionStatusLabel(status?: ExtensionStatus): string | null {
+  if (!status) return null
+  if (status.state === 'lent') return `Lending · ${status.host}`
+  if (status.state === 'connected') return `Connected · ${extensionBrowserLabel(status.browser)}`
+  return 'Disconnected'
+}
+
 export type ExtensionMethod = 'navigate' | 'snapshot' | 'text' | 'screenshot' | 'act'
 
 export type ExtensionToServerMessage =

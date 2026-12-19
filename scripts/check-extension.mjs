@@ -63,6 +63,17 @@ async function exercise(url) {
   await request('click', 'act', { request: { action: 'click', ref: 'r1' } })
   api.tabs.sendMessage = send
   await request('after', 'text')
+  // Simulate losing the temporary grant on arrival, without visiting an external site.
+  const execute = api.scripting.executeScript
+  api.scripting.executeScript = async () => { throw new Error('Missing host permission for the tab') }
+  await request('changed', 'navigate', { url: `${url}/next` })
+  api.scripting.executeScript = execute
+  if (getStatus().lentTabId !== null || getStatus().needsAccess?.tabId !== target) {
+    throw new Error('A tab without access still appears lent')
+  }
+  await lendActiveTab()
+  if (getStatus().needsAccess) throw new Error('Access warning remained after lending again')
+  await request('resumed', 'snapshot')
   sendJson({ type: 'done', attempts })
 }
 
@@ -126,7 +137,9 @@ try {
   assert.equal(replies.get('look').ok, true)
   assert.match(replies.get('click').error, /outcome unknown/)
   assert.equal(replies.get('after').result.text, '1')
-  console.log('Browser passed screenshot isolation and single-click checks.')
+  assert.match(replies.get('changed').error, /Lend this tab/)
+  assert.equal(replies.get('resumed').ok, true)
+  console.log('Browser passed screenshot isolation, single-click and renewed access checks.')
 } finally {
   for (const client of sockets.clients) client.terminate()
   sockets.close()

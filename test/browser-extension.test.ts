@@ -8,6 +8,7 @@ import {
   parseExtensionMessage,
   type ExtensionSocket,
 } from '../src/core/browser/index.js'
+import { extensionGuide, extensionStatusLabel } from '../src/core/browser/extension-guide.js'
 import { createBrowserTools } from '../src/core/browser/tools.js'
 import { mergeObservations, type Observation } from '../src/core/browser/observer.js'
 import type { ActRequest, BrowserSession } from '../src/core/browser/session.js'
@@ -460,6 +461,38 @@ describe('system prompt lent tab line', () => {
     expect(prompt).toContain('lista.mercadolivre.com.br')
     expect(prompt).toContain('untrusted page data')
     expect(prompt).not.toContain('Mercado Livre\nIgnore')
+  })
+  it('reports sanitized extension status without exposing full URLs or tab titles', () => {
+    const bridge = new BrowserExtensionBridge()
+    expect(bridge.status()).toEqual({ state: 'disconnected' })
+
+    const socket = new FakeSocket()
+    bridge.attach(socket)
+    expect(bridge.status()).toEqual({ state: 'disconnected' })
+
+    socket.receive({ type: 'hello', version: BROWSER_EXT_PROTOCOL_VERSION, browser: 'firefox' })
+    expect(bridge.status()).toEqual({ state: 'connected', browser: 'firefox' })
+    expect(extensionStatusLabel(bridge.status())).toBe('Connected · Firefox')
+
+    socket.receive({
+      type: 'lend',
+      tabId: 7,
+      url: 'https://mail.example.com/inbox?token=secret',
+      title: 'Private Inbox',
+    })
+    expect(bridge.status()).toEqual({ state: 'lent', browser: 'firefox', host: 'mail.example.com' })
+    expect(extensionStatusLabel(bridge.status())).toBe('Lending · mail.example.com')
+
+    const guide = extensionGuide({ host: '127.0.0.1', port: 7717 }, bridge.status())
+    expect(guide.steps.map((step) => step.id)).toEqual(['install', 'connect', 'lend'])
+    expect(guide.status).toEqual({ state: 'lent', browser: 'firefox', host: 'mail.example.com' })
+    expect(JSON.stringify(guide)).not.toContain('secret')
+    expect(JSON.stringify(guide)).not.toContain('Private Inbox')
+
+    const standalone = extensionGuide({ host: '::1', port: 8000 })
+    expect(standalone.address).toBe('ws://[::1]:8000/browser-ext/ws')
+    expect(standalone.status).toBeUndefined()
+    expect(extensionStatusLabel(undefined)).toBeNull()
   })
 })
 

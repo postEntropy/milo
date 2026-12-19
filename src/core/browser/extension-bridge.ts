@@ -7,6 +7,7 @@ import {
   parseExtensionMessage,
   type ExtensionBrowser,
   type ExtensionMethod,
+  type ExtensionStatus,
   type ExtensionToServerMessage,
   type ServerToExtensionMessage,
 } from './extension-protocol.js'
@@ -46,6 +47,8 @@ export interface LentTab {
   browser: ExtensionBrowser
 }
 
+export type { ExtensionStatus }
+
 interface PendingRpc {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
@@ -78,6 +81,20 @@ export class BrowserExtensionBridge {
 
   lentTab(): LentTab | null {
     return this.lease ? { ...this.lease } : null
+  }
+
+  status(): ExtensionStatus {
+    if (!this.isConnected() || !this.browser) return { state: 'disconnected' }
+    if (this.lease) {
+      let host = ''
+      try {
+        host = new URL(this.lease.url).host
+      } catch {
+        host = ''
+      }
+      if (host) return { state: 'lent', browser: this.lease.browser, host }
+    }
+    return { state: 'connected', browser: this.browser }
   }
 
   elementFor(ref: string): RawElement | undefined {

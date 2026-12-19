@@ -10,92 +10,112 @@ const settingsEl = document.getElementById('settings')
 const settingsForm = document.getElementById('settings-form')
 const serverUrlInput = document.getElementById('server-url')
 const tokenInput = document.getElementById('token')
+const saveBtn = settingsForm.querySelector('button')
+const hint = document.getElementById('hint')
+const site = document.getElementById('site')
+let connected = false
+let activeLend = false
+let hadError = false
+let initialized = false
+let revision = 0
+let actionError = ''
 
-let currentStatus = {
-  connected: false,
-  serverUrl: 'ws://127.0.0.1:7717/browser-ext/ws',
-  hasToken: false,
-  lentTabId: null,
-  lentTabTitle: '',
-  lentTabUrl: '',
-  lastError: '',
+function showError(message) {
+  if (errorEl.textContent !== message) errorEl.textContent = message
+  errorEl.hidden = !message
 }
 
-function render(status, overrideError = '') {
-  currentStatus = status
-  const isLent = status.lentTabId !== null
+function render(status, tab) {
+  const lent = status.lentTabId !== null
+  const pending = status.needsAccess
+  const eligible = /^https?:\/\//i.test(tab?.url ?? '')
+  const hasError = Boolean(!status.connected && status.lastError)
+  const isCustomUrl = Boolean(serverUrlInput.value && serverUrlInput.value !== serverUrlInput.defaultValue)
+  if (!initialized && (!status.hasToken || hasError)) settingsEl.open = true
+  if (hasError && !hadError) settingsEl.open = true
+  if (hasError || isCustomUrl) serverUrlInput.parentElement.open = true
+  if (!connected && status.connected) settingsEl.open = false
+  initialized = true
+  hadError = hasError
+  connected = status.connected
+  activeLend = lent
+  statusDot.className = lent ? 'dot lent' : connected ? 'dot connected' : 'dot'
+  statusText.textContent = lent ? 'Lent' : pending ? 'Access ended' : connected ? 'Connected'
+    : !status.hasToken ? 'Set up' : status.lastError ? 'Disconnected' : 'Connecting…'
 
-  statusDot.className = isLent ? 'dot lent' : status.connected ? 'dot connected' : 'dot'
-  statusText.textContent = isLent ? 'Lent' : status.connected ? 'Connected' : 'Disconnected'
-
-  if (isLent) {
-    lentCard.hidden = false
-    lentTitle.textContent = status.lentTabTitle || status.lentTabUrl || `Tab ${status.lentTabId}`
-    toggleBtn.textContent = 'Stop lending'
-    toggleBtn.className = 'stop'
-    toggleBtn.disabled = false
+  const showSite = connected && (lent || eligible || pending)
+  lentCard.hidden = !showSite
+  toggleBtn.parentElement.hidden = !connected || (!lent && !eligible)
+  toggleBtn.textContent = lent ? 'Stop lending' : 'Lend this tab'
+  toggleBtn.className = lent ? 'stop' : 'primary'
+  if (showSite) {
+    site.textContent = lent ? 'Lent tab' : eligible ? 'Current tab' : 'Previous tab'
+    lentTitle.textContent = lent ? new URL(status.lentTabUrl).host : eligible ? new URL(tab.url).host : pending.host
+  }
+  let guidance
+  if (!connected) {
+    guidance = status.hasToken ? '' : 'Start milo serve. In Milo, open Tools → Browser → Lend a tab → Copy token.'
+  } else if (lent) {
+    guidance = 'Ask Milo about this tab in a private Session. Milo can act as you here.'
+  } else if (pending) {
+    guidance = pending.tabId === tab?.id
+      ? 'The site changed. Lend this tab again, then tell Milo to continue.'
+      : `To continue on ${pending.host}, return to that tab and lend it again.`
+  } else if (!eligible) {
+    guidance = 'Open the site you want Milo to use, then reopen this extension.'
   } else {
-    lentCard.hidden = true
-    lentTitle.textContent = ''
-    toggleBtn.textContent = 'Lend this tab'
-    toggleBtn.className = 'primary'
-    toggleBtn.disabled = !status.connected
+    guidance = 'Milo can act as you on this tab. Changing sites may require lending it again.'
   }
-
-  const message = overrideError || status.lastError || ''
-  if (message) {
-    errorEl.textContent = message
-    errorEl.hidden = false
-  } else {
-    errorEl.textContent = ''
-    errorEl.hidden = true
-  }
-
-  if (!status.hasToken) {
-    settingsEl.open = true
-  }
+  if (hint.textContent !== guidance) hint.textContent = guidance
+  hint.hidden = !guidance
+  showError(actionError || status.lastError || '')
 }
 
-async function send(payload) {
-  return api.runtime.sendMessage({ source: 'milo-popup', ...payload })
-}
-
-async function refresh() {
-  const response = await send({ type: 'status' })
-  if (response?.status) render(response.status)
-}
-
-async function loadFields() {
-  const stored = await api.storage.local.get(['serverUrl', 'token'])
-  if (typeof stored.serverUrl === 'string' && stored.serverUrl.trim()) {
-    serverUrlInput.value = stored.serverUrl.trim()
+async function update(payload = { type: 'status' }) {
+  const polling = payload.type === 'status'
+  if (saveBtn.disabled) return
+  const request = ++revision
+  if (!polling) {
+    toggleBtn.disabled = true
+    saveBtn.disabled = true
   }
-  if (typeof stored.token === 'string') {
-    tokenInput.value = stored.token
+  try {
+    const response = await api.runtime.sendMessage({ source: 'milo-popup', ...payload })
+    if (!response?.ok) throw new Error(response?.error || 'No response from Milo Browser Bridge.')
+    if (!polling) actionError = ''
+    const [tab] = await api.tabs.query({ active: true, currentWindow: true })
+    if (request === revision) render(response.status, tab)
+  } catch (error) {
+    if (request !== revision) return
+    const message = error.message || String(error)
+    if (payload.type !== 'status') actionError = message
+    showError(message)
+  } finally {
+    if (!polling) {
+      toggleBtn.disabled = false
+      saveBtn.disabled = false
+    }
   }
 }
 
 toggleBtn.addEventListener('click', () => {
-  const type = currentStatus.lentTabId !== null ? 'release' : 'lend'
-  void send({ type }).then((response) => {
-    if (response?.status) render(response.status, response.ok ? '' : response.error || '')
-  })
+  void update({ type: activeLend ? 'release' : 'lend' })
 })
 
 settingsForm.addEventListener('submit', (event) => {
   event.preventDefault()
-  const serverUrl = serverUrlInput.value.trim()
-  const token = tokenInput.value.trim()
-  void send({ type: 'save_config', serverUrl, token }).then((response) => {
-    if (!response) return
-    if (!response.ok) {
-      render(currentStatus, response.error || 'Could not save settings.')
-      return
-    }
-    if (response.status) render(response.status)
-    setTimeout(() => void refresh(), 250)
-    setTimeout(() => void refresh(), 1000)
-  })
+  void update({ type: 'save_config', serverUrl: serverUrlInput.value.trim(), token: tokenInput.value.trim() })
 })
 
-void loadFields().then(refresh)
+async function start() {
+  const stored = await api.storage.local.get(['serverUrl', 'token'])
+  if (stored.serverUrl) {
+    serverUrlInput.value = stored.serverUrl
+    serverUrlInput.parentElement.open = stored.serverUrl !== serverUrlInput.defaultValue
+  }
+  if (stored.token) tokenInput.value = stored.token
+  await update()
+  setInterval(() => void update(), 1000)
+}
+
+void start().catch((error) => showError(error.message || String(error)))

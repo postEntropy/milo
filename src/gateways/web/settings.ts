@@ -152,6 +152,7 @@ export class WebSettings {
   async handle(action: string, body: Record<string, unknown> = {}, context?: { principal?: string }): Promise<unknown> {
     switch (action) {
       case 'overview': return this.overview()
+      case 'extension-status': return { status: this.runtime.browserExtension?.status() ?? { state: 'disconnected' } }
       case 'web-token': return this.readWebToken()
       case 'save-config': return this.saveConfig(body)
       case 'set-model': return this.setModel(body)
@@ -453,7 +454,7 @@ export class WebSettings {
     return {
       chatgpt: chatGptStatus(),
       providerAccounts: listAllProviderAccounts(),
-      extensionGuide: extensionGuide(config.web),
+      extensionGuide: extensionGuide(config.web, this.runtime.browserExtension?.status()),
       config: sanitizeConfig(config),
       auth: {
         providers: maskRecord(auth.providers),

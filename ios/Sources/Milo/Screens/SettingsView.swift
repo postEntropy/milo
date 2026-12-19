@@ -1432,6 +1432,7 @@ private struct BrowserSettingsView: View {
     @State private var chromePath = ""
     @State private var profileDir = ""
     @State private var cdpUrl = ""
+    @State private var extensionBrowser = "firefox"
 
     var body: some View {
         List {
@@ -1444,23 +1445,88 @@ private struct BrowserSettingsView: View {
 
             Section {
                 if let guide = model.extensionGuide {
-                    DisclosureGroup("Lend a tab") {
-                        Text(guide.folder ?? "Extension missing. Run milo update on the computer running Milo.")
-                            .textSelection(.enabled)
-                        DisclosureGroup("Firefox") { Text(guide.firefox).textSelection(.enabled) }
-                        DisclosureGroup("Chromium") { Text(guide.chromium).textSelection(.enabled) }
-                        ForEach(guide.steps, id: \.label) { step in
-                            Text("\(step.label) · \(step.text)")
-                        }
-                        DisclosureGroup("Connection settings") {
-                            Text(guide.address).textSelection(.enabled)
+                    if let status = guide.status {
+                        HStack {
+                            Text("Status")
+                            Spacer()
+                            Text(status.displayLabel)
+                                .foregroundStyle(MiloTheme.muted)
                         }
                     }
+
+                    if !model.browserEnabled, let prerequisite = guide.prerequisite {
+                        Text(prerequisite)
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.muted)
+                    }
+
+                    if guide.status?.state == "lent", let host = guide.status?.host, !host.isEmpty {
+                        Text("Active on \(host). Choose Stop lending in the extension on your computer to end access.")
+                            .font(MiloTheme.Text.small)
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("1  \(guide.steps.first(where: { $0.id == "install" })?.label ?? "Install the extension")")
+                            .font(MiloTheme.Text.body.weight(.medium))
+
+                        if let folder = guide.folder {
+                            Picker("Desktop browser", selection: $extensionBrowser) {
+                                Text("Firefox").tag("firefox")
+                                Text("Chromium").tag("chromium")
+                            }
+                            .pickerStyle(.segmented)
+
+                            Text(extensionBrowser == "firefox" ? guide.firefox : guide.chromium)
+                                .font(MiloTheme.Text.small)
+                                .foregroundStyle(MiloTheme.muted)
+                                .textSelection(.enabled)
+
+                            Text(folder)
+                                .font(MiloTheme.Text.small)
+                                .monospaced()
+                                .textSelection(.enabled)
+
+                            if extensionBrowser == "firefox", let note = guide.firefoxNote {
+                                Text(note)
+                                    .font(MiloTheme.Text.small)
+                                    .foregroundStyle(MiloTheme.muted)
+                            }
+                        } else {
+                            Text(guide.missing ?? "Extension missing. Run milo update on the computer running Milo.")
+                                .font(MiloTheme.Text.small)
+                                .foregroundStyle(MiloTheme.muted)
+                        }
+                    }
+                    .padding(.vertical, 4)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("2  \(guide.steps.first(where: { $0.id == "connect" })?.label ?? "Connect to Milo")")
+                            .font(MiloTheme.Text.body.weight(.medium))
+                        Text("Open Milo Browser Bridge on your computer. Copy the Web token from Milo on the desktop, paste it into Connection settings, and choose Save & connect.")
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.muted)
+                        Text(guide.address)
+                            .font(MiloTheme.Text.small)
+                            .monospaced()
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 4)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("3  \(guide.steps.first(where: { $0.id == "lend" })?.label ?? "Lend a tab")")
+                            .font(MiloTheme.Text.body.weight(.medium))
+                        Text(guide.steps.first(where: { $0.id == "lend" })?.text ?? "Open the site, then choose Lend this tab in the extension.")
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.muted)
+                    }
+                    .padding(.vertical, 4)
                 } else {
                     Text("Update Milo on your computer to set up tab lending.")
                 }
             } header: {
-                Text("Desktop browser extension")
+                Text("Lend a tab")
+            } footer: {
+                Text("Use a signed-in tab on the computer running Milo. Milo can act as you in a private Session; choose Stop lending in the extension to end access.")
             }
 
             Section {

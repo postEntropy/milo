@@ -13,6 +13,8 @@ let lentTabId = null
 let lentTabTitle = ''
 let lentTabUrl = ''
 let lastError = ''
+let navigatingTabId = null
+let needsAccess = null
 let config = { serverUrl: DEFAULT_SERVER_URL, token: '' }
 
 function isAllowedTabUrl(rawUrl) {
@@ -59,6 +61,7 @@ function getStatus() {
     lentTabId,
     lentTabTitle,
     lentTabUrl,
+    needsAccess,
     lastError,
   }
 }
@@ -146,29 +149,37 @@ async function handleRequest(message) {
         sendJson({ type: 'response', id, ok: false, error: 'Only http and https URLs are allowed.' })
         return
       }
-      const loaded = waitForTabComplete(lentTabId, NAV_TIMEOUT_MS)
-      await api.tabs.update(lentTabId, { url: targetUrl })
-      await loaded
-      const tab = await api.tabs.get(lentTabId)
-      if (!tab.url || !isAllowedTabUrl(tab.url)) {
-        releaseTab('non-http navigation')
-        sendJson({ type: 'response', id, ok: false, error: 'The lent tab navigated away from http(s).' })
-        return
-      }
-      lentTabUrl = tab.url
-      lentTabTitle = tab.title || ''
+      const tabId = params.tabId
+      if (navigatingTabId !== null) throw new Error('Wait for the current page to finish loading.')
+      navigatingTabId = tabId
       try {
-        await injectContentScript(lentTabId)
-      } catch (error) {
-        sendJson({
-          type: 'response',
-          id,
-          ok: false,
-          error: `Could not attach to ${tab.url} after navigation — click Lend this tab again. (${error instanceof Error ? error.message : String(error)})`,
-        })
-        return
+        const loaded = waitForTabComplete(tabId, NAV_TIMEOUT_MS)
+        await api.tabs.update(tabId, { url: targetUrl })
+        await loaded
+        const tab = await api.tabs.get(tabId)
+        if (lentTabId !== tabId) return
+        if (!isAllowedTabUrl(tab.url)) {
+          releaseTab('non-http navigation')
+          return
+        }
+        lentTabUrl = tab.url
+        lentTabTitle = tab.title || ''
+        try {
+          await injectContentScript(tabId)
+        } catch {
+          if (lentTabId !== tabId) return
+          const host = new URL(tab.url).host
+          sendJson({
+            type: 'response', id, ok: false,
+            error: `Opened ${host}, but access ended. Ask the user to stay on that exact tab, open Milo Browser Bridge and click Lend this tab. Then use browser_snapshot to continue without reopening the URL.`,
+          })
+          requestAccess(tab)
+          return
+        }
+        if (lentTabId === tabId) sendJson({ type: 'response', id, ok: true, result: { url: lentTabUrl, title: lentTabTitle } })
+      } finally {
+        navigatingTabId = null
       }
-      sendJson({ type: 'response', id, ok: true, result: { url: lentTabUrl, title: lentTabTitle } })
       return
     }
 
@@ -206,7 +217,15 @@ async function handleRequest(message) {
   }
 }
 
+function requestAccess(tab) {
+  if (lentTabId !== tab.id || lentTabUrl !== tab.url) return
+  releaseTab('site access ended')
+  needsAccess = { tabId: tab.id, host: new URL(tab.url).host }
+  void api.action.setBadgeText({ text: '!' })
+}
+
 function clearLeaseState() {
+  needsAccess = null
   lentTabId = null
   lentTabTitle = ''
   lentTabUrl = ''
@@ -235,6 +254,7 @@ async function lendActiveTab() {
   if (lentTabId !== null && lentTabId !== tab.id) {
     releaseTab('replaced by another tab')
   }
+  needsAccess = null
   lentTabId = tab.id
   lentTabTitle = tab.title || ''
   lentTabUrl = tab.url
@@ -331,7 +351,7 @@ function connect() {
 
   nextSocket.addEventListener('error', () => {
     if (socket !== nextSocket) return
-    lastError = 'Could not reach Milo on loopback.'
+    lastError = 'Start milo serve and check the server URL and Web token.'
   })
 
   nextSocket.addEventListener('close', () => {
@@ -339,32 +359,36 @@ function connect() {
     if (socket !== nextSocket) return
     socket = null
     connected = false
+    lastError ||= 'Connection lost. Check milo serve and the Web token. Retrying…'
     clearLeaseState()
     scheduleReconnect()
   })
 }
 
 api.tabs.onRemoved.addListener((tabId) => {
+  if (tabId === needsAccess?.tabId) clearLeaseState()
   if (tabId === lentTabId) releaseTab('tab closed')
 })
 
 api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (tabId === needsAccess?.tabId && changeInfo.url) clearLeaseState()
   if (tabId !== lentTabId) return
   if (typeof changeInfo.url === 'string' && !isAllowedTabUrl(changeInfo.url)) {
     releaseTab('non-http navigation')
     return
   }
-  if (changeInfo.status === 'complete' && tab.url) {
+  if (changeInfo.status === 'complete' && tab.url && navigatingTabId !== tabId) {
     if (!isAllowedTabUrl(tab.url)) {
       releaseTab('non-http navigation')
       return
     }
     lentTabUrl = tab.url
     lentTabTitle = tab.title || ''
-    void injectContentScript(tabId).catch(() => {
-      // Cross-origin navigation may drop activeTab access until the user lends again.
-    })
-    sendJson({ type: 'tab_updated', tabId, url: lentTabUrl, title: lentTabTitle })
+    void injectContentScript(tabId).then(() => {
+      if (tabId === lentTabId && tab.url === lentTabUrl) {
+        sendJson({ type: 'tab_updated', tabId, url: lentTabUrl, title: lentTabTitle })
+      }
+    }, () => requestAccess(tab))
   }
 })
 
@@ -379,6 +403,10 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'save_config') {
     const serverUrl = String(message.serverUrl || DEFAULT_SERVER_URL).trim()
     const token = String(message.token || '').trim()
+    if (!token) {
+      sendResponse({ ok: false, error: 'Paste the Web token from Milo Settings → Web.' })
+      return false
+    }
     if (!parseLoopbackWsUrl(serverUrl)) {
       sendResponse({ ok: false, error: 'Server URL must use ws:// or wss:// on 127.0.0.1, localhost, or [::1].' })
       return false
@@ -387,7 +415,7 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     void api.storage.local.set({ serverUrl, token }).then(() => {
       connect()
       sendResponse({ ok: true, status: getStatus() })
-    })
+    }).catch((error) => sendResponse({ ok: false, error: String(error) }))
     return true
   }
 
@@ -395,8 +423,7 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     void lendActiveTab()
       .then(() => sendResponse({ ok: true, status: getStatus() }))
       .catch((error) => {
-        lastError = error instanceof Error ? error.message : String(error)
-        sendResponse({ ok: false, error: lastError, status: getStatus() })
+        sendResponse({ ok: false, error: error.message || String(error), status: getStatus() })
       })
     return true
   }
