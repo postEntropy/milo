@@ -24,10 +24,11 @@ the model sees, so a skill without one is skipped.
 
 Only the **index** — each skill's name and its one-line description — rides along with every request;
 the instructions are loaded by the `read_skill` tool **only when a task matches**. That tool is
-registered at startup when at least one skill is installed. The index is re-read from the directory on
-every turn, so a skill added, removed or renamed while Milo runs joins the next turn; a body is re-read
-per call, so an edit lands on the next load. `/skills` reads the same library. Adding the first skill
-to an install that had none still needs a restart before the tool exists.
+registered whenever a `SkillLibrary` is wired in, even when empty, and is omitted from the turn's tool
+catalog while no skills are installed. The index is re-read from the directory on every turn, so a
+skill added (including the very first one), removed or renamed while Milo runs joins the next turn
+without a restart; a body is re-read per call, so an edit lands on the next load. `/skills` reads the
+same library.
 
 `~/.milo/skills/` is created at startup and when `milo setup` opens its **Skills** section. The
 directory is Milo's own; it does not read `~/.commandcode/skills`, though a symlink across is all it
