@@ -23,13 +23,17 @@ the active Crew list, `/crew triggers [botId]` lists triggers,
 `/crew trigger pause|resume|test|remove <id>` inspects or controls a trigger, and
 `/crew remove <id>` deletes a bot, its triggers, and its history once it is no longer running.
 Stopping one bot does not stop its parent Session. Renaming a bot changes its name for
-every surface and future assignment.
+every surface and future assignment. Bots support up to 50 assignments each, names up to 120
+characters, handles up to 40 characters, standing instructions up to 8,000 characters, guidance up
+to 4,000 characters, and carry up to 5 prior reports (8,000 characters) for continuity. The `crew`
+tool supports `list`, `show`, `create`, `update`, `rename`, `avatar`, `stop`, `guide`, `keep`,
+`remove`, `providers` and `models`.
 
 ## Background subagents
 
 Passing `background: true` to `task` launches a one-off subagent asynchronously and
 returns immediately so the current Session stays responsive. Milo records the queued task
-in `~/.milo/background-tasks.json` and starts it when `milo serve` is running (and starts
+in `~/.milo/background-tasks.json` (up to 100 tasks) and starts it when `milo serve` is running (and starts
 a Crew assignment so it can be watched or stopped from Crew). When it finishes, its report
 is delivered back to the Session's chat when a gateway destination exists. Unattended
 side-effect tools must be requested in `allow` (which asks for user confirmation before
@@ -37,20 +41,22 @@ queuing, and `gmail_send` cannot be granted).
 
 ## Bot triggers
 
-Ongoing autonomous bot automation lives on **triggers** (`~/.milo/triggers.json`), managed
-via `bot_trigger`, `/crew triggers`, `/crew trigger`, and the **Triggers** section of a
+Ongoing autonomous bot automation lives on **triggers** (`~/.milo/triggers.json`, up to 100 triggers),
+managed via `bot_trigger` (`list`, `show`, `test`, `create`, `update`, `pause`, `resume`,
+`rotate_secret`, `remove`), `/crew triggers`, `/crew trigger`, and the **Triggers** section of a
 bot's page on the web and iPhone. Each trigger binds one event source to a bot:
 
 - `schedule` — fires on a recurring interval or local clock schedule (`every`, `at`, `days`, `dayOfMonth`, `month`).
 - `mail` — polls a Gmail search query at `everyMinutes` using connected read-only Gmail access.
-- `command` — runs a local read/polling shell script at `everyMinutes` (empty stdout means no events; stdout lines or JSON items become trigger events).
-- `mcp` — polls an enabled MCP server's read-only tool at `everyMinutes`.
-- `webhook` — exposes `POST /api/hooks/<id>` with a bearer/header secret generated on creation or rotation.
+- `command` — runs a local read/polling shell script at `everyMinutes` (empty stdout means no events; output must be valid JSON — an array, `{ "items": [...] }`, or a single object with `key`; plain stdout lines are rejected).
+- `mcp` — polls an enabled MCP server's tool listed in `readOnly` in `mcp.json` at `everyMinutes`.
+- `webhook` — exposes `POST /api/hooks/<id>` authenticated via `Authorization: Bearer <secret>` or `X-Milo-Hook-Secret: <secret>` (SHA-256 hashed at rest and shown once on creation or rotation).
 
-Triggers execute only while `milo serve` is running. Every run opens an isolated
-`ROUTINE_GATEWAY` Session bound to the bot (`botId`), restricts side effects to `allow`
-grants (even in `yolo` mode, never `gmail_send`), passes earlier reports for continuity,
-tracks deduplication watermarks/keys, auto-pauses after repeated consecutive source errors,
-and delivers results to the configured gateway target or keeps them quietly in trigger run
-history when target is `none`.
+Triggers support `mode` (`per-item` or `digest`), `silent`, and `maxEventsPerTick` (1–50, default 10),
+and wrap incoming payloads in `<untrusted_trigger_event>`. Triggers execute only while `milo serve` is
+running. Every run opens an isolated `'routine'` Session bound to the bot (`botId`), restricts side
+effects to `allow` grants (even in `yolo` mode, never `gmail_send`), passes earlier reports for
+continuity, tracks up to 500 deduplication keys and 50 run records per trigger, auto-pauses after 5
+consecutive source errors, and delivers results to the configured gateway target or keeps them quietly
+in trigger run history when target is `none`.
 
