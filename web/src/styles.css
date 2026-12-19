@@ -617,7 +617,12 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-content .tool-line.running code { --glare-dim: var(--muted); }
 .message-content .tool-line.running .tool-name,
 .message-content .tool-line.running .tool-value { color: transparent; }
-.tool-call { display: flex; flex-direction: column; gap: var(--space-3); }
+.tool-call { display: flex; flex-direction: column; }
+.tool-collapse { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows var(--motion-fast) var(--ease-standard), opacity var(--motion-fast) var(--ease-standard); }
+.tool-collapse.is-open { grid-template-rows: 1fr; opacity: 1; }
+.tool-collapse-clip { overflow: hidden; }
+.tool-collapse-body { display: flex; flex-direction: column; gap: var(--space-3); padding-top: var(--space-3); }
+@media (prefers-reduced-motion: reduce) { .tool-collapse { transition: none; } }
 .tool-preview { margin-top: var(--space-2); }
 .tool-images { display: flex; flex-direction: column; gap: var(--space-3); }
 .tool-preview-btn { display: block; width: fit-content; max-width: 100%; border: 0; border-radius: var(--radius-md); padding: 0; background: transparent; }

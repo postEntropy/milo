@@ -88,6 +88,52 @@ function Attachments({ items }: { items: FrameAttachment[] }) {
 }
 
 /**
+ * Folds a tool call's detail area open and closed without leaving collapsed rows mounted.
+ */
+function ToolCollapse({ open, children }: { open: boolean; children: ReactNode }) {
+  const [mounted, setMounted] = useState(open)
+  const [shown, setShown] = useState(open)
+
+  useEffect(() => {
+    if (open) {
+      setMounted(true)
+      let inner = 0
+      const outer = window.requestAnimationFrame(() => {
+        inner = window.requestAnimationFrame(() => setShown(true))
+      })
+      return () => {
+        window.cancelAnimationFrame(outer)
+        window.cancelAnimationFrame(inner)
+      }
+    }
+    setShown(false)
+    if (!mounted) return
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      setMounted(false)
+      return
+    }
+    const timer = window.setTimeout(() => setMounted(false), 200)
+    return () => window.clearTimeout(timer)
+  }, [open, mounted])
+
+  if (!mounted) return null
+  return (
+    <div
+      className={`tool-collapse${shown ? ' is-open' : ''}`}
+      onTransitionEnd={(event) => {
+        if (!open && event.target === event.currentTarget && event.propertyName === 'grid-template-rows') {
+          setMounted(false)
+        }
+      }}
+    >
+      <div className="tool-collapse-clip">
+        <div className="tool-collapse-body">{children}</div>
+      </div>
+    </div>
+  )
+}
+
+/**
  * One call, as a line: the mark, the tool's name, and the one value worth showing.
  */
 function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: string; crewBots?: BotAuthor[] }) {
@@ -173,7 +219,7 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
             </div>
           )}
         </div>
-        {open && (
+        <ToolCollapse open={open}>
           <div className="tool-result tool-bot-detail">
             {(routine.schedule || routine.nextRun || routine.destination || routine.allow || routine.silentNote || routine.limitNote || routine.routineId) && (
               <dl className="tool-routine-fields">
@@ -190,7 +236,7 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
             {!routine.prompt && result && <pre className="tool-result-body">{result}</pre>}
             {!routine.prompt && !result && tool.input && <pre className="tool-result-body">{tool.input}</pre>}
           </div>
-        )}
+        </ToolCollapse>
       </div>
     )
   }
@@ -219,26 +265,28 @@ function ToolLine({ tool, sessionId, crewBots }: { tool: ToolMark; sessionId?: s
           {copied === 'failed' && <span className="message-tool-label">Copy failed</span>}
         </button>
       </div>
-      {open && bot && (
-        <div className="tool-result tool-bot-detail">
-          <div className="tool-bot-detail-head">
-            <BotAvatar avatar={bot.avatar} state={tool.state} size={46} />
-            <div className="tool-bot-detail-meta">
-              <strong>{bot.name}</strong>
-              {bot.model && <span>{bot.model}</span>}
+      <ToolCollapse open={open}>
+        {bot && (
+          <div className="tool-result tool-bot-detail">
+            <div className="tool-bot-detail-head">
+              <BotAvatar avatar={bot.avatar} state={tool.state} size={46} />
+              <div className="tool-bot-detail-meta">
+                <strong>{bot.name}</strong>
+                {bot.model && <span>{bot.model}</span>}
+              </div>
             </div>
+            {bot.mission && <pre className="tool-result-body">{bot.mission}</pre>}
+            {bot.report && <pre className="tool-result-body">{bot.report}</pre>}
+            {!bot.mission && !bot.report && tool.input && <pre className="tool-result-body">{tool.input}</pre>}
           </div>
-          {bot.mission && <pre className="tool-result-body">{bot.mission}</pre>}
-          {bot.report && <pre className="tool-result-body">{bot.report}</pre>}
-          {!bot.mission && !bot.report && tool.input && <pre className="tool-result-body">{tool.input}</pre>}
-        </div>
-      )}
-      {open && !bot && tool.input && <ToolResult text={tool.input} />}
-      {open && change && <ToolChange files={change} />}
-      {open && !bot && !change && result && <ToolResult text={result} />}
-      {open && !bot && preview && <ToolPreview id={preview.id} callId={tool.callId} sessionId={sessionId} width={preview.width} height={preview.height} />}
-      {open && !bot && images && <ToolImages items={images} />}
-      {open && !hasDetail && <div className="tool-result tool-running" role="status">{tool.state === 'running' ? 'Tool is still running.' : 'No output is available.'}</div>}
+        )}
+        {!bot && tool.input && <ToolResult text={tool.input} />}
+        {change && <ToolChange files={change} />}
+        {!bot && !change && result && <ToolResult text={result} />}
+        {!bot && preview && <ToolPreview id={preview.id} callId={tool.callId} sessionId={sessionId} width={preview.width} height={preview.height} />}
+        {!bot && images && <ToolImages items={images} />}
+        {!hasDetail && <div className="tool-result tool-running" role="status">{tool.state === 'running' ? 'Tool is still running.' : 'No output is available.'}</div>}
+      </ToolCollapse>
     </div>
   )
 }
@@ -479,13 +527,13 @@ function ComputerToolGroup({
           </code>
         </button>
       </div>
-      {open && (
+      <ToolCollapse open={open}>
         <div className="tool-computer-steps">
           {steps.map((step) => (
             <ToolLine key={step.key} tool={step.tool} sessionId={sessionId} crewBots={crewBots} />
           ))}
         </div>
-      )}
+      </ToolCollapse>
     </div>
   )
 }
