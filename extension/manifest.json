@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Milo Browser Bridge",
+  "version": "0.1.0",
+  "description": "Lend a single signed-in browser tab to Milo over an authenticated local WebSocket on 127.0.0.1.",
+  "permissions": ["activeTab", "tabs", "scripting", "storage"],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_title": "Milo Browser Bridge",
+    "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "milo-browser@local",
+      "strict_min_version": "121.0"
+    }
+  }
+}

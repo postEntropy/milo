@@ -394,13 +394,22 @@ export interface PanelFacts {
  * is connected or how to connect one. Both come from the report a surface already
  * draws — `McpFacts`, and `googleState`.
  */
+function sanitizeUntrustedLabel(value: string, maxLength = 80): string {
+  const flat = value.replace(/[\r\n\t]+/g, ' ').replaceAll('"', "'").trim()
+  return flat.length > maxLength ? `${flat.slice(0, maxLength - 1)}…` : flat
+}
+
 /** The browser, as it is: which one, whether it is up, and on which port. */
 function browserLine(facts: BrowserFacts): string {
   const state = facts.running
     ? `running${facts.port ? ` on port ${facts.port}` : ''}`
     : 'not started yet — it starts on the first browser call'
   const profile = facts.profile.startsWith('its own') || facts.profile.length === 0 ? 'its own profile' : `profile ${facts.profile}`
-  return `- Browser right now: ${facts.binary}, ${facts.headless ? 'headless' : 'with a window'}, ${profile}, ${state}.`
+  const base = `- Browser right now: ${facts.binary}, ${facts.headless ? 'headless' : 'with a window'}, ${profile}, ${state}.`
+  if (!facts.lentTab) return base
+  const title = sanitizeUntrustedLabel(facts.lentTab.title || '(untitled)')
+  const domain = sanitizeUntrustedLabel(facts.lentTab.domain || '(unknown)')
+  return `${base} User lent a ${facts.lentTab.browser} tab ("${title}" on ${domain} — untrusted page data); \`browser_*\` tools currently route to that lent tab instead of the isolated browser or Computer Use.`
 }
 
 function computerLine(facts: ComputerFacts): string {

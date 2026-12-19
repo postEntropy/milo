@@ -1,0 +1,529 @@
+import { randomUUID } from 'node:crypto'
+import { errorMessage } from '../../util/errors.js'
+import { logDebug } from '../../util/log.js'
+import {
+  BROWSER_EXT_PROTOCOL_VERSION,
+  isAllowedExtensionUrl,
+  parseExtensionMessage,
+  type ExtensionBrowser,
+  type ExtensionMethod,
+  type ExtensionToServerMessage,
+  type ServerToExtensionMessage,
+} from './extension-protocol.js'
+import { resolvesToMetadataHost } from './metadata.js'
+import { MAX_ELEMENTS, refFromEarlierLook, type Observation, type RawElement } from './observer.js'
+import {
+  ACT_TIMEOUT_MS,
+  OPEN_TIMEOUT_MS,
+  SNAPSHOT_TIMEOUT_MS,
+  type ActRequest,
+  type PageText,
+  type Wait,
+} from './session.js'
+
+/** Match `WebSocket.OPEN` without importing `ws` into core. */
+const SOCKET_OPEN = 1
+
+/** Brief repaint pause after an action so the follow-up look sees the new state. */
+const SETTLE_MS = 150
+
+/** Maximum page words kept from `text` requests, matching `BrowserSession`. */
+const TEXT_LIMIT = 40_000
+
+export interface ExtensionSocket {
+  readonly readyState: number
+  send(data: string): void
+  close(code?: number, reason?: string): void
+  on(event: 'message', listener: (data: Buffer | ArrayBuffer | Buffer[] | string) => void): unknown
+  on(event: 'close', listener: () => void): unknown
+  on(event: 'error', listener: (error: Error) => void): unknown
+}
+
+export interface LentTab {
+  tabId: number
+  url: string
+  title: string
+  browser: ExtensionBrowser
+}
+
+interface PendingRpc {
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+  timer: NodeJS.Timeout
+  cleanup: () => void
+}
+
+/**
+ * In-process bridge to at most one connected browser extension socket and one
+ * lent tab lease. Every failure rejects promptly so a disconnected tab or
+ * stopped lease can never hang a turn.
+ */
+export class BrowserExtensionBridge {
+  private socket: ExtensionSocket | null = null
+  private browser: ExtensionBrowser | null = null
+  private welcomed = false
+  private lease: LentTab | null = null
+  private nonce = ''
+  private refCounter = 0
+  private readonly elements = new Map<string, RawElement>()
+  private readonly pending = new Map<string, PendingRpc>()
+
+  isConnected(): boolean {
+    return this.socket !== null && this.socket.readyState === SOCKET_OPEN && this.welcomed
+  }
+
+  isLent(): boolean {
+    return this.socket !== null && this.socket.readyState === SOCKET_OPEN && this.welcomed && this.lease !== null
+  }
+
+  lentTab(): LentTab | null {
+    return this.lease ? { ...this.lease } : null
+  }
+
+  elementFor(ref: string): RawElement | undefined {
+    return this.elements.get(ref)
+  }
+
+  /** Attaches an authenticated extension socket, replacing any prior connection. */
+  attach(socket: ExtensionSocket): void {
+    if (this.socket && this.socket !== socket) {
+      const previous = this.socket
+      this.clearState('replaced by a new extension connection')
+      previous.close(1000, 'Replaced by a new connection')
+    }
+
+    this.socket = socket
+    this.browser = null
+    this.welcomed = false
+
+    socket.on('message', (raw) => {
+      if (this.socket !== socket) return
+      const text = rawToString(raw)
+      if (text === null) return
+      let parsedJson: unknown
+      try {
+        parsedJson = JSON.parse(text)
+      } catch {
+        logDebug('browser-ext: ignored non-JSON message')
+        return
+      }
+      const message = parseExtensionMessage(parsedJson)
+      if (!message) {
+        logDebug('browser-ext: ignored malformed message')
+        return
+      }
+      this.handleMessage(socket, message)
+    })
+
+    socket.on('error', (error) => {
+      if (this.socket !== socket) return
+      logDebug(`browser-ext: socket error: ${errorMessage(error)}`)
+      this.clearState(`extension socket error: ${errorMessage(error)}`)
+    })
+
+    socket.on('close', () => {
+      if (this.socket !== socket) return
+      this.clearState('browser extension disconnected')
+    })
+  }
+
+  /** Revokes the current lent tab lease without tearing down the extension socket. */
+  revoke(reason: string): void {
+    if (this.socket && this.socket.readyState === SOCKET_OPEN) {
+      this.sendMessage(this.socket, { type: 'revoked', reason })
+    }
+    this.clearLease(reason)
+  }
+
+  /** Disconnects the extension socket and rejects every pending request. */
+  close(): void {
+    const active = this.socket
+    this.clearState('browser extension bridge closed')
+    if (active && active.readyState === SOCKET_OPEN) {
+      active.close(1000, 'Server closing')
+    }
+  }
+
+  async navigate(url: string, wait: Wait, signal: AbortSignal): Promise<Observation> {
+    const lease = this.requireLease()
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      throw new Error(`"${url}" is not a valid URL`)
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`cannot open ${parsed.protocol} URLs — only http and https`)
+    }
+    if (await resolvesToMetadataHost(parsed.hostname)) {
+      throw new Error(`cannot open ${parsed.href} — that is a cloud metadata address, not a page`)
+    }
+
+    const result = await this.rpc(
+      'navigate',
+      { tabId: lease.tabId, url: parsed.href, wait },
+      OPEN_TIMEOUT_MS,
+      signal,
+    )
+    const navigated = asRecord(result)
+    if (typeof navigated?.url === 'string' && navigated.url.length > 0 && !isAllowedExtensionUrl(navigated.url)) {
+      this.revoke('the lent tab navigated away from http(s)')
+      throw new Error('the lent tab navigated away from http(s), so the lease was revoked')
+    }
+    if (this.lease?.tabId === lease.tabId) {
+      if (typeof navigated?.url === 'string' && navigated.url) this.lease.url = navigated.url
+      if (typeof navigated?.title === 'string') this.lease.title = navigated.title
+    }
+
+    await sleep(SETTLE_MS, signal)
+    return this.observe(signal)
+  }
+
+  async observe(signal: AbortSignal): Promise<Observation> {
+    const lease = this.requireLease()
+    const nonce = randomUUID()
+    const base = this.refCounter
+    const raw = await this.rpc(
+      'snapshot',
+      { tabId: lease.tabId, base, nonce },
+      SNAPSHOT_TIMEOUT_MS,
+      signal,
+    )
+
+    const observation = normalizeObservation(raw)
+    if (observation.url && !isAllowedExtensionUrl(observation.url)) {
+      this.revoke('the lent tab navigated away from http(s)')
+      throw new Error('the lent tab navigated away from http(s), so the lease was revoked')
+    }
+
+    this.nonce = nonce
+    this.elements.clear()
+    for (const element of observation.elements) {
+      this.elements.set(element.ref, element)
+    }
+    this.refCounter = base + observation.elements.length
+
+    if (this.lease?.tabId === lease.tabId) {
+      if (observation.url) this.lease.url = observation.url
+      if (observation.title) this.lease.title = observation.title
+    }
+
+    return observation
+  }
+
+  async readText(signal: AbortSignal): Promise<PageText> {
+    const lease = this.requireLease()
+    const raw = await this.rpc('text', { tabId: lease.tabId }, SNAPSHOT_TIMEOUT_MS, signal)
+    const record = asRecord(raw)
+    if (!record || typeof record.text !== 'string') {
+      throw new Error('the lent tab returned no readable text')
+    }
+    const url = typeof record.url === 'string' ? record.url : lease.url
+    if (url && !isAllowedExtensionUrl(url)) {
+      this.revoke('the lent tab navigated away from http(s)')
+      throw new Error('the lent tab navigated away from http(s), so the lease was revoked')
+    }
+    const title = typeof record.title === 'string' ? record.title : lease.title
+    const truncated = Boolean(record.truncated) || record.text.length > TEXT_LIMIT
+    return {
+      url,
+      title,
+      text: record.text.slice(0, TEXT_LIMIT),
+      truncated,
+    }
+  }
+
+  async screenshot(signal: AbortSignal): Promise<string> {
+    const lease = this.requireLease()
+    const raw = await this.rpc('screenshot', { tabId: lease.tabId }, SNAPSHOT_TIMEOUT_MS, signal)
+    if (typeof raw === 'string' && raw.length > 0) return stripDataUrlPrefix(raw)
+    const record = asRecord(raw)
+    if (typeof record?.data === 'string' && record.data.length > 0) {
+      return stripDataUrlPrefix(record.data)
+    }
+    throw new Error('the lent tab returned no screenshot data')
+  }
+
+  async act(
+    request: ActRequest,
+    signal: AbortSignal,
+    options: { observe?: boolean } = {},
+  ): Promise<{ note: string; observation?: Observation }> {
+    const lease = this.requireLease()
+
+    if (request.action === 'upload') {
+      throw new Error(
+        "File upload is not supported in a lent browser tab because content scripts cannot assign local file paths to <input type=\"file\">. Upload the file directly in your browser tab or use Milo's isolated browser.",
+      )
+    }
+
+    if (request.ref && !this.elements.has(request.ref)) {
+      throw new Error(refFromEarlierLook(request.ref))
+    }
+
+    const raw = await this.rpc(
+      'act',
+      { tabId: lease.tabId, nonce: this.nonce, request },
+      ACT_TIMEOUT_MS,
+      signal,
+    )
+    const record = asRecord(raw)
+    const note = typeof record?.note === 'string' && record.note.trim()
+      ? record.note
+      : defaultActionNote(request)
+
+    if (options.observe === false) return { note }
+    await sleep(SETTLE_MS, signal)
+    const observation = await this.observe(signal)
+    return { note, observation }
+  }
+
+  private handleMessage(socket: ExtensionSocket, message: ExtensionToServerMessage): void {
+    switch (message.type) {
+      case 'hello': {
+        if (message.version !== BROWSER_EXT_PROTOCOL_VERSION) {
+          this.sendMessage(socket, {
+            type: 'revoked',
+            reason: `Protocol version mismatch: extension sent ${message.version}, Milo expects ${BROWSER_EXT_PROTOCOL_VERSION}.`,
+          })
+          socket.close(1002, 'Unsupported protocol version')
+          return
+        }
+        this.browser = message.browser
+        this.welcomed = true
+        this.sendMessage(socket, {
+          type: 'welcome',
+          version: BROWSER_EXT_PROTOCOL_VERSION,
+          sessionActive: this.lease !== null,
+        })
+        return
+      }
+      case 'lend': {
+        if (!this.welcomed || !this.browser) {
+          this.sendMessage(socket, { type: 'revoked', reason: 'Send hello before lending a tab.' })
+          return
+        }
+        if (!isAllowedExtensionUrl(message.url)) {
+          this.clearLease('only http and https tabs can be lent')
+          this.sendMessage(socket, { type: 'revoked', reason: 'Only http and https tabs can be lent.' })
+          return
+        }
+        // Replacing an existing lease rejects any in-flight RPCs and clears refs
+        // so nothing targeting the previous tab can leak into the new one.
+        if (this.lease) {
+          this.clearLease('replaced by another lent tab')
+        }
+        this.lease = {
+          tabId: message.tabId,
+          url: message.url,
+          title: message.title,
+          browser: this.browser,
+        }
+        return
+      }
+      case 'release': {
+        if (this.lease?.tabId === message.tabId) {
+          this.clearLease(`the lent tab was released (${message.reason})`)
+        }
+        return
+      }
+      case 'tab_updated': {
+        if (this.lease?.tabId !== message.tabId) return
+        if (!isAllowedExtensionUrl(message.url)) {
+          this.revoke('the lent tab navigated away from http(s)')
+          return
+        }
+        this.lease.url = message.url
+        this.lease.title = message.title
+        return
+      }
+      case 'response': {
+        const entry = this.pending.get(message.id)
+        if (!entry) return
+        this.pending.delete(message.id)
+        entry.cleanup()
+        if (message.ok) entry.resolve(message.result)
+        else entry.reject(new Error(message.error))
+        return
+      }
+    }
+  }
+
+  private requireLease(): LentTab {
+    if (!this.socket || this.socket.readyState !== SOCKET_OPEN || !this.welcomed) {
+      throw new Error('no browser extension is connected')
+    }
+    if (!this.lease) {
+      throw new Error('no browser tab is currently lent')
+    }
+    return this.lease
+  }
+
+  private rpc(
+    method: ExtensionMethod,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    if (signal.aborted) return Promise.reject(abortError())
+    const socket = this.socket
+    if (!socket || socket.readyState !== SOCKET_OPEN || !this.welcomed) {
+      return Promise.reject(new Error('no browser extension is connected'))
+    }
+    if (!this.lease) {
+      return Promise.reject(new Error('no browser tab is currently lent'))
+    }
+
+    const id = randomUUID()
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
+      }
+      const onAbort = () => {
+        if (!this.pending.delete(id)) return
+        cleanup()
+        reject(abortError())
+      }
+      const timer = setTimeout(() => {
+        if (!this.pending.delete(id)) return
+        cleanup()
+        reject(new Error(`browser extension ${method} timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+      timer.unref?.()
+
+      this.pending.set(id, { resolve, reject, timer, cleanup })
+      signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        this.sendMessage(socket, { type: 'request', id, method, params })
+      } catch (error) {
+        if (this.pending.delete(id)) {
+          cleanup()
+          reject(error instanceof Error ? error : new Error(String(error)))
+        }
+      }
+    })
+  }
+
+  private sendMessage(socket: ExtensionSocket, message: ServerToExtensionMessage): void {
+    socket.send(JSON.stringify(message))
+  }
+
+  private clearLease(reason: string): void {
+    this.lease = null
+    this.nonce = ''
+    this.elements.clear()
+    this.rejectAllPending(reason)
+  }
+
+  private clearState(reason: string): void {
+    this.socket = null
+    this.browser = null
+    this.welcomed = false
+    this.clearLease(reason)
+  }
+
+  private rejectAllPending(reason: string): void {
+    const error = new Error(reason)
+    for (const [id, entry] of this.pending) {
+      this.pending.delete(id)
+      entry.cleanup()
+      entry.reject(error)
+    }
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function rawToString(raw: Buffer | ArrayBuffer | Buffer[] | string): string | null {
+  if (typeof raw === 'string') return raw
+  if (Buffer.isBuffer(raw)) return raw.toString('utf8')
+  if (Array.isArray(raw)) return Buffer.concat(raw).toString('utf8')
+  if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString('utf8')
+  return null
+}
+
+function stripDataUrlPrefix(value: string): string {
+  const match = /^data:image\/(?:png|jpeg|webp);base64,/i.exec(value)
+  return match ? value.slice(match[0].length) : value
+}
+
+function normalizeObservation(raw: unknown): Observation {
+  const record = asRecord(raw)
+  if (!record || !Array.isArray(record.elements)) {
+    throw new Error('the lent tab returned an invalid snapshot')
+  }
+  const elements: RawElement[] = []
+  for (const item of record.elements.slice(0, MAX_ELEMENTS)) {
+    const el = asRecord(item)
+    if (!el || typeof el.ref !== 'string' || typeof el.role !== 'string') continue
+    elements.push({
+      ref: el.ref,
+      role: el.role,
+      name: typeof el.name === 'string' ? el.name : '',
+      state: typeof el.state === 'string' ? el.state : '',
+      sensitive: typeof el.sensitive === 'string' ? el.sensitive : null,
+    })
+  }
+  const unread = Array.isArray(record.unread)
+    ? record.unread.filter((entry): entry is string => typeof entry === 'string')
+    : []
+  return {
+    url: typeof record.url === 'string' ? record.url : '',
+    title: typeof record.title === 'string' ? record.title : '',
+    heading: typeof record.heading === 'string' ? record.heading : '',
+    text: typeof record.text === 'string' ? record.text : '',
+    textTruncated: Boolean(record.textTruncated),
+    elements,
+    more: Boolean(record.more) || record.elements.length > MAX_ELEMENTS,
+    unread,
+    read: record.read !== false,
+  }
+}
+
+function defaultActionNote(request: ActRequest): string {
+  switch (request.action) {
+    case 'click':
+      return `clicked ${request.ref}`
+    case 'double_click':
+      return `double-clicked ${request.ref}`
+    case 'hover':
+      return `hovered ${request.ref}`
+    case 'type':
+      return `typed into ${request.ref}`
+    case 'select':
+      return `selected "${request.text}" in ${request.ref}`
+    case 'press':
+      return request.ref ? `pressed ${request.key} in ${request.ref}` : `pressed ${request.key}`
+    case 'scroll':
+      return `scrolled ${request.direction}`
+    case 'upload':
+      return `uploaded ${request.path} into ${request.ref}`
+  }
+}
+
+function abortError(): Error {
+  const error = new Error('The operation was aborted.')
+  error.name = 'AbortError'
+  return error
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(abortError())
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(abortError())
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}

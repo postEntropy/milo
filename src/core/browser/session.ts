@@ -105,6 +105,8 @@ export interface BrowserFacts {
   running: boolean
   /** The debugging port, which is only known once it is up. */
   port: number | null
+  /** Present only for private interactive turns while the user lends a tab via the extension. */
+  lentTab?: { title: string; domain: string; browser: string } | null
 }
 
 /** Which realm minted a ref, so the element can be found again to act on it. */

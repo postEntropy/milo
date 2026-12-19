@@ -26,3 +26,17 @@ export { copyProfile, findProfiles, profileBytes, readProfileOrigin } from './pr
 export type { CopyResult, ProfileOrigin, ProfileSource } from './profile.js'
 export { formatSnapshot, MAX_ELEMENTS } from './observer.js'
 export type { Observation, RawElement } from './observer.js'
+export { BrowserExtensionBridge } from './extension-bridge.js'
+export type { ExtensionSocket, LentTab } from './extension-bridge.js'
+export {
+  BROWSER_EXT_PROTOCOL_VERSION,
+  EXTENSION_MAX_PAYLOAD_BYTES,
+  isAllowedExtensionUrl,
+  parseExtensionMessage,
+} from './extension-protocol.js'
+export type {
+  ExtensionBrowser,
+  ExtensionMethod,
+  ExtensionToServerMessage,
+  ServerToExtensionMessage,
+} from './extension-protocol.js'

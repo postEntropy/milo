@@ -3,6 +3,7 @@ import { statSync } from 'node:fs'
 import { basename, extname } from 'node:path'
 import { deriveIdeas, type Idea } from '../../core/ideas.js'
 import type { AgentRuntime } from '../../core/runtime.js'
+import { BrowserExtensionBridge } from '../../core/browser/index.js'
 import { resolveBotAuthor, type ExplicitMentionRef } from '../../core/crew-mentions.js'
 import type { SendOptions, Session } from '../../core/session.js'
 import type { SessionSurface } from '../../core/sessions/types.js'
@@ -217,12 +218,16 @@ export class WebHub {
   /** When the last `work-changed` went out, for the floor above; 0 before the first. */
   private workChangedAt = 0
 
+  /** Local WebExtension bridge for a single user-lent browser tab. */
+  readonly browserExtension: BrowserExtensionBridge
+
   /**
    * `cwd` is only ever needed to resolve a panel's file when a request is read
    * back from a transcript; the server passes its own, and the default matches
    * how a bare path is resolved everywhere else.
    */
   constructor(private readonly runtime: AgentRuntime, private readonly cwd: string = process.cwd()) {
+    this.browserExtension = this.runtime.browserExtension ?? new BrowserExtensionBridge()
     // A job belongs to the session that started it, so each open chat is told about
     // its own and its strip never draws another chat's work.
     this.detachJobs =
@@ -555,6 +560,7 @@ export class WebHub {
     this.browserUrlWatch?.()
     this.browserUrlWatch = null
     this.runtime.browser?.stopScreencast()
+    this.browserExtension.close()
     for (const id of this.chats.keys()) this.turns.stop(id)
     this.detachJobs?.()
     this.detachJobs = null

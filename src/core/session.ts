@@ -9,7 +9,7 @@ import { canSendNativePdf } from './providers/native-pdf.js'
 import { readImageBase64 } from './images.js'
 import { readFile } from 'node:fs/promises'
 import type { MediaModelsConfig } from './config/schema.js'
-import type { BrowserFacts } from './browser/index.js'
+import type { BrowserExtensionBridge, BrowserFacts } from './browser/index.js'
 import { executeComputerRun } from './computer/runner.js'
 import {
   isComputerToolName,
@@ -307,6 +307,8 @@ export interface SessionOptions {
   keepSnapshots?: number
   /** What the browser is right now, read per turn. Absent when there is none. */
   browser?: () => BrowserFacts | null
+  /** Shared extension bridge for a user-lent browser tab. */
+  browserExtension?: BrowserExtensionBridge | null
   /** Native desktop Computer Use manager, when enabled. */
   computer?: ComputerManager | null
   /** Optional faster/lighter model id for `computer_run` inner loops. */
@@ -713,8 +715,22 @@ export class Session {
    * the budget that measures it. Two different answers there would mean a budget
    * saying a request fits while the request is bigger.
    */
-  private browserFacts(): BrowserFacts | null {
-    return this.options.browser?.() ?? null
+  private browserFacts(allowExtension = false): BrowserFacts | null {
+    const facts = this.options.browser?.() ?? null
+    if (!facts) return null
+    if (!allowExtension) return facts
+    const lent = this.options.browserExtension?.isLent() ? this.options.browserExtension.lentTab() : null
+    if (!lent) return facts
+    let domain = ''
+    try {
+      domain = new URL(lent.url).hostname
+    } catch {
+      domain = ''
+    }
+    return {
+      ...facts,
+      lentTab: { title: lent.title, domain, browser: lent.browser },
+    }
   }
 
   private computerFacts(turnId?: string): ComputerFacts | null {
@@ -1049,13 +1065,14 @@ export class Session {
     // across sessions via the `crew` tool, while `task` still records to crew.
     const crewToolAllowed = crew !== undefined && this.scope.gateway !== ROUTINE_GATEWAY
     const botTriggerAllowed = this.options.triggers !== undefined && crewToolAllowed
-    // Desktop access stays unavailable in Plan mode, routines, unattended delegation, shared chats, and headless runs.
+    // Desktop and lent browser tab access stay unavailable in Plan mode, routines, unattended delegation, shared chats, and headless runs.
     const computerAllowed =
       !plan &&
       this.scope.gateway !== ROUTINE_GATEWAY &&
       !this.options.strictGrants &&
       opts?.sessionsAllowed !== false &&
       opts?.ask !== undefined
+    const browserExtensionAllowed = computerAllowed
 
     let targetBots: CrewBot[] = []
     if (this.record.botId) {
@@ -1157,7 +1174,7 @@ export class Session {
     const promptParts = buildSystemPromptParts({
       ...prompt,
       summary: this.summary,
-      browser: this.browserFacts(),
+      browser: this.browserFacts(browserExtensionAllowed),
       computer: computerAllowed ? this.computerFacts(turnId) : null,
       mcp: this.mcpFacts(),
       search: this.options.search ?? null,
@@ -1365,6 +1382,8 @@ export class Session {
           askPermission: asker ? (request) => asker({ ...request, approvalScope: request.approvalScope ?? null }) : undefined,
           visionConfirmed: profile?.vision === true,
           computerAllowed,
+          browserExtensionAllowed,
+          browserExtension: browserExtensionAllowed ? (this.options.browserExtension ?? undefined) : undefined,
           computer: computerAllowed ? (this.options.computer ?? undefined) : undefined,
           runComputerTask:
             computerAllowed && this.options.computer
@@ -1654,7 +1673,7 @@ export class Session {
                 instructions: targetBot.instructions,
               },
               summary: this.summary,
-              browser: this.browserFacts(),
+              browser: this.browserFacts(browserExtensionAllowed),
               mcp: this.mcpFacts(),
               search: this.options.search ?? null,
               google: this.options.google ?? null,

@@ -158,6 +158,7 @@ export async function runSubagent(options: SubagentRun): Promise<ToolResult> {
     sendFile: options.context.sendFile,
     standingGrants: options.context.standingGrants,
     attachments: options.context.attachments,
+    browserExtensionAllowed: false,
     inspectAttachmentImage: options.context.inspectAttachmentImage,
   }
 

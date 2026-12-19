@@ -202,6 +202,10 @@ export interface ToolContext {
   visionConfirmed?: boolean
   /** False in Plan mode, routines, unattended delegation, and shared chats. */
   computerAllowed?: boolean
+  /** False in Plan mode, routines, unattended delegation, shared chats, and headless runs. */
+  browserExtensionAllowed?: boolean
+  /** Shared extension bridge for a user-lent browser tab, when eligible. */
+  browserExtension?: import('../browser/extension-bridge.js').BrowserExtensionBridge
   /** Shared desktop manager, when Computer Use is enabled. */
   computer?: ComputerManager
   /** Runs a scoped `computer_run` inner loop against the currently bound window. */

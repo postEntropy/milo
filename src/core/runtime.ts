@@ -1,6 +1,6 @@
 import { resolveToolPath } from './tools/walk.js'
 import type { MediaModelsConfig, SessionsConfig } from './config/schema.js'
-import type { BrowserSession } from './browser/index.js'
+import { BrowserExtensionBridge, type BrowserSession } from './browser/index.js'
 import type { ComputerManager } from './computer/index.js'
 import type { JobManager } from './jobs/index.js'
 import type { Classifier } from './classifier/index.js'
@@ -242,6 +242,8 @@ export class AgentRuntime {
   private readonly workListeners = new Set<() => void>()
   /** Told when a session's working folder changed; see `onSessionFolderChanged`. */
   private readonly folderListeners = new Set<(sessionId: string, project?: ProjectPlacement) => void>()
+  /** Local WebExtension bridge for a single user-lent browser tab. */
+  readonly browserExtension = new BrowserExtensionBridge()
   private fireTriggerHandler?: RuntimeOptions['fireTriggerNow']
   private kickBackgroundTasksHandler?: () => void
 
@@ -567,6 +569,7 @@ export class AgentRuntime {
     // failure in one is not a reason to leave the rest of the way out undone.
     await Promise.allSettled([...this.cache.values()].map((session) => session.settle()))
     await this.options.browser?.close()
+    this.browserExtension.close()
     await this.options.computer?.close()
     await this.options.mcp?.close()
     await this.options.jobs?.close()
@@ -965,6 +968,7 @@ export class AgentRuntime {
       // A getter, so the prompt says what the browser is now rather than what it
       // was when the runtime was built.
       browser: () => this.browser?.facts() ?? null,
+      browserExtension: this.browserExtension,
       computer: this.computer,
       computerFastModel: this.options.computerFastModel,
       // Likewise the servers, and for the reason the catalog cannot cover: a

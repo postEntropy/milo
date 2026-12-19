@@ -4,10 +4,11 @@ import { humanSize } from '../../util/format.js'
 import { logDebug } from '../../util/log.js'
 import { writeFileAtomic } from '../../util/fs.js'
 import { displayPath, resolveToolPath } from '../tools/walk.js'
-import type { Tool, ToolResult } from '../tools/types.js'
-import { formatSnapshot } from './observer.js'
+import type { Tool, ToolContext, ToolResult } from '../tools/types.js'
+import { formatSnapshot, type Observation, type RawElement } from './observer.js'
 import { resolvesToMetadataHost } from './metadata.js'
-import type { ActRequest, BrowserSession, ScrollDirection, Wait } from './session.js'
+import type { BrowserExtensionBridge } from './extension-bridge.js'
+import type { ActRequest, BrowserSession, PageText, ScrollDirection, Wait } from './session.js'
 
 /**
  * The browser as three tools.
@@ -21,12 +22,46 @@ import type { ActRequest, BrowserSession, ScrollDirection, Wait } from './sessio
 
 const MAX_CHARS = 40_000
 
-export function createBrowserTools(session: BrowserSession): Tool<unknown>[] {
+/** Shared surface implemented by both Milo's isolated `BrowserSession` and `BrowserExtensionBridge`. */
+export interface BrowserDriver {
+  elementFor(ref: string): RawElement | undefined
+  navigate(url: string, wait: Wait, signal: AbortSignal): Promise<Observation>
+  observe(signal: AbortSignal): Promise<Observation>
+  readText(signal: AbortSignal): Promise<PageText>
+  screenshot(signal: AbortSignal): Promise<string>
+  act(
+    request: ActRequest,
+    signal: AbortSignal,
+    options?: { observe?: boolean },
+  ): Promise<{ note: string; observation?: Observation }>
+}
+
+function activeDriver(
+  session: BrowserDriver,
+  extension: BrowserExtensionBridge | null | undefined,
+  ctx: ToolContext,
+): { kind: 'extension' | 'session'; driver: BrowserDriver } {
+  if (ctx.browserExtensionAllowed !== false) {
+    const bridge = ctx.browserExtension ?? extension
+    if (bridge?.isLent()) return { kind: 'extension', driver: bridge }
+  }
+  return { kind: 'session', driver: session }
+}
+
+/** Detect PNG vs JPEG from base64 magic bytes so both extension PNGs and CDP JPEGs carry the right MIME type. */
+function screenshotMimeType(base64: string): 'image/png' | 'image/jpeg' {
+  return base64.startsWith('iVBORw0KGgo') ? 'image/png' : 'image/jpeg'
+}
+
+export function createBrowserTools(
+  session: BrowserSession,
+  extension?: BrowserExtensionBridge | null,
+): Tool<unknown>[] {
   return [
-    browserOpenTool(session),
-    browserSnapshotTool(session),
-    browserScreenshotTool(session),
-    browserActTool(session),
+    browserOpenTool(session, extension),
+    browserSnapshotTool(session, extension),
+    browserScreenshotTool(session, extension),
+    browserActTool(session, extension),
   ]
 }
 
@@ -50,7 +85,10 @@ export type BrowserScreenshotArgs = z.infer<typeof screenshotSchema>
  * through in `ask` mode. It is the same reason this codebase has `read_file` and
  * `write_file` rather than one tool with a mode.
  */
-function browserScreenshotTool(session: BrowserSession): Tool<BrowserScreenshotArgs> {
+function browserScreenshotTool(
+  session: BrowserSession,
+  extension?: BrowserExtensionBridge | null,
+): Tool<BrowserScreenshotArgs> {
   return {
     name: 'browser_screenshot',
     description: [
@@ -61,8 +99,9 @@ function browserScreenshotTool(session: BrowserSession): Tool<BrowserScreenshotA
     schema: screenshotSchema,
     async execute(args, ctx) {
       const started = Date.now()
+      const { driver } = activeDriver(session, extension, ctx)
       try {
-        const data = await session.screenshot(ctx.signal)
+        const data = await driver.screenshot(ctx.signal)
         const target = resolveToolPath(ctx.cwd, args.path)
         await writeFileAtomic(target, Buffer.from(data, 'base64'))
         logDebug(`browser_screenshot in ${Date.now() - started}ms`)
@@ -88,7 +127,10 @@ const openSchema = z.object({
 
 export type BrowserOpenArgs = z.infer<typeof openSchema>
 
-function browserOpenTool(session: BrowserSession): Tool<BrowserOpenArgs> {
+function browserOpenTool(
+  session: BrowserSession,
+  extension?: BrowserExtensionBridge | null,
+): Tool<BrowserOpenArgs> {
   return {
     name: 'browser_open',
     description: [
@@ -114,8 +156,9 @@ function browserOpenTool(session: BrowserSession): Tool<BrowserOpenArgs> {
       }
 
       const started = Date.now()
+      const { driver } = activeDriver(session, extension, ctx)
       try {
-        const observation = await session.navigate(url.href, (args.wait ?? 'load') as Wait, ctx.signal)
+        const observation = await driver.navigate(url.href, (args.wait ?? 'load') as Wait, ctx.signal)
         logDebug(`browser_open ${url.href} in ${Date.now() - started}ms`)
         return { content: formatSnapshot(observation) }
       } catch (error) {
@@ -138,7 +181,10 @@ const snapshotSchema = z.object({
 
 export type BrowserSnapshotArgs = z.infer<typeof snapshotSchema>
 
-function browserSnapshotTool(session: BrowserSession): Tool<BrowserSnapshotArgs> {
+function browserSnapshotTool(
+  session: BrowserSession,
+  extension?: BrowserExtensionBridge | null,
+): Tool<BrowserSnapshotArgs> {
   return {
     name: 'browser_snapshot',
     description: [
@@ -155,9 +201,10 @@ function browserSnapshotTool(session: BrowserSession): Tool<BrowserSnapshotArgs>
     async execute(args, ctx) {
       const mode = args.mode ?? 'elements'
       const started = Date.now()
+      const { driver } = activeDriver(session, extension, ctx)
       try {
         if (mode === 'text') {
-          const page = await session.readText(ctx.signal)
+          const page = await driver.readText(ctx.signal)
           logDebug(`browser_snapshot text in ${Date.now() - started}ms`)
           // Named, so a page read after a navigation is not mistaken for the one
           // the earlier snapshot described.
@@ -166,11 +213,11 @@ function browserSnapshotTool(session: BrowserSession): Tool<BrowserSnapshotArgs>
           return { ...body, content: where ? `${where}\n\n${body.content}` : body.content }
         }
         if (mode === 'shot') {
-          const data = await session.screenshot(ctx.signal)
+          const data = await driver.screenshot(ctx.signal)
           logDebug(`browser_snapshot shot in ${Date.now() - started}ms`)
-          return { content: 'The viewport as it is now.', images: [{ mimeType: 'image/jpeg', data }] }
+          return { content: 'The viewport as it is now.', images: [{ mimeType: screenshotMimeType(data), data }] }
         }
-        const observation = await session.observe(ctx.signal)
+        const observation = await driver.observe(ctx.signal)
         logDebug(`browser_snapshot elements in ${Date.now() - started}ms`)
         return { content: formatSnapshot(observation) }
       } catch (error) {
@@ -237,7 +284,10 @@ const actSchema = z.object({
 
 export type BrowserActArgs = z.infer<typeof actSchema>
 
-function browserActTool(session: BrowserSession): Tool<BrowserActArgs> {
+function browserActTool(
+  session: BrowserSession,
+  extension?: BrowserExtensionBridge | null,
+): Tool<BrowserActArgs> {
   return {
     name: 'browser_act',
     description: [
@@ -251,8 +301,18 @@ function browserActTool(session: BrowserSession): Tool<BrowserActArgs> {
       const request = requestFor(args)
       if (typeof request === 'string') return { content: request, isError: true }
 
+      const { kind, driver } = activeDriver(session, extension, ctx)
+
+      if (kind === 'extension' && request.action === 'upload') {
+        return {
+          content:
+            "File upload is not supported in a lent browser tab because content scripts cannot assign local file paths to <input type=\"file\">. Upload the file directly in your browser tab or use Milo's isolated browser.",
+          isError: true,
+        }
+      }
+
       if ((request.action === 'type' || request.action === 'upload') && request.ref) {
-        const element = session.elementFor(request.ref)
+        const element = driver.elementFor(request.ref)
         if (element?.sensitive) {
           if (!ctx.askPermission) {
             return {
@@ -287,7 +347,7 @@ function browserActTool(session: BrowserSession): Tool<BrowserActArgs> {
 
       const started = Date.now()
       try {
-        const result = await session.act(request, ctx.signal, { observe: args.capture_after !== false })
+        const result = await driver.act(request, ctx.signal, { observe: args.capture_after !== false })
         logDebug(`browser_act ${request.action} in ${Date.now() - started}ms`)
         if (!result.observation) return { content: result.note }
         return { content: `${result.note}\n\n${formatSnapshot(result.observation)}` }

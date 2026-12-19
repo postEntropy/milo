@@ -9,6 +9,7 @@ import { WebSocketServer, type WebSocket } from 'ws'
 import type { AgentRuntime } from '../../core/runtime.js'
 import type { WebhookResult } from '../../core/triggers/index.js'
 import { isAudio, isImage, isVideo, type OutgoingMessage } from '../../core/outgoing.js'
+import { EXTENSION_MAX_PAYLOAD_BYTES } from '../../core/browser/index.js'
 import { MAX_INCOMING_BYTES } from '../../core/media.js'
 import { errorMessage } from '../../util/errors.js'
 import { logWarn } from '../../util/log.js'
@@ -163,6 +164,7 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
     apply: applyWebToken,
   })
   const webSocketServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 })
+  const extensionWsServer = new WebSocketServer({ noServer: true, maxPayload: EXTENSION_MAX_PAYLOAD_BYTES })
   const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024
 // Per server, so one daemon's failed pairings do not slow another's down.
   const claims = new ClaimLimiter()
@@ -175,6 +177,22 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
   })
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
+    if (url.pathname === '/browser-ext/ws') {
+      if (!isLoopbackAddress(request.socket.remoteAddress) || !isAllowedExtensionOrigin(request)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      if (!authorized(request, currentToken, url.searchParams.get('t'))) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      extensionWsServer.handleUpgrade(request, socket, head, (websocket) => {
+        extensionWsServer.emit('connection', websocket, request)
+      })
+      return
+    }
     if (isOpaqueOrigin(request) || url.pathname !== '/ws' || !authorized(request, currentToken, url.searchParams.get('t'))) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
       socket.destroy()
@@ -182,6 +200,29 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
     }
     webSocketServer.handleUpgrade(request, socket, head, (websocket) => {
       webSocketServer.emit('connection', websocket, request)
+    })
+  })
+  extensionWsServer.on('connection', (socket: WebSocket, request: IncomingMessage) => {
+    const url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
+    const credential = suppliedToken(request, url.searchParams.get('t'))
+    const owner = matches(credential, currentToken)
+    const device = owner ? undefined : deviceForToken(credential)
+    const ownerEntry = owner ? { socket, credential } : null
+    if (ownerEntry) ownerSockets.add(ownerEntry)
+    const stillAuthorized = () =>
+      (owner && matches(credential, currentToken)) || (device !== undefined && deviceForToken(credential)?.id === device.id)
+    if (!stillAuthorized()) {
+      if (ownerEntry) ownerSockets.delete(ownerEntry)
+      socket.terminate()
+      return
+    }
+    const check = device ? setInterval(() => {
+      if (!stillAuthorized()) socket.terminate()
+    }, 1000) : undefined
+    hub.browserExtension.attach(socket)
+    socket.on('close', () => {
+      if (ownerEntry) ownerSockets.delete(ownerEntry)
+      if (check) clearInterval(check)
     })
   })
   webSocketServer.on('connection', (socket: WebSocket, request: IncomingMessage) => {
@@ -321,7 +362,9 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
       // `server.close()` only calls back once every connection has ended — so the
       // daemon's shutdown would hang there while a browser is watching. Cut them.
       for (const client of webSocketServer.clients) client.terminate()
+      for (const client of extensionWsServer.clients) client.terminate()
       webSocketServer.close()
+      extensionWsServer.close()
       server.closeAllConnections()
       server.close((error) => error ? reject(error) : resolve())
     }),
@@ -719,6 +762,21 @@ function streamFile(filePath: string, response: ServerResponse, range?: { start:
 
 function isOpaqueOrigin(request: IncomingMessage): boolean {
   return request.headers.origin?.trim().toLowerCase() === 'null'
+}
+
+/** Accepts IPv4 and IPv6 loopback addresses only (including IPv4-mapped loopback). */
+export function isLoopbackAddress(address: string | undefined): boolean {
+  if (!address) return false
+  const normalized = address.trim().toLowerCase()
+  return normalized === '127.0.0.1' || normalized === '::1' || normalized === '::ffff:127.0.0.1'
+}
+
+/** Allows WebExtension origins explicitly while rejecting foreign web page and opaque origins. */
+export function isAllowedExtensionOrigin(request: IncomingMessage): boolean {
+  const origin = request.headers.origin?.trim().toLowerCase()
+  // Non-browser clients (such as tests) omit Origin; browser upgrades always send one.
+  if (!origin) return true
+  return origin.startsWith('moz-extension://') || origin.startsWith('chrome-extension://')
 }
 
 /** A filename safe in a header: a quote or a control character would break it. */
