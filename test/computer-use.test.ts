@@ -30,6 +30,7 @@ import {
   type HyprlandPluginState,
   type RawWindowState,
 } from '../src/core/computer/index.js'
+import { formatHyprlandShortcutArgs } from '../src/core/computer/hyprland-shortcut.js'
 import { DEFAULT_COMPUTER } from '../src/core/config/schema.js'
 import { renderExportMarkdown } from '../src/core/export.js'
 import type { HistoryEntry } from '../src/core/history.js'
@@ -3433,5 +3434,81 @@ describe('Computer Use capability', () => {
     }
     expect(innerSystemPrompt).toContain('unsupported_layout')
     expect(innerSystemPrompt).toContain('fall back to clicking UI controls / AT-SPI element refs')
+  })
+
+  it('falls back to Hyprland send_shortcut on unsupported_layout and skips the SDK on subsequent foreground key presses', async () => {
+    const formatted = formatHyprlandShortcutArgs('94356121998624', 'h', ['ctrl'])
+    expect(formatted).toEqual({
+      ok: true,
+      luaArg: 'hl.dsp.send_shortcut({ mods = "CTRL", key = "h", window = "address:0x55d0ff225520" })',
+      label: 'CTRL+h',
+    })
+    expect(formatHyprlandShortcutArgs('bad-id', 'h', ['ctrl']).ok).toBe(false)
+    expect(formatHyprlandShortcutArgs('94356121998624', 'h', ['bogus']).ok).toBe(false)
+    expect(formatHyprlandShortcutArgs('94356121998624', '"); os.execute("x', ['ctrl']).ok).toBe(false)
+
+    const sdkPress = vi.fn(async () => ({
+      effect: 'refused' as const,
+      completion: 'not_started' as const,
+      route: 'global_input',
+      summary: 'Key injection refused.',
+      uncertain: false,
+      errorCode: 'foreground_unavailable',
+      error: 'foreground_unavailable (unsupported_layout): unsupported_layout',
+    }))
+    const fallbackPress = vi.fn(async (_win: DiscoveredWindow, key: string, modifiers?: string[]) => ({
+      ok: true as const,
+      outcome: {
+        effect: 'confirmed' as const,
+        completion: 'completed' as const,
+        route: 'hyprland_send_shortcut',
+        summary: `Sent ${[...(modifiers ?? []), key].join('+')} via Hyprland.`,
+        uncertain: false,
+      },
+    }))
+
+    const manager = new ComputerManager(makeFakeAdapter({ pressKey: sdkPress }), {
+      hyprlandFallbackAvailable: () => true,
+      sendHyprlandShortcut: fallbackPress,
+    })
+    const registry = createToolRegistry({ computer: manager })
+    const ctx = {
+      cwd: process.cwd(),
+      turnId: 'turn-hl-shortcut-cache',
+      computer: manager,
+      computerAllowed: true,
+      visionConfirmed: false,
+      signal: new AbortController().signal,
+    }
+    const openRes = await registry.get('computer_open')!.execute({ windowId: '94321041156240' }, ctx)
+    expect(openRes.isError).toBeUndefined()
+
+    // First press hits the SDK, sees unsupported_layout, remembers it, and succeeds via fallback.
+    const first = await manager.act({
+      turnId: ctx.turnId,
+      input: { action: 'press', key: 'h', modifiers: ['ctrl'], deliveryMode: 'foreground' },
+      visionConfirmed: false,
+    })
+    expect(first.ok).toBe(true)
+    if (first.ok) {
+      expect(first.result.outcome.effect).toBe('confirmed')
+      expect(first.result.outcome.route).toBe('hyprland_send_shortcut')
+    }
+    expect(sdkPress).toHaveBeenCalledTimes(1)
+    expect(fallbackPress).toHaveBeenCalledTimes(1)
+
+    // Second press goes straight to Hyprland send_shortcut without calling the SDK again.
+    const second = await manager.act({
+      turnId: ctx.turnId,
+      input: { action: 'press', key: 'l', modifiers: ['ctrl'], deliveryMode: 'foreground' },
+      visionConfirmed: false,
+    })
+    expect(second.ok).toBe(true)
+    if (second.ok) {
+      expect(second.result.outcome.effect).toBe('confirmed')
+      expect(second.result.outcome.route).toBe('hyprland_send_shortcut')
+    }
+    expect(sdkPress).toHaveBeenCalledTimes(1)
+    expect(fallbackPress).toHaveBeenCalledTimes(2)
   })
 })

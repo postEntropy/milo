@@ -1,6 +1,11 @@
 import path from 'node:path'
 import { errorMessage } from '../../util/errors.js'
 import { hyprlandPluginLimitation, hyprlandRefusalGuidance } from './adapter.js'
+import {
+  isHyprlandShortcutFallbackAvailable,
+  sendHyprlandShortcut,
+  type HyprlandShortcutSender,
+} from './hyprland-shortcut.js'
 import type {
   ComputerActionOutcome,
   ComputerCapabilityStatus,
@@ -261,9 +266,20 @@ export class ComputerManager {
   private pendingOpens = new Map<string, PendingOpenTarget>()
   private pendingActions = new Map<string, PlannedActionCheck>()
   private queue: Promise<void> = Promise.resolve()
+  private foregroundKeysUnsupportedLayout = false
+  private readonly hyprlandShortcut: HyprlandShortcutSender
+  private readonly hyprlandFallbackAvailable: () => boolean
 
-  constructor(adapter: ComputerDriverAdapter) {
+  constructor(
+    adapter: ComputerDriverAdapter,
+    options?: {
+      sendHyprlandShortcut?: HyprlandShortcutSender
+      hyprlandFallbackAvailable?: () => boolean
+    },
+  ) {
     this.adapter = adapter
+    this.hyprlandShortcut = options?.sendHyprlandShortcut ?? sendHyprlandShortcut
+    this.hyprlandFallbackAvailable = options?.hyprlandFallbackAvailable ?? isHyprlandShortcutFallbackAvailable
   }
 
   /** Serializes every desktop operation across all Sessions in FIFO order. */
@@ -1228,6 +1244,13 @@ export class ComputerManager {
           }
         }
       } else if (step.action === 'press') {
+        const canUseHyprlandFallback = deliveryMode === 'foreground' && this.hyprlandFallbackAvailable()
+        if (canUseHyprlandFallback && this.foregroundKeysUnsupportedLayout) {
+          const fallback = await this.hyprlandShortcut(liveWindow, step.key!, step.modifiers, signal)
+          if (fallback.ok) {
+            return { ok: true, outcome: fallback.outcome, usedPixelCoords }
+          }
+        }
         outcome = await this.adapter.pressKey(
           liveWindow,
           step.key!,
@@ -1235,6 +1258,19 @@ export class ComputerManager {
           signal,
           { deliveryMode },
         )
+        const rawRefusal = [outcome.errorCode, outcome.error, outcome.summary].filter(Boolean).join(' ')
+        if (
+          canUseHyprlandFallback &&
+          outcome.effect === 'refused' &&
+          outcome.completion === 'not_started' &&
+          /unsupported_layout/i.test(rawRefusal)
+        ) {
+          this.foregroundKeysUnsupportedLayout = true
+          const fallback = await this.hyprlandShortcut(liveWindow, step.key!, step.modifiers, signal)
+          if (fallback.ok) {
+            outcome = fallback.outcome
+          }
+        }
       } else {
         if (typeof step.x === 'number' && typeof step.y === 'number') usedPixelCoords = true
         const sx = typeof step.x === 'number' ? Math.round(step.x) : Math.round(liveWindow.bounds.width / 2)
