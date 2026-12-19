@@ -57,6 +57,14 @@ To check the installed version + commit, pull new commits from GitHub, or migrat
 machines:
 
 ```bash
+milo chatgpt login --new          # start a fresh sign-in or add another account
+milo chatgpt status               # show signed-in ChatGPT accounts
+milo chatgpt use <account>        # switch active ChatGPT account
+milo chatgpt logout [account]     # forget one account or --all
+milo accounts list [provider]     # list saved provider accounts
+milo accounts add <provider> <label> [key]   # add an API-key account
+milo accounts use <provider> <account>       # switch active account for any provider
+milo accounts remove <provider> [account]    # remove a saved account
 milo version                     # print package version + checked-out git commit and branch
 milo service install             # install and start milo serve as a background service
 milo service status              # check the background service (start|stop|restart|logs|uninstall)
@@ -128,7 +136,10 @@ On the first run an onboarding wizard asks for a provider, API key and model, an
 - `~/.milo/task-lists.json` — the named task lists, shared by every session
   (see [Task lists](docs/sessions.md#task-lists)).
 - `~/.milo/routines.json` — the prompts Milo runs on a timer (see [Routines](docs/routines.md)).
-- `~/.milo/crew.json` and `~/.milo/delegated-work.json` — named bots, their assignments and delegated objectives (see [Crew](docs/crew.md)).
+- `~/.milo/crew.json` — named bots and their assignments (see [Crew](docs/crew.md)).
+- `~/.milo/triggers.json` — bot triggers, sensor state and execution history (see [Crew](docs/crew.md)).
+- `~/.milo/background-tasks.json` — one-off background subagent tasks queued for `milo serve` (see [Crew](docs/crew.md)).
+- `~/.milo/web.json` — live state of the active web server (`pid`, `url`, `urls`), used by `milo web`.
 - `~/.milo/labels.json` — the mail labels Milo sorts with, never written back to Gmail;
   `mail-seen.json` is the sidebar badge's watermark (see [Google](docs/google.md#google)).
 - `~/.milo/mcp.json` — the external tool servers, hand-edited (see [MCP servers](docs/mcp.md#mcp-servers)).
@@ -136,6 +147,10 @@ On the first run an onboarding wizard asks for a provider, API key and model, an
   one round trip.
 - `~/.milo/sessions/` — one JSON file per session, one binding file per address, one recap per session
   left behind (see [Sessions](docs/sessions.md#sessions)).
+- `~/.milo/session-seen.json` — when each session was last opened, driving unread marks.
+- `~/.milo/images/` — images produced by Milo's tools, referenced by the transcript (see [Media](docs/media.md)).
+- `~/.milo/fetched/` — pages cached by `fetch_url`.
+- `~/.milo/embed/` — the local embedding engine Milo downloads for itself, separate from any Ollama you run.
 - `~/.milo/memory/` — the memory store, `memory.db` (SQLite) (see [Memory](docs/memory.md#memory)).
 - `~/.milo/history/` — the log: one JSONL per day, plus `turns.db`, its index.
 - `~/.milo/traces.jsonl` — the execution log: one line per model request, classifier, tool and turn,
@@ -187,7 +202,7 @@ first; `--new` starts a fresh one, and `--device` prints a one-time code for a h
 
 `/provider` lists the presets and custom providers that carry a key or a sign-in and switches the one in use — live, and saved for every
 surface. `/model` does the same for the model: with no argument it lists the current provider's, with one
-it switches. Adding a provider (preset or custom OpenAI/Anthropic/Responses endpoint) or a key is done in `milo setup` → **Provider & model**, web/iPhone Settings, or the `providers` tool. On a bot that answers
+it switches. Adding a provider (preset or custom OpenAI/Anthropic/Responses endpoint) or a key is done in `milo setup` → **Provider & model**, web/iPhone Settings, or the `providers` tool. Multiple accounts per provider are managed with `milo accounts` (or `milo chatgpt login --new` / `use` / `logout` for Codex), and switched in Settings on web and iPhone. On a bot that answers
 more than one person both are **locked**, like `/effort`.
 
 OpenCode Zen serves each family on its own endpoint, so the preset uses the same auto wire: Claude ids
@@ -465,9 +480,9 @@ token → access → enable. The allowlist is read when `milo serve` starts, so 
 it.
 
 Commands typed in the chat: `/help`, `/new`, `/sessions`, `/resume`, `/fork`, `/folder [path|none]`, `/stats`, `/jobs`,
-`/crew`, `/delegated`, `/compact`, `/export`, `/skills`, `/computer setup`, `/memory`, `/mode ask|auto|yolo`, `/yolo`, `/tools full|name|off`,
+`/crew`, `/compact`, `/export`, `/skills`, `/computer setup`, `/memory`, `/mode ask|auto|yolo`, `/yolo`, `/tools full|name|off`,
 `/thinking expanded|collapsed`, `/effort low|medium|high`, `/provider [id]`, `/model [id]`, `/clear`,
-`/status`.
+`/status`. `/crew` also manages bot triggers (`triggers`, `trigger pause|resume|test|remove <id>`).
 A mode change from a chat is written to `config.yml` and survives a restart; sessions are written to
 `~/.milo/sessions/` and survive too. The provider and the model are switched with `/provider` and
 `/model`; adding a provider or a key still needs `milo setup`.
@@ -512,8 +527,10 @@ The deep reference lives in `docs/`:
 | [Sessions](docs/sessions.md) | Sessions, task lists and compaction. |
 | [Session folders](docs/work.md) | Session folders, recent folders, files, changes, rules, and Plan/Build. |
 | [The agent](docs/agent.md) | What a turn is told: persona, family, code manual, rules and verification. |
-| [History](docs/history.md) | The history log, taking a session out, and the execution log. |
+| [History](docs/history.md) | The history log, taking a session out, backups and the execution log. |
+| [Media](docs/media.md) | Incoming attachments, PDF/Office extraction, OCR, and tool-result images. |
 | [Memory](docs/memory.md) | The store, recall by meaning, and the migration off the old JSON store. |
+| [Memory evaluation](docs/memory-evaluation.md) | Evaluation sets, semantic diagnostics and recall plan benchmarks. |
 | [Skills](docs/skills.md) | The `SKILL.md` procedure format and installing skills. |
 | [Development](docs/development.md) | Running from source, the checks, and the source layout. |
 
