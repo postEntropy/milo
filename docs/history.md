@@ -28,6 +28,12 @@ by how well their recap, title and first words match the query. `search_history`
 recall runs before every turn and uses an index, `~/.milo/history/turns.db`, derived from those files
 and rebuildable from them.
 
+## Install backups
+
+`milo export` writes a backup archive of `~/.milo` (config, secrets, sessions, memory, history, skills),
+and `milo import <archive>` restores it (`--dry-run` to inspect first, `--yes` to skip confirmation,
+`--no-backup` to skip backing up the existing state). Both share `src/core/backup.ts`.
+
 ## Execution log
 
 The history log holds *what was said*; the **execution log** at `~/.milo/traces.jsonl` holds *what it
@@ -38,7 +44,7 @@ The log is therefore stored locally with owner-only file permissions, redacts cr
 Six events, each a closed name:
 
 - `model.request` — one call to the chat model: `purpose` (`chat`, `task`, `compaction`, `recap`,
-  `derive`), `model`, `provider`, `ttftMs` (time to the first token), `ms`, `inputTokens`, `outputTokens`,
+  `derive`, `title`, `media`, `verification`), `model`, `provider`, `ttftMs` (time to the first token), `ms`, `inputTokens`, `outputTokens`,
   `finish`, and `surface`/`session` for a chat turn, plus the input, streamed output and turn identifier when available.
 - `classifier.request` — the decision model: `purpose` (`danger`, `mail-labels`), `backend`, `model`,
   `cached`, and the typed answer it gave.
@@ -58,6 +64,7 @@ delegated subtask and the mechanical calls alike, from one measurement instead o
 at each caller. The classifier and embedding engine are clients of their own and are timed where they run.
 
 The log is on by default (`traces.enabled`); `false` turns it off and nothing else changes. It is never
-trimmed on its own — `milo log` reports what it holds (`status`), shows the last few events (`tail [n]`),
-follows new ones live (`milo log -f [n]`, Ctrl+C to stop), and `milo log trim --older-than <days>` (or
-`--before <date>`) drops the old ones.
+trimmed on its own — `milo log` reports what it holds (`status`), shows the last few events (`tail [n]`,
+with `--full` to expand deduplicated blobs), follows new ones live (`milo log -f [n]`, Ctrl+C to stop),
+deduplicates repeated payloads into `~/.milo/trace-blobs/` (`milo log compact`), and drops old events
+with `milo log trim --older-than <days>` (or `--before <date>`).
