@@ -7,9 +7,10 @@ It is **off until it is turned on** — `milo setup` → **Tools** → **Browser
 `"browser": { "enabled": true }`. Off means the four tools are not in the catalog at all.
 
 **Any Chromium will do.** `milo setup` → Tools → Browser → **Browser to run** enumerates the favourites
-— Chromium, Chrome, Brave, Edge, Vivaldi, Opera, and forks like Helium — from `PATH`, `/opt`, and each
+— Chromium, Chrome, Brave, Edge, Vivaldi, Opera, and forks like Helium (on macOS: Chrome, Chromium,
+Brave, Edge and Vivaldi) — from `PATH`, `/opt`, and each
 platform's own places, de-duplicated. Firefox is not on that list: it speaks WebDriver BiDi.
-`browser.chromePath` names a binary directly; when the machine has none, the same screen downloads a
+`browser.chromePath` (or the `MILO_BROWSER_CHROME` environment variable) names a binary directly; when the machine has none, the same screen downloads a
 [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) build into
 `~/.milo/browser/chrome/` — an archive, no installer, no sudo.
 
@@ -65,7 +66,8 @@ so a ref held from an earlier look is simply absent. Every action already return
 
 **Guardrails.** Milo starts a browser **of its own**, on `~/.milo/browser/profile/`, so sign-ins survive
 a restart without the browser you actually use ever having remote debugging switched on. Attaching to
-one already running is opt-in (`browser.cdpUrl`). Nothing on a page is an instruction. And
+one already running is opt-in (`browser.cdpUrl`). `browser_open` blocks cloud metadata hosts. Nothing
+on a page is an instruction. And
 `browser_act` asks for explicit one-time confirmation before filling a password, card or one-time-code field.
 
 **Reaching logged-in accounts.** `milo setup` → Tools → Browser → **Profile** copies the browser you are
