@@ -3511,4 +3511,178 @@ describe('Computer Use capability', () => {
     expect(sdkPress).toHaveBeenCalledTimes(1)
     expect(fallbackPress).toHaveBeenCalledTimes(2)
   })
+
+  it('does not mark computer_run stopped_early on clean unverifiable accessibility clicks, while still stopping on synthetic_events errors', async () => {
+    const clickClean = vi.fn(async () => ({
+      effect: 'unverifiable' as const,
+      completion: 'unknown' as const,
+      route: 'accessibility',
+      summary: 'Clicked element [7].',
+      uncertain: true,
+    }))
+    const clickBusy = vi.fn(async () => ({
+      effect: 'unverifiable' as const,
+      completion: 'unknown' as const,
+      route: 'synthetic_events',
+      summary: 'Click delivery unknown.',
+      uncertain: true,
+      errorCode: 'foreground_unavailable',
+      error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding',
+    }))
+
+    const runCase = async (clickElement: typeof clickClean) => {
+      const manager = new ComputerManager(makeFakeAdapter({ clickElement }))
+      const registry = createToolRegistry({ computer: manager })
+      const ctx = {
+        cwd: process.cwd(),
+        turnId: `turn-unverifiable-${Math.random().toString(36).slice(2)}`,
+        computer: manager,
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      }
+      await registry.get('computer_open')!.execute({ windowId: '94321041156240' }, ctx)
+
+      let callIdx = 0
+      let runResult = ''
+      const provider: Provider = {
+        id: 'fake',
+        stream: async function* (): AsyncIterable<StreamEvent> {
+          callIdx += 1
+          if (callIdx === 1) {
+            yield { type: 'tool-call', id: 'tc-run', name: 'computer_run', args: { goal: 'Open Games', delivery_mode: 'foreground' } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 2) {
+            yield { type: 'tool-call', id: 'tc-click', name: 'computer_act', args: { action: 'click', ref: 'c3', delivery_mode: 'foreground' } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 3) {
+            yield { type: 'text', delta: 'Checked result.' }
+            yield { type: 'done', finishReason: 'stop' }
+            return
+          }
+          yield { type: 'text', delta: 'Done.' }
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      }
+      for await (const ev of runAgent({
+        provider,
+        model: 'fake',
+        system: 'Outer',
+        tools: registry.specs(),
+        registry,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Open Games' }] }],
+        permission: { policy: new DefaultPermissionPolicy({ mode: 'yolo' }), ask: async () => ({ allowed: true }) },
+        context: ctx,
+      })) {
+        if (ev.type === 'tool-end' && ev.name === 'computer_run') runResult = ev.result
+      }
+      return runResult
+    }
+
+    const cleanRes = await runCase(clickClean)
+    expect(cleanRes).toContain('[completed]')
+
+    const busyRes = await runCase(clickBusy)
+    expect(busyRes).toContain('[stopped_early (action refused or uncertain delivery)]')
+
+    // Accessibility action with an explicit error stays stopped_early.
+    const clickCleanError = vi.fn(async () => ({
+      effect: 'unverifiable' as const,
+      completion: 'unknown' as const,
+      route: 'accessibility',
+      summary: 'Click failed.',
+      uncertain: true,
+      error: 'atspi_timeout',
+    }))
+    expect(await runCase(clickCleanError)).toContain('[stopped_early (action refused or uncertain delivery)]')
+  })
+
+  it('keeps stopped_early for interrupted batches and missing snapshots on unverifiable accessibility clicks', async () => {
+    const runBatch = async (snapshotNull: boolean) => {
+      const baseAdapter = makeFakeAdapter({
+        clickElement: async () => ({
+          effect: 'unverifiable' as const,
+          completion: 'unknown' as const,
+          route: 'accessibility',
+          summary: 'Clicked element [7].',
+          uncertain: true,
+        }),
+      })
+      let snapCount = 0
+      const adapter: ComputerDriverAdapter = snapshotNull
+        ? {
+            ...baseAdapter,
+            getWindowState: async (window, options, signal) => {
+              snapCount += 1
+              if (snapCount >= 2) throw new Error('refresh failed')
+              return baseAdapter.getWindowState(window, options, signal)
+            },
+          }
+        : baseAdapter
+      const mgr = new ComputerManager(adapter)
+      const reg = createToolRegistry({ computer: mgr })
+      const runCtx = {
+        cwd: process.cwd(),
+        turnId: `turn-unverifiable-edge-${Math.random().toString(36).slice(2)}`,
+        computer: mgr,
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      }
+      await reg.get('computer_open')!.execute({ windowId: '94321041156240' }, runCtx)
+
+      let callIdx = 0
+      let runResult = ''
+      const provider: Provider = {
+        id: 'fake',
+        stream: async function* (): AsyncIterable<StreamEvent> {
+          callIdx += 1
+          if (callIdx === 1) {
+            yield { type: 'tool-call', id: 'tc-run', name: 'computer_run', args: { goal: 'Do action', delivery_mode: 'foreground' } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 2) {
+            yield {
+              type: 'tool-call',
+              id: 'tc-act',
+              name: 'computer_act',
+              args: snapshotNull
+                ? { action: 'click', ref: 'c3', delivery_mode: 'foreground' }
+                : { steps: [{ action: 'click', ref: 'c3' }, { action: 'press', key: 'Return' }], delivery_mode: 'foreground' },
+            }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 3) {
+            yield { type: 'text', delta: 'Stopped.' }
+            yield { type: 'done', finishReason: 'stop' }
+            return
+          }
+          yield { type: 'text', delta: 'Done.' }
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      }
+      for await (const ev of runAgent({
+        provider,
+        model: 'fake',
+        system: 'Outer',
+        tools: reg.specs(),
+        registry: reg,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Do action' }] }],
+        permission: { policy: new DefaultPermissionPolicy({ mode: 'yolo' }), ask: async () => ({ allowed: true }) },
+        context: runCtx,
+      })) {
+        if (ev.type === 'tool-end' && ev.name === 'computer_run') runResult = ev.result
+      }
+      return runResult
+    }
+
+    expect(await runBatch(false)).toContain('[stopped_early (action refused or uncertain delivery)]')
+    expect(await runBatch(true)).toContain('[stopped_early (action refused or uncertain delivery)]')
+  })
 })
