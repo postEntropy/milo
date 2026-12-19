@@ -21,10 +21,13 @@ save built from a stale copy is refused instead of overwriting a newer one.
 In the terminal, `milo` begins a new session every time it opens, and the one you were in stays on
 disk. `milo --continue` picks that one back up, and `milo --resume <id>` opens a specific one.
 `sessions.maxSessions` (default 50) caps the directory: at startup the oldest sessions beyond it are
-pruned, never one a scope is still bound to. Sessions nothing was ever said in are swept too, whatever
+pruned, never one a scope is still bound to. Routine and background run sessions
+(`scope.gateway === 'routine'`) are kept separately from this cap, pruned to the 100 most recent plus
+any referenced runs. Sessions nothing was ever said in are swept too, whatever
 the cap and whatever is bound to them — an empty record holds nothing, and a leftover older Milo left
 behind goes on the next launch. `0` lifts the cap. Pruning only trims the working transcript; the log
-`recall` and `search_history` read is untouched.
+`recall` and `search_history` read is untouched. When each session was last viewed is tracked in
+`~/.milo/session-seen.json` for unread marks.
 
 Memory is keyed to the install, not to a session: a `/new` never changes what Milo remembers. Leaving
 a session writes a short **recap** in the model's own words, kept out of the session file in
@@ -50,7 +53,7 @@ from the person's.
 ## Task lists
 
 The other thing that outlives a session. The `task_lists` tool keeps named checklists for the person —
-`list`, `create`, `show`, `add`, `complete`, `remove`, `rename`, `delete` — in
+`list`, `create`, `show`, `add`, `complete`, `reopen`, `remove`, `rename`, `delete` — in
 `~/.milo/task-lists.json`, shared by every session and surface, so a list started in the terminal is
 the one the web's **Task lists** view shows. It is Milo's own state, so it never asks; it is not the
 `todo` checklist, which is the plan for the task at hand and lives only as long as that task.
