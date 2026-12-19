@@ -971,6 +971,18 @@ struct SettingsOverview: Decodable {
 
     let config: Config?
     let auth: Auth?
+    struct ExtensionGuide: Decodable {
+        let folder: String?
+        struct Step: Decodable {
+            let label: String
+            let text: String
+        }
+        let firefox: String
+        let chromium: String
+        let steps: [Step]
+        let address: String
+    }
+    let extensionGuide: ExtensionGuide?
     let webToken: WebToken?
     let presets: [Preset]?
     let chatgpt: ChatGpt?

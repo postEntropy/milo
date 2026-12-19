@@ -172,6 +172,7 @@ type SecretMutationResult = {
   applyToClient?: boolean
 }
 type SettingsData = {
+  extensionGuide?: import('../../../src/core/browser/extension-guide.js').ExtensionGuide
   config: SettingsConfig
   auth: Record<string, Record<string, { set: boolean; masked?: string }>>
   webToken?: { source: WebTokenSource; masked: string }
@@ -424,6 +425,12 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   const [editingNote, setEditingNote] = useState<string | null>(null)
   const [noteText, setNoteText] = useState('')
   const [mcp, setMcp] = useState<McpReport | null>(null)
+  const [extensionBrowser, setExtensionBrowser] = useState<'firefox' | 'chromium' | ''>(() => {
+    const agent = navigator.userAgent
+    if (/Android|Mobile|iPhone|iPad/.test(agent)) return ''
+    if (agent.includes('Firefox/')) return 'firefox'
+    return /(?:Chrome|Chromium)\//.test(agent) ? 'chromium' : ''
+  })
   const [browsers, setBrowsers] = useState<Browser[] | null>(null)
   const [profiles, setProfiles] = useState<Profile[] | null>(null)
   const [modelSheetOpen, setModelSheetOpen] = useState(false)
@@ -572,6 +579,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
     return () => { live = false }
   }, [current, browsedProvider])
 
+  const extensionFolder = data?.extensionGuide?.folder
   const saved = data?.config
   const restartReasons: string[] = !draft || !saved ? [] : [
     ...(JSON.stringify(draft.browser) !== JSON.stringify(saved.browser) ? ['Browser'] : []),
@@ -1538,6 +1546,35 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                     onChange={(next) => update(['browser', 'enabled'], next)}
                   />
                 </SettingRow>
+                {data.extensionGuide && (
+                  <div className="settings-row settings-row-stack">
+                    <Disclosure label="Lend a tab" meta="Desktop extension">
+                      <div className="settings-subfields">
+                        {extensionFolder ? (
+                          <SettingRow label="Extension folder" description={<span className="mono">{extensionFolder}</span>}>
+                            <button className="button settings-btn-sm" type="button"
+                              onClick={() => void copyText(extensionFolder).then((ok) =>
+                                setNotice({ text: ok ? 'Path copied.' : 'Could not copy path.', error: !ok }))}>
+                              Copy path
+                            </button>
+                          </SettingRow>
+                        ) : <p className="settings-row-desc">Extension missing. Run milo update on the computer running Milo.</p>}
+                        <div className="settings-subfield">
+                          <Segmented<typeof extensionBrowser> label="Desktop browser" value={extensionBrowser}
+                            choices={[{ value: 'firefox', label: 'Firefox' }, { value: 'chromium', label: 'Chromium' }]}
+                            onChange={setExtensionBrowser} />
+                          <p className="settings-row-desc">{extensionBrowser ? data.extensionGuide[extensionBrowser] : 'Choose the desktop browser on the computer running Milo.'}</p>
+                        </div>
+                        {data.extensionGuide.steps.map((step) => (
+                          <p key={step.label} className="settings-row-desc"><strong>{step.label}</strong> · {step.text}</p>
+                        ))}
+                        <Disclosure label="Connection settings">
+                          <p className="settings-row-desc mono">{data.extensionGuide.address}</p>
+                        </Disclosure>
+                      </div>
+                    </Disclosure>
+                  </div>
+                )}
                 <SettingRow
                   label="Headless mode"
                   description="Run without a visible browser window."

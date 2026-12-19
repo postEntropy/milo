@@ -1028,6 +1028,20 @@ describe('SettingsScreen', () => {
     expect(readData('config.yml').browser.profileDir).toBe('~/chrome-copy')
   })
 
+  it('shows how to lend a desktop tab before the browser is enabled', async () => {
+    const app = renderSettings()
+    for (const item of ['Tools', 'Browser', 'Lend a tab']) {
+      await moveTo(app, item)
+      await press(app, '\r')
+    }
+    const frame = flatFrame(app)
+    expect(frame).toContain('about:debugging')
+    expect(frame).toContain('chrome://extensions')
+    expect(frame).toContain('ws://127.0.0.1:7717/browser-ext/ws')
+    expect(frame).toContain('Stop lending')
+    expect(readData('config.yml').browser.enabled).toBe(false)
+  })
+
   it('turns the browser on, which is what adds the tools', async () => {
     const app = renderSettings()
     await moveTo(app, 'Tools')
@@ -1037,7 +1051,7 @@ describe('SettingsScreen', () => {
     await press(app, '\r') // the Enabled row
 
     await waitUntil(() => readData('config.yml').browser.enabled === true)
-    expect(app.lastFrame()).toContain('on — the three browser tools')
+    expect(app.lastFrame()).toContain('on — the browser tools')
   })
 
   it('cycles how many page snapshots stay in context', async () => {

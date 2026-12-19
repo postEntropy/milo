@@ -1443,6 +1443,27 @@ private struct BrowserSettingsView: View {
             }
 
             Section {
+                if let guide = model.extensionGuide {
+                    DisclosureGroup("Lend a tab") {
+                        Text(guide.folder ?? "Extension missing. Run milo update on the computer running Milo.")
+                            .textSelection(.enabled)
+                        DisclosureGroup("Firefox") { Text(guide.firefox).textSelection(.enabled) }
+                        DisclosureGroup("Chromium") { Text(guide.chromium).textSelection(.enabled) }
+                        ForEach(guide.steps, id: \.label) { step in
+                            Text("\(step.label) · \(step.text)")
+                        }
+                        DisclosureGroup("Connection settings") {
+                            Text(guide.address).textSelection(.enabled)
+                        }
+                    }
+                } else {
+                    Text("Update Milo on your computer to set up tab lending.")
+                }
+            } header: {
+                Text("Desktop browser extension")
+            }
+
+            Section {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Browser binary")
                         .font(MiloTheme.Text.small)

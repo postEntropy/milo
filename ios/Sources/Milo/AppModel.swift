@@ -2103,6 +2103,7 @@ final class AppModel {
     }
     private(set) var googleEnabled = false
     private(set) var googleReport: GoogleReport?
+    private(set) var extensionGuide: SettingsOverview.ExtensionGuide?
     private(set) var browserEnabled = false
     private(set) var browserHeadless = false
     private(set) var browserChromePath: String?
@@ -2230,6 +2231,7 @@ final class AppModel {
             googleEnabled = overview.config?.google?.enabled ?? false
             googleReport = overview.google
 
+            extensionGuide = overview.extensionGuide
             browserEnabled = overview.config?.browser?.enabled ?? false
             browserHeadless = overview.config?.browser?.headless ?? false
             browserChromePath = overview.config?.browser?.chromePath

@@ -6,9 +6,14 @@ Milo's isolated Chromium browser ([docs/browser.md](browser.md)) remains the def
 
 ## Get the extension
 
-Use the [extension folder](../extension/) in a local copy of the Milo repository. If you installed Milo
-from a package, download and extract the repository ZIP from GitHub using **Code → Download ZIP**.
-The extension needs no build step. Keep the folder in place while using it.
+The official installer includes the extension. For an older installation, run `milo update`.
+Open **Tools → Browser → Lend a tab** in `milo setup` or in Settings on the web or iPhone.
+The guide shows the extension folder on the computer running Milo. On the web, choose
+**Copy path** to paste it into the browser’s file picker. Install the extension on that computer.
+
+For a source checkout, use the [extension folder](../extension/). If your package omits it,
+extract the repository ZIP from GitHub using **Code → Download ZIP** and use its `extension`
+folder. No build step is needed. Keep the folder in place while using it.
 
 ## Load in Firefox 121 or later
 

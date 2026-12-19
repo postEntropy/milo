@@ -1,3 +1,4 @@
+import { extensionGuide } from '../../../core/browser/extension-guide.js'
 import os from 'node:os'
 import path from 'node:path'
 import { useCallback, useEffect, useMemo, useState } from 'react'
@@ -229,6 +230,7 @@ type View =
   | { kind: 'display' }
   | { kind: 'displayEdit' }
   | { kind: 'browser' }
+  | { kind: 'extensionGuide' }
   | { kind: 'browserPick' }
   | { kind: 'browserProfile' }
   | { kind: 'browserProfileConfirm'; source: ProfileSource }
@@ -267,6 +269,7 @@ const TITLE: Record<string, string> = {
   display: 'Setup · Display',
   displayEdit: 'Setup · Display',
   browser: 'Setup · Tools · Browser',
+  extensionGuide: 'Setup · Tools · Browser · Lend a tab',
   browserPick: 'Setup · Tools · Browser',
   browserProfile: 'Setup · Tools · Browser',
   browserProfileConfirm: 'Setup · Tools · Browser',
@@ -913,6 +916,7 @@ export function SettingsScreen({
     },
   ]
 
+  const guide = useMemo(() => extensionGuide(config.web), [config.web])
   const browserItems: MenuItem[] = [
     {
       label: 'Enabled',
@@ -960,6 +964,7 @@ export function SettingsScreen({
       hint: `${config.browser.keepSnapshots} in context (0 → 1 → 2 → 4)`,
       hintColor: theme.accent,
     },
+    { label: 'Lend a tab', hint: 'Firefox or Chromium extension setup' },
   ]
 
   /**
@@ -1491,7 +1496,7 @@ export function SettingsScreen({
             setNotices([
               {
                 text: enabled
-                  ? 'Browser: on — the three browser tools are added to the catalog from the next session'
+                  ? 'Browser: on — the browser tools are added to the catalog from the next session'
                   : 'Browser: off — the model no longer sees the browser tools',
                 tone: 'success',
               },
@@ -1511,6 +1516,8 @@ export function SettingsScreen({
             go({ kind: 'browserEdit', field: 'cdpUrl' }, config.browser.cdpUrl ?? '')
           } else if (index === 5) {
             go({ kind: 'browserEdit', field: 'chromePath' }, config.browser.chromePath ?? '')
+          } else if (index === 7) {
+            go({ kind: 'extensionGuide' })
           } else {
             const choices = [0, 1, 2, 4]
             const next = choices[(choices.indexOf(config.browser.keepSnapshots) + 1) % choices.length] ?? 2
@@ -1554,6 +1561,10 @@ export function SettingsScreen({
         } else if (key.escape) go({ kind: 'browserProfile' })
         break
       }
+
+      case 'extensionGuide':
+        if (key.escape || key.return) go({ kind: 'browser' })
+        break
 
       case 'browserPick': {
         if (key.upArrow) setIndex((value) => Math.max(0, value - 1))
@@ -1999,7 +2010,7 @@ export function SettingsScreen({
             <Box marginTop={1} flexDirection="column">
               <Text color={theme.muted}>
                 {config.browser.enabled
-                  ? 'The model gets browser_open, browser_snapshot and browser_act — a real Chromium over the DevTools protocol, not a screenshot of one.'
+                  ? 'Milo uses its own browser by default. Choose Lend a tab to use a site where you are signed in.'
                   : 'Off: the browser tools are not in the catalog at all, so the model never sees them.'}
               </Text>
               {profileBlocked ? (
@@ -2077,6 +2088,16 @@ export function SettingsScreen({
           </Box>
         )}
 
+        {view.kind === 'extensionGuide' && (
+          <Box flexDirection="column">
+            <Text bold>{guide.folder ?? 'Extension missing. Run milo update on this computer.'}</Text>
+            <Text>Enable Browser and start or restart milo serve.</Text>
+            <Text>Firefox · {guide.firefox}</Text>
+            <Text>Chromium · {guide.chromium}</Text>
+            <Text>Connection settings · {guide.address}</Text>
+            {guide.steps.map((step) => <Text key={step.label}>{step.label} · {step.text}</Text>)}
+          </Box>
+        )}
         {view.kind === 'browserPick' && (
           <Box flexDirection="column">
             <Text color={theme.muted}>

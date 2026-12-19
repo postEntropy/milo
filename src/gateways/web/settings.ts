@@ -73,6 +73,7 @@ import {
   type Config,
   type WireInput,
 } from '../../core/config/schema.js'
+import { extensionGuide } from '../../core/browser/extension-guide.js'
 import { chromeVersion, copyProfile, findProfiles, listBrowsers, tryInstall } from '../../core/browser/index.js'
 import { INSTALL_SCOPE, memoryStatus } from '../../core/memory/index.js'
 import { provisionEmbedding } from '../../core/memory/provision.js'
@@ -452,6 +453,7 @@ export class WebSettings {
     return {
       chatgpt: chatGptStatus(),
       providerAccounts: listAllProviderAccounts(),
+      extensionGuide: extensionGuide(config.web),
       config: sanitizeConfig(config),
       auth: {
         providers: maskRecord(auth.providers),
