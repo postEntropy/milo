@@ -264,7 +264,7 @@ export class ComputerManager {
   private cachedStatus: ComputerCapabilityStatus | null = null
   private leases = new Map<string, TurnLease>()
   private pendingOpens = new Map<string, PendingOpenTarget>()
-  private pendingActions = new Map<string, PlannedActionCheck>()
+  private pendingActions = new Map<string, { planned: PlannedActionCheck; requireTitleMatch: boolean }>()
   private queue: Promise<void> = Promise.resolve()
   private foregroundKeysUnsupportedLayout = false
   private readonly hyprlandShortcut: HyprlandShortcutSender
@@ -348,15 +348,28 @@ export class ComputerManager {
   }
 
   /** Records the exact planned action shown in the approval dialog for post-approval revalidation. */
-  stagePendingAction(turnId: string, planned: PlannedActionCheck): void {
-    this.pendingActions.set(turnId, planned)
+  stagePendingAction(
+    turnId: string,
+    planned: PlannedActionCheck,
+    options?: { requireTitleMatch?: boolean },
+  ): void {
+    this.pendingActions.set(turnId, {
+      planned,
+      requireTitleMatch: options?.requireTitleMatch ?? true,
+    })
   }
 
   /** Consumes the staged action for `turnId`, if any. */
   takePendingAction(turnId: string): PlannedActionCheck | undefined {
-    const planned = this.pendingActions.get(turnId)
+    const entry = this.pendingActions.get(turnId)
     this.pendingActions.delete(turnId)
-    return planned
+    return entry?.planned
+  }
+
+  private takePendingActionEntry(turnId: string): { planned: PlannedActionCheck; requireTitleMatch: boolean } | undefined {
+    const entry = this.pendingActions.get(turnId)
+    this.pendingActions.delete(turnId)
+    return entry
   }
 
   /** Invalidates any desktop window access held by `turnId` (on turn end or stop). */
@@ -923,8 +936,14 @@ export class ComputerManager {
     options: { turnId: string; input: ComputerActInput; visionConfirmed: boolean; signal?: AbortSignal },
   ): Promise<{ ok: true; result: ComputerActResult } | { ok: false; error: string }> {
     return this.runExclusive(options.signal, async () => {
-      const staged = this.takePendingAction(options.turnId)
-      const check = await this.verifyLeaseAndWindow(options.turnId, options.signal, staged?.window)
+      const stagedEntry = this.takePendingActionEntry(options.turnId)
+      const staged = stagedEntry?.planned
+      const check = await this.verifyLeaseAndWindow(
+        options.turnId,
+        options.signal,
+        staged?.window,
+        stagedEntry?.requireTitleMatch ?? true,
+      )
       if (!check.ok) return check
       const { lease, status, liveWindow } = check
 
@@ -1296,6 +1315,7 @@ export class ComputerManager {
     turnId: string,
     signal?: AbortSignal,
     approvedWindow?: DiscoveredWindow,
+    requireTitleMatch = true,
   ): Promise<{ ok: true; lease: TurnLease; status: ComputerCapabilityStatus; liveWindow: DiscoveredWindow } | { ok: false; error: string }> {
     if (signal?.aborted) {
       this.releaseTurn(turnId)
@@ -1328,8 +1348,9 @@ export class ComputerManager {
     if (
       approvedWindow &&
       (liveWindow.windowId !== approvedWindow.windowId ||
-        normalizeWindowTitleForIdentity(liveWindow.title) !==
-          normalizeWindowTitleForIdentity(approvedWindow.title))
+        (requireTitleMatch &&
+          normalizeWindowTitleForIdentity(liveWindow.title) !==
+            normalizeWindowTitleForIdentity(approvedWindow.title)))
     ) {
       return {
         ok: false,

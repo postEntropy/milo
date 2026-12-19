@@ -3685,4 +3685,201 @@ describe('Computer Use capability', () => {
     expect(await runBatch(false)).toContain('[stopped_early (action refused or uncertain delivery)]')
     expect(await runBatch(true)).toContain('[stopped_early (action refused or uncertain delivery)]')
   })
+
+  it('allows same-window title updates when requireTitleMatch is false while still rejecting snapshot drift', async () => {
+    let title = 'Milo — Mozilla Firefox'
+    const baseAdapter = makeFakeAdapter({
+      listWindows: async () => [
+        {
+          windowId: '94321041156240',
+          pid: 12866,
+          appName: 'firefox',
+          title,
+          bounds: { x: 0, y: 0, width: 800, height: 600 },
+          isOnScreen: true,
+        },
+      ],
+      getWindowState: async (win) => ({
+        snapshotId: 'snap-1',
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: title,
+        elements: [{ elementIndex: 0n, role: 'push button', depth: 0, elementToken: 'tok-1', label: 'New tab', actions: ['Press'] }],
+        degraded: false,
+        truncated: false,
+      }),
+      clickElement: async () => ({
+        effect: 'confirmed',
+        completion: 'completed',
+        route: 'accessibility',
+        summary: 'Clicked New tab.',
+        uncertain: false,
+      }),
+    })
+    const manager = new ComputerManager(baseAdapter)
+    const turnId = 'turn-title-opt'
+    await createToolRegistry({ computer: manager }).get('computer_open')!.execute({ windowId: '94321041156240' }, {
+      cwd: process.cwd(),
+      turnId,
+      computer: manager,
+      computerAllowed: true,
+      visionConfirmed: false,
+      signal: new AbortController().signal,
+    })
+
+    const planned = await manager.planAction(turnId, { action: 'click', ref: 'c1' })
+    expect(planned.ok).toBe(true)
+    if (!planned.ok) return
+
+    // Simulate Firefox updating its title between planAction and act with requireTitleMatch: false.
+    title = 'Mozilla Firefox'
+    manager.stagePendingAction(turnId, planned, { requireTitleMatch: false })
+    const actRes = await manager.act({ turnId, input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
+    expect(actRes.ok).toBe(true)
+
+    // Snapshot/captureId drift is still rejected even when requireTitleMatch is false.
+    const nextPlan = await manager.planAction(turnId, { action: 'click', ref: 'c2' })
+    expect(nextPlan.ok).toBe(true)
+    if (!nextPlan.ok) return
+    manager.stagePendingAction(turnId, { ...nextPlan, captureId: 'stale-capture' }, { requireTitleMatch: false })
+    const driftRes = await manager.act({ turnId, input: { action: 'click', ref: 'c2' }, visionConfirmed: false })
+    expect(driftRes.ok).toBe(false)
+    if (!driftRes.ok) {
+      expect(driftRes.error).toContain('Snapshot changed while approval was pending')
+    }
+  })
+
+  it('binds a window directly inside computer_run with a single upfront approval and validates selectors before prompting', async () => {
+    const clickElement = vi.fn(async () => ({
+      effect: 'confirmed' as const,
+      completion: 'completed' as const,
+      route: 'accessibility',
+      summary: 'Clicked.',
+      uncertain: false,
+    }))
+    const adapter = makeFakeAdapter({ clickElement })
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+    const ask = vi.fn(async () => ({ allowed: true }))
+    let callIdx = 0
+    let runResult = ''
+    const provider: Provider = {
+      id: 'fake',
+      stream: async function* (): AsyncIterable<StreamEvent> {
+        callIdx += 1
+        if (callIdx === 1) {
+          yield {
+            type: 'tool-call',
+            id: 'tc-run-invalid-launch',
+            name: 'computer_run',
+            args: { launch: true, goal: 'Should fail before approval' },
+          }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 2) {
+          yield {
+            type: 'tool-call',
+            id: 'tc-run-invalid-steps',
+            name: 'computer_run',
+            args: { windowId: '94321041156240', goal: 'Bad steps', max_steps: 99 },
+          }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 3) {
+          yield {
+            type: 'tool-call',
+            id: 'tc-run-direct',
+            name: 'computer_run',
+            args: { windowId: '94321041156240', goal: 'Click one button', max_steps: 3 },
+          }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 4) {
+          yield { type: 'tool-call', id: 'tc-click', name: 'computer_act', args: { action: 'click', ref: 'c3' } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (callIdx === 5) {
+          yield { type: 'text', delta: 'Clicked directly.' }
+          yield { type: 'done', finishReason: 'stop' }
+          return
+        }
+        yield { type: 'text', delta: 'Finished.' }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+    for await (const ev of runAgent({
+      provider,
+      model: 'fake',
+      system: 'Outer',
+      tools: registry.specs(),
+      registry,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Click one button' }] }],
+      permission: { policy: new DefaultPermissionPolicy({ mode: 'ask' }), ask },
+      context: {
+        cwd: process.cwd(),
+        turnId: 'turn-run-direct-bind',
+        computer: manager,
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      },
+    })) {
+      if (ev.type === 'tool-end' && ev.name === 'computer_run') runResult = ev.result
+    }
+    expect(ask).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(ask.mock.calls[0])).toContain('94321041156240')
+    expect(clickElement).toHaveBeenCalledTimes(1)
+    expect(runResult).toContain('[completed]')
+
+    // Denied approval clears any staged open target and binds no window.
+    const denyManager = new ComputerManager(adapter)
+    const denyRegistry = createToolRegistry({ computer: denyManager })
+    const denyAsk = vi.fn(async () => ({ allowed: false }))
+    let denyCall = 0
+    const denyProvider: Provider = {
+      id: 'fake',
+      stream: async function* (): AsyncIterable<StreamEvent> {
+        denyCall += 1
+        if (denyCall === 1) {
+          yield {
+            type: 'tool-call',
+            id: 'tc-run-deny',
+            name: 'computer_run',
+            args: { windowId: '94321041156240', goal: 'Denied click' },
+          }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        yield { type: 'text', delta: 'Denied.' }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+    for await (const _ev of runAgent({
+      provider: denyProvider,
+      model: 'fake',
+      system: 'Outer',
+      tools: denyRegistry.specs(),
+      registry: denyRegistry,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'Denied click' }] }],
+      permission: { policy: new DefaultPermissionPolicy({ mode: 'ask' }), ask: denyAsk },
+      context: {
+        cwd: process.cwd(),
+        turnId: 'turn-run-deny',
+        computer: denyManager,
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      },
+    })) {
+      // drain
+    }
+    expect(denyAsk).toHaveBeenCalledTimes(1)
+    expect(denyManager.boundWindow('turn-run-deny')).toBeNull()
+    expect(denyManager.takePendingOpen('turn-run-deny')).toBeUndefined()
+  })
 })

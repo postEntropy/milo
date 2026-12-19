@@ -2,7 +2,13 @@ import { randomUUID } from 'node:crypto'
 import { errorMessage, isAbort } from '../../util/errors.js'
 import { executeComputerRun } from '../computer/runner.js'
 import { sanitizeToolArgsForPersistence } from '../computer/sanitize.js'
-import { DEFAULT_COMPUTER_RUN_MAX_STEPS, isComputerToolName, toActInput, type ComputerActArgs } from '../computer/tools.js'
+import {
+  DEFAULT_COMPUTER_RUN_MAX_STEPS,
+  isComputerToolName,
+  toActInput,
+  validateComputerRunArgs,
+  type ComputerActArgs,
+} from '../computer/tools.js'
 import { saveImage } from '../images.js'
 import { SECRET_REDACTED_NOTICE, redactSecrets, redactSecretsInValue } from '../secrets.js'
 import {
@@ -1025,7 +1031,11 @@ async function executeCall(
     if (!planned.ok) {
       return { content: planned.error, isError: true }
     }
-    context.computer.stagePendingAction(context.turnId, planned)
+    // Keep snapshot and element-drift checks staged, while only freezing the approved
+    // window title when an interactive approval prompt may actually run.
+    context.computer.stagePendingAction(context.turnId, planned, {
+      requireTitleMatch: permission?.policy.mode !== 'yolo',
+    })
     approvalArgs = {
       ...(call.args as Record<string, unknown>),
       __approvalSummary: planned.summary,
@@ -1038,36 +1048,66 @@ async function executeCall(
         blocked: true,
       }
     }
-    const bound = context.computer.boundWindow(context.turnId)
-    if (!bound) {
-      return {
-        content: 'No desktop window is authorized for this turn. Call computer_open first.',
-        isError: true,
-      }
+    const validated = validateComputerRunArgs(call.args)
+    if (!validated.ok) {
+      return { content: validated.error, isError: true }
     }
-    const args = call.args as { goal?: string; max_steps?: number; delivery_mode?: string }
-    const goal = typeof args.goal === 'string' ? args.goal.trim() : ''
-    if (!goal) {
-      return {
-        content: 'computer_run requires a non-empty goal.',
-        isError: true,
-      }
-    }
-    const label = bound.title.trim() ? `"${bound.title.trim()}"` : '(untitled window)'
-    const maxSteps = typeof args.max_steps === 'number' ? args.max_steps : DEFAULT_COMPUTER_RUN_MAX_STEPS
+    const { args, goal, hasTargetSelector } = validated
+    const maxSteps = args.max_steps ?? DEFAULT_COMPUTER_RUN_MAX_STEPS
     const fgTag = args.delivery_mode === 'foreground' ? ', foreground — brings window forward' : ''
-    approvalArgs = {
-      ...(call.args as Record<string, unknown>),
-      __approvalSummary: `Run desktop task on ${label} (${bound.appName}, pid ${bound.pid}, id ${bound.windowId}) [up to ${maxSteps} rounds${fgTag}]: ${goal}`,
+    if (hasTargetSelector) {
+      const resolved = await context.computer.resolveOpenTarget(args, context.signal)
+      if (resolved.kind === 'not_found') {
+        return { content: resolved.message, isError: true }
+      }
+      if (resolved.kind === 'ambiguous') {
+        const list = resolved.candidates
+          .map((w) => `- windowId=${w.windowId} pid=${w.pid} app="${w.appName}" title="${w.title || '(untitled)'}"`)
+          .join('\n')
+        return {
+          content: `Multiple open windows matched "${args.app}". Call computer_run again with one exact windowId:\n\n${list}`,
+          persistedContent: `Ambiguous window target "${args.app}" (${resolved.candidates.length} candidates).`,
+          isError: true,
+        }
+      }
+      context.computer.stagePendingOpen(context.turnId, resolved)
+      const targetDesc =
+        resolved.kind === 'exact'
+          ? `${resolved.window.title.trim() ? `"${resolved.window.title.trim()}"` : '(untitled window)'} (${resolved.window.appName}, pid ${resolved.window.pid}, id ${resolved.window.windowId})`
+          : `app "${resolved.app}" (launch)`
+      approvalArgs = {
+        ...args,
+        __approvalSummary: `Run desktop task on ${targetDesc} [up to ${maxSteps} rounds${fgTag}]: ${goal}`,
+      }
+    } else {
+      const bound = context.computer.boundWindow(context.turnId)
+      if (!bound) {
+        return {
+          content: 'No desktop window is authorized for this turn. Pass app/windowId or call computer_open first.',
+          isError: true,
+        }
+      }
+      const label = bound.title.trim() ? `"${bound.title.trim()}"` : '(untitled window)'
+      approvalArgs = {
+        ...args,
+        __approvalSummary: `Run desktop task on ${label} (${bound.appName}, pid ${bound.pid}, id ${bound.windowId}) [up to ${maxSteps} rounds${fgTag}]: ${goal}`,
+      }
     }
   }
-  const blocked = await checkPermission(permission, registry, call.name, approvalArgs, context)
-  if (blocked) {
-    if (call.name === 'computer_open' && context.turnId) context.computer?.takePendingOpen(context.turnId)
-    if (call.name === 'computer_act' && context.turnId) context.computer?.takePendingAction(context.turnId)
-    return { content: blocked, isError: true, blocked: true }
+  try {
+    const blocked = await checkPermission(permission, registry, call.name, approvalArgs, context)
+    if (blocked) {
+      return { content: blocked, isError: true, blocked: true }
+    }
+    return await registry.execute(call.name, call.args, context)
+  } finally {
+    if ((call.name === 'computer_open' || call.name === 'computer_run') && context.turnId) {
+      context.computer?.takePendingOpen(context.turnId)
+    }
+    if (call.name === 'computer_act' && context.turnId) {
+      context.computer?.takePendingAction(context.turnId)
+    }
   }
-  return registry.execute(call.name, call.args, context)
 }
 
 /**

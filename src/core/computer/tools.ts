@@ -485,7 +485,11 @@ export const DEFAULT_COMPUTER_RUN_MAX_STEPS = 12
 export const MAX_COMPUTER_RUN_STEPS = 30
 
 const runSchema = z.object({
-  goal: z.string().min(1).describe('Concrete fixed task to complete on the currently bound desktop window.'),
+  goal: z.string().min(1).describe('Concrete fixed task to complete on the target desktop window.'),
+  windowId: z.string().optional().describe('Optional exact windowId to bind before running (saves a separate computer_open call).'),
+  pid: z.number().int().positive().optional().describe('Optional process id matching windowId.'),
+  app: z.string().optional().describe('Optional app name or executable to bind or launch before running (saves separate computer_list/computer_open calls).'),
+  launch: z.boolean().optional().describe('Set true with app to launch it even if another window exists.'),
   max_steps: z
     .number()
     .int()
@@ -501,12 +505,43 @@ const runSchema = z.object({
 
 export type ComputerRunArgs = z.infer<typeof runSchema>
 
+/**
+ * Shared validation for `computer_run` across preflight approval and tool execution.
+ * Rejects malformed fields, out-of-range `max_steps`, and `launch: true` without `app`.
+ */
+export function validateComputerRunArgs(
+  raw: unknown,
+): { ok: true; args: ComputerRunArgs; goal: string; hasTargetSelector: boolean } | { ok: false; error: string } {
+  const parsed = runSchema.safeParse(raw)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    const field = issue?.path.length ? `${issue.path.join('.')}: ` : ''
+    return { ok: false, error: `Invalid computer_run arguments (${field}${issue?.message ?? 'invalid input'}).` }
+  }
+  const args = parsed.data
+  const goal = args.goal.trim()
+  if (!goal) {
+    return { ok: false, error: 'computer_run requires a non-empty goal.' }
+  }
+  if (args.windowId !== undefined && !args.windowId.trim()) {
+    return { ok: false, error: 'computer_run windowId must be non-empty when provided.' }
+  }
+  if (args.app !== undefined && !args.app.trim()) {
+    return { ok: false, error: 'computer_run app must be non-empty when provided.' }
+  }
+  if (args.launch === true && !args.app?.trim()) {
+    return { ok: false, error: 'computer_run requires app when launch is true.' }
+  }
+  const hasTargetSelector = Boolean(args.windowId?.trim() || args.app?.trim() || args.pid !== undefined)
+  return { ok: true, args, goal, hasTargetSelector }
+}
+
 function computerRunTool(manager: ComputerManager): Tool<ComputerRunArgs> {
   return {
     name: 'computer_run',
     description: [
-      'Execute a fixed, self-contained task on the currently bound desktop window in a fast lean-context loop with one upfront approval.',
-      'Requires computer_open to have bound a window in this turn.',
+      'Execute a fixed, self-contained task on a desktop window in a fast lean-context loop with one upfront approval.',
+      'Pass `app` or `windowId` directly to bind/launch and run in one call, or omit them to reuse the window already bound by computer_open in this turn.',
       'Use this for multi-step fixed desktop tasks (e.g. filling a form, navigating menus, or repeating actions) instead of approving every click one by one.',
       'Requires interactive user confirmation once upfront in Ask and Auto modes; runs without prompting in Unrestricted mode.',
     ].join(' '),
@@ -516,16 +551,58 @@ function computerRunTool(manager: ComputerManager): Tool<ComputerRunArgs> {
       const ineligible = checkEligibility(ctx)
       if (ineligible) return { content: ineligible, isError: true }
 
-      const bound = manager.boundWindow(ctx.turnId!)
-      if (!bound) {
-        return { content: 'No desktop window is authorized for this turn. Call computer_open first.', isError: true }
-      }
-      const goal = args.goal.trim()
-      if (!goal) {
-        return { content: 'computer_run requires a non-empty goal.', isError: true }
-      }
+      const validated = validateComputerRunArgs(args)
+      if (!validated.ok) return { content: validated.error, isError: true }
+      const { args: validArgs, goal, hasTargetSelector } = validated
       if (!ctx.runComputerTask) {
         return { content: 'computer_run is not available in this context.', isError: true }
+      }
+
+      let bound = hasTargetSelector ? null : manager.boundWindow(ctx.turnId!)
+      if (!bound && hasTargetSelector) {
+        try {
+          const stagedTarget = manager.takePendingOpen(ctx.turnId!)
+          const resolved = stagedTarget ?? (await manager.resolveOpenTarget(validArgs, ctx.signal))
+          if (resolved.kind === 'not_found') {
+            return { content: resolved.message, isError: true }
+          }
+          if (resolved.kind === 'ambiguous') {
+            return {
+              content: [
+                `Multiple open windows matched "${validArgs.app}". Call computer_run again with one exact windowId:`,
+                formatWindowList(resolved.candidates),
+              ].join('\n\n'),
+              persistedContent: `Ambiguous window target "${validArgs.app}" (${resolved.candidates.length} candidates).`,
+              isError: true,
+            }
+          }
+          const opened = await manager.openWindow({
+            turnId: ctx.turnId!,
+            sessionId: ctx.sessionId,
+            ...(resolved.kind === 'exact'
+              ? { expectedWindow: resolved.window }
+              : { launchApp: { name: resolved.app, launchPath: resolved.launchPath } }),
+            visionConfirmed: ctx.visionConfirmed === true,
+            signal: ctx.signal,
+          })
+          if (!opened.ok) {
+            const extra =
+              opened.candidates && opened.candidates.length > 0
+                ? `\n\nCandidate windows:\n${formatWindowList(opened.candidates)}`
+                : ''
+            return {
+              content: `${opened.error}${extra}`,
+              persistedContent: opened.error,
+              isError: true,
+            }
+          }
+          bound = opened.observation.window
+        } catch (error) {
+          return { content: `Could not open desktop window: ${errorMessage(error)}`, isError: true }
+        }
+      }
+      if (!bound) {
+        return { content: 'No desktop window is authorized for this turn. Pass app/windowId or call computer_open first.', isError: true }
       }
 
       return ctx.runComputerTask({
