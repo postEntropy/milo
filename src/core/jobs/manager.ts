@@ -1,16 +1,19 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import {
   appendFileSync,
   closeSync,
+  existsSync,
+  fstatSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
   statSync,
 } from 'node:fs'
+import path from 'node:path'
 import { errorMessage } from '../../util/errors.js'
 import { logWarn } from '../../util/log.js'
-import { ensurePrivateDir, writePrivateFile } from '../../util/fs.js'
+import { ensurePrivateDir, PRIVATE_FILE_MODE, writePrivateFile } from '../../util/fs.js'
 import { jobDir, jobLogFile, jobMetaFile, jobsDir } from '../config/paths.js'
 import { readScope } from '../memory/types.js'
 import { windowsShellSpec } from '../tools/shell.js'
@@ -48,6 +51,10 @@ interface JobRecord extends JobMeta {
   killing: boolean
   /** The process actually started; a spawn that threw synchronously did not. */
   spawned: boolean
+  /** Detached non-PTY jobs write directly to `logPath` so closing Milo never triggers SIGPIPE. */
+  fileBackedLog: boolean
+  /** Byte offset already read from `logPath` into `lines` for file-backed jobs. */
+  logOffset: number
 }
 
 /**
@@ -65,10 +72,14 @@ interface JobRecord extends JobMeta {
  * `~/.milo/jobs/<id>/`, and a job a dead process left saying `running` is read
  * back as `interrupted` on the next start rather than pretended alive.
  */
+type SystemdScopeMode = 'with-expand-no' | 'plain' | 'unavailable'
+
 export class JobManager {
   private readonly jobs = new Map<string, JobRecord>()
   private seq = 0
   private readonly max: number
+  private readonly probeScope: () => SystemdScopeMode
+  private cachedScopeMode: SystemdScopeMode | null = null
   private closing = false
   private readonly changeListeners = new Set<() => void>()
   private readonly settledListeners = new Set<(job: JobInfo) => void>()
@@ -88,9 +99,17 @@ export class JobManager {
   /** State writes still in flight, so `close()` can drain them before exiting. */
   private readonly pendingMeta = new Set<Promise<void>>()
 
-  constructor(options: { max?: number } = {}) {
+  constructor(options: { max?: number; probeSystemdScope?: () => SystemdScopeMode } = {}) {
     this.max = Math.max(1, options.max ?? 8)
+    this.probeScope = options.probeSystemdScope ?? probeSystemdUserScope
     this.load()
+  }
+
+  private resolveScopeMode(): SystemdScopeMode {
+    if (this.cachedScopeMode === null) {
+      this.cachedScopeMode = this.probeScope()
+    }
+    return this.cachedScopeMode
   }
 
   /** How many jobs may run at once. */
@@ -130,10 +149,12 @@ export class JobManager {
       exited: Promise.resolve(),
       killing: false,
       spawned: false,
+      fileBackedLog: Boolean(input.detached && !input.pty),
+      logOffset: 0,
     }
     this.jobs.set(id, job)
 
-    const spec = jobSpawnSpec(input.command)
+    const baseSpec = jobSpawnSpec(input.command)
     // Resolved when the child is gone, so `close()` can wait for it rather than
     // let a state write race the process shutting down.
     let markExited: () => void = () => undefined
@@ -143,8 +164,8 @@ export class JobManager {
 
     if (input.pty) {
       const ptyResult = spawnPty({
-        file: spec.file,
-        args: spec.args,
+        file: baseSpec.file,
+        args: baseSpec.args,
         cwd: input.cwd,
       })
       if (!ptyResult.ok) {
@@ -167,36 +188,87 @@ export class JobManager {
       return { ok: true, job: this.info(job) }
     }
 
-    let child: ChildProcess
-    try {
-      child = spawn(spec.file, spec.args, {
-        cwd: input.cwd,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        // A job is a command, not just its shell. Give it a process group so
-        // stopping the job also stops the tools it started (npm, servers, etc.).
-        detached: spec.detached,
-        windowsHide: true,
-      })
-    } catch (error) {
-      this.jobs.delete(id)
-      return { ok: false, error: `Could not start the job: ${errorMessage(error)}` }
+    const spec = input.detached ? scopeDetachedJobSpec(id, baseSpec, this.resolveScopeMode()) : baseSpec
+    const usedScope = spec !== baseSpec
+    const fileBacked = job.fileBackedLog
+
+    const spawnProcess = (target: { file: string; args: string[]; detached: boolean }): ChildProcess => {
+      if (!fileBacked) {
+        return spawn(target.file, target.args, {
+          cwd: input.cwd,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          // A job is a command, not just its shell. Give it a process group so
+          // stopping the job also stops the tools it started (npm, servers, etc.).
+          detached: target.detached,
+          windowsHide: true,
+        })
+      }
+      const logFd = openSync(job.logPath, 'a', PRIVATE_FILE_MODE)
+      try {
+        return spawn(target.file, target.args, {
+          cwd: input.cwd,
+          stdio: ['ignore', logFd, logFd],
+          detached: target.detached,
+          windowsHide: true,
+        })
+      } finally {
+        closeSync(logFd)
+      }
     }
 
-    job.child = child
-    job.spawned = true
-    this.trackMeta(job)
-    child.stdout?.on('data', (chunk: Buffer) => this.capture(job, chunk))
-    child.stderr?.on('data', (chunk: Buffer) => this.capture(job, chunk))
-    child.on('error', (error) => {
-      this.pushLine(job, `could not run: ${errorMessage(error)}`)
-      this.settle(job, 'error', undefined)
-      markExited()
-    })
-    child.on('exit', (code) => {
-      const state: JobState = job.killing ? 'killed' : code === 0 ? 'done' : 'error'
-      this.settle(job, state, code ?? undefined)
-      markExited()
-    })
+    const attachChild = (child: ChildProcess, allowFallback: boolean): void => {
+      let fellBack = false
+      job.child = child
+      job.spawned = true
+      this.trackMeta(job)
+      child.stdout?.on('data', (chunk: Buffer) => this.capture(job, chunk))
+      child.stderr?.on('data', (chunk: Buffer) => this.capture(job, chunk))
+      child.on('error', (error) => {
+        if (allowFallback && !fellBack && !job.killing && !this.closing && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+          fellBack = true
+          try {
+            attachChild(spawnProcess(baseSpec), false)
+            return
+          } catch (fallbackError) {
+            this.pushLine(job, `could not run: ${errorMessage(fallbackError)}`)
+            this.settle(job, 'error', undefined)
+            markExited()
+            return
+          }
+        }
+        if (fellBack) return
+        this.pushLine(job, `could not run: ${errorMessage(error)}`)
+        this.settle(job, 'error', undefined)
+        markExited()
+      })
+      child.on('exit', (code) => {
+        if (fellBack) return
+        const state: JobState = job.killing ? 'killed' : code === 0 ? 'done' : 'error'
+        this.settle(job, state, code ?? undefined)
+        markExited()
+      })
+    }
+
+    let child: ChildProcess
+    let spawnFallback = usedScope
+    try {
+      child = spawnProcess(spec)
+    } catch (error) {
+      if (usedScope) {
+        try {
+          child = spawnProcess(baseSpec)
+          spawnFallback = false
+        } catch (fallbackError) {
+          this.jobs.delete(id)
+          return { ok: false, error: `Could not start the job: ${errorMessage(fallbackError)}` }
+        }
+      } else {
+        this.jobs.delete(id)
+        return { ok: false, error: `Could not start the job: ${errorMessage(error)}` }
+      }
+    }
+
+    attachChild(child, spawnFallback)
 
     this.prune()
     this.emitChange()
@@ -428,17 +500,33 @@ export class JobManager {
     }
   }
 
-  /** Stops everything still running and writes the last state. The way out. */
-  async close(): Promise<void> {
+  /**
+   * Stops running jobs and drains state writes. When `keepDetached` is set (the
+   * normal daemon/CLI shutdown path), independent non-PTY detached jobs are
+   * released instead of signalled so launched desktop apps survive restarts.
+   */
+  async close(options: { keepDetached?: boolean } = {}): Promise<void> {
     this.closing = true
     const running = [...this.jobs.values()].filter((job) => job.state === 'running')
+    const toStop: JobRecord[] = []
     for (const job of running) {
+      if (options.keepDetached && job.detached && !job.pty) {
+        const child = job.child
+        if (child) {
+          child.removeAllListeners('error')
+          child.removeAllListeners('exit')
+          child.on('error', () => undefined)
+          child.unref()
+        }
+        continue
+      }
       job.killing = true
       this.terminate(job)
+      toStop.push(job)
     }
-    // Wait for the children to actually go, then for the state writes they
-    // triggered — otherwise the last write can race the process out.
-    await Promise.allSettled(running.map((job) => job.exited))
+    // Wait for the children we stopped to actually go, then for the state writes
+    // they triggered — otherwise the last write can race the process out.
+    await Promise.allSettled(toStop.map((job) => job.exited))
     await Promise.allSettled([...this.pendingMeta])
   }
 
@@ -448,13 +536,7 @@ export class JobManager {
     return count
   }
 
-  private capture(job: JobRecord, chunk: Buffer | string): void {
-    const raw = typeof chunk === 'string' ? chunk : chunk.toString()
-    try {
-      appendFileSync(job.logPath, raw)
-    } catch (error) {
-      logWarn(`could not write the log of ${job.id}: ${errorMessage(error)}`)
-    }
+  private ingestOutput(job: JobRecord, raw: string): void {
     const text = job.pty ? stripAnsi(raw) : raw
     // A progress bar updates with `\r` and never a newline; both end a line for
     // the readout, so the tail shows progress instead of one endless line.
@@ -469,11 +551,47 @@ export class JobManager {
       this.pushLine(job, job.partial)
       job.partial = ''
     }
+  }
+
+  private capture(job: JobRecord, chunk: Buffer | string): void {
+    const raw = typeof chunk === 'string' ? chunk : chunk.toString()
+    try {
+      appendFileSync(job.logPath, raw)
+    } catch (error) {
+      logWarn(`could not write the log of ${job.id}: ${errorMessage(error)}`)
+    }
+    this.ingestOutput(job, raw)
     const listeners = this.outputListeners.get(job.id)
     if (listeners) {
       for (const listener of [...listeners]) listener()
     }
     this.emitChange()
+  }
+
+  private syncFileBackedLog(job: JobRecord): void {
+    if (!job.fileBackedLog) return
+    let fd: number
+    try {
+      fd = openSync(job.logPath, 'r')
+    } catch {
+      return
+    }
+    try {
+      const size = fstatSync(fd).size
+      if (size <= job.logOffset) return
+      const start = size - job.logOffset > TAIL_BYTES ? size - TAIL_BYTES : job.logOffset
+      const length = size - start
+      const buffer = Buffer.alloc(length)
+      const bytesRead = readSync(fd, buffer, 0, length, start)
+      if (bytesRead > 0) {
+        job.logOffset = start + bytesRead
+        this.ingestOutput(job, buffer.subarray(0, bytesRead).toString('utf8'))
+      }
+    } catch {
+      // Log vanished or shrank mid-read; leave previously captured lines intact.
+    } finally {
+      closeSync(fd)
+    }
   }
 
   private pushLine(job: JobRecord, raw: string): void {
@@ -485,6 +603,7 @@ export class JobManager {
 
   private settle(job: JobRecord, state: JobState, exitCode?: number): void {
     if (job.state !== 'running') return
+    this.syncFileBackedLog(job)
     if (job.partial.trim().length > 0) {
       this.pushLine(job, job.partial)
       job.partial = ''
@@ -609,6 +728,9 @@ export class JobManager {
   }
 
   private info(job: JobRecord): JobInfo {
+    if (job.fileBackedLog && job.state === 'running') {
+      this.syncFileBackedLog(job)
+    }
     return {
       id: job.id,
       command: job.command,
@@ -699,6 +821,8 @@ export class JobManager {
         exited: Promise.resolve(),
         killing: false,
         spawned: false,
+        fileBackedLog: false,
+        logOffset: 0,
       }
       this.jobs.set(name, record)
       if (state !== meta.state) this.trackMeta(record)
@@ -762,4 +886,59 @@ export function jobSpawnSpec(
     return { ...windowsShellSpec(command), detached: false }
   }
   return { file: '/bin/sh', args: ['-c', command], detached: true }
+}
+
+function hasSystemdUserSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  const runtimeDir = env.XDG_RUNTIME_DIR
+  if (!runtimeDir) return false
+  if (!existsSync(path.join(runtimeDir, 'systemd', 'private'))) return false
+  return Boolean(env.DBUS_SESSION_BUS_ADDRESS) || existsSync(path.join(runtimeDir, 'bus'))
+}
+
+function probeSystemdUserScope(env: NodeJS.ProcessEnv = process.env): SystemdScopeMode {
+  if (process.platform !== 'linux' || !hasSystemdUserSession(env)) return 'unavailable'
+  const probe = (args: string[]): boolean => {
+    const res = spawnSync('systemd-run', args, {
+      stdio: 'ignore',
+      timeout: 1_500,
+      windowsHide: true,
+    })
+    return !res.error && res.status === 0
+  }
+  if (probe(['--user', '--scope', '--quiet', '--collect', '--expand-environment=no', '--', '/bin/true'])) {
+    return 'with-expand-no'
+  }
+  if (probe(['--user', '--scope', '--quiet', '--collect', '--', '/bin/true'])) {
+    return 'plain'
+  }
+  return 'unavailable'
+}
+
+/**
+ * Wraps a detached Linux job in a transient systemd user scope so apps it
+ * launches (e.g. via `gtk-launch`) escape `milo.service`'s cgroup and survive
+ * service restarts. Returns the input spec unchanged when scoping is unavailable.
+ */
+function scopeDetachedJobSpec(
+  id: string,
+  spec: { file: string; args: string[]; detached: boolean },
+  mode: SystemdScopeMode,
+): { file: string; args: string[]; detached: boolean } {
+  if (mode === 'unavailable') return spec
+  const unit = `milo-job-${id}-${Date.now().toString(36)}`
+  return {
+    file: 'systemd-run',
+    args: [
+      '--user',
+      '--scope',
+      '--quiet',
+      '--collect',
+      ...(mode === 'with-expand-no' ? ['--expand-environment=no'] : []),
+      `--unit=${unit}`,
+      '--',
+      spec.file,
+      ...spec.args,
+    ],
+    detached: spec.detached,
+  }
 }

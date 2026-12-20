@@ -60,6 +60,140 @@ describe('JobManager', () => {
     expect(nix).toEqual({ file: '/bin/sh', args: ['-c', 'sleep 1'], detached: true })
   })
 
+  it('runs detached jobs cleanly with or without systemd user scoping and preserves literal shell variables', async () => {
+    const unscoped = new JobManager({ probeSystemdScope: () => 'unavailable' })
+    const unscopedDone = settle(unscoped)
+    const unscopedStart = unscoped.start({
+      command: 'FOO=bar; printf "%s:%s" "${FOO}" "$$"',
+      cwd: process.cwd(),
+      origin,
+      detached: true,
+    })
+    expect(unscopedStart.ok).toBe(true)
+    const unscopedJob = await unscopedDone
+    expect(unscopedJob.state).toBe('done')
+    expect(unscopedJob.lines.join('')).toMatch(/^bar:\d+$/)
+    await unscoped.close()
+
+    const scoped = new JobManager()
+    const scopedDone = settle(scoped)
+    const scopedStart = scoped.start({
+      command: 'FOO=baz; printf "%s:%s" "${FOO}" "$$"',
+      cwd: process.cwd(),
+      origin,
+      detached: true,
+    })
+    expect(scopedStart.ok).toBe(true)
+    const scopedJob = await scopedDone
+    expect(scopedJob.state).toBe('done')
+    expect(scopedJob.lines.join('')).toMatch(/^baz:\d+$/)
+    await scoped.close()
+  })
+
+  it('keeps detached non-PTY jobs alive on close({ keepDetached: true }) while still killing attached jobs', async () => {
+    const pidFile = path.join(home, 'detached-pid.txt')
+    rmSync(pidFile, { force: true })
+    const jobs = new JobManager({ probeSystemdScope: () => 'unavailable' })
+    const detached = jobs.start({
+      command: `echo $$ > ${JSON.stringify(pidFile)}; sleep 30`,
+      cwd: process.cwd(),
+      origin,
+      detached: true,
+    })
+    const attached = jobs.start({
+      command: 'sleep 30',
+      cwd: process.cwd(),
+      origin,
+      detached: false,
+    })
+    expect(detached.ok && attached.ok).toBe(true)
+    if (!detached.ok || !attached.ok) return
+
+    let childPid = 0
+    for (let i = 0; i < 100; i += 1) {
+      try {
+        const raw = Number(await import('node:fs').then((fs) => fs.readFileSync(pidFile, 'utf8').trim()))
+        if (Number.isInteger(raw) && raw > 0) {
+          childPid = raw
+          break
+        }
+      } catch {
+        // Wait for the child to write its PID.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15))
+    }
+    expect(childPid).toBeGreaterThan(0)
+
+    try {
+      await jobs.close({ keepDetached: true })
+      expect(jobs.get(attached.job.id)?.state).toBe('killed')
+      // Detached process must still be alive after graceful shutdown.
+      expect(() => process.kill(childPid, 0)).not.toThrow()
+    } finally {
+      try {
+        process.kill(-childPid, 'SIGKILL')
+      } catch {
+        try {
+          process.kill(childPid, 'SIGKILL')
+        } catch {
+          // Already exited.
+        }
+      }
+      rmSync(pidFile, { force: true })
+    }
+  })
+
+  it('lets a detached job keep writing to stdout after the parent process exits without SIGPIPE', async () => {
+    const { spawnSync } = await import('node:child_process')
+    const { existsSync, readFileSync } = await import('node:fs')
+    const markerFile = path.join(home, 'survived-after-parent-exit.txt')
+    const parentHome = mkdtempSync(path.join(tmpdir(), 'milo-detached-parent-'))
+    rmSync(markerFile, { force: true })
+
+    // Run a short-lived parent process that launches a detached job writing to stdout
+    // AFTER the parent calls close({ keepDetached: true }) and exits.
+    const parentScript = `
+      process.env.MILO_HOME = ${JSON.stringify(parentHome)};
+      const { JobManager } = await import(${JSON.stringify(path.resolve(process.cwd(), 'src/core/jobs/index.ts'))});
+      const jobs = new JobManager({ probeSystemdScope: () => 'unavailable' });
+      const res = jobs.start({
+        command: 'sleep 0.25; echo after-parent-exit-1; echo after-parent-exit-2; echo survived > ' + ${JSON.stringify(JSON.stringify(markerFile))},
+        cwd: process.cwd(),
+        origin: { gateway: 'cli', chatId: 'main' },
+        detached: true,
+      });
+      if (!res.ok) process.exit(2);
+      await jobs.close({ keepDetached: true });
+      process.exit(0);
+    `
+    const tsxCli = path.resolve(process.cwd(), 'node_modules/tsx/dist/cli.mjs')
+    const parentRun = spawnSync(process.execPath, [tsxCli, '--input-type=module', '-e', parentScript], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      timeout: 15_000,
+    })
+    expect(parentRun.status).toBe(0)
+
+    try {
+      let survived = false
+      for (let i = 0; i < 60; i += 1) {
+        if (existsSync(markerFile)) {
+          survived = true
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      }
+      expect(survived).toBe(true)
+      expect(readFileSync(markerFile, 'utf8').trim()).toBe('survived')
+      const logContent = readFileSync(path.join(parentHome, 'jobs', 'job_1', 'output.log'), 'utf8')
+      expect(logContent).toContain('after-parent-exit-1')
+      expect(logContent).toContain('after-parent-exit-2')
+    } finally {
+      rmSync(markerFile, { force: true })
+      rmSync(parentHome, { recursive: true, force: true })
+    }
+  })
+
   it('keeps the exit code of a command that failed', async () => {
     const jobs = new JobManager()
     const done = settle(jobs)
@@ -178,7 +312,7 @@ describe('shell_command background', () => {
 })
 
 describe('the jobs line in the system prompt', () => {
-  const running: JobInfo = {
+  const running = (): JobInfo => ({
     id: 'job_1',
     command: 'yt-dlp https://example.com/v',
     cwd: '/',
@@ -188,19 +322,19 @@ describe('the jobs line in the system prompt', () => {
     startedAt: Date.now() - 65_000,
     logPath: '/l',
     lines: [],
-  }
+  })
   const prompt = (jobs: JobInfo[]) =>
     buildSystemPrompt({ base: 'x', cwd: '/tmp', provider: 'p', model: 'm', tools: [], memories: [], jobs: { jobs } })
 
   it('names the running jobs', () => {
-    const text = prompt([running])
+    const text = prompt([running()])
     expect(text).toContain('Background jobs right now')
     expect(text).toContain('job_1')
     expect(text).toContain('1m 5s')
   })
 
   it('says nothing when no job is running', () => {
-    const text = prompt([{ ...running, state: 'done', endedAt: Date.now(), exitCode: 0 }])
+    const text = prompt([{ ...running(), state: 'done', endedAt: Date.now(), exitCode: 0 }])
     expect(text).not.toContain('Background jobs right now')
   })
 })

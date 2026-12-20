@@ -572,7 +572,7 @@ export class AgentRuntime {
     this.browserExtension.close()
     await this.options.computer?.close()
     await this.options.mcp?.close()
-    await this.options.jobs?.close()
+    await this.options.jobs?.close({ keepDetached: true })
   }
 
   /** The external tool servers, for the surfaces that report them. */
