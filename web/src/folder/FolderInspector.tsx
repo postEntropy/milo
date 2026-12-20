@@ -119,8 +119,13 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
     }
   }, [project.id])
 
-  useEffect(() => { void readTree(); void readDiff(); void readRules() }, [readTree, readDiff, readRules])
-  useEffect(() => { if (tick > 0) { void readTree(); void readDiff(); void readRules() } }, [tick, readTree, readDiff, readRules])
+  useEffect(() => {
+    // Re-read the folder whenever the project changes or a turn bumps `tick`.
+    void tick
+    void readTree()
+    void readDiff()
+    void readRules()
+  }, [tick, readTree, readDiff, readRules])
 
   const track = useCallback(async (): Promise<void> => {
     setTracking(true)
