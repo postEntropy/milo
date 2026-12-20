@@ -24,6 +24,22 @@ struct SelectableText: UIViewRepresentable {
     /// What to do with the words picked out.
     let onQuote: (String) -> Void
 
+    /// Tracks `UITextView` instances that currently hold a non-empty selection so the
+    /// screen-wide drawer drag stands down while text is being selected or dragged.
+    @MainActor private static let activeSelections = NSHashTable<UITextView>.weakObjects()
+
+    @MainActor static var hasActiveSelection: Bool {
+        activeSelections.allObjects.contains { $0.window != nil && $0.selectedRange.length > 0 }
+    }
+
+    @MainActor private static func updateSelection(for textView: UITextView) {
+        if textView.selectedRange.length > 0 {
+            activeSelections.add(textView)
+        } else {
+            activeSelections.remove(textView)
+        }
+    }
+
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
         view.delegate = context.coordinator
@@ -107,6 +123,10 @@ struct SelectableText: UIViewRepresentable {
         let tone: UIColor
     }
 
+    static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {
+        activeSelections.remove(uiView)
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(onQuote: onQuote) }
 
     final class Coordinator: NSObject, UITextViewDelegate {
@@ -117,6 +137,10 @@ struct SelectableText: UIViewRepresentable {
         var painted: Painted?
 
         init(onQuote: @escaping (String) -> Void) { self.onQuote = onQuote }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            SelectableText.updateSelection(for: textView)
+        }
 
         /// The menu the platform raises over a picked-out stretch, with one line added to
         /// it: the reply can speak to exactly these words without copying them out and

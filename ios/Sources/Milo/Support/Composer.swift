@@ -246,6 +246,7 @@ struct Composer: View {
             }
         )
         .padding(.vertical, MiloTheme.Space.two + 2)
+        .marksSidewaysDrag()
     }
 
     /// What `/` offers for what is typed: the names beginning with it, until a space says

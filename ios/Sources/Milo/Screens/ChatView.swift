@@ -647,6 +647,7 @@ struct ChatView: View {
     /// edge swipe for the way back, and a drag in the middle of one answers nothing.
     private func claims(_ across: CGFloat, from start: CGPoint) -> Bool {
         if drawer || panelShown { return true }
+        guard !SelectableText.hasActiveSelection else { return false }
         guard !sideways.frames.contains(where: { $0.contains(start) }) else { return false }
         return across > 0 ? true : hasPanel
     }
