@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { appendFile, cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { appendFile, cp, mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocketServer } from 'ws'
 
 // Run inside a disposable copy of the actual background worker.
-async function exercise(url) {
+async function exercise(url, destination) {
   const wait = () => new Promise((resolve) => setTimeout(resolve, 50))
   async function open() {
     const tab = await api.tabs.create({ url })
@@ -63,7 +63,9 @@ async function exercise(url) {
   await request('click', 'act', { request: { action: 'click', ref: 'r1' } })
   api.tabs.sendMessage = send
   await request('after', 'text')
-  // Simulate losing the temporary grant on arrival, without visiting an external site.
+  await request('crossSite', 'navigate', { url: destination })
+  await request('arrival', 'snapshot')
+  // A browser can still deny injection on a restricted page.
   const execute = api.scripting.executeScript
   api.scripting.executeScript = async () => { throw new Error('Missing host permission for the tab') }
   await request('changed', 'navigate', { url: `${url}/next` })
@@ -91,14 +93,10 @@ try {
   server.listen(0, host === '[::1]' ? '::1' : '127.0.0.1')
   await once(server, 'listening')
   const url = `http://${host}:${server.address().port}`
+  const destination = `http://${host === 'localhost' ? '127.0.0.1' : 'localhost'}:${server.address().port}/next`
   await cp('extension', extension, { recursive: true })
-  const file = join(extension, 'manifest.json')
-  const manifest = JSON.parse(await readFile(file, 'utf8'))
-  // Only this temporary profile substitutes for the toolbar's activeTab grant.
-  manifest.host_permissions = ['<all_urls>']
-  await writeFile(file, JSON.stringify(manifest))
   await appendFile(join(extension, 'background.js'),
-    `\n;(${exercise.toString()})("${url}").catch(error => sendJson({type:"failed",error:String(error)}))`)
+    `\n;(${exercise.toString()})("${url}", "${destination}").catch(error => sendJson({type:"failed",error:String(error)}))`)
   const replies = new Map()
   const done = new Promise((resolve, reject) => {
     sockets.on('connection', (ws, req) => {
@@ -137,9 +135,11 @@ try {
   assert.equal(replies.get('look').ok, true)
   assert.match(replies.get('click').error, /outcome unknown/)
   assert.equal(replies.get('after').result.text, '1')
+  assert.equal(replies.get('crossSite').result?.url, destination)
+  assert.equal(replies.get('arrival').ok, true)
   assert.match(replies.get('changed').error, /Lend this tab/)
   assert.equal(replies.get('resumed').ok, true)
-  console.log('Browser passed screenshot isolation, single-click and renewed access checks.')
+  console.log('Browser passed screenshot isolation, single-click, cross-site navigation and renewed access checks.')
 } finally {
   for (const client of sockets.clients) client.terminate()
   sockets.close()

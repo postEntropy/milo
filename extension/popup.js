@@ -59,12 +59,12 @@ function render(status, tab) {
     guidance = 'Ask Milo about this tab in a private Session. Milo can act as you here.'
   } else if (pending) {
     guidance = pending.tabId === tab?.id
-      ? 'The site changed. Lend this tab again, then tell Milo to continue.'
+      ? 'Milo lost access to this page. Check site permissions and lend the tab again.'
       : `To continue on ${pending.host}, return to that tab and lend it again.`
   } else if (!eligible) {
     guidance = 'Open the site you want Milo to use, then reopen this extension.'
   } else {
-    guidance = 'Milo can act as you on this tab. Changing sites may require lending it again.'
+    guidance = 'Milo can act as you on this tab, even when it changes sites.'
   }
   if (hint.textContent !== guidance) hint.textContent = guidance
   hint.hidden = !guidance

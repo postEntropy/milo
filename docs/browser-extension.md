@@ -43,9 +43,11 @@ Use `ws://[::1]:7717/browser-ext/ws` when the server listens on IPv6 loopback. T
 
 While a tab is lent, interactive private Milo Sessions route `browser_open`, `browser_snapshot`, `browser_screenshot`, and `browser_act` to that tab. Click **Stop lending**, close the tab, or navigate away from `http(s)` to revoke access immediately.
 
-On a new tab, open the target site first. If changing sites ends access, the badge changes
-from **ON** to **!**. Stay on the page Milo opened, including the exact subdomain. Open the
-extension, choose **Lend this tab** again, then tell Milo to continue in the same Session.
+Allow the extension to access all sites so it can follow links and redirects in the lent tab.
+The browser grants this permission to the extension across sites. Milo only receives access
+to the tab you lend, and only on HTTP and HTTPS pages. Opening a link in a separate tab
+does not lend that tab. If the badge changes to **!**, check the extension's site permissions
+and lend the tab again on a supported page.
 
 Keep the lent tab active in its window during screenshots. Milo discards the image if the active tab changes during capture. If an action loses its reply, check the page before trying again. The extension only retries read requests automatically.
 
@@ -62,6 +64,6 @@ Keep the lent tab active in its window during screenshots. Milo discards the ima
 
 Run `node scripts/check-extension.mjs` with Chromium on PATH or set `CHROMIUM` to a test executable that allows unpacked extensions. For Firefox, install Mozilla's `web-ext` CLI on PATH and run `FIREFOX=/path/to/firefox node scripts/check-extension.mjs`.
 
-The check uses two local tabs in a fresh profile and a temporary extension copy with host access to simulate the toolbar grant. It checks a real screenshot, rejection of an inactive tab, a tab switch during capture, and a lost click reply. It does not exercise the toolbar permission prompt.
+The check uses two local tabs in a fresh profile and a temporary extension copy with the original manifest. It checks a real screenshot, rejection of an inactive tab, a tab switch during capture, a lost click reply, and navigation between different hosts followed by a snapshot. It does not exercise the toolbar permission prompt.
 
 Set `MILO_CHECK_HOST` to `127.0.0.1` (default), `localhost`, or `[::1]` to test each destination. The IPv6 check binds the test server only to IPv6 loopback.
