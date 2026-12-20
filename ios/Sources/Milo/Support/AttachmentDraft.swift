@@ -148,27 +148,8 @@ struct DraftStrip: View {
     @ViewBuilder
     private func item(_ draft: AttachmentDraft) -> some View {
         if draft.image, let picture = UIImage(data: draft.data) {
-            ZStack(alignment: .topTrailing) {
-                Image(uiImage: picture)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: Self.thumbSpan, height: Self.thumbSpan)
-                    .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
-
-                Button {
-                    onRemove(draft)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 22, height: 22)
-                        .background(.black.opacity(0.6), in: Circle())
-                        .padding(MiloTheme.Space.one)
-                        .frame(width: 44, height: 44, alignment: .topTrailing)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PressableStyle())
-                .accessibilityLabel("Remove \(draft.name)")
+            DraftThumbnail(picture: picture, name: draft.name, span: Self.thumbSpan) {
+                onRemove(draft)
             }
         } else {
             fileChip(draft)
@@ -212,34 +193,134 @@ struct DraftAttachments: View {
     let items: [AttachmentDraft]
     var alignment: HorizontalAlignment = .leading
 
+    private var images: [AttachmentDraft] { items.filter(\.image) }
+    private var others: [AttachmentDraft] { items.filter { !$0.image } }
+    private static let gridColumns = [
+        GridItem(.flexible(), spacing: MiloTheme.Space.two, alignment: .top),
+        GridItem(.flexible(), spacing: MiloTheme.Space.two, alignment: .top),
+    ]
+
     var body: some View {
         VStack(alignment: alignment, spacing: MiloTheme.Space.two) {
-            ForEach(items) { item in
-                if item.image, let picture = UIImage(data: item.data) {
-                    Image(uiImage: picture)
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
-                        .frame(
-                            maxWidth: Picture.chatMaxWidth,
-                            maxHeight: Picture.chatMaxHeight,
-                            alignment: alignment == .trailing ? .trailing : .leading
-                        )
-                } else {
-                    HStack(spacing: MiloTheme.Space.two) {
-                        Image(systemName: "doc")
-                        Text(item.name).lineLimit(1)
-                        Spacer(minLength: MiloTheme.Space.two)
-                        Text(Attachments.bytes(item.size))
-                            .font(MiloTheme.Text.small)
-                            .foregroundStyle(MiloTheme.muted)
+            if images.count == 1, let item = images.first, let picture = UIImage(data: item.data) {
+                DraftPicture(
+                    picture: picture,
+                    alt: item.name,
+                    alignment: alignment == .trailing ? .trailing : .leading
+                )
+            } else if images.count == 2 {
+                HStack(alignment: .top, spacing: MiloTheme.Space.two) {
+                    ForEach(images) { item in
+                        if let picture = UIImage(data: item.data) {
+                            DraftPicture(
+                                picture: picture,
+                                alt: item.name,
+                                maxWidth: nil,
+                                alignment: alignment == .trailing ? .trailing : .leading
+                            )
+                        }
                     }
-                    .font(MiloTheme.Text.base)
-                    .foregroundStyle(MiloTheme.foreground)
-                    .padding(MiloTheme.Space.three)
-                    .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                }
+            } else if images.count > 2 {
+                LazyVGrid(columns: Self.gridColumns, alignment: alignment, spacing: MiloTheme.Space.two) {
+                    ForEach(images) { item in
+                        if let picture = UIImage(data: item.data) {
+                            DraftPicture(
+                                picture: picture,
+                                alt: item.name,
+                                maxWidth: .infinity,
+                                alignment: alignment == .trailing ? .trailing : .leading
+                            )
+                        }
+                    }
                 }
             }
+
+            ForEach(others) { item in
+                HStack(spacing: MiloTheme.Space.two) {
+                    Image(systemName: "doc")
+                    Text(item.name).lineLimit(1)
+                    Spacer(minLength: MiloTheme.Space.two)
+                    Text(Attachments.bytes(item.size))
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.muted)
+                }
+                .font(MiloTheme.Text.base)
+                .foregroundStyle(MiloTheme.foreground)
+                .padding(MiloTheme.Space.three)
+                .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+            }
+        }
+    }
+}
+
+private struct DraftThumbnail: View {
+    let picture: UIImage
+    let name: String
+    let span: CGFloat
+    let onRemove: () -> Void
+    @Namespace private var zoom
+    @State private var open = false
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Button { open = true } label: {
+                Image(uiImage: picture)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: span, height: span)
+                    .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+            }
+            .buttonStyle(PressableStyle())
+            .matchedTransitionSource(id: "picture", in: zoom)
+            .accessibilityLabel(name.isEmpty ? "Picture" : name)
+            .accessibilityHint("Opens the picture to zoom")
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 22, height: 22)
+                    .background(.black.opacity(0.6), in: Circle())
+                    .padding(MiloTheme.Space.one)
+                    .frame(width: 44, height: 44, alignment: .topTrailing)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressableStyle())
+            .accessibilityLabel("Remove \(name)")
+        }
+        .fullScreenCover(isPresented: $open) {
+            PictureViewer(image: picture, alt: name)
+                .navigationTransition(.zoom(sourceID: "picture", in: zoom))
+                .presentationBackground(.clear)
+        }
+    }
+}
+
+private struct DraftPicture: View {
+    let picture: UIImage
+    let alt: String
+    var maxWidth: CGFloat? = Picture.chatMaxWidth
+    var alignment: Alignment = .leading
+    @Namespace private var zoom
+    @State private var open = false
+
+    var body: some View {
+        Button { open = true } label: {
+            Image(uiImage: picture)
+                .resizable()
+                .scaledToFit()
+                .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+        }
+        .buttonStyle(PressableStyle())
+        .matchedTransitionSource(id: "picture", in: zoom)
+        .frame(maxWidth: maxWidth, maxHeight: Picture.chatMaxHeight, alignment: alignment)
+        .accessibilityLabel(alt.isEmpty ? "Picture" : alt)
+        .accessibilityHint("Opens the picture to zoom")
+        .fullScreenCover(isPresented: $open) {
+            PictureViewer(image: picture, alt: alt)
+                .navigationTransition(.zoom(sourceID: "picture", in: zoom))
+                .presentationBackground(.clear)
         }
     }
 }

@@ -49,6 +49,7 @@ struct MiloIconButton: View {
                     if !glass { Circle().fill(primary ? MiloTheme.accent : MiloTheme.surface) }
                 }
                 .glassEffect(glass ? .regular.interactive() : .identity, in: Circle())
+                .contentShape(Circle())
         }
 
         .buttonStyle(PressableStyle())

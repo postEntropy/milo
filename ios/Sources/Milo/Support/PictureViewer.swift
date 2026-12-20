@@ -93,6 +93,11 @@ struct PictureViewer: View {
     @State private var sharing = false
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
+    @State private var pullOffset: CGFloat = 0
+
+    private var pullProgress: CGFloat {
+        min(1, max(0, pullOffset / 240))
+    }
 
     init(url: URL, alt: String = "") {
         self.url = url
@@ -121,24 +126,41 @@ struct PictureViewer: View {
     var body: some View {
         ZStack {
             Color.black
+                .opacity(1 - pullProgress * 0.65)
                 .ignoresSafeArea()
             content
+                .offset(y: pullOffset)
+                .scaleEffect(1 - pullProgress * 0.08)
         }
-        .overlay(alignment: .top) {
+        .safeAreaInset(edge: .top, spacing: 0) {
             topBar
-                .opacity(chromeVisible ? 1 : 0)
-                .allowsHitTesting(chromeVisible)
+                .opacity(chromeVisible ? (1 - pullProgress * 1.4).clampedToOpacity : 0)
+                .allowsHitTesting(chromeVisible && pullOffset == 0)
         }
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if let picture = activePicture {
-                bottomBar(for: picture)
-                    .opacity(chromeVisible ? 1 : 0)
-                    .allowsHitTesting(chromeVisible)
+                VStack(spacing: MiloTheme.Space.two) {
+                    if copied {
+                        Label("Copied to clipboard", systemImage: "checkmark.circle.fill")
+                            .font(MiloTheme.Text.small)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, MiloTheme.Space.four)
+                            .padding(.vertical, MiloTheme.Space.two)
+                            .glassEffect(.regular, in: Capsule())
+                            .allowsHitTesting(false)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    bottomBar(for: picture)
+                }
+                .opacity(chromeVisible ? (1 - pullProgress * 1.4).clampedToOpacity : 0)
+                .allowsHitTesting(chromeVisible && pullOffset == 0)
             }
         }
         // The viewer is its own world: a picture is looked at, and what is drawn over it is
         // white whichever appearance the page behind wears.
         .preferredColorScheme(.dark)
+        .sensoryFeedback(.success, trigger: copied, condition: { _, copied in copied })
         .sheet(isPresented: $sharing) {
             if let picture = activePicture {
                 ActivitySheet(items: [picture])
@@ -182,23 +204,42 @@ struct PictureViewer: View {
             Spacer(minLength: 0)
 
             if activePicture != nil {
-                MiloIconButton(systemName: "square.and.arrow.up", size: 17, span: 44, glass: true) {
+                Button {
                     sharing = true
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(MiloTheme.foreground)
+                        .frame(width: 44, height: 44)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Share picture")
             }
 
-            MiloIconButton(systemName: "xmark", size: 17, span: 44, glass: true) { dismiss() }
-                .accessibilityLabel("Close the picture")
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(MiloTheme.foreground)
+                    .frame(width: 44, height: 44)
+                    .glassEffect(.regular.interactive(), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close the picture")
         }
         .padding(.horizontal, MiloTheme.Space.three)
         .padding(.top, MiloTheme.Space.two)
+        .padding(.bottom, MiloTheme.Space.two)
         .animation(.easeInOut(duration: 0.2), value: zoomScale > PictureZoom.zoomedThreshold)
     }
 
     @ViewBuilder
     private func bottomBar(for picture: UIImage) -> some View {
-        HStack(spacing: MiloTheme.Space.two) {
+        HStack(spacing: MiloTheme.Space.three) {
             Button {
                 addToPrompt(picture)
             } label: {
@@ -209,8 +250,9 @@ struct PictureViewer: View {
                     .padding(.horizontal, MiloTheme.Space.four)
                     .frame(height: 44)
                     .glassEffect(.regular.interactive(), in: Capsule())
+                    .contentShape(Capsule())
             }
-            .buttonStyle(PressableStyle())
+            .buttonStyle(.plain)
 
             Button {
                 copyPicture(picture)
@@ -222,8 +264,9 @@ struct PictureViewer: View {
                     .padding(.horizontal, MiloTheme.Space.four)
                     .frame(height: 44)
                     .glassEffect(.regular.interactive(), in: Capsule())
+                    .contentShape(Capsule())
             }
-            .buttonStyle(PressableStyle())
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, MiloTheme.Space.three)
         .padding(.bottom, MiloTheme.Space.three)
@@ -256,7 +299,17 @@ struct PictureViewer: View {
             image: picture,
             resetToken: resetToken,
             onTap: { withAnimation(.easeInOut(duration: 0.2)) { chromeVisible.toggle() } },
-            onZoomChange: { zoomScale = $0 }
+            onZoomChange: { zoomScale = $0 },
+            onPullChange: { pullOffset = $0 },
+            onPullEnd: { shouldDismiss in
+                if shouldDismiss {
+                    dismiss()
+                } else {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        pullOffset = 0
+                    }
+                }
+            }
         )
         .ignoresSafeArea()
         .accessibilityLabel(alt.isEmpty ? "Picture" : alt)
@@ -365,6 +418,8 @@ private struct ZoomingPicture: UIViewRepresentable {
     let resetToken: Int
     let onTap: () -> Void
     let onZoomChange: (CGFloat) -> Void
+    let onPullChange: (CGFloat) -> Void
+    let onPullEnd: (Bool) -> Void
 
     func makeUIView(context: Context) -> PictureZoom {
         let view = PictureZoom()
@@ -372,6 +427,8 @@ private struct ZoomingPicture: UIViewRepresentable {
         view.resetToken = resetToken
         view.onTap = onTap
         view.onZoomChange = onZoomChange
+        view.onPullChange = onPullChange
+        view.onPullEnd = onPullEnd
         return view
     }
 
@@ -383,11 +440,15 @@ private struct ZoomingPicture: UIViewRepresentable {
         }
         view.onTap = onTap
         view.onZoomChange = onZoomChange
+        view.onPullChange = onPullChange
+        view.onPullEnd = onPullEnd
     }
 }
 
-private final class PictureZoom: UIView, UIScrollViewDelegate {
+private final class PictureZoom: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     static let zoomedThreshold: CGFloat = 1.01
+    private static let dismissDistance: CGFloat = 90
+    private static let dismissVelocity: CGFloat = 500
 
     private let scroll = UIScrollView()
     private let photo = UIImageView()
@@ -398,6 +459,8 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
     var resetToken = 0
     var onTap: (() -> Void)?
     var onZoomChange: ((CGFloat) -> Void)?
+    var onPullChange: ((CGFloat) -> Void)?
+    var onPullEnd: ((Bool) -> Void)?
 
     init() {
         super.init(frame: .zero)
@@ -425,6 +488,11 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
         tap.require(toFail: doubleTap)
         addGestureRecognizer(tap)
+
+        // A generous full-screen downward drag closes the picture while unzoomed.
+        let dismissPan = UIPanGestureRecognizer(target: self, action: #selector(pulled(_:)))
+        dismissPan.delegate = self
+        addGestureRecognizer(dismissPan)
     }
 
     @available(*, unavailable)
@@ -509,6 +577,39 @@ private final class PictureZoom: UIView, UIScrollViewDelegate {
 
     @objc private func tapped() {
         onTap?()
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
+        guard scroll.zoomScale <= Self.zoomedThreshold else { return false }
+        let velocity = pan.velocity(in: self)
+        return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 0.8
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    @objc private func pulled(_ pan: UIPanGestureRecognizer) {
+        let translation = pan.translation(in: self).y
+        switch pan.state {
+        case .began, .changed:
+            onPullChange?(max(0, translation))
+        case .ended:
+            let velocity = pan.velocity(in: self).y
+            let shouldDismiss = translation > Self.dismissDistance || velocity > Self.dismissVelocity
+            onPullEnd?(shouldDismiss)
+        case .cancelled, .failed:
+            onPullEnd?(false)
+        default:
+            break
+        }
+    }
+}
+
+private extension CGFloat {
+    var clampedToOpacity: Double {
+        Double(Swift.min(1, Swift.max(0, self)))
     }
 }
 

@@ -804,13 +804,50 @@ struct Attachments: View {
     var alignment: HorizontalAlignment = .leading
     @Environment(AppModel.self) private var model
 
+    private var images: [FrameAttachment] { items.filter(\.image) }
+    private var others: [FrameAttachment] { items.filter { !$0.image } }
+    private static let gridColumns = [
+        GridItem(.flexible(), spacing: MiloTheme.Space.two, alignment: .top),
+        GridItem(.flexible(), spacing: MiloTheme.Space.two, alignment: .top),
+    ]
+
     var body: some View {
         VStack(alignment: alignment, spacing: MiloTheme.Space.two) {
-            ForEach(items) { item in
+            if images.count == 1, let item = images.first, let url = model.attachmentURL(item.id) {
+                Picture(url: url, alt: item.name, alignment: alignment == .trailing ? .trailing : .leading)
+            } else if images.count == 2 {
+                HStack(alignment: .top, spacing: MiloTheme.Space.two) {
+                    ForEach(images) { item in
+                        if let url = model.attachmentURL(item.id) {
+                            Picture(
+                                url: url,
+                                alt: item.name,
+                                maxWidth: nil,
+                                maxHeight: Picture.chatMaxHeight,
+                                alignment: alignment == .trailing ? .trailing : .leading
+                            )
+                        }
+                    }
+                }
+            } else if images.count > 2 {
+                LazyVGrid(columns: Self.gridColumns, alignment: alignment, spacing: MiloTheme.Space.two) {
+                    ForEach(images) { item in
+                        if let url = model.attachmentURL(item.id) {
+                            Picture(
+                                url: url,
+                                alt: item.name,
+                                maxWidth: .infinity,
+                                maxHeight: Picture.chatMaxHeight,
+                                alignment: alignment == .trailing ? .trailing : .leading
+                            )
+                        }
+                    }
+                }
+            }
+
+            ForEach(others) { item in
                 if let url = model.attachmentURL(item.id) {
-                    if item.image {
-                        Picture(url: url, alt: item.name, alignment: alignment == .trailing ? .trailing : .leading)
-                    } else if item.isVideo {
+                    if item.isVideo {
                         VideoAttachment(url: url, name: item.name, size: item.size)
                     } else if item.isAudio {
                         AudioAttachment(url: url, name: item.name, size: item.size)
