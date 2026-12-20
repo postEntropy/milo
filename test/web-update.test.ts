@@ -9,9 +9,12 @@ import {
   formatCheckIntervalLabel,
   formatUpdateCount,
   formatUpdateDuration,
+  isRecentSuccessfulUpdate,
   isUpdateCheckIntervalMinutes,
   parseCommitLine,
   parseCommitList,
+  shouldCollapseUpdateProgress,
+  UPDATE_SUCCESS_DISPLAY_MS,
   updateOutcomeLabel,
 } from '../src/core/update.js'
 import {
@@ -327,5 +330,26 @@ describe('WebUpdateSettings controller', () => {
 
     expect(updates).toContainEqual({ incoming: 2, hasUpdate: true })
     expect(controller.badgeSummary().incoming).toBe(2)
+  })
+})
+
+describe('update progress disclosure state', () => {
+  it('collapses the pipeline only after a finished successful run', () => {
+    expect(shouldCollapseUpdateProgress(null, false)).toBe(false)
+    expect(shouldCollapseUpdateProgress({ phase: 'running' }, true)).toBe(false)
+    expect(shouldCollapseUpdateProgress({ phase: 'restarting' }, true)).toBe(false)
+    expect(shouldCollapseUpdateProgress({ phase: 'succeeded' }, true)).toBe(false)
+    expect(shouldCollapseUpdateProgress({ phase: 'failed' }, false)).toBe(false)
+    expect(shouldCollapseUpdateProgress({ phase: 'succeeded' }, false)).toBe(true)
+  })
+
+  it('highlights a finished successful run only within the 15-minute window', () => {
+    const base = 1_000_000
+    expect(isRecentSuccessfulUpdate(null, base, false)).toBe(false)
+    expect(isRecentSuccessfulUpdate({ phase: 'succeeded', startedAt: base, finishedAt: base }, base + 1000, true)).toBe(false)
+    expect(isRecentSuccessfulUpdate({ phase: 'failed', startedAt: base, finishedAt: base }, base + 1000, false)).toBe(false)
+    expect(isRecentSuccessfulUpdate({ phase: 'succeeded', startedAt: base, finishedAt: base }, base + UPDATE_SUCCESS_DISPLAY_MS - 1, false)).toBe(true)
+    expect(isRecentSuccessfulUpdate({ phase: 'succeeded', startedAt: base, finishedAt: base }, base + UPDATE_SUCCESS_DISPLAY_MS, false)).toBe(false)
+    expect(isRecentSuccessfulUpdate({ phase: 'succeeded', startedAt: base }, base + UPDATE_SUCCESS_DISPLAY_MS + 1, false)).toBe(false)
   })
 })

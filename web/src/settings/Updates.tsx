@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   formatCheckIntervalLabel,
   formatUpdateDuration,
+  isRecentSuccessfulUpdate,
+  shouldCollapseUpdateProgress,
   UPDATE_CHECK_INTERVAL_OPTIONS,
   updateOutcomeLabel,
   type UpdateBadgeSummary,
@@ -377,14 +379,22 @@ export function UpdatesSection({
   const hasIncoming = Boolean(lastCheck && !lastCheck.upToDate && !lastCheck.diverged && lastCheck.incoming > 0)
   const isUpToDate = Boolean(lastCheck?.upToDate && !lastCheck.diverged)
   const isFinishedSuccess = run?.phase === 'succeeded' && !isRunning
+  const isRecentSuccess = isRecentSuccessfulUpdate(run, now, isRunning)
   const isFinishedFailed = run?.phase === 'failed' && !isRunning
   const showUpdatedReload = Boolean(
-    isFinishedSuccess
+    isRecentSuccess
     && run
     && run.outcome !== 'up-to-date'
     && !run.restartRequired
     && run.fromCommit !== run.toCommit,
   )
+
+  // Refresh the clock periodically while a recent success is shown so the hero reverts after 15 minutes.
+  useEffect(() => {
+    if (!active || !isRecentSuccess) return
+    const timer = window.setInterval(() => setNow(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [active, isRecentSuccess])
 
   const progressPercent = isRunning
     ? Math.max(4, run?.percent ?? 4)
@@ -418,7 +428,7 @@ export function UpdatesSection({
     heroTone = 'ready'
     heroTitle = `${lastCheck.incoming} new commit${lastCheck.incoming === 1 ? '' : 's'} available`
     heroSubtitle = `${lastCheck.currentCommit} → ${lastCheck.remoteCommit}${lastCheck.branch ? ` on ${lastCheck.branch}` : ''}`
-  } else if (isFinishedSuccess && run) {
+  } else if (isRecentSuccess && run) {
     heroTone = 'success'
     const label = updateOutcomeLabel(run.outcome)
     heroTitle = run.outcome === 'up-to-date'
@@ -614,19 +624,20 @@ export function UpdatesSection({
       </div>
 
       {/* ── Live / latest run pipeline ───────────────────────────────── */}
-      {run && run.steps.length > 0 && (
-        <SettingsGroup
-          title={run.mode === 'rollback' ? 'Rollback progress' : 'Update progress'}
-          meta={
-            <span className="upd-group-meta">
-              {run.fromCommit && run.toCommit && (
-                <span className="mono">{run.fromCommit === run.toCommit ? run.toCommit : `${run.fromCommit} → ${run.toCommit}`}</span>
-              )}
-              <span className="mono">{formatUpdateDuration(elapsedMs)}</span>
-            </span>
-          }
-          footer={run.notes.length > 0 ? run.notes[run.notes.length - 1] : undefined}
-        >
+      {run && run.steps.length > 0 && (() => {
+        const collapseProgress = shouldCollapseUpdateProgress(run, isRunning)
+        const rangeLabel = run.fromCommit && run.toCommit
+          ? (run.fromCommit === run.toCommit ? run.toCommit : `${run.fromCommit} → ${run.toCommit}`)
+          : undefined
+        const durationLabel = formatUpdateDuration(elapsedMs)
+        const meta = (
+          <span className="upd-group-meta">
+            {rangeLabel && <span className="mono">{rangeLabel}</span>}
+            <span className="mono">{durationLabel}</span>
+          </span>
+        )
+        const lastNote = run.notes.length > 0 ? run.notes[run.notes.length - 1] : undefined
+        const pipelineBody = (
           <div className="upd-pipeline">
             <div className="upd-progress-bar" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}>
               <div
@@ -684,8 +695,36 @@ export function UpdatesSection({
               </div>
             )}
           </div>
-        </SettingsGroup>
-      )}
+        )
+
+        if (collapseProgress) {
+          return (
+            <div className="upd-history-disclosure">
+              <Disclosure
+                key={run.id}
+                label={run.mode === 'rollback' ? 'Last rollback' : 'Last update'}
+                meta={meta}
+                defaultOpen={false}
+              >
+                <div className="upd-history-body">
+                  {pipelineBody}
+                  {lastNote && <p className="settings-group-footer upd-history-note">{lastNote}</p>}
+                </div>
+              </Disclosure>
+            </div>
+          )
+        }
+
+        return (
+          <SettingsGroup
+            title={run.mode === 'rollback' ? 'Rollback progress' : 'Update progress'}
+            meta={meta}
+            footer={lastNote}
+          >
+            {pipelineBody}
+          </SettingsGroup>
+        )
+      })()}
 
       {/* ── Incoming commits (before update) ─────────────────────────── */}
       {hasIncoming && lastCheck && !isRunning && (
@@ -699,7 +738,7 @@ export function UpdatesSection({
       )}
 
       {/* ── Installed commits (after update) ─────────────────────────── */}
-      {!hasIncoming && isFinishedSuccess && run && run.commits.length > 0 && (
+      {!hasIncoming && isRecentSuccess && run && run.commits.length > 0 && (
         <CommitList
           title="Installed changes"
           commits={run.commits}

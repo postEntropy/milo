@@ -266,6 +266,29 @@ export function formatUpdateCount(count: number | undefined): string {
   return count > 99 ? '99+' : String(count)
 }
 
+/** How long a finished successful run stays highlighted in the hero card before reverting to default status. */
+export const UPDATE_SUCCESS_DISPLAY_MS = 15 * 60_000
+
+/** Whether a finished successful run is still recent enough to highlight in the hero card. */
+export function isRecentSuccessfulUpdate(
+  run: Pick<UpdateProgressSnapshot, 'phase' | 'finishedAt' | 'startedAt'> | null | undefined,
+  now: number,
+  isRunning: boolean,
+): boolean {
+  if (!run || isRunning || run.phase !== 'succeeded') return false
+  const completedAt = run.finishedAt ?? run.startedAt
+  return now - completedAt < UPDATE_SUCCESS_DISPLAY_MS
+}
+
+/** Whether a finished update pipeline should collapse into a compact summary disclosure. */
+export function shouldCollapseUpdateProgress(
+  run: Pick<UpdateProgressSnapshot, 'phase'> | null | undefined,
+  isRunning: boolean,
+): boolean {
+  if (!run || isRunning) return false
+  return run.phase === 'succeeded'
+}
+
 /** Shared human label for background update check intervals. */
 export function formatCheckIntervalLabel(minutes: UpdateCheckIntervalMinutes): string {
   switch (minutes) {

@@ -3002,6 +3002,21 @@ button.upd-chip.is-copied {
 }
 
 /* Step progress pipeline */
+.upd-history-disclosure .settings-disclosure-summary {
+  padding: var(--space-5) var(--space-7);
+  border-radius: var(--radius-lg);
+}
+.upd-history-disclosure .settings-disclosure-body {
+  padding-top: var(--space-3);
+}
+.upd-history-body {
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  overflow: hidden;
+}
+.upd-history-note {
+  padding: 0 var(--space-8) var(--space-6);
+}
 .upd-pipeline {
   display: flex;
   flex-direction: column;

@@ -18,6 +18,7 @@ struct UpdatesSettingsView: View {
     @State private var lastPhase: String?
     @State private var errorMessage: String?
     @State private var now = Date()
+    @State private var progressExpanded = false
     @State private var logExpanded = false
     @State private var copiedValue: String?
     @State private var confirmRebuild = false
@@ -26,6 +27,7 @@ struct UpdatesSettingsView: View {
 
     private let reconnectWindow: TimeInterval = 90
     private let pollInterval: Duration = .milliseconds(750)
+    private let successDisplayMs: Double = 15 * 60 * 1000
 
     private var run: UpdateProgressSnapshot? { overview?.run }
 
@@ -50,8 +52,18 @@ struct UpdatesSettingsView: View {
         run?.phase == "succeeded" && !isRunning
     }
 
+    private var isRecentSuccess: Bool {
+        guard isFinishedSuccess, let run else { return false }
+        let completedAt = run.finishedAt ?? run.startedAt
+        return (now.timeIntervalSince1970 * 1000 - completedAt) < successDisplayMs
+    }
+
     private var isFinishedFailed: Bool {
         run?.phase == "failed" && !isRunning
+    }
+
+    private var shouldCollapseProgress: Bool {
+        isFinishedSuccess
     }
 
     private var progressFraction: Double {
@@ -80,7 +92,7 @@ struct UpdatesSettingsView: View {
         if isRunning { return .running }
         if isFinishedFailed { return .error }
         if hasIncoming { return .ready }
-        if isFinishedSuccess { return .success }
+        if isRecentSuccess { return .success }
         if overview?.lastCheck?.diverged == true { return .warn }
         if isUpToDate { return .success }
         if let overview, !overview.canUpdate, overview.disabledReason != nil { return .warn }
@@ -113,7 +125,7 @@ struct UpdatesSettingsView: View {
         if hasIncoming, let check = overview?.lastCheck {
             return "\(check.incoming) new commit\(check.incoming == 1 ? "" : "s") available"
         }
-        if isFinishedSuccess, let run {
+        if isRecentSuccess, let run {
             if run.outcome == "up-to-date" { return "Already up to date" }
             let action = UpdateFormatting.outcomeLabel(run.outcome)
             if let commit = run.toCommit { return "\(action) to \(commit)" }
@@ -144,7 +156,7 @@ struct UpdatesSettingsView: View {
             let branchSuffix = check.branch.map { " on \($0)" } ?? ""
             return "\(check.currentCommit) → \(check.remoteCommit)\(branchSuffix)"
         }
-        if isFinishedSuccess, let run {
+        if isRecentSuccess, let run {
             if run.restartRequired == true {
                 return "Installed on disk. Restart `milo serve` to load the new build."
             }
@@ -197,7 +209,7 @@ struct UpdatesSettingsView: View {
                             fromCommit: check.currentCommit,
                             toCommit: check.remoteCommit
                         )
-                    } else if !hasIncoming, isFinishedSuccess, let run, !run.commits.isEmpty {
+                    } else if !hasIncoming, isRecentSuccess, let run, !run.commits.isEmpty {
                         commitsCard(
                             title: "INSTALLED CHANGES",
                             commits: run.commits,
@@ -219,6 +231,9 @@ struct UpdatesSettingsView: View {
         .refreshable {
             await fetchStatus(fromPoll: false)
         }
+        .onChange(of: run?.id) { _, _ in
+            progressExpanded = false
+        }
         .task {
             loading = overview == nil
             let next = await fetchStatus(fromPoll: false)
@@ -232,6 +247,13 @@ struct UpdatesSettingsView: View {
             while !Task.isCancelled {
                 now = Date()
                 try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+        .task(id: isRecentSuccess) {
+            guard isRecentSuccess else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                now = Date()
             }
         }
         .onDisappear {
@@ -292,7 +314,7 @@ struct UpdatesSettingsView: View {
                 Spacer(minLength: 0)
             }
 
-            if isRunning || isFinishedSuccess || isFinishedFailed {
+            if isRunning || isRecentSuccess || isFinishedFailed {
                 UpdateProgressBar(
                     progress: progressFraction,
                     tint: heroTone.tint,
@@ -467,81 +489,112 @@ struct UpdatesSettingsView: View {
     // MARK: - Pipeline Card
 
     private func pipelineCard(_ run: UpdateProgressSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
-            HStack {
-                Text(run.mode == "rollback" ? "ROLLBACK PROGRESS" : "UPDATE PROGRESS")
-                    .font(MiloTheme.Text.meta.weight(.semibold))
+        let meta = HStack(spacing: MiloTheme.Space.two) {
+            if let from = run.fromCommit, let to = run.toCommit {
+                Text(from == to ? to : "\(from) → \(to)")
+                    .font(MiloTheme.Text.meta.monospaced())
                     .foregroundStyle(MiloTheme.muted)
-                    .tracking(0.6)
-                Spacer()
-                HStack(spacing: MiloTheme.Space.two) {
-                    if let from = run.fromCommit, let to = run.toCommit {
-                        Text(from == to ? to : "\(from) → \(to)")
-                            .font(MiloTheme.Text.meta.monospaced())
+            }
+            Text(UpdateFormatting.duration(elapsedMs))
+                .font(MiloTheme.Text.meta.monospaced())
+                .foregroundStyle(MiloTheme.muted)
+                .monospacedDigit()
+        }
+
+        let bodyContent = VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(run.steps.enumerated()), id: \.element.id) { index, step in
+                stepRow(step, isLast: index == run.steps.count - 1)
+            }
+
+            if !run.logs.isEmpty {
+                Divider()
+                    .padding(.vertical, MiloTheme.Space.two)
+                DisclosureGroup(isExpanded: $logExpanded) {
+                    VStack(alignment: .trailing, spacing: MiloTheme.Space.two) {
+                        let joined = run.logs.joined(separator: "\n")
+                        Button {
+                            copy(joined)
+                        } label: {
+                            Label(copiedValue == joined ? "Copied" : "Copy log", systemImage: copiedValue == joined ? "checkmark" : "doc.on.doc")
+                                .font(MiloTheme.Text.small)
+                                .foregroundStyle(MiloTheme.muted)
+                        }
+                        .buttonStyle(.plain)
+
+                        ScrollView {
+                            Text(joined)
+                                .font(MiloTheme.Text.meta.monospaced())
+                                .foregroundStyle(MiloTheme.foreground2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .padding(MiloTheme.Space.three)
+                        }
+                        .frame(maxHeight: 220)
+                        .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.sm, style: .continuous))
+                    }
+                    .padding(.top, MiloTheme.Space.two)
+                } label: {
+                    HStack {
+                        Text("Build log")
+                            .font(MiloTheme.Text.base.weight(.medium))
+                            .foregroundStyle(MiloTheme.foreground)
+                        Spacer()
+                        Text("\(run.logs.count) line\(run.logs.count == 1 ? "" : "s")")
+                            .font(MiloTheme.Text.small)
                             .foregroundStyle(MiloTheme.muted)
                     }
-                    Text(UpdateFormatting.duration(elapsedMs))
-                        .font(MiloTheme.Text.meta.monospaced())
-                        .foregroundStyle(MiloTheme.muted)
-                        .monospacedDigit()
                 }
+                .tint(MiloTheme.muted)
             }
-            .padding(.horizontal, MiloTheme.Space.one)
+        }
 
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(run.steps.enumerated()), id: \.element.id) { index, step in
-                    stepRow(step, isLast: index == run.steps.count - 1)
-                }
-
-                if !run.logs.isEmpty {
-                    Divider()
-                        .padding(.vertical, MiloTheme.Space.two)
-                    DisclosureGroup(isExpanded: $logExpanded) {
-                        VStack(alignment: .trailing, spacing: MiloTheme.Space.two) {
-                            let joined = run.logs.joined(separator: "\n")
-                            Button {
-                                copy(joined)
-                            } label: {
-                                Label(copiedValue == joined ? "Copied" : "Copy log", systemImage: copiedValue == joined ? "checkmark" : "doc.on.doc")
-                                    .font(MiloTheme.Text.small)
-                                    .foregroundStyle(MiloTheme.muted)
-                            }
-                            .buttonStyle(.plain)
-
-                            ScrollView {
-                                Text(joined)
-                                    .font(MiloTheme.Text.meta.monospaced())
-                                    .foregroundStyle(MiloTheme.foreground2)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .textSelection(.enabled)
-                                    .padding(MiloTheme.Space.three)
-                            }
-                            .frame(maxHeight: 220)
-                            .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.sm, style: .continuous))
-                        }
-                        .padding(.top, MiloTheme.Space.two)
-                    } label: {
-                        HStack {
-                            Text("Build log")
-                                .font(MiloTheme.Text.base.weight(.medium))
-                                .foregroundStyle(MiloTheme.foreground)
-                            Spacer()
-                            Text("\(run.logs.count) line\(run.logs.count == 1 ? "" : "s")")
+        return Group {
+            if shouldCollapseProgress {
+                DisclosureGroup(isExpanded: $progressExpanded) {
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
+                        bodyContent
+                            .padding(.top, MiloTheme.Space.three)
+                        if let note = run.notes.last {
+                            Text(note)
                                 .font(MiloTheme.Text.small)
                                 .foregroundStyle(MiloTheme.muted)
                         }
                     }
-                    .tint(MiloTheme.muted)
+                } label: {
+                    HStack {
+                        Text(run.mode == "rollback" ? "Last rollback" : "Last update")
+                            .font(MiloTheme.Text.base.weight(.medium))
+                            .foregroundStyle(MiloTheme.foreground)
+                        Spacer()
+                        meta
+                    }
                 }
-            }
-            .padding(MiloTheme.Space.four)
-            .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg, style: .continuous))
-
-            if let note = run.notes.last {
-                Text(note)
-                    .font(MiloTheme.Text.small)
-                    .foregroundStyle(MiloTheme.muted)
+                .tint(MiloTheme.muted)
+                .padding(MiloTheme.Space.four)
+                .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg, style: .continuous))
+            } else {
+                VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
+                    HStack {
+                        Text(run.mode == "rollback" ? "ROLLBACK PROGRESS" : "UPDATE PROGRESS")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.muted)
+                            .tracking(0.6)
+                        Spacer()
+                        meta
+                    }
                     .padding(.horizontal, MiloTheme.Space.one)
+
+                    bodyContent
+                        .padding(MiloTheme.Space.four)
+                        .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg, style: .continuous))
+
+                    if let note = run.notes.last {
+                        Text(note)
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.muted)
+                            .padding(.horizontal, MiloTheme.Space.one)
+                    }
+                }
             }
         }
     }
@@ -750,14 +803,15 @@ struct UpdatesSettingsView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Text(UpdateFormatting.intervalLabel(currentMinutes))
-                                .font(MiloTheme.Text.small.weight(.semibold))
+                                .font(MiloTheme.Text.small.weight(.medium))
                             Image(systemName: "chevron.up.chevron.down")
                                 .font(.system(size: 10, weight: .semibold))
                         }
-                        .padding(.horizontal, MiloTheme.Space.three)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
                         .foregroundStyle(overview?.installed.isGitRepo == true ? MiloTheme.foreground : MiloTheme.muted)
-                        .background(MiloTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.sm, style: .continuous))
+                        .background(MiloTheme.surfaceRaised, in: Capsule())
+                        .contentShape(Capsule())
                     }
                     .disabled(overview?.installed.isGitRepo != true || savingInterval)
                 }
@@ -785,15 +839,16 @@ struct UpdatesSettingsView: View {
                     Button("Roll back") {
                         confirmRollback = true
                     }
-                    .font(MiloTheme.Text.small.weight(.semibold))
-                    .padding(.horizontal, MiloTheme.Space.three)
-                    .padding(.vertical, 7)
+                    .font(MiloTheme.Text.small.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                     .foregroundStyle(overview?.canRollback == true ? MiloTheme.danger : MiloTheme.muted)
                     .background(
-                        overview?.canRollback == true ? MiloTheme.danger.opacity(0.12) : MiloTheme.surfaceRaised,
-                        in: RoundedRectangle(cornerRadius: MiloTheme.Radius.sm, style: .continuous)
+                        overview?.canRollback == true ? MiloTheme.danger.opacity(0.10) : MiloTheme.surfaceRaised,
+                        in: Capsule()
                     )
-                    .buttonStyle(.plain)
+                    .contentShape(Capsule())
+                    .buttonStyle(PressableStyle())
                     .disabled(overview?.canRollback != true || launching || isRunning)
                 }
                 .padding(MiloTheme.Space.four)
@@ -813,12 +868,13 @@ struct UpdatesSettingsView: View {
                     Button("Rebuild") {
                         confirmRebuild = true
                     }
-                    .font(MiloTheme.Text.small.weight(.semibold))
-                    .padding(.horizontal, MiloTheme.Space.three)
-                    .padding(.vertical, 7)
+                    .font(MiloTheme.Text.small.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
                     .foregroundStyle(overview?.canUpdate == true ? MiloTheme.foreground : MiloTheme.muted)
-                    .background(MiloTheme.surfaceRaised, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.sm, style: .continuous))
-                    .buttonStyle(.plain)
+                    .background(MiloTheme.surfaceRaised, in: Capsule())
+                    .contentShape(Capsule())
+                    .buttonStyle(PressableStyle())
                     .disabled(overview?.canUpdate != true || launching || isRunning)
                 }
                 .padding(MiloTheme.Space.four)
@@ -901,11 +957,12 @@ struct UpdatesSettingsView: View {
                     .font(MiloTheme.Text.meta)
             }
             .foregroundStyle(isCopied ? MiloTheme.success : MiloTheme.foreground2)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(isCopied ? MiloTheme.success.opacity(0.14) : MiloTheme.surfaceRaised, in: Capsule())
+            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableStyle())
     }
 
     private func cardFill(for tone: HeroTone) -> Color {
