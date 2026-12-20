@@ -71,6 +71,58 @@ describe('the execution log on disk', () => {
     expect(trimmed.join('\n')).toContain('Dropped 1 event(s)')
     expect(readTraces()).toHaveLength(1)
   })
+
+  it('tail-reads the last events across chunk boundaries with multibyte UTF-8 and torn lines', () => {
+    expect(readTraces({ limit: 0 })).toEqual([])
+
+    const rows: string[] = []
+    for (let i = 0; i < 40; i += 1) {
+      // Pad with multibyte UTF-8 characters so the file spans multiple 64 KiB chunks.
+      const pad = 'é🚀'.repeat(1_200)
+      rows.push(JSON.stringify({ at: `2026-10-08T00:00:${String(i).padStart(2, '0')}.000Z`, event: 'turn', ok: true, ms: i, note: pad }))
+    }
+    // Insert a torn/malformed trailing line to confirm it is skipped without failing.
+    rows.push('{"at":"2026-10-08T00:01:00.000Z","event":"turn",')
+    writeFileSync(file, `${rows.join('\n')}\n`)
+
+    const lastThree = readTraces({ limit: 3 })
+    expect(lastThree.map((event) => event.ms)).toEqual([37, 38, 39])
+    expect(lastThree[2]?.note).toBe('é🚀'.repeat(1_200))
+
+    const moreThanTotal = readTraces({ limit: 100 })
+    expect(moreThanTotal).toHaveLength(40)
+    expect(moreThanTotal[0]?.ms).toBe(0)
+    expect(moreThanTotal[39]?.ms).toBe(39)
+
+    const status = traceStatus(file)
+    expect(status.events).toBe(40)
+    expect(status.oldest).toBe('2026-10-08T00:00:00.000Z')
+    expect(status.newest).toBe('2026-10-08T00:00:39.000Z')
+    expect(status.jsonlBytes).toBe(statSync(file).size)
+  })
+
+  it('handles single lines larger than a 64 KiB chunk, CRLF endings, and files without a trailing newline', () => {
+    const hugeNote = 'αβγ🚀'.repeat(16_000) // > 120 KiB single JSONL line
+    const first = JSON.stringify({ at: '2026-10-08T00:00:00.000Z', event: 'turn', ok: true, ms: 1, note: hugeNote })
+    const second = JSON.stringify({ at: '2026-10-08T00:00:01.000Z', event: 'turn', ok: true, ms: 2, note: 'small' })
+    const third = JSON.stringify({ at: '2026-10-08T00:00:02.000Z', event: 'turn', ok: true, ms: 3, note: hugeNote })
+    // CRLF endings and no trailing newline on the last line.
+    writeFileSync(file, `${first}\r\n${second}\r\n${third}`)
+
+    const lastTwo = readTraces({ limit: 2 })
+    expect(lastTwo.map((event) => event.ms)).toEqual([2, 3])
+    expect(lastTwo[1]?.note).toBe(hugeNote)
+
+    const allThree = readTraces({ limit: 3 })
+    expect(allThree.map((event) => event.ms)).toEqual([1, 2, 3])
+    expect(allThree[0]?.note).toBe(hugeNote)
+
+    const status = traceStatus(file)
+    expect(status.events).toBe(3)
+    expect(status.oldest).toBe('2026-10-08T00:00:00.000Z')
+    expect(status.newest).toBe('2026-10-08T00:00:02.000Z')
+    expect(status.jsonlBytes).toBe(statSync(file).size)
+  })
 })
 
 describe('TracedProvider', () => {

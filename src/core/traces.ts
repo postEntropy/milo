@@ -497,35 +497,30 @@ export interface TraceStatus {
  * A line a crash left half-written is skipped rather than failing the read.
  */
 export function readTraces(options: { limit?: number; hydrate?: boolean } = {}): TraceEvent[] {
-  const events = readLines()
-  const limit = options.limit ?? events.length
-  const sliced = events.slice(Math.max(0, events.length - limit))
+  let sliced: TraceEvent[]
+  if (options.limit !== undefined) {
+    if (options.limit <= 0) return []
+    sliced = readTailLines(tracesFile(), options.limit)
+  } else {
+    sliced = readLines()
+  }
   return options.hydrate ? sliced.map((event) => hydrateTraceEvent(event)) : sliced
 }
 
 /** What the log costs. A readout: Milo never trims it on its own. */
 export function traceStatus(file: string = tracesFile()): TraceStatus {
-  let raw: string
-  try {
-    raw = readFileSync(file, 'utf8')
-  } catch {
+  const scan = scanTraceStats(file)
+  if (!scan) {
     return { file, events: 0, bytes: 0 }
-  }
-  const events = parseLines(raw)
-  let jsonlBytes = 0
-  try {
-    jsonlBytes = statSync(file).size
-  } catch {
-    // A file that vanished mid-count is simply not counted.
   }
   const blobsBytes = file === tracesFile() ? blobsDirSize(traceBlobsDir()) : 0
   return {
     file,
-    events: events.length,
-    bytes: jsonlBytes + blobsBytes,
-    jsonlBytes,
+    events: scan.events,
+    bytes: scan.jsonlBytes + blobsBytes,
+    jsonlBytes: scan.jsonlBytes,
     blobsBytes,
-    ...(events.length > 0 ? { oldest: events[0]!.at, newest: events[events.length - 1]!.at } : {}),
+    ...(scan.oldest !== undefined ? { oldest: scan.oldest, newest: scan.newest } : {}),
   }
 }
 
@@ -627,6 +622,185 @@ export async function compactTraces(
   return { events, beforeBytes, afterBytes: jsonlBytes + blobsBytes, jsonlBytes, blobsBytes }
 }
 
+const TRACE_CHUNK_BYTES = 64 * 1024
+
+function parseTraceLine(line: string): TraceEvent | null {
+  if (line.trim() === '') return null
+  try {
+    return JSON.parse(line) as TraceEvent
+  } catch {
+    // A torn last line — the process died mid-append — is not worth failing over.
+    return null
+  }
+}
+
+/**
+ * Reads up to `limit` valid trailing events without loading the entire file.
+ * Splits on raw `0x0a` bytes so multibyte UTF-8 sequences spanning chunk
+ * boundaries are preserved intact, and collects multi-chunk lines in a list
+ * of pieces so even a single multi-megabyte line stays O(N).
+ */
+function readTailLines(file: string, limit: number): TraceEvent[] {
+  let fd: number
+  try {
+    fd = openSync(file, 'r')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      logWarn(`could not open ${file}: ${errorMessage(error)}`)
+    }
+    return []
+  }
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const size = fstatSync(fd).size
+      if (size === 0) return []
+      const collected: TraceEvent[] = []
+      let pos = size
+      // Parts of a line spanning chunks, stored newest-chunk first.
+      let pendingParts: Buffer[] = []
+      const scratch = Buffer.allocUnsafe(TRACE_CHUNK_BYTES)
+      let truncated = false
+
+      const parseBuf = (buf: Buffer): void => {
+        if (buf.length === 0) return
+        const parsed = parseTraceLine(buf.toString('utf8'))
+        if (parsed) collected.push(parsed)
+      }
+
+      while (pos > 0 && collected.length < limit) {
+        const readLen = Math.min(TRACE_CHUNK_BYTES, pos)
+        pos -= readLen
+        const bytesRead = readSync(fd, scratch, 0, readLen, pos)
+        if (bytesRead <= 0) {
+          truncated = true
+          break
+        }
+        const chunk = scratch.subarray(0, bytesRead)
+        let lineEnd = chunk.length
+        let nl = chunk.lastIndexOf(0x0a)
+        if (nl === -1) {
+          pendingParts.push(Buffer.from(chunk))
+          continue
+        }
+
+        // Complete the trailing line that started in this chunk and continued into `pendingParts`.
+        const tailSegment = chunk.subarray(nl + 1, lineEnd)
+        if (pendingParts.length > 0) {
+          pendingParts.push(tailSegment)
+          pendingParts.reverse()
+          parseBuf(Buffer.concat(pendingParts))
+          pendingParts = []
+        } else {
+          parseBuf(tailSegment)
+        }
+        lineEnd = nl
+        nl = nl > 0 ? chunk.lastIndexOf(0x0a, nl - 1) : -1
+
+        while (nl !== -1 && collected.length < limit) {
+          parseBuf(chunk.subarray(nl + 1, lineEnd))
+          lineEnd = nl
+          nl = nl > 0 ? chunk.lastIndexOf(0x0a, nl - 1) : -1
+        }
+
+        if (lineEnd > 0) {
+          pendingParts = [Buffer.from(chunk.subarray(0, lineEnd))]
+        }
+      }
+
+      if (truncated && collected.length === 0) continue
+
+      if (collected.length < limit && pendingParts.length > 0) {
+        pendingParts.reverse()
+        parseBuf(pendingParts.length === 1 ? pendingParts[0]! : Buffer.concat(pendingParts))
+      }
+
+      collected.reverse()
+      return collected
+    }
+    return []
+  } catch (error) {
+    logWarn(`could not read ${file}: ${errorMessage(error)}`)
+    return []
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** Streams a trace file in chunks to count valid events and find oldest/newest timestamps. */
+function scanTraceStats(file: string): { events: number; jsonlBytes: number; oldest?: string; newest?: string } | null {
+  let fd: number
+  try {
+    fd = openSync(file, 'r')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      logWarn(`could not open ${file}: ${errorMessage(error)}`)
+    }
+    return null
+  }
+  try {
+    let events = 0
+    let oldest: string | undefined
+    let newest: string | undefined
+    let pos = 0
+    let pendingParts: Buffer[] = []
+    const scratch = Buffer.allocUnsafe(TRACE_CHUNK_BYTES)
+
+    const recordLine = (buf: Buffer): void => {
+      if (buf.length === 0) return
+      const parsed = parseTraceLine(buf.toString('utf8'))
+      if (!parsed) return
+      events += 1
+      if (oldest === undefined) oldest = parsed.at
+      newest = parsed.at
+    }
+
+    while (true) {
+      const bytesRead = readSync(fd, scratch, 0, TRACE_CHUNK_BYTES, pos)
+      if (bytesRead <= 0) break
+      pos += bytesRead
+      const chunk = scratch.subarray(0, bytesRead)
+
+      let lineStart = 0
+      let nl = chunk.indexOf(0x0a, lineStart)
+      if (nl === -1) {
+        pendingParts.push(Buffer.from(chunk))
+        continue
+      }
+
+      if (pendingParts.length > 0) {
+        pendingParts.push(chunk.subarray(0, nl))
+        recordLine(Buffer.concat(pendingParts))
+        pendingParts = []
+      } else {
+        recordLine(chunk.subarray(0, nl))
+      }
+      lineStart = nl + 1
+      nl = chunk.indexOf(0x0a, lineStart)
+
+      while (nl !== -1) {
+        recordLine(chunk.subarray(lineStart, nl))
+        lineStart = nl + 1
+        nl = chunk.indexOf(0x0a, lineStart)
+      }
+
+      if (lineStart < chunk.length) {
+        pendingParts = [Buffer.from(chunk.subarray(lineStart))]
+      }
+    }
+
+    if (pendingParts.length > 0) {
+      recordLine(pendingParts.length === 1 ? pendingParts[0]! : Buffer.concat(pendingParts))
+    }
+
+    return { events, jsonlBytes: pos, oldest, newest }
+  } catch (error) {
+    logWarn(`could not scan ${file}: ${errorMessage(error)}`)
+    return null
+  } finally {
+    closeSync(fd)
+  }
+}
+
 /** The whole log, oldest first. An empty list when there is no file yet. */
 function readLines(file: string = tracesFile()): TraceEvent[] {
   try {
@@ -639,12 +813,8 @@ function readLines(file: string = tracesFile()): TraceEvent[] {
 function parseLines(raw: string): TraceEvent[] {
   const events: TraceEvent[] = []
   for (const line of raw.split('\n')) {
-    if (line.trim() === '') continue
-    try {
-      events.push(JSON.parse(line) as TraceEvent)
-    } catch {
-      // A torn last line — the process died mid-append — is not worth failing over.
-    }
+    const parsed = parseTraceLine(line)
+    if (parsed) events.push(parsed)
   }
   return events
 }
