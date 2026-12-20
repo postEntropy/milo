@@ -1738,7 +1738,6 @@ export default function App() {
           <button className="sidebar-search-toggle" type="button" title="Search sessions" aria-label="Search sessions" aria-expanded={searchOpen} onClick={() => setSearchOpen((open) => !open)}><Icon name="search" size={18} /></button>
         </div>
         <div className="sidebar-pad">
-          <button className={`sidebar-tab ${view === 'chat' ? 'active' : ''}`} type="button" aria-current={view === 'chat' ? 'page' : undefined} onClick={() => { setView('chat'); setSidebarOpen(false) }}><Icon name="chat" size={18} /><span>Chat</span></button>
           <button className={`sidebar-tab ${view === 'analytics' ? 'active' : ''}`} type="button" aria-current={view === 'analytics' ? 'page' : undefined} onClick={() => { setAnalyticsSession(null); setView(view === 'analytics' ? 'chat' : 'analytics'); setSidebarOpen(false) }}><Icon name="chart" size={18} /><span>Analytics</span></button>
           <button className={`sidebar-tab ${view === 'crew' ? 'active' : ''}`} type="button" aria-current={view === 'crew' ? 'page' : undefined} onClick={() => { setView(view === 'crew' ? 'chat' : 'crew'); setSidebarOpen(false) }}><Icon name="crew" size={18} /><span>Crew</span></button>
           <button className={`sidebar-tab ${view === 'routines' ? 'active' : ''}`} type="button" aria-current={view === 'routines' ? 'page' : undefined} onClick={() => { setView(view === 'routines' ? 'chat' : 'routines'); setSidebarOpen(false) }}><Icon name="repeat" size={18} /><span>Routines</span></button>
