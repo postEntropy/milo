@@ -15,6 +15,7 @@ let lentTabUrl = ''
 let lastError = ''
 let navigatingTabId = null
 let needsAccess = null
+let paused = false
 let config = { serverUrl: DEFAULT_SERVER_URL, token: '' }
 
 function isAllowedTabUrl(rawUrl) {
@@ -56,6 +57,7 @@ function sendJson(payload) {
 function getStatus() {
   return {
     connected,
+    paused,
     serverUrl: config.serverUrl,
     hasToken: Boolean(config.token),
     lentTabId,
@@ -138,19 +140,53 @@ function waitForTabComplete(tabId, timeoutMs) {
 async function handleRequest(message) {
   const { id, method, params } = message
   try {
-    if (lentTabId === null || params?.tabId !== lentTabId) {
-      sendJson({ type: 'response', id, ok: false, error: 'No matching tab is currently lent.' })
+    if (paused) {
+      sendJson({ type: 'response', id, ok: false, error: 'Browser access is paused in Milo Browser Bridge. Open the extension and choose Resume.' })
       return
     }
 
+    const hasExplicitTab = typeof params?.tabId === 'number'
+
     if (method === 'navigate') {
-      const targetUrl = String(params.url || '')
+      const targetUrl = String(params?.url || '')
       if (!isAllowedTabUrl(targetUrl)) {
         sendJson({ type: 'response', id, ok: false, error: 'Only http and https URLs are allowed.' })
         return
       }
-      const tabId = params.tabId
       if (navigatingTabId !== null) throw new Error('Wait for the current page to finish loading.')
+      if (!hasExplicitTab) {
+        if (lentTabId !== null) releaseTab('replaced by a new tab')
+        const created = await api.tabs.create({ url: targetUrl, active: true })
+        if (!created || typeof created.id !== 'number') {
+          throw new Error('Could not open a new browser tab.')
+        }
+        const tabId = created.id
+        navigatingTabId = tabId
+        try {
+          await waitForTabComplete(tabId, NAV_TIMEOUT_MS)
+          const tab = await api.tabs.get(tabId)
+          if (!tab?.url || !isAllowedTabUrl(tab.url)) {
+            throw new Error('The opened tab navigated away from http(s).')
+          }
+          await injectContentScript(tabId)
+          needsAccess = null
+          lentTabId = tabId
+          lentTabUrl = tab.url
+          lentTabTitle = tab.title || ''
+          lastError = ''
+          setBadge(true)
+          sendJson({ type: 'lend', tabId, url: lentTabUrl, title: lentTabTitle })
+          sendJson({ type: 'response', id, ok: true, result: { tabId, url: lentTabUrl, title: lentTabTitle } })
+        } finally {
+          navigatingTabId = null
+        }
+        return
+      }
+      if (lentTabId === null || params.tabId !== lentTabId) {
+        sendJson({ type: 'response', id, ok: false, error: 'No matching tab is currently attached.' })
+        return
+      }
+      const tabId = params.tabId
       navigatingTabId = tabId
       try {
         const loaded = waitForTabComplete(tabId, NAV_TIMEOUT_MS)
@@ -171,20 +207,32 @@ async function handleRequest(message) {
           const host = new URL(tab.url).host
           sendJson({
             type: 'response', id, ok: false,
-            error: `Opened ${host}, but access ended. Ask the user to stay on that exact tab, open Milo Browser Bridge and click Lend this tab. Then use browser_snapshot to continue without reopening the URL.`,
+            error: `Opened ${host}, but access ended. Ask the user to stay on that exact tab, open Milo Browser Bridge and choose Use this tab. Then use browser_snapshot to continue without reopening the URL.`,
           })
           requestAccess(tab)
           return
         }
-        if (lentTabId === tabId) sendJson({ type: 'response', id, ok: true, result: { url: lentTabUrl, title: lentTabTitle } })
+        if (lentTabId === tabId) sendJson({ type: 'response', id, ok: true, result: { tabId, url: lentTabUrl, title: lentTabTitle } })
       } finally {
         navigatingTabId = null
       }
       return
     }
 
+    if (method === 'snapshot' || method === 'text' || method === 'screenshot') {
+      if (!hasExplicitTab) {
+        await lendActiveTab()
+      } else if (lentTabId === null || params.tabId !== lentTabId) {
+        sendJson({ type: 'response', id, ok: false, error: 'No matching tab is currently attached.' })
+        return
+      }
+    } else if (lentTabId === null || !hasExplicitTab || params.tabId !== lentTabId) {
+      sendJson({ type: 'response', id, ok: false, error: 'No matching tab is currently attached.' })
+      return
+    }
+
     if (method === 'screenshot') {
-      const dataUrl = await captureLentTab(params.tabId)
+      const dataUrl = await captureLentTab(lentTabId)
       sendJson({ type: 'response', id, ok: true, result: dataUrl })
       return
     }
@@ -310,8 +358,14 @@ function connect() {
 
   socket = nextSocket
   // Chromium suspends idle MV3 workers after 30 seconds. Refresh the
-  // handshake while connected so an idle lent tab stays available.
-  const hello = () => sendJson({ type: 'hello', version: PROTOCOL_VERSION, browser: BROWSER_KIND, extensionVersion: api.runtime.getManifest().version })
+  // handshake while connected so an idle tab stays available.
+  const hello = () => sendJson({
+    type: 'hello',
+    version: PROTOCOL_VERSION,
+    browser: BROWSER_KIND,
+    extensionVersion: api.runtime.getManifest().version,
+    autoAttach: !paused,
+  })
   let heartbeat
   nextSocket.addEventListener('open', () => {
     if (socket !== nextSocket) return
@@ -434,6 +488,24 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return false
   }
 
+  if (message.type === 'set_paused') {
+    paused = Boolean(message.paused)
+    if (paused) releaseTab('paused by user')
+    void api.storage.local.set({ paused }).then(() => {
+      if (connected) {
+        sendJson({
+          type: 'hello',
+          version: PROTOCOL_VERSION,
+          browser: BROWSER_KIND,
+          extensionVersion: api.runtime.getManifest().version,
+          autoAttach: !paused,
+        })
+      }
+      sendResponse({ ok: true, status: getStatus() })
+    }).catch((error) => sendResponse({ ok: false, error: String(error) }))
+    return true
+  }
+
   if (message.type === 'reconnect') {
     connect()
     sendResponse({ ok: true, status: getStatus() })
@@ -444,11 +516,12 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 })
 
 async function boot() {
-  const stored = await api.storage.local.get(['serverUrl', 'token'])
+  const stored = await api.storage.local.get(['serverUrl', 'token', 'paused'])
   config = {
     serverUrl: typeof stored.serverUrl === 'string' && stored.serverUrl.trim() ? stored.serverUrl.trim() : DEFAULT_SERVER_URL,
     token: typeof stored.token === 'string' ? stored.token.trim() : '',
   }
+  paused = stored.paused === true
   setBadge(false)
   if (config.token) connect()
 }

@@ -1,8 +1,8 @@
 # Browser Extension
 
-The Milo Browser Bridge is an opt-in, **Firefox-first** (and Chromium-compatible) WebExtension that lets you lend **one signed-in browser tab** to Milo without closing your browser, copying a profile, or exposing remote debugging.
+The Milo Browser Bridge is an opt-in, **Firefox-first** (and Chromium-compatible) WebExtension that connects your signed-in browser to Milo without closing your browser, copying a profile, or exposing remote debugging.
 
-Milo's isolated Chromium browser ([docs/browser.md](browser.md)) remains the default for public links and site testing. Ensure **Browser** is enabled in Milo (`milo setup` → **Tools** → **Browser**, or `"browser": { "enabled": true }`) so the `browser_*` tools are registered.
+Milo's isolated Chromium browser ([docs/browser.md](browser.md)) is used when the extension is disconnected or paused, and for non-interactive runs. Ensure **Browser** is enabled in Milo (`milo setup` → **Tools** → **Browser**, or `"browser": { "enabled": true }`) so the `browser_*` tools are registered.
 
 ## Get the extension
 
@@ -43,11 +43,14 @@ Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**,
 2. Copy the local token from the `/?t=<token>` URL printed by `milo serve` (or from Settings).
 3. Click the **Milo Browser Bridge** toolbar icon, open **Connection settings**, confirm the URL (`ws://127.0.0.1:7717/browser-ext/ws`), paste the token, and click **Save & connect**.
 4. Wait for the status dot to show **Connected**.
-5. Switch to the signed-in `http(s)` tab you want to share and click **Lend this tab**. The toolbar badge changes to **ON**.
+5. Once **Connected**, you do not need to lend a tab first. In a private interactive Milo Session:
+   - `browser_open` opens a new tab (or reuses the active attached tab).
+   - `browser_snapshot` attaches to the currently active `http(s)` tab.
+   - Use **Pause** in the extension popup to fall back to Milo's isolated browser at any time, or **Use this tab** / **Release tab** to switch or detach manually.
 
 Use `ws://[::1]:7717/browser-ext/ws` when the server listens on IPv6 loopback. The default IPv4 address and `localhost` also work when the server listens there.
 
-While a tab is lent, interactive private Milo Sessions route `browser_open`, `browser_snapshot`, `browser_screenshot`, and `browser_act` to that tab. Click **Stop lending**, close the tab, or navigate away from `http(s)` to revoke access immediately.
+While connected and not paused, interactive private Milo Sessions route `browser_open`, `browser_snapshot`, `browser_screenshot`, and `browser_act` to the extension. Permissions follow your Session mode: in **Ask** mode `browser_act` asks (with **Allow for session**), and in **YOLO** mode it runs directly. Navigating away from `http(s)` or choosing **Release tab** detaches the active tab immediately.
 
 Allow the extension to access all sites so it can follow links and redirects in the lent tab.
 The browser grants this permission to the extension across sites. Milo only receives access

@@ -66,6 +66,7 @@ export class BrowserExtensionBridge {
   private extensionVersion?: string
   private browser: ExtensionBrowser | null = null
   private welcomed = false
+  private autoAttach = false
   private lease: LentTab | null = null
   private nonce = ''
   private refCounter = 0
@@ -78,6 +79,11 @@ export class BrowserExtensionBridge {
 
   isLent(): boolean {
     return this.socket !== null && this.socket.readyState === SOCKET_OPEN && this.welcomed && this.lease !== null
+  }
+
+  /** True when the extension has a lent tab, or supports attaching on demand without lending first. */
+  isAvailable(): boolean {
+    return this.isConnected() && (this.lease !== null || this.autoAttach)
   }
 
   lentTab(): LentTab | null {
@@ -114,6 +120,7 @@ export class BrowserExtensionBridge {
     this.extensionVersion = undefined
     this.browser = null
     this.welcomed = false
+    this.autoAttach = false
 
     socket.on('message', (raw) => {
       if (this.socket !== socket) return
@@ -164,7 +171,7 @@ export class BrowserExtensionBridge {
   }
 
   async navigate(url: string, wait: Wait, signal: AbortSignal): Promise<Observation> {
-    const lease = this.requireLease()
+    const lease = this.requireTarget(true)
     let parsed: URL
     try {
       parsed = new URL(url)
@@ -180,7 +187,7 @@ export class BrowserExtensionBridge {
 
     const result = await this.rpc(
       'navigate',
-      { tabId: lease.tabId, url: parsed.href, wait },
+      { ...(lease ? { tabId: lease.tabId } : {}), url: parsed.href, wait },
       OPEN_TIMEOUT_MS,
       signal,
     )
@@ -189,7 +196,8 @@ export class BrowserExtensionBridge {
       this.revoke('the lent tab navigated away from http(s)')
       throw new Error('the lent tab navigated away from http(s), so the lease was revoked')
     }
-    if (this.lease?.tabId === lease.tabId) {
+    const targetTabId = lease?.tabId ?? (typeof navigated?.tabId === 'number' ? navigated.tabId : null)
+    if (targetTabId !== null && this.lease?.tabId === targetTabId) {
       if (typeof navigated?.url === 'string' && navigated.url) this.lease.url = navigated.url
       if (typeof navigated?.title === 'string') this.lease.title = navigated.title
     }
@@ -199,12 +207,12 @@ export class BrowserExtensionBridge {
   }
 
   async observe(signal: AbortSignal): Promise<Observation> {
-    const lease = this.requireLease()
+    const lease = this.requireTarget(true)
     const nonce = randomUUID()
     const base = this.refCounter
     const raw = await this.rpc(
       'snapshot',
-      { tabId: lease.tabId, base, nonce },
+      { ...(lease ? { tabId: lease.tabId } : {}), base, nonce },
       SNAPSHOT_TIMEOUT_MS,
       signal,
     )
@@ -222,7 +230,7 @@ export class BrowserExtensionBridge {
     }
     this.refCounter = base + observation.elements.length
 
-    if (this.lease?.tabId === lease.tabId) {
+    if (lease && this.lease?.tabId === lease.tabId) {
       if (observation.url) this.lease.url = observation.url
       if (observation.title) this.lease.title = observation.title
     }
@@ -231,18 +239,18 @@ export class BrowserExtensionBridge {
   }
 
   async readText(signal: AbortSignal): Promise<PageText> {
-    const lease = this.requireLease()
-    const raw = await this.rpc('text', { tabId: lease.tabId }, SNAPSHOT_TIMEOUT_MS, signal)
+    const lease = this.requireTarget(true)
+    const raw = await this.rpc('text', lease ? { tabId: lease.tabId } : {}, SNAPSHOT_TIMEOUT_MS, signal)
     const record = asRecord(raw)
     if (!record || typeof record.text !== 'string') {
       throw new Error('the lent tab returned no readable text')
     }
-    const url = typeof record.url === 'string' ? record.url : lease.url
+    const url = typeof record.url === 'string' ? record.url : (lease?.url ?? '')
     if (url && !isAllowedExtensionUrl(url)) {
       this.revoke('the lent tab navigated away from http(s)')
       throw new Error('the lent tab navigated away from http(s), so the lease was revoked')
     }
-    const title = typeof record.title === 'string' ? record.title : lease.title
+    const title = typeof record.title === 'string' ? record.title : (lease?.title ?? '')
     const truncated = Boolean(record.truncated) || record.text.length > TEXT_LIMIT
     return {
       url,
@@ -253,8 +261,8 @@ export class BrowserExtensionBridge {
   }
 
   async screenshot(signal: AbortSignal): Promise<string> {
-    const lease = this.requireLease()
-    const raw = await this.rpc('screenshot', { tabId: lease.tabId }, SNAPSHOT_TIMEOUT_MS, signal)
+    const lease = this.requireTarget(true)
+    const raw = await this.rpc('screenshot', lease ? { tabId: lease.tabId } : {}, SNAPSHOT_TIMEOUT_MS, signal)
     if (typeof raw === 'string' && raw.length > 0) return stripDataUrlPrefix(raw)
     const record = asRecord(raw)
     if (typeof record?.data === 'string' && record.data.length > 0) {
@@ -268,7 +276,8 @@ export class BrowserExtensionBridge {
     signal: AbortSignal,
     options: { observe?: boolean } = {},
   ): Promise<{ note: string; observation?: Observation }> {
-    const lease = this.requireLease()
+    const lease = this.requireTarget(false)
+    if (!lease) throw new Error('no browser tab is currently active')
 
     if (request.action === 'upload') {
       throw new Error(
@@ -310,6 +319,7 @@ export class BrowserExtensionBridge {
         }
         this.extensionVersion = message.extensionVersion
         this.browser = message.browser
+        this.autoAttach = message.autoAttach === true
         this.welcomed = true
         this.sendMessage(socket, {
           type: 'welcome',
@@ -330,6 +340,11 @@ export class BrowserExtensionBridge {
         }
         // Replacing an existing lease rejects any in-flight RPCs and clears refs
         // so nothing targeting the previous tab can leak into the new one.
+        if (this.lease?.tabId === message.tabId) {
+          this.lease.url = message.url
+          this.lease.title = message.title
+          return
+        }
         if (this.lease) {
           this.clearLease('replaced by another lent tab')
         }
@@ -369,14 +384,13 @@ export class BrowserExtensionBridge {
     }
   }
 
-  private requireLease(): LentTab {
+  private requireTarget(allowAutoAttach: boolean): LentTab | null {
     if (!this.socket || this.socket.readyState !== SOCKET_OPEN || !this.welcomed) {
       throw new Error('no browser extension is connected')
     }
-    if (!this.lease) {
-      throw new Error('no browser tab is currently lent')
-    }
-    return this.lease
+    if (this.lease) return this.lease
+    if (allowAutoAttach && this.autoAttach) return null
+    throw new Error('no browser tab is currently lent')
   }
 
   private rpc(
@@ -390,7 +404,7 @@ export class BrowserExtensionBridge {
     if (!socket || socket.readyState !== SOCKET_OPEN || !this.welcomed) {
       return Promise.reject(new Error('no browser extension is connected'))
     }
-    if (!this.lease) {
+    if (!this.lease && !(this.autoAttach && method !== 'act')) {
       return Promise.reject(new Error('no browser tab is currently lent'))
     }
 
@@ -441,6 +455,7 @@ export class BrowserExtensionBridge {
     this.extensionVersion = undefined
     this.browser = null
     this.welcomed = false
+    this.autoAttach = false
     this.clearLease(reason)
   }
 

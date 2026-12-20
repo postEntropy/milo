@@ -44,7 +44,7 @@ export function extensionStatusLabel(status?: ExtensionStatus): string | null {
 export type ExtensionMethod = 'navigate' | 'snapshot' | 'text' | 'screenshot' | 'act'
 
 export type ExtensionToServerMessage =
-  | { type: 'hello'; version: number; browser: ExtensionBrowser; extensionVersion?: string }
+  | { type: 'hello'; version: number; browser: ExtensionBrowser; extensionVersion?: string; autoAttach?: boolean }
   | { type: 'lend'; tabId: number; url: string; title: string }
   | { type: 'release'; tabId: number; reason: string }
   | { type: 'tab_updated'; tabId: number; url: string; title: string }
@@ -88,7 +88,9 @@ export function parseExtensionMessage(raw: unknown): ExtensionToServerMessage | 
       if (raw.browser !== 'firefox' && raw.browser !== 'chromium') return null
       const extensionVersion = raw.extensionVersion
       if (extensionVersion !== undefined && !isExtensionVersion(extensionVersion)) return null
-      return { type: 'hello', version: raw.version, browser: raw.browser, extensionVersion }
+      const autoAttach = raw.autoAttach
+      if (autoAttach !== undefined && typeof autoAttach !== 'boolean') return null
+      return { type: 'hello', version: raw.version, browser: raw.browser, extensionVersion, autoAttach }
     }
     case 'lend': {
       if (!isTabId(raw.tabId)) return null

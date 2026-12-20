@@ -107,6 +107,8 @@ export interface BrowserFacts {
   port: number | null
   /** Present only for private interactive turns while the user lends a tab via the extension. */
   lentTab?: { title: string; domain: string; browser: string } | null
+  /** Present only for private interactive turns when the extension is connected and ready without a pre-lent tab. */
+  extensionBrowser?: string | null
 }
 
 /** Which realm minted a ref, so the element can be found again to act on it. */

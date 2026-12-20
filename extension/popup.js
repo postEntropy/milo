@@ -6,6 +6,7 @@ const lentCard = document.getElementById('lent-card')
 const lentTitle = document.getElementById('lent-title')
 const errorEl = document.getElementById('error')
 const toggleBtn = document.getElementById('toggle-btn')
+const pauseBtn = document.getElementById('pause-btn')
 const settingsEl = document.getElementById('settings')
 const settingsForm = document.getElementById('settings-form')
 const serverUrlInput = document.getElementById('server-url')
@@ -15,6 +16,7 @@ const hint = document.getElementById('hint')
 const site = document.getElementById('site')
 let connected = false
 let activeLend = false
+let paused = false
 let hadError = false
 let initialized = false
 let revision = 0
@@ -39,32 +41,37 @@ function render(status, tab) {
   hadError = hasError
   connected = status.connected
   activeLend = lent
-  statusDot.className = lent ? 'dot lent' : connected ? 'dot connected' : 'dot'
-  statusText.textContent = lent ? 'Lent' : pending ? 'Access ended' : connected ? 'Connected'
+  paused = Boolean(status.paused)
+  statusDot.className = lent ? 'dot lent' : connected && !paused ? 'dot connected' : 'dot'
+  statusText.textContent = paused ? 'Paused' : lent ? 'Active' : pending ? 'Access ended' : connected ? 'Connected'
     : !status.hasToken ? 'Set up' : status.lastError ? 'Disconnected' : 'Connecting…'
 
-  const showSite = connected && (lent || eligible || pending)
+  const showSite = connected && !paused && (lent || eligible || pending)
   lentCard.hidden = !showSite
-  toggleBtn.parentElement.hidden = !connected || (!lent && !eligible)
-  toggleBtn.textContent = lent ? 'Stop lending' : 'Lend this tab'
+  toggleBtn.parentElement.hidden = !connected
+  toggleBtn.hidden = paused || (!lent && !eligible)
+  toggleBtn.textContent = lent ? 'Release tab' : 'Use this tab'
   toggleBtn.className = lent ? 'stop' : 'primary'
+  pauseBtn.textContent = paused ? 'Resume' : 'Pause'
   if (showSite) {
-    site.textContent = lent ? 'Lent tab' : eligible ? 'Current tab' : 'Previous tab'
+    site.textContent = lent ? 'Active tab' : eligible ? 'Current tab' : 'Previous tab'
     lentTitle.textContent = lent ? new URL(status.lentTabUrl).host : eligible ? new URL(tab.url).host : pending.host
   }
   let guidance
   if (!connected) {
     guidance = status.hasToken ? '' : 'Start milo serve. In Milo, open Tools → Browser → Lend a tab → Copy token.'
+  } else if (paused) {
+    guidance = 'Browser access is paused. Milo uses its isolated browser until you resume.'
   } else if (lent) {
-    guidance = 'Ask Milo about this tab in a private Session. Milo can act as you here.'
+    guidance = 'Milo is attached to this tab in your private Session.'
   } else if (pending) {
     guidance = pending.tabId === tab?.id
-      ? 'Milo lost access to this page. Check site permissions and lend the tab again.'
-      : `To continue on ${pending.host}, return to that tab and lend it again.`
+      ? 'Milo lost access to this page. Check site permissions and try again.'
+      : `To continue on ${pending.host}, return to that tab and choose Use this tab.`
   } else if (!eligible) {
-    guidance = 'Open the site you want Milo to use, then reopen this extension.'
+    guidance = 'Connected. Milo can open a new tab when you ask in a private Session.'
   } else {
-    guidance = 'Milo can act as you on this tab, even when it changes sites.'
+    guidance = 'Ready. Milo can open or read tabs in your private Session.'
   }
   if (hint.textContent !== guidance) hint.textContent = guidance
   hint.hidden = !guidance
@@ -77,6 +84,7 @@ async function update(payload = { type: 'status' }) {
   const request = ++revision
   if (!polling) {
     toggleBtn.disabled = true
+    pauseBtn.disabled = true
     saveBtn.disabled = true
   }
   try {
@@ -93,6 +101,7 @@ async function update(payload = { type: 'status' }) {
   } finally {
     if (!polling) {
       toggleBtn.disabled = false
+      pauseBtn.disabled = false
       saveBtn.disabled = false
     }
   }
@@ -100,6 +109,10 @@ async function update(payload = { type: 'status' }) {
 
 toggleBtn.addEventListener('click', () => {
   void update({ type: activeLend ? 'release' : 'lend' })
+})
+
+pauseBtn.addEventListener('click', () => {
+  void update({ type: 'set_paused', paused: !paused })
 })
 
 settingsForm.addEventListener('submit', (event) => {

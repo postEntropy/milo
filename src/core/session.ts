@@ -719,8 +719,16 @@ export class Session {
     const facts = this.options.browser?.() ?? null
     if (!facts) return null
     if (!allowExtension) return facts
-    const lent = this.options.browserExtension?.isLent() ? this.options.browserExtension.lentTab() : null
-    if (!lent) return facts
+    const ext = this.options.browserExtension
+    if (!ext?.isAvailable()) return facts
+    const lent = ext.isLent() ? ext.lentTab() : null
+    if (!lent) {
+      const status = ext.status()
+      if (status.state === 'connected') {
+        return { ...facts, extensionBrowser: status.browser }
+      }
+      return facts
+    }
     let domain = ''
     try {
       domain = new URL(lent.url).hostname

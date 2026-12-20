@@ -65,10 +65,14 @@ folder selection or inspection.
   settings, tool routing, or approvals. The proposal is an opt-in Browser connection for
   a signed-in Chromium tab. Lending a tab explicitly selects Browse for the task, and
   the person handles login or 2FA in the tab before choosing **Continue**.
-- Keep [Milo's isolated Browser](docs/browser.md) as the default for public links and
-  site testing. Computer Use handles native desktop apps. The Browse pilot validated
-  the handoff over MCP in `plain` mode. Before connecting a personal profile, verify
-  per-action approval in Ask mode and scope access to private, interactive Sessions.
+- Keep [Milo's isolated Browser](docs/browser.md) as the default when the browser
+  extension is disconnected or paused, and for headless/non-interactive runs (routines,
+  subagents, Plan mode, shared chats). When the Browser Bridge extension is connected and
+  not paused, private interactive Sessions route `browser_*` tools straight to it without
+  requiring a manual tab loan first — `browser_open` opens a new tab when none is attached,
+  and `browser_snapshot` attaches to the active tab. Permissions follow the Session mode
+  (`browser_act` asks with **Allow for session** in Ask mode and runs directly in YOLO
+  mode; sensitive fields still ask once). Computer Use handles native desktop apps.
 
 ## Agent
 

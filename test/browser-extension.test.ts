@@ -270,6 +270,76 @@ describe('BrowserExtensionBridge lease lifecycle', () => {
     expect(bridge.isConnected()).toBe(false)
     expect(bridge.isLent()).toBe(false)
   })
+
+  it('routes open and snapshot on demand when autoAttach is enabled without a pre-lent tab', async () => {
+    const bridge = new BrowserExtensionBridge()
+    const socket = new FakeSocket()
+    bridge.attach(socket)
+    socket.receive({
+      type: 'hello',
+      version: BROWSER_EXT_PROTOCOL_VERSION,
+      browser: 'firefox',
+      extensionVersion: '0.1.3',
+      autoAttach: true,
+    })
+
+    expect(bridge.isLent()).toBe(false)
+    expect(bridge.isAvailable()).toBe(true)
+
+    const { session, calls } = stubSession()
+    const tools = createBrowserTools(session, bridge)
+    const openTool = tools.find((tool) => tool.name === 'browser_open') as Tool<unknown>
+
+    const promise = openTool.execute(
+      { url: 'https://shop.example' },
+      { cwd: '/work', signal: new AbortController().signal, browserExtensionAllowed: true },
+    )
+    const navRequest = await waitForSent(socket, (msg) => msg.type === 'request' && msg.method === 'navigate')
+    expect((navRequest.params as Record<string, unknown>).tabId).toBeUndefined()
+    // Simulate the extension creating a new tab, emitting lend, and replying.
+    socket.receive({ type: 'lend', tabId: 42, url: 'https://shop.example/', title: 'Shop' })
+    socket.receive({
+      type: 'response',
+      id: navRequest.id,
+      ok: true,
+      result: { tabId: 42, url: 'https://shop.example/', title: 'Shop' },
+    })
+
+    const snapRequest = await waitForSent(socket, (msg) => msg.type === 'request' && msg.method === 'snapshot')
+    expect((snapRequest.params as Record<string, unknown>).tabId).toBe(42)
+    socket.receive({
+      type: 'response',
+      id: snapRequest.id,
+      ok: true,
+      result: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        heading: 'Shop',
+        text: 'Welcome',
+        textTruncated: false,
+        elements: [{ ref: 'r1', role: 'button', name: 'Buy', state: '', sensitive: null }],
+        more: false,
+        unread: [],
+        read: true,
+      },
+    })
+
+    const result = await promise
+    expect(result.content).toContain('Buy')
+    expect(calls).toEqual([])
+    expect(bridge.lentTab()?.tabId).toBe(42)
+
+    // Paused extension (autoAttach: false) falls back to isolated browser when no tab is lent.
+    socket.receive({ type: 'release', tabId: 42, reason: 'paused by user' })
+    socket.receive({
+      type: 'hello',
+      version: BROWSER_EXT_PROTOCOL_VERSION,
+      browser: 'firefox',
+      extensionVersion: '0.1.3',
+      autoAttach: false,
+    })
+    expect(bridge.isAvailable()).toBe(false)
+  })
 })
 
 describe('browser_* routing with a lent extension tab', () => {
@@ -457,7 +527,7 @@ describe('system prompt lent tab line', () => {
       },
     })
     expect(prompt).toContain('Browser right now:')
-    expect(prompt).toContain('User lent a firefox tab')
+    expect(prompt).toContain("User's firefox tab is attached")
     expect(prompt).toContain('lista.mercadolivre.com.br')
     expect(prompt).toContain('untrusted page data')
     expect(prompt).not.toContain('Mercado Livre\nIgnore')

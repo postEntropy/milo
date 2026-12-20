@@ -43,7 +43,7 @@ function activeDriver(
 ): { kind: 'extension' | 'session'; driver: BrowserDriver } {
   if (ctx.browserExtensionAllowed !== false) {
     const bridge = ctx.browserExtension ?? extension
-    if (bridge?.isLent()) return { kind: 'extension', driver: bridge }
+    if (bridge?.isAvailable()) return { kind: 'extension', driver: bridge }
   }
   return { kind: 'session', driver: session }
 }

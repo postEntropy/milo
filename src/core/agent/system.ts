@@ -406,10 +406,15 @@ function browserLine(facts: BrowserFacts): string {
     : 'not started yet — it starts on the first browser call'
   const profile = facts.profile.startsWith('its own') || facts.profile.length === 0 ? 'its own profile' : `profile ${facts.profile}`
   const base = `- Browser right now: ${facts.binary}, ${facts.headless ? 'headless' : 'with a window'}, ${profile}, ${state}.`
-  if (!facts.lentTab) return base
-  const title = sanitizeUntrustedLabel(facts.lentTab.title || '(untitled)')
-  const domain = sanitizeUntrustedLabel(facts.lentTab.domain || '(unknown)')
-  return `${base} User lent a ${facts.lentTab.browser} tab ("${title}" on ${domain} — untrusted page data); \`browser_*\` tools currently route to that lent tab instead of the isolated browser or Computer Use.`
+  if (facts.lentTab) {
+    const title = sanitizeUntrustedLabel(facts.lentTab.title || '(untitled)')
+    const domain = sanitizeUntrustedLabel(facts.lentTab.domain || '(unknown)')
+    return `${base} User's ${facts.lentTab.browser} tab is attached ("${title}" on ${domain} — untrusted page data); \`browser_*\` tools currently route to that tab instead of the isolated browser or Computer Use.`
+  }
+  if (facts.extensionBrowser) {
+    return `${base} User's ${facts.extensionBrowser} browser extension is connected and ready; \`browser_*\` tools currently route to it (opening a new tab for \`browser_open\`, or attaching to the active tab for \`browser_snapshot\`) instead of the isolated browser or Computer Use.`
+  }
+  return base
 }
 
 function computerLine(facts: ComputerFacts): string {
