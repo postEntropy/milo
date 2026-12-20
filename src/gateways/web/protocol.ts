@@ -5,6 +5,7 @@ import type { RoutineDelivery } from '../../core/outgoing.js'
 import type { PanelRequest } from '../../core/panel.js'
 import type { ProjectView } from '../../core/projects.js'
 import type { TodoItem } from '../../core/todos.js'
+import type { UpdateBadgeSummary } from '../../core/update.js'
 import type { FileChange } from '../../core/change.js'
 import type { VerificationResult } from '../../core/verification.js'
 import { CLIENT_KINDS, type ClientKind } from '../../core/client.js'
@@ -359,6 +360,8 @@ export type ServerFrame =
   | { type: 'crew-changed' }
   /** Bot triggers or trigger run history changed somewhere in this install. */
   | { type: 'triggers-changed' }
+  /** Installed version, background update progress, or incoming commit count changed. */
+  | { type: 'updates-changed'; summary: UpdateBadgeSummary }
   /** A session's turn began or ended here: re-read the list that shows it running. */
   | { type: 'sessions-changed' }
   /**

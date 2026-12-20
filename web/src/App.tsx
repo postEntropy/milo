@@ -24,6 +24,7 @@ import { SessionRow } from './sessions/SessionRow.js'
 import type { SessionSummary } from './sessions/types.js'
 import { chatSessions } from './sessions/scopes.js'
 import type { ProjectView } from '../../src/core/projects.ts'
+import { formatUpdateCount, type UpdateBadgeSummary } from '../../src/core/update.ts'
 import { Icon } from './ui/Icons.js'
 import { ConnectionChip } from './ui/ConnectionChip.js'
 import { ConfirmHost, confirm } from './ui/Confirm.js'
@@ -207,6 +208,9 @@ export default function App() {
   /** Mail that arrived since the person last looked at the inbox, for the Email tab's badge. */
   const [mailUnread, setMailUnread] = useState<{ count: number; more: boolean } | null>(null)
   const [mailConnected, setMailConnected] = useState(false)
+  /** Latest local update summary (incoming commit count & active state) for sidebar badge. */
+  const [updateBadge, setUpdateBadge] = useState<UpdateBadgeSummary | null>(null)
+  const [updatesTick, setUpdatesTick] = useState(0)
   /** The section open in Settings; null is the index of them, which a phone shows first. */
   const [settingsSection, setSettingsSection] = useState<string | null>(() => settingsSectionFromPath(location.pathname))
   /** Whether the settings hold edits that were never saved. */
@@ -386,6 +390,18 @@ export default function App() {
       window.removeEventListener('focus', refreshMailUnread)
     }
   }, [mailConnected, refreshMailUnread])
+
+  const refreshUpdateBadge = useCallback((): void => {
+    void api<UpdateBadgeSummary>('update-summary')
+      .then(setUpdateBadge)
+      .catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    refreshUpdateBadge()
+    window.addEventListener('focus', refreshUpdateBadge)
+    return () => window.removeEventListener('focus', refreshUpdateBadge)
+  }, [refreshUpdateBadge])
 
   /** Looking at the inbox is what clears the badge; the write itself is server-side. */
   const clearMailBadge = useCallback((): void => setMailUnread({ count: 0, more: false }), [])
@@ -820,6 +836,11 @@ export default function App() {
     }
     if (frame.type === 'routines-changed') { setRoutinesTick((current) => current + 1); return }
     if (frame.type === 'crew-changed' || frame.type === 'triggers-changed') { setCrewTick((current) => current + 1); return }
+    if (frame.type === 'updates-changed') {
+      setUpdateBadge(frame.summary)
+      setUpdatesTick((current) => current + 1)
+      return
+    }
     if (frame.type === 'palette-state') {
       setSharedPalette({ sync: Boolean(frame.sync), palette: resolveColorPaletteId(frame.palette) })
       return
@@ -1736,7 +1757,15 @@ export default function App() {
           </nav>
         </div>
         <div className="sidebar-foot">
-          <button className={`sidebar-tab ${view === 'settings' ? 'active' : ''}`} type="button" onClick={() => { if (view === 'settings') { leaveSettings(); return } setSettingsSection(null); setView('settings'); setSidebarOpen(false) }}><Icon name="settings" size={18} /><span>Settings</span></button>
+          <button className={`sidebar-tab ${view === 'settings' ? 'active' : ''}`} type="button" onClick={() => { if (view === 'settings') { leaveSettings(); return } setSettingsSection(null); setView('settings'); setSidebarOpen(false) }}>
+            <Icon name="settings" size={18} />
+            <span>Settings</span>
+            {updateBadge?.active
+              ? <span className="settings-index-update-dot is-running sidebar-update-dot" title="Update in progress" />
+              : updateBadge && updateBadge.incoming > 0
+                ? <span className="sidebar-badge is-update" title={`${updateBadge.incoming} update${updateBadge.incoming === 1 ? '' : 's'} available`}>{formatUpdateCount(updateBadge.incoming)}</span>
+                : null}
+          </button>
         </div>
       </div>
     </aside>
@@ -1762,7 +1791,7 @@ export default function App() {
       </header>
       <Suspense fallback={<div className="panel-state" role="status">Loading…</div>}>
       {view === 'settings'
-        ? <Settings section={settingsSection} onSection={setSettingsSection} chatId={chatId} sessionId={sessionId} onClose={leaveSettings} onSessionChange={handleSessionChange} onOpenSession={(id) => void openSession(id)} onStartSession={startSessionFromSettings} theme={theme} onThemeChange={setTheme} palette={effectivePalette} paletteSync={sharedPalette.sync} onPaletteChange={changePalette} onPaletteSyncChange={changePaletteSync} onPaletteStateLoaded={syncSharedPalette} onDirtyChange={noteDirty} onWebTokenChange={() => socket.reconnect()} />
+        ? <Settings section={settingsSection} onSection={setSettingsSection} chatId={chatId} sessionId={sessionId} onClose={leaveSettings} onSessionChange={handleSessionChange} onOpenSession={(id) => void openSession(id)} onStartSession={startSessionFromSettings} theme={theme} onThemeChange={setTheme} palette={effectivePalette} paletteSync={sharedPalette.sync} onPaletteChange={changePalette} onPaletteSyncChange={changePaletteSync} onPaletteStateLoaded={syncSharedPalette} onDirtyChange={noteDirty} onWebTokenChange={() => socket.reconnect()} updateBadge={updateBadge} updatesTick={updatesTick} onUpdateBadgeChange={setUpdateBadge} />
         : view === 'routines'
         ? <Routines chatId={chatId} tick={routinesTick} route={routinesRoute} onRoute={setRoutinesRoute} chat={{ messages, thinking, busy, connection: connection.state, turnEnds, pendingPermission, send: askRoutine, decide }} />
         : view === 'analytics'

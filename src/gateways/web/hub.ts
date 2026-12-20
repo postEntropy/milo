@@ -640,6 +640,13 @@ export class WebHub {
     }
   }
 
+  updatesChanged(summary: import('../../core/update.js').UpdateBadgeSummary): void {
+    const frame: ServerFrame = { type: 'updates-changed', summary }
+    for (const chat of this.chats.values()) {
+      for (const client of chat.clients) client.send(frame)
+    }
+  }
+
   /**
    * A session started or ended a turn: told by the runtime, which every turn goes
    * through, so a turn a gateway or a routine ran arrives here the same way as one a

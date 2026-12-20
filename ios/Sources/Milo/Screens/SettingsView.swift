@@ -119,6 +119,14 @@ struct SettingsView: View {
                     category("Sessions", icon: "clock.arrow.circlepath") {
                         SessionsSettingsView()
                     }
+                    category(
+                        "Updates",
+                        icon: "arrow.down.circle",
+                        badgeDot: model.updateSummary?.active == true,
+                        badgeCount: model.updateSummary?.active == true ? nil : model.updateSummary?.incoming
+                    ) {
+                        UpdatesSettingsView()
+                    }
                 }
 
                 Section("Daemon") {
@@ -195,6 +203,8 @@ struct SettingsView: View {
         _ title: String,
         icon: String,
         warning: String? = nil,
+        badgeDot: Bool = false,
+        badgeCount: Int? = nil,
         @ViewBuilder destination: () -> Destination
     ) -> some View {
         NavigationLink {
@@ -217,6 +227,20 @@ struct SettingsView: View {
                     }
                     .font(MiloTheme.Text.small)
                     .foregroundStyle(MiloTheme.warning)
+                } else if badgeDot {
+                    Spacer(minLength: 0)
+                    Circle()
+                        .fill(MiloTheme.accent)
+                        .frame(width: 7, height: 7)
+                } else if let badgeCount, badgeCount > 0 {
+                    Spacer(minLength: 0)
+                    Text(UpdateFormatting.count(badgeCount))
+                        .font(MiloTheme.Text.meta.monospaced().weight(.semibold))
+                        .foregroundStyle(MiloTheme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(MiloTheme.accent.opacity(0.14), in: Capsule())
+                        .monospacedDigit()
                 }
             }
         }

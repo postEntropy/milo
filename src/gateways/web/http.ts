@@ -165,6 +165,7 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
     current: () => currentToken,
     apply: applyWebToken,
   })
+  settings.startUpdateAutoCheck()
   const webSocketServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 })
   const extensionWsServer = new WebSocketServer({ noServer: true, maxPayload: EXTENSION_MAX_PAYLOAD_BYTES })
   const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024
@@ -359,6 +360,7 @@ export async function startWebServer(options: WebServerOptions): Promise<Running
     crewChanged: () => hub.crewChanged(),
     triggersChanged: () => hub.triggersChanged(),
     stop: () => new Promise<void>((resolve, reject) => {
+      settings.stopUpdateAutoCheck()
       hub.close()
       // A page left open holds a keep-alive connection and a websocket, and
       // `server.close()` only calls back once every connection has ended — so the
@@ -958,7 +960,7 @@ export async function readRawBody(request: IncomingMessage, limit: number = MAX_
 function apiErrorStatus(message: string): number {
   if (/is not available\.?$/i.test(message)) return 503
   if (/has that id\.?$|not found\.?$|no bot has that id|no trigger has that id|no delegated work/i.test(message)) return 404
-  if (/already working|still working|not working|current run|currently running|already running|not accepting guidance|cannot be (paused|resumed|edited)|already finished/i.test(message)) return 409
+  if (/already working|still working|not working|current run|currently running|already running|in progress|not accepting guidance|cannot be (paused|resumed|edited)|already finished/i.test(message)) return 409
   if (/^could not read /i.test(message)) return 500
   return 400
 }

@@ -2,7 +2,7 @@
 export const settingsSections = [
   ['provider', 'cpu', 'Provider & model'], ['keys', 'key', 'API keys'], ['display', 'palette', 'Appearance'],
   ['tools', 'settings', 'Tools'], ['mcp', 'mcp', 'MCP'], ['skills', 'spark', 'Skills'], ['memory', 'database', 'Memory'], ['permissions', 'shield', 'Permissions'],
-  ['sessions', 'history', 'Sessions'], ['gateways', 'server', 'Gateways'], ['web', 'globe', 'Web'],
+  ['sessions', 'history', 'Sessions'], ['gateways', 'server', 'Gateways'], ['web', 'globe', 'Web'], ['updates', 'download', 'Updates'],
 ] as const
 
 export type SettingsSectionId = (typeof settingsSections)[number][0]
@@ -14,7 +14,7 @@ export const settingsSectionGroups: ReadonlyArray<{
 }> = [
   { label: 'General', ids: ['provider', 'keys', 'display'] },
   { label: 'Agent', ids: ['tools', 'mcp', 'skills', 'memory', 'permissions'] },
-  { label: 'System', ids: ['sessions', 'gateways', 'web'] },
+  { label: 'System', ids: ['sessions', 'gateways', 'web', 'updates'] },
 ]
 
 /** The section a settings path names, e.g. `/settings/display`; null for a plain `/settings`. */

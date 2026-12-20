@@ -138,7 +138,13 @@ struct MainTabView: View {
 
             ForEach(pinnedStore.items) { item in
                 let tab = AppTab.pinned(item)
-                tabBarButton(tab: tab, label: item.title) { active in
+                let showUpdateOnPinned = item == .settings ? model.updateSummary : nil
+                tabBarButton(
+                    tab: tab,
+                    label: item.title,
+                    badgeDot: showUpdateOnPinned?.active == true,
+                    badgeCount: showUpdateOnPinned?.active == true ? nil : showUpdateOnPinned?.incoming
+                ) { active in
                     if item == .crew {
                         Image(uiImage: TabIconCache.crewImage(filled: active))
                     } else {
@@ -147,7 +153,13 @@ struct MainTabView: View {
                 }
             }
 
-            tabBarButton(tab: .hub, label: "Hub") { active in
+            let showUpdateOnHub = !pinnedStore.contains(.settings) ? model.updateSummary : nil
+            tabBarButton(
+                tab: .hub,
+                label: "Hub",
+                badgeDot: showUpdateOnHub?.active == true,
+                badgeCount: showUpdateOnHub?.active == true ? nil : showUpdateOnHub?.incoming
+            ) { active in
                 tabIcon(systemName: "square.grid.2x2", label: "Hub", filled: active)
             }
         }
@@ -159,6 +171,8 @@ struct MainTabView: View {
     private func tabBarButton<Icon: View>(
         tab: AppTab,
         label: String,
+        badgeDot: Bool = false,
+        badgeCount: Int? = nil,
         @ViewBuilder icon: (Bool) -> Icon
     ) -> some View {
         let active = selectedTab == tab
@@ -177,6 +191,22 @@ struct MainTabView: View {
                 }
                 icon(active)
                     .foregroundStyle(active ? MiloTheme.accent : MiloTheme.muted)
+                    .overlay(alignment: .topTrailing) {
+                        if badgeDot {
+                            Circle()
+                                .fill(MiloTheme.accent)
+                                .frame(width: 7, height: 7)
+                                .offset(x: 6, y: -3)
+                        } else if let badgeCount, badgeCount > 0 {
+                            Text(UpdateFormatting.count(badgeCount))
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .foregroundStyle(MiloTheme.accentOn)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(MiloTheme.accent, in: Capsule())
+                                .offset(x: 12, y: -6)
+                        }
+                    }
             }
             .frame(maxWidth: .infinity)
             .frame(height: 44)

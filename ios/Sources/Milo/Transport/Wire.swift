@@ -659,6 +659,7 @@ enum ServerFrame: Decodable {
     case routinesChanged
     case crewChanged
     case triggersChanged
+    case updatesChanged(UpdateBadgeSummary)
     /// A session's turn began or ended somewhere in the install: re-read the list that
     /// shows it running.
     case sessionsChanged
@@ -674,7 +675,7 @@ enum ServerFrame: Decodable {
     private enum CodingKeys: String, CodingKey {
         case type, id, text, turnId, event, request, expiresAt, allowed, status, raw, rawNoOutput, sources, says
         case busy, queued, plan, jobs, items, message, panel, messages, retryPendingId, requestId, ok, error, steered
-        case sync, palette, project
+        case sync, palette, project, summary
     }
 
     init(from decoder: Decoder) throws {
@@ -740,6 +741,8 @@ enum ServerFrame: Decodable {
         case "routines-changed": self = .routinesChanged
         case "crew-changed": self = .crewChanged
         case "triggers-changed": self = .triggersChanged
+        case "updates-changed":
+            self = .updatesChanged(try container.decode(UpdateBadgeSummary.self, forKey: .summary))
         case "sessions-changed": self = .sessionsChanged
         case "work-changed": self = .workChanged
         // Absent and null are the same thing here: nothing is open, which is the panel

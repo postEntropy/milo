@@ -542,6 +542,7 @@ final class AppModel {
             Task { await refreshTaskLists() }
             Task { await refreshProjects() }
             Task { await refreshRoutines() }
+            Task { await refreshUpdateSummary() }
         case .idle:
             clearHold()
         case .refused, .unreadable:
@@ -2104,6 +2105,8 @@ final class AppModel {
     private(set) var googleEnabled = false
     private(set) var googleReport: GoogleReport?
     private(set) var extensionGuide: SettingsOverview.ExtensionGuide?
+    private(set) var updateSummary: UpdateBadgeSummary?
+    private(set) var updatesTick = 0
     private(set) var browserEnabled = false
     private(set) var browserHeadless = false
     private(set) var browserChromePath: String?
@@ -2232,6 +2235,7 @@ final class AppModel {
             googleReport = overview.google
 
             extensionGuide = overview.extensionGuide
+            updateSummary = overview.updates
             browserEnabled = overview.config?.browser?.enabled ?? false
             browserHeadless = overview.config?.browser?.headless ?? false
             browserChromePath = overview.config?.browser?.chromePath
@@ -2261,6 +2265,64 @@ final class AppModel {
                 settingsError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }
+    }
+
+    func refreshUpdateSummary() async {
+        guard let account else { return }
+        if let summary = try? await MiloApi.updateSummary(account) {
+            updateSummary = summary
+        }
+    }
+
+    func setUpdateCheckInterval(_ minutes: Int) async throws -> Int {
+        guard let account else { throw ApiError.badAddress }
+        let res = try await MiloApi.setUpdateCheckInterval(account, minutes: minutes)
+        updateSummary = res.summary
+        return res.checkIntervalMinutes
+    }
+
+    func loadUpdateStatus() async throws -> UpdateOverview {
+        guard let account else { throw ApiError.badAddress }
+        let status = try await MiloApi.updateStatus(account)
+        let incoming = (status.lastCheck?.upToDate == false) ? (status.lastCheck?.incoming ?? 0) : 0
+        updateSummary = UpdateBadgeSummary(
+            version: status.installed.version,
+            commit: status.installed.commit,
+            branch: status.installed.branch == "HEAD" ? nil : status.installed.branch,
+            active: status.active,
+            hasUpdate: incoming > 0,
+            incoming: incoming,
+            canRollback: status.rollbackTarget != nil,
+            checkIntervalMinutes: status.checkIntervalMinutes
+        )
+        return status
+    }
+
+    func checkForUpdates() async throws -> UpdateCheckResult {
+        guard let account else { throw ApiError.badAddress }
+        let result = try await MiloApi.updateCheck(account)
+        let incoming = result.upToDate ? 0 : result.incoming
+        updateSummary = UpdateBadgeSummary(
+            version: updateSummary?.version ?? "",
+            commit: result.currentCommit,
+            branch: result.branch,
+            active: updateSummary?.active ?? false,
+            hasUpdate: incoming > 0,
+            incoming: incoming,
+            canRollback: updateSummary?.canRollback ?? false,
+            checkIntervalMinutes: updateSummary?.checkIntervalMinutes
+        )
+        return result
+    }
+
+    func startUpdate(force: Bool = false) async throws -> UpdateLaunchResponse {
+        guard let account else { throw ApiError.badAddress }
+        return try await MiloApi.updateStart(account, force: force)
+    }
+
+    func rollbackUpdate() async throws -> UpdateLaunchResponse {
+        guard let account else { throw ApiError.badAddress }
+        return try await MiloApi.updateRollback(account)
     }
 
     func setEffort(_ value: String) async {
@@ -3230,6 +3292,9 @@ final class AppModel {
         case .triggersChanged:
             crewTick += 1
             Task { await refreshCrewBots() }
+        case .updatesChanged(let summary):
+            updateSummary = summary
+            updatesTick += 1
         case .sessionsChanged:
             // A session started, stopped, or changed folder anywhere in the install:
             // refresh both recent folders and sessions, and notify open folder inspectors.

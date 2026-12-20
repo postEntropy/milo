@@ -169,6 +169,21 @@ struct HubView: View {
                     .foregroundStyle(MiloTheme.foreground)
                     .lineLimit(1)
                 Spacer(minLength: 0)
+                if item == .settings, let summary = model.updateSummary {
+                    if summary.active {
+                        Circle()
+                            .fill(MiloTheme.accent)
+                            .frame(width: 7, height: 7)
+                    } else if summary.incoming > 0 {
+                        Text(UpdateFormatting.count(summary.incoming))
+                            .font(MiloTheme.Text.meta.monospaced().weight(.semibold))
+                            .foregroundStyle(MiloTheme.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(MiloTheme.accent.opacity(0.14), in: Capsule())
+                            .monospacedDigit()
+                    }
+                }
                 if pinned {
                     Image(systemName: "pin")
                         .font(.system(size: 12, weight: .semibold))

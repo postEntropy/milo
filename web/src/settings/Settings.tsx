@@ -19,6 +19,8 @@ import { MobileModelSheet } from './MobileModelPicker.js'
 import { DisplayPreview } from './DisplayPreview.js'
 import { Disclosure, Segmented, SettingRow, SettingsGroup, SettingStack, Switch } from './Controls.js'
 import { SkillDrawer, type SkillDrawerTarget } from './SkillDrawer.js'
+import { UpdatesSection } from './Updates.js'
+import { formatUpdateCount, type UpdateBadgeSummary } from '../../../src/core/update.ts'
 import { MiloMark } from '../ui/MiloMark.js'
 import {
   COLOR_PALETTES,
@@ -184,6 +186,7 @@ function CopyPathButton({ path, label = 'Copy path', className }: { path: string
 
 type SettingsData = {
   extensionGuide?: ExtensionGuide
+  updates?: UpdateBadgeSummary
   config: SettingsConfig
   auth: Record<string, Record<string, { set: boolean; masked?: string }>>
   webToken?: { source: WebTokenSource; masked: string }
@@ -389,7 +392,7 @@ function ChatGptAccount({ status, onChanged }: { status?: ChatGptStatus; onChang
   )
 }
 
-export function Settings({ section, onSection, chatId, sessionId, onClose, onSessionChange, onOpenSession, onStartSession, theme, onThemeChange, palette = DEFAULT_COLOR_PALETTE, paletteSync = false, onPaletteChange, onPaletteSyncChange, onPaletteStateLoaded, onDirtyChange, onWebTokenChange }: {
+export function Settings({ section, onSection, chatId, sessionId, onClose, onSessionChange, onOpenSession, onStartSession, theme, onThemeChange, palette = DEFAULT_COLOR_PALETTE, paletteSync = false, onPaletteChange, onPaletteSyncChange, onPaletteStateLoaded, onDirtyChange, onWebTokenChange, updateBadge, updatesTick = 0, onUpdateBadgeChange }: {
   section: string | null
   onSection(section: string | null): void
   chatId: string
@@ -407,6 +410,9 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   onPaletteStateLoaded?(state: PaletteState): void
   onDirtyChange?(dirty: boolean): void
   onWebTokenChange?(): void
+  updateBadge?: UpdateBadgeSummary | null
+  updatesTick?: number
+  onUpdateBadgeChange?(summary: UpdateBadgeSummary): void
 }) {
   const [data, setData] = useState<SettingsData | null>(null)
   const [draft, setDraft] = useState<SettingsConfig | null>(null)
@@ -895,6 +901,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
       {(!phone || current === null) && <SettingsIndex
         current={current}
         isDirty={isSectionDirty}
+        updateBadge={updateBadge ?? data.updates}
         onSelect={onSection}
         onBack={onClose}
       >{phone && notices}</SettingsIndex>}
@@ -2806,6 +2813,17 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
             </div>
           </Section>
 
+          {/* ── Updates ──────────────────────────────────────────────── */}
+          <Section title="Updates" description="Check for new Milo releases, track live progress, or roll back to the previous build." active={current === 'updates'}>
+            <UpdatesSection
+              active={current === 'updates'}
+              refreshTick={updatesTick}
+              onStatusChanged={() => void load()}
+              onBadgeChange={onUpdateBadgeChange}
+              onNotice={setNotice}
+            />
+          </Section>
+
         </div>
         <div
           className={`settings-save${sectionDirty ? ' is-visible' : ''}`}
@@ -2845,9 +2863,10 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
  * screens, and the full-screen index on a phone. Each row carries only its mark and
  * its name — never a duplicate preview of what is configured inside.
  */
-function SettingsIndex({ current, isDirty, onSelect, onBack, children }: {
+function SettingsIndex({ current, isDirty, updateBadge, onSelect, onBack, children }: {
   current: string | null
   isDirty(id: string): boolean
+  updateBadge?: UpdateBadgeSummary
   onSelect(id: string): void
   onBack(): void
   children?: ReactNode
@@ -2869,6 +2888,9 @@ function SettingsIndex({ current, isDirty, onSelect, onBack, children }: {
               if (!entry) return null
               const [, icon, label] = entry
               const dirty = isDirty(id)
+              const isUpdatesRow = id === 'updates'
+              const updateCount = isUpdatesRow ? formatUpdateCount(updateBadge?.incoming) : ''
+              const showUpdateDot = isUpdatesRow && Boolean(updateBadge?.active)
               return (
                 <button
                   type="button"
@@ -2880,6 +2902,16 @@ function SettingsIndex({ current, isDirty, onSelect, onBack, children }: {
                   <Icon name={icon} size={17} />
                   <span className="settings-index-label">{label}</span>
                   {dirty && <span className="settings-index-dirty-dot" title="Unsaved changes" />}
+                  {showUpdateDot ? (
+                    <span className="settings-index-update-dot is-running" title="Update in progress" />
+                  ) : updateCount ? (
+                    <span
+                      className="settings-index-update-badge"
+                      title={`${updateBadge?.incoming ?? 0} update${updateBadge?.incoming === 1 ? '' : 's'} available`}
+                    >
+                      {updateCount}
+                    </span>
+                  ) : null}
                   <Icon className="settings-index-chevron" name="chevron" size={15} />
                 </button>
               )

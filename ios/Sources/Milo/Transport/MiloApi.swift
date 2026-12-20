@@ -711,6 +711,30 @@ enum MiloApi {
     static func jobStatus(_ account: Account, id: String) async throws -> SetupJobStatus {
         try await call("job-status", ["id": id], account: account, as: SetupJobStatus.self)
     }
+
+    static func updateSummary(_ account: Account) async throws -> UpdateBadgeSummary {
+        try await call("update-summary", [:], account: account, as: UpdateBadgeSummary.self, timeout: 6)
+    }
+
+    static func updateStatus(_ account: Account) async throws -> UpdateOverview {
+        try await call("update-status", [:], account: account, as: UpdateOverview.self, timeout: 6)
+    }
+
+    static func updateCheck(_ account: Account) async throws -> UpdateCheckResult {
+        try await call("update-check", [:], account: account, as: UpdateCheckResult.self, timeout: 35)
+    }
+
+    static func setUpdateCheckInterval(_ account: Account, minutes: Int) async throws -> UpdatePreferencesResponse {
+        try await call("update-preferences", ["checkIntervalMinutes": minutes], account: account, as: UpdatePreferencesResponse.self)
+    }
+
+    static func updateStart(_ account: Account, force: Bool = false) async throws -> UpdateLaunchResponse {
+        try await call("update-start", force ? ["force": true] : [:], account: account, as: UpdateLaunchResponse.self)
+    }
+
+    static func updateRollback(_ account: Account) async throws -> UpdateLaunchResponse {
+        try await call("update-rollback", [:], account: account, as: UpdateLaunchResponse.self)
+    }
 }
 
 struct SettingsOverview: Decodable {
@@ -1010,6 +1034,7 @@ struct SettingsOverview: Decodable {
         let status: Status?
     }
     let extensionGuide: ExtensionGuide?
+    let updates: UpdateBadgeSummary?
     let webToken: WebToken?
     let presets: [Preset]?
     let chatgpt: ChatGpt?
@@ -1794,4 +1819,176 @@ struct ProjectRules: Decodable {
         prompt = try container.decodeIfPresent(String.self, forKey: .prompt) ?? ""
     }
 }
+
+struct UpdateBadgeSummary: Decodable, Equatable {
+    let version: String
+    let commit: String?
+    let branch: String?
+    let active: Bool
+    let hasUpdate: Bool
+    let incoming: Int
+    let canRollback: Bool
+    let checkIntervalMinutes: Int?
+}
+
+struct InstallVersionInfo: Decodable, Equatable {
+    let version: String
+    let installRoot: String
+    let isGitRepo: Bool
+    let commit: String?
+    let fullCommit: String?
+    let branch: String?
+    let commitDate: String?
+    let dirty: Bool?
+}
+
+struct UpdateServiceInfo: Decodable, Equatable {
+    let kind: String
+    let installed: Bool
+    let running: Bool
+    let system: Bool
+
+    var label: String {
+        guard installed else { return "Manual server" }
+        let name: String = switch kind {
+        case "systemd": "systemd"
+        case "launchd": "launchd"
+        case "windows": "Task Scheduler"
+        default: "Service"
+        }
+        return running ? "\(name) · running" : "\(name) · stopped"
+    }
+}
+
+struct UpdateReleaseSummary: Decodable, Equatable {
+    let fromCommit: String
+    let toCommit: String
+    let fromBranch: String?
+    let toBranch: String?
+    let release: String
+}
+
+struct UpdateCommit: Decodable, Equatable, Identifiable {
+    let hash: String
+    let area: String?
+    let subject: String
+
+    var id: String { hash }
+}
+
+struct UpdateStep: Decodable, Equatable, Identifiable {
+    let id: String
+    let label: String
+    let status: String
+    let detail: String?
+    let startedAt: Double?
+    let finishedAt: Double?
+    let durationMs: Double?
+}
+
+struct UpdateProgressSnapshot: Decodable, Equatable {
+    let id: String
+    let mode: String
+    let phase: String
+    let startedAt: Double
+    let finishedAt: Double?
+    let durationMs: Double?
+    let percent: Int
+    let currentStep: String?
+    let label: String?
+    let fromCommit: String?
+    let toCommit: String?
+    let branch: String?
+    let incoming: Int?
+    let commits: [UpdateCommit]
+    let steps: [UpdateStep]
+    let notes: [String]
+    let logs: [String]
+    let error: String?
+    let logFile: String?
+    let pid: Int?
+    let restartRequired: Bool?
+    let serviceRestarted: Bool?
+    let outcome: String?
+    let workerStale: Bool?
+}
+
+struct UpdateCheckResult: Decodable, Equatable {
+    let checkedAt: Double
+    let branch: String?
+    let currentCommit: String
+    let remoteCommit: String
+    let incoming: Int
+    let upToDate: Bool
+    let diverged: Bool
+    let dirty: Bool
+    let detached: Bool
+    let commits: [UpdateCommit]
+    let canUpdate: Bool
+    let disabledReason: String?
+}
+
+struct UpdateOverview: Decodable, Equatable {
+    let installed: InstallVersionInfo
+    let service: UpdateServiceInfo
+    let canUpdate: Bool
+    let disabledReason: String?
+    let canRollback: Bool
+    let rollbackTarget: UpdateReleaseSummary?
+    let active: Bool
+    let run: UpdateProgressSnapshot?
+    let lastCheck: UpdateCheckResult?
+    let checkIntervalMinutes: Int?
+}
+
+struct UpdatePreferencesResponse: Decodable, Equatable {
+    let checkIntervalMinutes: Int
+    let summary: UpdateBadgeSummary
+}
+
+struct UpdateLaunchResponse: Decodable, Equatable {
+    let id: String
+    let run: UpdateProgressSnapshot
+}
+
+enum UpdateFormatting {
+    static let intervalOptions: [Int] = [0, 15, 30, 60, 360]
+
+    static func count(_ value: Int?) -> String {
+        guard let value, value > 0 else { return "" }
+        return value > 99 ? "99+" : String(value)
+    }
+
+    static func intervalLabel(_ minutes: Int) -> String {
+        switch minutes {
+        case 0: return "Off"
+        case 15: return "Every 15 min"
+        case 30: return "Every 30 min"
+        case 60: return "Every hour"
+        case 360: return "Every 6 hours"
+        default: return "Every \(minutes) min"
+        }
+    }
+
+    static func duration(_ ms: Double?) -> String {
+        guard let ms, ms.isFinite, ms >= 0 else { return "" }
+        let secs = ms / 1000
+        if secs < 60 { return String(format: "%.1fs", secs) }
+        let mins = Int(secs / 60)
+        let rem = Int((secs.truncatingRemainder(dividingBy: 60)).rounded())
+        return "\(mins)m \(String(format: "%02d", rem))s"
+    }
+
+    static func outcomeLabel(_ outcome: String?) -> String {
+        switch outcome {
+        case "updated": return "Updated"
+        case "switched": return "Switched"
+        case "rebuilt": return "Rebuilt"
+        case "rolled-back": return "Rolled back"
+        case "up-to-date": return "Up to date"
+        default: return "Finished"
+        }
+    }
+}
+
 

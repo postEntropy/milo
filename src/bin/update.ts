@@ -31,7 +31,9 @@ import {
   type UpdateGit,
   writeActivation,
 } from './update-activation.js'
+import { parseCommitList } from '../core/update.js'
 import { UpdateProgress } from './update-progress.js'
+import { UPDATE_RUN_ID_ENV, UPDATE_STATUS_FILE_ENV, UpdateStatusReporter } from './update-status.js'
 
 export interface UpdateIo {
   out(line: string): void
@@ -52,6 +54,8 @@ export interface RunCommandOptions {
 
 export interface UpdateDeps {
   installRoot?: string
+  statusFile?: string
+  runId?: string
   refreshCompletions?: () => unknown
   restart?: (installRoot: string, progress: RestartProgress) => RestartOutcome | Promise<RestartOutcome>
   run?: (
@@ -383,6 +387,7 @@ function commandRunner(
   io: UpdateIo,
   verbose: boolean,
   logFile?: string,
+  reporter?: UpdateStatusReporter,
 ): RunChecked {
   // Production mode prunes the build tools from npm ci.
   const env = { ...process.env, NODE_ENV: 'development' }
@@ -398,15 +403,22 @@ function commandRunner(
   }
   return async (command, args, cwd, allowed = [0]) => {
     const heading = `$ ${command} ${args.join(' ')} (in ${cwd})`
+    reporter?.appendLog(heading)
     let result: CommandOutcome
     try {
       result = await run(command, args, {
         cwd,
         env,
-        onOutput: verbose ? (line, stream) => io[stream === 'stdout' ? 'out' : 'err'](`  ${line}`) : undefined,
+        onOutput: verbose || reporter
+          ? (line, stream) => {
+              if (verbose) io[stream === 'stdout' ? 'out' : 'err'](`  ${line}`)
+              reporter?.appendLog(line)
+            }
+          : undefined,
       })
     } catch (error) {
       await log(`${heading}\n${errorMessage(error)}\n\n`)
+      reporter?.appendLog(errorMessage(error))
       throw error
     }
     await log(`${heading}\n${result.stdout}${result.stderr}\nExit code: ${result.code}\n\n`)
@@ -504,6 +516,7 @@ async function buildCandidate(
   changed: Set<string>,
   run: RunChecked,
   progress: UpdateProgress,
+  reporter?: UpdateStatusReporter,
 ): Promise<UpdateArtifact[]> {
   const files: UpdateArtifact[] = ['cli']
   const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
@@ -518,24 +531,35 @@ async function buildCandidate(
     if (install) {
       const label = name === 'Milo' ? 'dependencies' : 'web UI dependencies'
       progress.start(`Installing ${label}`, `Failed to install ${label}`)
+      if (name === 'Milo') reporter?.startStep('deps', 'Installing dependencies', 'Running npm ci')
+      else reporter?.startStep('build-web', 'Installing web UI dependencies')
       const args = await pathPresent(path.join(stage, lock)) ? ['ci'] : ['install', '--package-lock=false']
       await run(npm, [...args, '--include=dev', '--no-audit', '--no-fund'], targetDir)
       progress.done(`Installed ${label}`)
+      if (name === 'Milo') reporter?.finishStep('deps', 'Installed dependencies')
       files.push(deps)
     } else {
       progress.start(`Copying ${name} dependencies`, `Failed to copy ${name} dependencies`)
+      if (name === 'Milo') reporter?.startStep('deps', 'Copying dependencies', 'Reusing installed packages')
+      else reporter?.startStep('build-web', 'Copying web UI dependencies')
       await fs.cp(liveDeps, stagedDeps, {
         recursive: true,
         verbatimSymlinks: true,
         mode: constants.COPYFILE_FICLONE,
       })
+      if (name === 'Milo') reporter?.finishStep('deps', 'Reused dependencies')
     }
     progress.start(`Building ${name}`, `Failed to build ${name}`)
+    if (name === 'Milo') reporter?.startStep('build-cli', 'Building server & CLI')
+    else reporter?.startStep('build-web', 'Building web UI')
     await run(npm, ['run', 'build'], targetDir)
     if (name === 'Milo') {
       await run(process.execPath, [path.join(stage, 'dist', 'bin', 'cli.js'), '--version'], stage)
+      reporter?.finishStep('build-cli', 'Built server & CLI')
     } else if (!await pathPresent(path.join(stage, 'web', 'dist', 'index.html'))) {
       throw new Error('The web UI build did not produce web/dist/index.html.')
+    } else {
+      reporter?.finishStep('build-web', 'Built web UI')
     }
     progress.done(`Built ${name}`)
   }
@@ -543,28 +567,46 @@ async function buildCandidate(
   await build('Milo', '', 'cliDeps')
   const webChanged = hasWebRelevantChanges(stage, changed)
   if (parsed.noWeb) {
-    progress.note(webChanged
+    const note = webChanged
       ? 'Skipped web UI build (--no-web; web files changed — run `milo update --force` to rebuild later).'
-      : 'Skipped web UI build (--no-web).')
+      : 'Skipped web UI build (--no-web).'
+    progress.note(note)
+    reporter?.skipStep('build-web', 'Skipped (--no-web)')
+    reporter?.addNote(note)
   } else if (parsed.force || webChanged || !await pathPresent(path.join(root, 'web', 'dist', 'index.html'))) {
     await build('web UI', 'web', 'webDeps')
     files.push('web')
   } else {
-    progress.note('Skipped web UI build (no web or shared UI changes).')
+    const note = 'Skipped web UI build (no web or shared UI changes).'
+    progress.note(note)
+    reporter?.skipStep('build-web', 'No web or shared UI changes')
+    reporter?.addNote(note)
   }
   return files
 }
 
-async function restartService(restart: () => Promise<RestartOutcome>, progress: UpdateProgress): Promise<RestartOutcome> {
+async function restartService(
+  restart: () => Promise<RestartOutcome>,
+  progress: UpdateProgress,
+  reporter?: UpdateStatusReporter,
+): Promise<RestartOutcome> {
   progress.start('Checking service', 'Failed to check service')
   const service = await restart()
-  if (service.error) progress.fail()
-  else if (service.restarted) progress.done('Verified service health')
-  else {
+  if (service.error) {
+    progress.fail()
+    reporter?.failCurrentStep(service.error)
+  } else if (service.restarted) {
+    progress.done('Verified service health')
+    reporter?.finishStep('verify', 'Verified service health')
+  } else {
     progress.stop()
-    progress.note(service.installed
+    const note = service.installed
       ? 'Service stopped. Start it with `milo service start`.'
-      : 'If `milo serve` is running, restart it to load the installed build.')
+      : 'If `milo serve` is running, restart it to load the installed build.'
+    progress.note(note)
+    reporter?.skipStep('restart', service.installed ? 'Service stopped' : 'Manual restart required')
+    reporter?.skipStep('verify', 'Not running as managed service')
+    reporter?.addNote(note)
   }
   return service
 }
@@ -578,36 +620,47 @@ async function applyRelease(
   restart: () => Promise<RestartOutcome>,
   progress: UpdateProgress,
   rollback: boolean,
-): Promise<void> {
+  reporter?: UpdateStatusReporter,
+): Promise<RestartOutcome | undefined> {
   progress.start(rollback ? 'Restoring previous release' : 'Activating release',
     rollback ? 'Failed to restore previous release' : 'Failed to activate release')
+  reporter?.startStep('activate', rollback ? 'Restoring release' : 'Activating release')
   await checkActivation(root, state, transaction, git, readRef)
   await writeActivation(state, 'pending', transaction)
   let service: RestartOutcome | undefined
   try {
     await activate(root, state, transaction, git)
     progress.done(rollback ? 'Restored previous release' : 'Activated release')
-    service = await restartService(restart, progress)
+    reporter?.finishStep('activate', rollback ? 'Restored release' : 'Activated release')
+    service = await restartService(restart, progress, reporter)
     if (service.error) throw new Error(`The background service failed to start: ${service.error}`)
     progress.start('Saving release state', 'Failed to save release state')
+    reporter?.startStep('save', 'Saving release state')
     await writeActivation(state, 'current', transaction)
     progress.stop()
+    reporter?.finishStep('save', 'Saved release state')
   } catch (error) {
     progress.fail()
+    reporter?.failCurrentStep(errorMessage(error))
     progress.start('Restoring previous installation', 'Failed to restore previous installation')
+    reporter?.startStep('restore', 'Restoring previous installation')
     try {
       await recoverActivation(root, state, transaction, git, readRef)
     } catch (recoveryError) {
+      reporter?.failStep('restore', errorMessage(recoveryError))
       throw new Error(`${errorMessage(error)}\nRestoring the previous build failed: ${errorMessage(recoveryError)}\nRun \`milo update --rollback\` to retry recovery.`)
     }
     await clearPendingActivation(state)
     progress.done('Restored previous installation')
+    reporter?.finishStep('restore', 'Restored previous installation')
     if (service?.error || service?.restarted) {
       const restored = await restartService(service.retry ?? restart, progress)
       if (restored.error || !restored.restarted) {
         throw new Error(`${errorMessage(error)}\nThe previous build was restored, but the background service did not restart: ${restored.error ?? 'run `milo service start` to start it.'}`)
       }
-      progress.note(`Still running ${transaction.from.commit.slice(0, 7)}`)
+      const note = `Still running ${transaction.from.commit.slice(0, 7)}`
+      progress.note(note)
+      reporter?.addNote(note)
     }
     throw error
   }
@@ -616,6 +669,7 @@ async function applyRelease(
   } catch (error) {
     progress.io.err(`Could not clear the completed update journal: ${errorMessage(error)}`)
   }
+  return service
 }
 
 async function prepareRelease(
@@ -627,8 +681,10 @@ async function prepareRelease(
   git: UpdateGit,
   run: RunChecked,
   progress: UpdateProgress,
+  reporter?: UpdateStatusReporter,
 ): Promise<Activation> {
   progress.start('Preparing release', 'Failed to prepare release')
+  reporter?.startStep('prepare', 'Preparing worktree')
   if (target.checkout.branch) await requireBranchAvailable(git, root, target.checkout.branch)
   const diff = await run('git', ['diff', '--name-only', '-z', before.commit, target.checkout.commit], root)
   const changed = new Set(diff.stdout.split('\0').filter(Boolean))
@@ -638,8 +694,10 @@ async function prepareRelease(
   try {
     await git(['worktree', 'add', '--detach', stage, target.checkout.commit])
     progress.done('Prepared release')
-    const files = await buildCandidate(args, root, stage, changed, run, progress)
+    reporter?.finishStep('prepare', 'Prepared worktree')
+    const files = await buildCandidate(args, root, stage, changed, run, progress, reporter)
     progress.start('Staging build', 'Failed to stage build')
+    reporter?.startStep('stage', 'Staging release')
     const paths = files.map((name) => UPDATE_ARTIFACTS[name])
     const stagedFiles = await run('git', ['ls-files', '--', ...paths], stage)
     if (stagedFiles.stdout.trim() || await git(['ls-files', '--', ...paths])) {
@@ -647,6 +705,7 @@ async function prepareRelease(
     }
     const transaction = await createActivation(root, state, before, target.checkout, target.branchChange, stage, files)
     await pinActivation(git, transaction)
+    reporter?.finishStep('stage', 'Staged release')
     return transaction
   } finally {
     if (await pathPresent(path.join(stage, '.git'))) {
@@ -664,13 +723,16 @@ async function resetPreviousRun(
   git: UpdateGit,
   readRef: ReadRef,
   progress: UpdateProgress,
+  reporter?: UpdateStatusReporter,
 ): Promise<boolean> {
   const pending = await readActivation(state, 'pending')
   const needsRecovery = pending && pending.id !== current?.id
   if (needsRecovery) {
     progress.start('Restoring interrupted update', 'Failed to restore interrupted update')
+    reporter?.startStep('recover', 'Restoring interrupted update')
     await recoverActivation(root, state, pending, git, readRef)
     progress.done('Restored interrupted update')
+    reporter?.finishStep('recover', 'Restored interrupted update')
   }
   if (pending) await clearPendingActivation(state)
   for (const entry of await fs.readdir(state, { withFileTypes: true })) {
@@ -704,10 +766,16 @@ export async function runUpdate(
     return 1
   }
 
+  const statusFile = (deps.statusFile ?? process.env[UPDATE_STATUS_FILE_ENV])?.trim()
+  const runId = (deps.runId ?? process.env[UPDATE_RUN_ID_ENV])?.trim() || randomUUID()
+  const reporter = statusFile && !parsed.check
+    ? new UpdateStatusReporter(statusFile, runId, parsed.rollback ? 'rollback' : 'update')
+    : undefined
+
   progress.title(parsed.rollback)
   const installRoot = deps.installRoot ?? findInstallRoot()
   const rawRun = deps.run ?? defaultRun
-  const initialRun = commandRunner(rawRun, { out, err }, parsed.verbose)
+  const initialRun = commandRunner(rawRun, { out, err }, parsed.verbose, undefined, reporter)
   let unlock: (() => Promise<void>) | undefined
   let logFile: string | undefined
   let exit = 1
@@ -732,10 +800,11 @@ export async function runUpdate(
     try {
       await fs.writeFile(logPath, '', { mode: 0o600 })
       logFile = logPath
+      reporter?.setLogFile(logPath)
     } catch (error) {
       err(`Could not open the update log: ${errorMessage(error)}`)
     }
-    const run = commandRunner(rawRun, { out, err }, parsed.verbose, logFile)
+    const run = commandRunner(rawRun, { out, err }, parsed.verbose, logFile, reporter)
     const gitResult = (args: string[], allowed?: number[]) => run('git', args, root, allowed)
     const git: UpdateGit = (args) => gitResult(args).then(({ stdout }) => stdout.trim())
     const readRef: ReadRef = async (ref) => {
@@ -743,10 +812,14 @@ export async function runUpdate(
       return result.code === 0 ? result.stdout.trim() : null
     }
     const onRestart: RestartProgress = phase => {
-      if (phase === 'restart') progress.start('Restarting service', 'Failed to restart service')
-      else {
+      if (phase === 'restart') {
+        progress.start('Restarting service', 'Failed to restart service')
+        reporter?.startStep('restart', 'Restarting service')
+      } else {
         progress.done('Restarted service')
         progress.start('Verifying service health', 'Failed to verify service health')
+        reporter?.finishStep('restart', 'Restarted service')
+        reporter?.startStep('verify', 'Verifying health')
       }
     }
     const restart = async () => deps.restart
@@ -754,11 +827,15 @@ export async function runUpdate(
       : await restartInstalledServiceIfActive({ installRoot: root }, onRestart)
 
     const current = await readActivation(state, 'current')
-    if (!parsed.check && await resetPreviousRun(root, state, current, git, readRef, progress)) {
-      const service = await restartService(restart, progress)
+    if (!parsed.check && await resetPreviousRun(root, state, current, git, readRef, progress, reporter)) {
+      const service = await restartService(restart, progress, reporter)
       if (service.error) throw new Error(`Recovered the build, but the background service failed to start: ${service.error}`)
       if (parsed.rollback) {
         progress.finish('Rolled back')
+        reporter?.succeed('rolled-back', {
+          serviceRestarted: service.restarted,
+          restartRequired: !service.restarted,
+        })
         exit = 0
         return exit
       }
@@ -769,12 +846,23 @@ export async function runUpdate(
       if (!current) throw new Error('No previous Milo release is available to restore.')
       const transaction = reverseActivation(current)
       const short = await git(['rev-parse', '--short', transaction.to.commit])
-      progress.range(await git(['rev-parse', '--short', transaction.from.commit]), short)
-      await applyRelease(root, state, transaction, git, readRef, restart, progress, true)
+      const fromShort = await git(['rev-parse', '--short', transaction.from.commit])
+      progress.range(fromShort, short)
+      reporter?.setTarget({
+        fromCommit: fromShort,
+        toCommit: short,
+        branch: transaction.to.branch?.slice('refs/heads/'.length),
+      })
+      const service = await applyRelease(root, state, transaction, git, readRef, restart, progress, true, reporter)
       progress.finish('Rolled back')
+      reporter?.succeed('rolled-back', {
+        serviceRestarted: Boolean(service?.restarted),
+        restartRequired: !service?.restarted,
+      })
     } else {
       const before = await readCheckout(git)
       progress.start('Fetching changes', 'Failed to fetch changes')
+      reporter?.startStep('fetch', 'Fetching changes')
       const target = await findTarget(parsed, before, git, gitResult, readRef, progress)
       if (!target) {
         exit = 0
@@ -782,27 +870,51 @@ export async function runUpdate(
       }
       const sameCommit = before.commit === target.checkout.commit
       const sameBranch = before.branch === target.checkout.branch
+      const beforeShort = await git(['rev-parse', '--short', before.commit])
       if (sameCommit && sameBranch && !parsed.force) {
         progress.stop()
-        progress.current(await git(['rev-parse', '--short', before.commit]))
+        progress.current(beforeShort)
+        reporter?.setTarget({
+          fromCommit: beforeShort,
+          toCommit: beforeShort,
+          branch: before.branch?.slice('refs/heads/'.length),
+          incoming: 0,
+          commits: [],
+        })
+        reporter?.finishStep('fetch', 'Already up to date')
+        reporter?.succeed('up-to-date', { serviceRestarted: false, restartRequired: false })
         exit = 0
         return exit
       }
       const after = await git(['rev-parse', '--short', target.checkout.commit])
-      const beforeShort = await git(['rev-parse', '--short', before.commit])
       progress.range(beforeShort, after, target.incoming, parsed.branch || parsed.to ? target.label : '')
       progress.done('Fetched changes')
+      reporter?.setTarget({
+        fromCommit: beforeShort,
+        toCommit: after,
+        branch: target.checkout.branch?.slice('refs/heads/'.length),
+        incoming: target.incoming,
+        commits: parseCommitList(target.commitList),
+      })
+      reporter?.finishStep('fetch', 'Fetched changes')
       let transaction: Activation
       try {
-        transaction = await prepareRelease(root, state, parsed, before, target, git, run, progress)
+        transaction = await prepareRelease(root, state, parsed, before, target, git, run, progress, reporter)
       } catch (error) {
         progress.fail()
         progress.note('Staging stopped before activation.')
+        reporter?.failCurrentStep(errorMessage(error))
+        reporter?.addNote('Staging stopped before activation.')
         throw error
       }
-      await applyRelease(root, state, transaction, git, readRef, restart, progress, false)
+      const service = await applyRelease(root, state, transaction, git, readRef, restart, progress, false, reporter)
+      const outcome = sameCommit && sameBranch ? 'rebuilt' : target.incoming > 0 ? 'updated' : 'switched'
       progress.finish(sameCommit && sameBranch ? 'Rebuilt' : target.incoming > 0 ? 'Updated' : 'Switched')
       progress.commits(target.commitList, target.incoming)
+      reporter?.succeed(outcome, {
+        serviceRestarted: Boolean(service?.restarted),
+        restartRequired: !service?.restarted,
+      })
       try {
         await pruneReleases(state, transaction, git)
       } catch (error) {
@@ -818,6 +930,7 @@ export async function runUpdate(
     return exit
   } catch (error) {
     progress.failure(errorMessage(error), parsed.rollback)
+    reporter?.fail(errorMessage(error))
     if (logFile) {
       try {
         await fs.appendFile(logFile, `Failure: ${errorMessage(error)}\n`)
@@ -829,6 +942,7 @@ export async function runUpdate(
     return exit
   } finally {
     progress.stop()
+    reporter?.dispose()
     try {
       if (logFile && exit === 0) await fs.rm(logFile, { force: true })
     } catch (error) {

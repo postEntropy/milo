@@ -538,6 +538,41 @@ function logReadiness(file: string): () => boolean {
 
 export type RestartProgress = (phase: 'restart' | 'verify') => void
 
+export function detectInstalledService(deps: ServiceDeps = {}): {
+  kind: 'systemd' | 'launchd' | 'windows' | 'none'
+  installed: boolean
+  running: boolean
+  system: boolean
+} {
+  const run = deps.run ?? defaultRun
+  const isPidRunning = deps.isPidRunning ?? defaultIsPidRunning
+  for (const system of [false, true]) {
+    const paths = resolveServicePaths(deps, system)
+    if (paths.platform === 'linux' && existsSync(paths.systemdFile)) {
+      const active = run('systemctl', systemctlArgs(paths.system, ['is-active', '--quiet', SYSTEMD_UNIT_NAME]))
+      return { kind: 'systemd', installed: true, running: active.code === 0, system: paths.system }
+    }
+    if (paths.platform === 'darwin' && existsSync(paths.launchdFile)) {
+      const target = launchdTarget(paths.system, paths.uid)
+      const status = run('launchctl', ['print', target])
+      return {
+        kind: 'launchd',
+        installed: true,
+        running: status.code === 0 && /state = running/.test(status.stdout),
+        system: paths.system,
+      }
+    }
+    if (paths.platform === 'win32' && existsSync(paths.windowsTaskXml)) {
+      const query = run('schtasks', ['/Query', '/TN', paths.windowsTaskName, '/FO', 'LIST'])
+      const pid = readServicePid(paths.windowsPidFile)
+      const running = (pid !== null && isPidRunning(pid)) || (query.code === 0 && isWindowsTaskRunningOutput(query.stdout))
+      return { kind: 'windows', installed: true, running, system: paths.system }
+    }
+    if (paths.system) break
+  }
+  return { kind: 'none', installed: false, running: false, system: false }
+}
+
 export async function restartInstalledServiceIfActive(
   deps: ServiceDeps = {},
   progress?: RestartProgress,

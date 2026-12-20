@@ -2698,3 +2698,538 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
   .an-step-track { display: none; }
   .an-step-name { max-width: none; flex: 1; }
 }
+
+/* ── Updates settings ─────────────────────────────────────────────────────── */
+@keyframes upd-spin {
+  to { transform: rotate(360deg); }
+}
+@keyframes upd-sheen {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+@keyframes upd-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.06); opacity: .82; }
+}
+
+.upd-stack { gap: var(--space-8); }
+.upd-spin { animation: upd-spin 900ms linear infinite; }
+
+.upd-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  border-radius: var(--radius-lg);
+  background: color-mix(in oklab, var(--danger) 10%, var(--surface));
+  padding: var(--space-5) var(--space-6);
+  color: var(--danger);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+.upd-banner > svg.icon { flex: none; }
+.upd-banner > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.upd-banner-dismiss {
+  display: grid;
+  width: var(--control-sm);
+  height: var(--control-sm);
+  flex: none;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--danger);
+  transition: background var(--motion-fast);
+}
+.upd-banner-dismiss:hover { background: color-mix(in oklab, var(--danger) 16%, transparent); }
+
+/* Hero card */
+.upd-hero {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  overflow: hidden;
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  padding: var(--space-8);
+  box-shadow: var(--shadow-sm);
+  transition: background var(--motion-base);
+}
+.upd-hero.is-ready {
+  background: color-mix(in oklab, var(--accent) 6%, var(--surface));
+}
+.upd-hero.is-success {
+  background: color-mix(in oklab, var(--success) 6%, var(--surface));
+}
+.upd-hero.is-error {
+  background: color-mix(in oklab, var(--danger) 6%, var(--surface));
+}
+.upd-hero.is-warn {
+  background: color-mix(in oklab, var(--warn) 7%, var(--surface));
+}
+
+.upd-hero-rail {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: 3px;
+  background: var(--track);
+  overflow: hidden;
+}
+.upd-hero-rail-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width var(--motion-slow) var(--ease-standard), background var(--motion-base);
+}
+.upd-hero.is-success .upd-hero-rail-fill { background: var(--success); }
+.upd-hero.is-error .upd-hero-rail-fill { background: var(--danger); }
+.upd-hero.is-warn .upd-hero-rail-fill { background: var(--warn); }
+.upd-hero-rail-fill.is-animated {
+  background-image: linear-gradient(90deg, var(--accent) 0%, color-mix(in oklab, var(--accent) 62%, #FFFFFF) 50%, var(--accent) 100%);
+  background-size: 200% 100%;
+  animation: upd-sheen 1.8s linear infinite;
+}
+.upd-hero.is-warn .upd-hero-rail-fill.is-animated {
+  background-image: linear-gradient(90deg, var(--warn) 0%, color-mix(in oklab, var(--warn) 62%, #FFFFFF) 50%, var(--warn) 100%);
+}
+
+.upd-hero-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-7);
+  flex-wrap: wrap;
+}
+.upd-hero-identity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  flex: 1;
+  min-width: 220px;
+}
+.upd-mark-shell {
+  position: relative;
+  display: grid;
+  width: 52px;
+  height: 52px;
+  flex: none;
+  place-items: center;
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-sm);
+}
+.upd-mark-shell.is-pulsing {
+  animation: upd-pulse 1.8s ease-in-out infinite;
+}
+.upd-mark-badge {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--accent-on);
+  box-shadow: 0 0 0 2px var(--surface);
+}
+.upd-mark-badge.is-success { background: var(--success); color: #FFFFFF; }
+.upd-mark-badge.is-ready { background: var(--accent); color: var(--accent-on); }
+.upd-mark-badge.is-error { background: var(--danger); color: #FFFFFF; }
+
+.upd-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1;
+}
+.upd-hero-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-4);
+}
+.upd-hero-title {
+  margin: 0;
+  color: var(--fg);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  letter-spacing: -.015em;
+  line-height: 1.25;
+}
+.upd-hero-percent {
+  color: var(--accent);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.upd-hero.is-warn .upd-hero-percent { color: var(--warn); }
+.upd-hero-subtitle {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.upd-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.upd-hero-actions .button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  white-space: nowrap;
+}
+
+.upd-meta-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+.upd-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 26px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--surface-raised);
+  padding: 0 var(--space-5);
+  color: var(--fg-2);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1;
+  transition: background var(--motion-fast), color var(--motion-fast);
+}
+button.upd-chip:hover { background: var(--border-soft); color: var(--fg); }
+button.upd-chip.is-copied {
+  background: color-mix(in oklab, var(--success) 14%, var(--surface-raised));
+  color: var(--success);
+}
+.upd-chip.is-live { color: var(--fg); }
+.upd-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  opacity: .6;
+}
+.upd-live-dot.is-live {
+  background: var(--success);
+  opacity: 1;
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--success) 20%, transparent);
+}
+
+.upd-reconnect-strip,
+.upd-manual-restart {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  padding: var(--space-4) var(--space-6);
+  color: var(--fg-2);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+.upd-manual-restart > span { flex: 1; min-width: 0; }
+.upd-manual-restart code {
+  border-radius: var(--radius-xs);
+  background: var(--surface-warm);
+  padding: 1px var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+}
+.upd-manual-restart.is-error {
+  background: color-mix(in oklab, var(--danger) 10%, var(--surface-raised));
+  color: var(--danger);
+}
+
+.upd-group-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Step progress pipeline */
+.upd-pipeline {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-7);
+  padding: var(--space-7) var(--space-8);
+}
+.upd-progress-bar {
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--track);
+}
+.upd-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  transition: width var(--motion-slow) var(--ease-standard), background var(--motion-base);
+}
+.upd-progress-fill.is-success { background: var(--success); }
+.upd-progress-fill.is-error { background: var(--danger); }
+.upd-progress-fill.is-warn { background: var(--warn); }
+.upd-progress-fill.is-animated {
+  background-image: linear-gradient(90deg, var(--accent) 0%, color-mix(in oklab, var(--accent) 62%, #FFFFFF) 50%, var(--accent) 100%);
+  background-size: 200% 100%;
+  animation: upd-sheen 1.8s linear infinite;
+}
+
+.upd-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.upd-step {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-5);
+  padding: var(--space-3) 0;
+}
+.upd-step:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  left: 9.25px;
+  top: 26px;
+  bottom: -6px;
+  width: 1.5px;
+  background: var(--border-soft);
+}
+.upd-step.is-done:not(:last-child)::before {
+  background: color-mix(in oklab, var(--success) 45%, var(--border-soft));
+}
+.upd-step.is-running:not(:last-child)::before {
+  background: color-mix(in oklab, var(--accent) 40%, var(--border-soft));
+}
+.upd-step-marker {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  place-items: center;
+  margin-top: 0;
+}
+.upd-step-dot {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  border-radius: 50%;
+}
+.upd-step-dot.is-pending {
+  width: 8px;
+  height: 8px;
+  background: var(--border);
+}
+.upd-step-dot.is-skipped {
+  width: 10px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--muted);
+  opacity: .55;
+}
+.upd-step-dot.is-running {
+  width: 18px;
+  height: 18px;
+  background: transparent;
+  box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--accent) 22%, transparent);
+}
+.upd-step-dot.is-running::after {
+  content: '';
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  box-sizing: border-box;
+  border: 2px solid transparent;
+  border-top-color: var(--accent);
+  animation: upd-spin 750ms linear infinite;
+}
+.upd-step-dot.is-done {
+  background: color-mix(in oklab, var(--success) 18%, transparent);
+  color: var(--success);
+}
+.upd-step-dot.is-failed {
+  background: color-mix(in oklab, var(--danger) 18%, transparent);
+  color: var(--danger);
+}
+
+.upd-step-body {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.upd-step-label {
+  color: var(--fg);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.35;
+}
+.upd-step.is-pending .upd-step-label,
+.upd-step.is-skipped .upd-step-label {
+  color: var(--muted);
+  font-weight: 400;
+}
+.upd-step.is-running .upd-step-label {
+  color: var(--fg);
+  font-weight: 600;
+}
+.upd-step.is-failed .upd-step-label {
+  color: var(--danger);
+  font-weight: 600;
+}
+.upd-step-detail {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.upd-step-time {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  padding-top: 2px;
+}
+
+/* Build log disclosure */
+.upd-log-wrap {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-soft);
+}
+.upd-log-wrap .settings-disclosure-summary {
+  padding: var(--space-2) 0;
+  background: transparent;
+  border-radius: 0;
+}
+.upd-log-wrap .settings-disclosure-summary:hover {
+  background: transparent;
+  color: var(--fg);
+}
+.upd-log-box {
+  position: relative;
+  border-radius: var(--radius-md);
+  background: var(--surface-warm);
+  overflow: hidden;
+}
+.upd-log-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: var(--space-3) var(--space-4) 0;
+}
+.upd-log-pre {
+  margin: 0;
+  max-height: 280px;
+  overflow: auto;
+  padding: var(--space-3) var(--space-5) var(--space-5);
+  color: var(--fg-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Commit list */
+.upd-commits {
+  display: flex;
+  flex-direction: column;
+}
+.upd-commit-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-8);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+}
+.upd-commit-row + .upd-commit-row {
+  border-top: 1px solid var(--border-soft);
+}
+.upd-commit-hash {
+  flex: none;
+  border-radius: var(--radius-xs);
+  background: var(--surface-warm);
+  padding: 2px var(--space-3);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+}
+.upd-commit-area {
+  flex: none;
+  border-radius: var(--radius-xs);
+  background: var(--accent-wash);
+  padding: 2px var(--space-3);
+  color: var(--accent);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+}
+.upd-commit-subject {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+.upd-path {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.settings-index-update-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.settings-index-update-dot.is-running {
+  animation: upd-pulse 1.2s ease-in-out infinite;
+}
+.sidebar-update-dot {
+  margin-inline-start: auto;
+}
+.sidebar-badge.is-update,
+.settings-index-update-badge {
+  flex: none;
+  margin-inline-start: auto;
+  border-radius: var(--radius-pill);
+  background: var(--accent-wash);
+  padding: 2px var(--space-4);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+.upd-interval-select {
+  min-width: 148px;
+}
+
+@media (max-width: 620px) {
+  .upd-hero { padding: var(--space-6); }
+  .upd-hero-main { flex-direction: column; align-items: stretch; }
+  .upd-hero-actions { justify-content: flex-start; }
+  .upd-commit-row { flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
+}

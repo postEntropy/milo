@@ -99,6 +99,7 @@ import { WebEmailSettings } from './settings/email.js'
 import { WebWorkSettings } from './settings/work.js'
 import { WebRoutineSettings } from './settings/routines.js'
 import { WebTriggerSettings } from './settings/triggers.js'
+import { WebUpdateSettings } from './settings/update.js'
 import { optionalText, sessionId } from './settings/input.js'
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -117,6 +118,7 @@ export class WebSettings {
   private readonly work: WebWorkSettings
   private readonly routines: WebRoutineSettings
   private readonly triggers: WebTriggerSettings
+  private readonly updates: WebUpdateSettings
 
   /** The sign-in waiting for a browser, so a second click shows the same URL instead of a second server. */
   private chatGpt: ChatGptLogin | ChatGptDeviceLogin | null = null
@@ -140,6 +142,7 @@ export class WebSettings {
       projectUpdated?: (id?: string) => void
       crewChanged?: () => void
       triggersChanged?: () => void
+      updatesChanged?: (summary: import('../../core/update.js').UpdateBadgeSummary) => void
     },
     private readonly webToken?: WebTokenControl,
   ) {
@@ -147,12 +150,29 @@ export class WebSettings {
     this.work = new WebWorkSettings(runtime, cwd)
     this.routines = new WebRoutineSettings(runtime, files?.register ? { register: files.register.bind(files) } : undefined)
     this.triggers = new WebTriggerSettings(runtime, cwd)
+    this.updates = new WebUpdateSettings({
+      onBadgeChanged: (summary) => this.files?.updatesChanged?.(summary),
+    })
+  }
+
+  startUpdateAutoCheck(): void {
+    this.updates.startAutoCheck()
+  }
+
+  stopUpdateAutoCheck(): void {
+    this.updates.stopAutoCheck()
   }
 
   async handle(action: string, body: Record<string, unknown> = {}, context?: { principal?: string }): Promise<unknown> {
     switch (action) {
       case 'overview': return this.overview()
       case 'extension-status': return extensionRelease(this.runtime.browserExtension?.status() ?? { state: 'disconnected' })
+      case 'update-summary': return this.updates.badgeSummary()
+      case 'update-status': return this.updates.status()
+      case 'update-check': return this.updates.check()
+      case 'update-preferences': return this.updates.setPreferences(body)
+      case 'update-start': return this.updates.start({ force: body.force === true })
+      case 'update-rollback': return this.updates.rollback()
       case 'web-token': return this.readWebToken()
       case 'save-config': return this.saveConfig(body)
       case 'set-model': return this.setModel(body)
@@ -455,6 +475,7 @@ export class WebSettings {
       chatgpt: chatGptStatus(),
       providerAccounts: listAllProviderAccounts(),
       extensionGuide: extensionGuide(config.web, this.runtime.browserExtension?.status()),
+      updates: this.updates.badgeSummary(),
       config: sanitizeConfig(config),
       auth: {
         providers: maskRecord(auth.providers),

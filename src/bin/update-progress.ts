@@ -1,5 +1,6 @@
 import process from 'node:process'
 import { stripVTControlCharacters } from 'node:util'
+import { parseCommitLine } from '../core/update.js'
 import type { UpdateIo } from './update.js'
 
 const frames = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
@@ -134,15 +135,11 @@ export class UpdateProgress {
 function formatUpdateCommitLine(line: string, color: boolean): string {
   const trimmed = stripVTControlCharacters(line).trim()
   if (!color || !trimmed) return `  ${trimmed}`
-  const space = trimmed.indexOf(' ')
-  if (space === -1) return `  \x1b[33m${trimmed}\x1b[0m`
-  const hash = trimmed.slice(0, space)
-  const rest = trimmed.slice(space + 1)
-  const colon = rest.indexOf(': ')
-  if (colon > 0 && colon <= 24 && !rest.slice(0, colon).includes(' ')) {
-    const area = rest.slice(0, colon + 1)
-    const subject = rest.slice(colon + 1)
-    return `  \x1b[33m${hash}\x1b[0m \x1b[36m${area}\x1b[0m${subject}`
+  const parsed = parseCommitLine(trimmed)
+  if (!parsed) return `  ${trimmed}`
+  if (!parsed.subject) return `  \x1b[33m${parsed.hash}\x1b[0m`
+  if (parsed.area) {
+    return `  \x1b[33m${parsed.hash}\x1b[0m \x1b[36m${parsed.area}:\x1b[0m ${parsed.subject}`
   }
-  return `  \x1b[33m${hash}\x1b[0m ${rest}`
+  return `  \x1b[33m${parsed.hash}\x1b[0m ${parsed.subject}`
 }
