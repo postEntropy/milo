@@ -2866,7 +2866,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
             <UpdatesSection
               active={current === 'updates'}
               refreshTick={updatesTick}
-              onStatusChanged={() => void load()}
+              onStatusChanged={load}
               onBadgeChange={onUpdateBadgeChange}
               onNotice={setNotice}
             />

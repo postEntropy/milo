@@ -11,7 +11,7 @@ import {
   summarizeBackupEntries,
 } from '../src/core/backup.js'
 import { loadSqlite } from '../src/core/memory/sql.js'
-import { formatInstallVersion, readInstallVersion } from '../src/core/version.js'
+import { formatInstallVersion, readInstallVersion, readInstallVersionAsync } from '../src/core/version.js'
 import { runExport } from '../src/bin/export.js'
 import { runImport } from '../src/bin/import.js'
 
@@ -62,6 +62,31 @@ describe('install version reading', () => {
     expect(info.isGitRepo).toBe(false)
     expect(info.commit).toBeUndefined()
     expect(formatInstallVersion(info)).toBe('0.1.0')
+  })
+
+  it('matches sync and async install version details across clean, dirty, and detached checkouts', async () => {
+    const repo = makeTempDir('milo-ver-async-')
+    writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'milo', version: '0.2.0' }))
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' })
+    execFileSync('git', ['add', 'package.json'], { cwd: repo, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' })
+
+    const syncClean = readInstallVersion(repo)
+    const asyncClean = await readInstallVersionAsync(repo)
+    expect(asyncClean).toEqual(syncClean)
+    expect(syncClean.fullCommit).toMatch(/^[0-9a-f]{40}$/)
+
+    execFileSync('git', ['checkout', '--detach', 'HEAD'], { cwd: repo, stdio: 'ignore' })
+    const detached = await readInstallVersionAsync(repo)
+    expect(detached.branch).toBe('HEAD')
+    expect(detached.dirty).toBe(false)
+
+    writeFileSync(path.join(repo, 'dirty.txt'), 'x')
+    const dirtyDetached = readInstallVersion(repo)
+    expect(dirtyDetached.branch).toBe('HEAD')
+    expect(dirtyDetached.dirty).toBe(true)
   })
 })
 

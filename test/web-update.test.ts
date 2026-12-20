@@ -18,6 +18,7 @@ import {
   updateOutcomeLabel,
 } from '../src/core/update.js'
 import {
+  MISSING_PID_GRACE_MS,
   readUpdateStatus,
   UpdateStatusReporter,
   updateStatusFilePath,
@@ -153,6 +154,38 @@ describe('update status reporter and stale detection', () => {
     expect(snapshot?.workerStale).toBe(true)
     expect(snapshot?.error).toContain('exited unexpectedly')
   })
+
+  it('marks a PID-less running snapshot as failed and stale after the grace period', () => {
+    const dir = temp()
+    const file = updateStatusFilePath(dir)
+    const base = {
+      id: 'no-pid-run',
+      mode: 'update',
+      phase: 'running',
+      percent: 5,
+      commits: [],
+      steps: createInitialSteps('update'),
+      notes: [],
+      logs: [],
+    }
+
+    writeJsonAtomic(file, { ...base, startedAt: Date.now() - 1_000 })
+    const fresh = readUpdateStatus(file)
+    expect(fresh?.phase).toBe('running')
+    expect(fresh?.workerStale).toBeUndefined()
+
+    writeJsonAtomic(file, { ...base, startedAt: Date.now() - MISSING_PID_GRACE_MS - 1_000 })
+    const stale = readUpdateStatus(file)
+    expect(stale?.phase).toBe('failed')
+    expect(stale?.workerStale).toBe(true)
+    expect(stale?.error).toContain('did not report a running process')
+
+    // Invalid or wildly future timestamps must not keep a PID-less run active indefinitely.
+    writeJsonAtomic(file, { ...base, startedAt: Date.now() + MISSING_PID_GRACE_MS + 10_000 })
+    expect(readUpdateStatus(file)?.phase).toBe('failed')
+    writeJsonAtomic(file, { ...base, startedAt: 0 })
+    expect(readUpdateStatus(file)?.phase).toBe('failed')
+  })
 })
 
 describe('WebUpdateSettings controller', () => {
@@ -207,7 +240,7 @@ describe('WebUpdateSettings controller', () => {
     const upToDate = await controller.check()
     expect(upToDate.upToDate).toBe(true)
     expect(upToDate.incoming).toBe(0)
-    expect(controller.badgeSummary().hasUpdate).toBe(false)
+    expect((await controller.badgeSummary()).hasUpdate).toBe(false)
 
     f.pushCommit('settings: add update screen')
     const available = await controller.check()
@@ -215,7 +248,7 @@ describe('WebUpdateSettings controller', () => {
     expect(available.incoming).toBe(1)
     expect(available.commits[0]).toMatchObject({ area: 'settings', subject: 'add update screen' })
 
-    const badge = controller.badgeSummary()
+    const badge = await controller.badgeSummary()
     expect(badge.hasUpdate).toBe(true)
     expect(badge.incoming).toBe(1)
     expect((await controller.status()).lastCheck?.incoming).toBe(1)
@@ -254,6 +287,41 @@ describe('WebUpdateSettings controller', () => {
     expect(launched.run.phase).toBe('running')
 
     await expect(controller.start()).rejects.toThrow('in progress')
+  })
+
+  it('rejects simultaneous start calls while launch is awaiting async checks', async () => {
+    const f = fixture()
+    const spawned: UpdateSpawnRequest[] = []
+    let releaseDetect: (() => void) | undefined
+    const detectEntered = new Promise<void>((resolve) => {
+      releaseDetect = resolve
+    })
+    let allowDetect: (() => void) | undefined
+    const detectGate = new Promise<void>((resolve) => {
+      allowDetect = resolve
+    })
+    const controller = new WebUpdateSettings({
+      installRoot: f.root,
+      detectServiceAsync: async () => {
+        releaseDetect?.()
+        await detectGate
+        return { kind: 'systemd', installed: true, running: true, system: false }
+      },
+      spawnWorker: async (request) => {
+        spawned.push(request)
+        return process.pid
+      },
+    })
+
+    const first = controller.start({ force: true })
+    await detectEntered
+    const second = controller.start({ force: true })
+    allowDetect?.()
+
+    const results = await Promise.allSettled([first, second])
+    expect(results[0]?.status).toBe('fulfilled')
+    expect(results[1]?.status).toBe('rejected')
+    expect(spawned).toHaveLength(1)
   })
 
   it('refuses rollback when no previous release is saved', async () => {
@@ -300,7 +368,7 @@ describe('WebUpdateSettings controller', () => {
     const saved = await controller.setPreferences({ checkIntervalMinutes: 60 })
     expect(saved.checkIntervalMinutes).toBe(60)
     expect(broadcasts).toEqual([60])
-    expect(controller.badgeSummary().checkIntervalMinutes).toBe(60)
+    expect((await controller.badgeSummary()).checkIntervalMinutes).toBe(60)
   })
 
   it('checks automatically in the background and broadcasts newly pushed commits', async () => {
@@ -329,7 +397,76 @@ describe('WebUpdateSettings controller', () => {
     }
 
     expect(updates).toContainEqual({ incoming: 2, hasUpdate: true })
-    expect(controller.badgeSummary().incoming).toBe(2)
+    expect((await controller.badgeSummary()).incoming).toBe(2)
+  })
+
+  it('coalesces concurrent status calls and caches informational service lookups until invalidated', async () => {
+    const f = fixture()
+    let serviceCalls = 0
+    const controller = new WebUpdateSettings({
+      installRoot: f.root,
+      detectServiceAsync: async () => {
+        serviceCalls += 1
+        return { kind: 'systemd', installed: true, running: true, system: false }
+      },
+    })
+
+    const [a, b] = await Promise.all([controller.status(), controller.status()])
+    expect(a.installed.commit).toBe(b.installed.commit)
+    expect(serviceCalls).toBe(1)
+
+    await controller.status()
+    expect(serviceCalls).toBe(1)
+
+    await controller.check()
+    await controller.status()
+    expect(serviceCalls).toBe(2)
+  })
+
+  it('does not let an in-flight status read repopulate the cache after invalidation', async () => {
+    const f = fixture()
+    let serviceCalls = 0
+    let markFirstEntered: (() => void) | undefined
+    let releaseFirst: (() => void) | undefined
+    const firstEntered = new Promise<void>((resolve) => { markFirstEntered = resolve })
+    const controller = new WebUpdateSettings({
+      installRoot: f.root,
+      detectServiceAsync: async () => {
+        serviceCalls += 1
+        if (serviceCalls === 1) {
+          markFirstEntered?.()
+          await new Promise<void>((done) => { releaseFirst = done })
+          return { kind: 'systemd', installed: true, running: false, system: false }
+        }
+        return { kind: 'systemd', installed: true, running: true, system: false }
+      },
+    })
+
+    const pendingStatus = controller.status()
+    await firstEntered
+    await controller.check()
+    releaseFirst?.()
+
+    const staleRead = await pendingStatus
+    expect(staleRead.service.running).toBe(false)
+
+    const freshRead = await controller.status()
+    expect(freshRead.service.running).toBe(true)
+    expect(serviceCalls).toBe(2)
+  })
+
+  it('reads fresh working-tree dirty state on launch even when status is cached', async () => {
+    const f = fixture()
+    const controller = new WebUpdateSettings({
+      installRoot: f.root,
+      detectService: () => ({ kind: 'none', installed: false, running: false, system: false }),
+    })
+
+    const cached = await controller.status()
+    expect(cached.canUpdate).toBe(true)
+
+    writeFileSync(path.join(f.root, 'uncommitted.txt'), 'dirty')
+    await expect(controller.start()).rejects.toThrow('uncommitted changes')
   })
 })
 

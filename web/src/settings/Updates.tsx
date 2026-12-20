@@ -163,11 +163,39 @@ export function UpdatesSection({
   const lastPhaseRef = useRef<UpdateProgressSnapshot['phase'] | null>(null)
   const logRef = useRef<HTMLPreElement | null>(null)
   const loadedOnceRef = useRef(false)
+  const mountedRef = useRef(true)
+  const activeRef = useRef(active)
+  activeRef.current = active
+  const overviewRef = useRef<UpdateOverview | null>(overview)
+  overviewRef.current = overview
+  const sessionGenRef = useRef(0)
+  const abortControllerRef = useRef<AbortController | null>(null)
+  const onStatusChangedRef = useRef(onStatusChanged)
+  onStatusChangedRef.current = onStatusChanged
+  const onBadgeChangeRef = useRef(onBadgeChange)
+  onBadgeChangeRef.current = onBadgeChange
+  const lastBadgeKeyRef = useRef('')
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      sessionGenRef.current += 1
+    }
+  }, [])
+
+  const emitBadgeSummary = useCallback((summary: UpdateBadgeSummary) => {
+    const callback = onBadgeChangeRef.current
+    if (!callback) return
+    const key = `${summary.version}:${summary.commit ?? ''}:${summary.branch ?? ''}:${summary.active}:${summary.hasUpdate}:${summary.incoming}:${summary.canRollback}:${summary.checkIntervalMinutes ?? ''}`
+    if (key === lastBadgeKeyRef.current) return
+    lastBadgeKeyRef.current = key
+    callback(summary)
+  }, [])
 
   const emitBadge = useCallback((next: UpdateOverview) => {
-    if (!onBadgeChange) return
     const incoming = next.lastCheck && !next.lastCheck.upToDate ? next.lastCheck.incoming : 0
-    onBadgeChange({
+    emitBadgeSummary({
       version: next.installed.version,
       commit: next.installed.commit,
       branch: next.installed.branch && next.installed.branch !== 'HEAD' ? next.installed.branch : undefined,
@@ -177,18 +205,29 @@ export function UpdatesSection({
       canRollback: Boolean(next.rollbackTarget),
       checkIntervalMinutes: next.checkIntervalMinutes,
     })
-  }, [onBadgeChange])
+  }, [emitBadgeSummary])
 
   const stopPolling = useCallback(() => {
     if (pollTimer.current !== null) {
       window.clearTimeout(pollTimer.current)
       pollTimer.current = null
     }
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort()
+      abortControllerRef.current = null
+    }
   }, [])
 
-  const fetchStatus = useCallback(async (fromPoll = false): Promise<UpdateOverview | null> => {
+  const fetchStatus = useCallback(async (fromPoll: boolean, gen: number): Promise<UpdateOverview | null> => {
+    if (!mountedRef.current || !activeRef.current || gen !== sessionGenRef.current) return null
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort()
+    }
+    const controller = new AbortController()
+    abortControllerRef.current = controller
     try {
-      const next = await api<UpdateOverview>('update-status')
+      const next = await api<UpdateOverview>('update-status', {}, controller.signal)
+      if (!mountedRef.current || !activeRef.current || gen !== sessionGenRef.current) return null
       reconnectStartedAt.current = null
       setReconnecting(false)
       setReconnectTimedOut(false)
@@ -200,10 +239,11 @@ export function UpdatesSection({
       const nextPhase = next.run?.phase ?? null
       lastPhaseRef.current = nextPhase
       if ((prevPhase === 'running' || prevPhase === 'restarting') && (nextPhase === 'succeeded' || nextPhase === 'failed')) {
-        onStatusChanged?.()
+        onStatusChangedRef.current?.()
       }
       return next
     } catch (err) {
+      if (controller.signal.aborted || !mountedRef.current || !activeRef.current || gen !== sessionGenRef.current) return null
       if (fromPoll && (lastPhaseRef.current === 'running' || lastPhaseRef.current === 'restarting')) {
         if (reconnectStartedAt.current === null) reconnectStartedAt.current = Date.now()
         const elapsed = Date.now() - reconnectStartedAt.current
@@ -211,62 +251,77 @@ export function UpdatesSection({
           setReconnecting(true)
           return null
         }
+        reconnectStartedAt.current = null
         setReconnecting(false)
         setReconnectTimedOut(true)
+        setOverview((cur) => cur ? { ...cur, active: false } : cur)
         setError('Milo did not come back online within 90 seconds. Check `milo service logs` on the host.')
         return null
       }
       setError(message(err))
       return null
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null
+      }
     }
-  }, [emitBadge, onStatusChanged])
+  }, [emitBadge])
 
-  const schedulePoll = useCallback(() => {
+  const schedulePoll = useCallback((gen: number) => {
     stopPolling()
+    if (!mountedRef.current || !activeRef.current || gen !== sessionGenRef.current) return
     pollTimer.current = window.setTimeout(async () => {
-      const next = await fetchStatus(true)
+      pollTimer.current = null
+      if (!mountedRef.current || !activeRef.current || gen !== sessionGenRef.current) return
+      const next = await fetchStatus(true, gen)
+      if (!mountedRef.current || !activeRef.current || gen !== sessionGenRef.current) return
       const stillActive = next
-        ? next.active || next.run?.phase === 'running' || next.run?.phase === 'restarting'
+        ? next.active
         : reconnectStartedAt.current !== null && Date.now() - reconnectStartedAt.current < RECONNECT_WINDOW_MS
-      if (stillActive) schedulePoll()
+      if (stillActive) schedulePoll(gen)
     }, POLL_INTERVAL_MS)
   }, [fetchStatus, stopPolling])
 
   useEffect(() => {
+    void refreshTick
+    const gen = ++sessionGenRef.current
     if (!active) {
       stopPolling()
+      reconnectStartedAt.current = null
+      setReconnecting(false)
       return
     }
-    let cancelled = false
+    const allowReconnect =
+      reconnectStartedAt.current !== null
+      || lastPhaseRef.current === 'running'
+      || lastPhaseRef.current === 'restarting'
     if (!loadedOnceRef.current) setLoading(true)
-    void fetchStatus(false).then((next) => {
-      if (cancelled) return
+    void fetchStatus(allowReconnect, gen).then((next) => {
+      if (!mountedRef.current || !activeRef.current || gen !== sessionGenRef.current) return
       loadedOnceRef.current = true
       setLoading(false)
-      if (next && (next.active || next.run?.phase === 'running' || next.run?.phase === 'restarting')) {
-        schedulePoll()
+      const stillActive = next
+        ? next.active
+        : reconnectStartedAt.current !== null && Date.now() - reconnectStartedAt.current < RECONNECT_WINDOW_MS
+      if (stillActive) {
+        schedulePoll(gen)
       }
     })
     return () => {
-      cancelled = true
+      sessionGenRef.current += 1
       stopPolling()
     }
-  }, [active, fetchStatus, schedulePoll, stopPolling])
-
-  useEffect(() => {
-    if (!active || refreshTick === 0) return
-    void fetchStatus(false)
-  }, [active, refreshTick, fetchStatus])
+  }, [active, refreshTick, fetchStatus, schedulePoll, stopPolling])
 
   const run = overview?.run ?? null
-  const isRunning = Boolean(overview?.active || run?.phase === 'running' || run?.phase === 'restarting' || reconnecting)
+  const isRunning = Boolean(overview?.active || reconnecting)
 
-  // Tick elapsed counters smoothly while a run is active.
+  // Tick elapsed counters smoothly while a run is active and visible.
   useEffect(() => {
-    if (!isRunning) return
+    if (!active || !isRunning) return
     const timer = window.setInterval(() => setNow(Date.now()), 200)
     return () => window.clearInterval(timer)
-  }, [isRunning])
+  }, [active, isRunning])
 
   const logCount = run?.logs.length ?? 0
   // Keep the expanded build log pinned to the newest line during active builds.
@@ -277,14 +332,16 @@ export function UpdatesSection({
 
   async function handleIntervalChange(nextValue: string): Promise<void> {
     const minutes = Number(nextValue) as UpdateCheckIntervalMinutes
+    const gen = sessionGenRef.current
     setSavingInterval(true)
     setError(null)
     try {
       const saved = await api<{ checkIntervalMinutes: UpdateCheckIntervalMinutes; summary: UpdateBadgeSummary }>('update-preferences', {
         checkIntervalMinutes: minutes,
       })
+      if (!mountedRef.current || gen !== sessionGenRef.current) return
       setOverview((cur) => cur ? { ...cur, checkIntervalMinutes: saved.checkIntervalMinutes } : cur)
-      onBadgeChange?.(saved.summary)
+      emitBadgeSummary(saved.summary)
       onNotice?.({
         text: saved.checkIntervalMinutes === 0
           ? 'Automatic update checks turned off.'
@@ -292,33 +349,33 @@ export function UpdatesSection({
         error: false,
       })
     } catch (err) {
-      setError(message(err))
+      if (mountedRef.current && gen === sessionGenRef.current) setError(message(err))
     } finally {
-      setSavingInterval(false)
+      if (mountedRef.current) setSavingInterval(false)
     }
   }
 
   async function handleCheck(): Promise<void> {
+    const gen = sessionGenRef.current
     setChecking(true)
     setError(null)
     try {
       const result = await api<UpdateOverview['lastCheck']>('update-check')
-      setOverview((cur) => {
-        if (!cur) return cur
-        const next = { ...cur, lastCheck: result }
-        emitBadge(next)
-        return next
-      })
-      onStatusChanged?.()
+      if (!mountedRef.current || gen !== sessionGenRef.current) return
+      const current = overviewRef.current
+      const nextOverview = current ? { ...current, lastCheck: result } : null
+      setOverview((cur) => cur ? { ...cur, lastCheck: result } : cur)
+      if (nextOverview) emitBadge(nextOverview)
+      onStatusChangedRef.current?.()
       if (result?.upToDate) {
         onNotice?.({ text: 'Milo is up to date.', error: false })
       } else if (result && result.incoming > 0) {
         onNotice?.({ text: `${result.incoming} new commit${result.incoming === 1 ? '' : 's'} available.`, error: false })
       }
     } catch (err) {
-      setError(message(err))
+      if (mountedRef.current && gen === sessionGenRef.current) setError(message(err))
     } finally {
-      setChecking(false)
+      if (mountedRef.current) setChecking(false)
     }
   }
 
@@ -331,19 +388,21 @@ export function UpdatesSection({
       })
       if (!ok) return
     }
+    const gen = sessionGenRef.current
     setLaunching(true)
     setError(null)
     setReconnectTimedOut(false)
     reconnectStartedAt.current = null
     try {
       const started = await api<{ id: string; run: UpdateProgressSnapshot }>('update-start', force ? { force: true } : {})
+      if (!mountedRef.current || !activeRef.current || gen !== sessionGenRef.current) return
       lastPhaseRef.current = started.run.phase
       setOverview((cur) => cur ? { ...cur, active: true, canUpdate: false, canRollback: false, run: started.run } : cur)
-      schedulePoll()
+      schedulePoll(gen)
     } catch (err) {
-      setError(message(err))
+      if (mountedRef.current) setError(message(err))
     } finally {
-      setLaunching(false)
+      if (mountedRef.current) setLaunching(false)
     }
   }
 
@@ -357,19 +416,21 @@ export function UpdatesSection({
       tone: 'danger',
     })
     if (!ok) return
+    const gen = sessionGenRef.current
     setLaunching(true)
     setError(null)
     setReconnectTimedOut(false)
     reconnectStartedAt.current = null
     try {
       const started = await api<{ id: string; run: UpdateProgressSnapshot }>('update-rollback')
+      if (!mountedRef.current || !activeRef.current || gen !== sessionGenRef.current) return
       lastPhaseRef.current = started.run.phase
       setOverview((cur) => cur ? { ...cur, active: true, canUpdate: false, canRollback: false, run: started.run } : cur)
-      schedulePoll()
+      schedulePoll(gen)
     } catch (err) {
-      setError(message(err))
+      if (mountedRef.current) setError(message(err))
     } finally {
-      setLaunching(false)
+      if (mountedRef.current) setLaunching(false)
     }
   }
 

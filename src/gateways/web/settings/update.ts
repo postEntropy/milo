@@ -5,10 +5,10 @@ import path from 'node:path'
 import process from 'node:process'
 import { promisify } from 'node:util'
 import lockfile from 'proper-lockfile'
-import { detectInstalledService } from '../../../bin/service.js'
+import { detectInstalledServiceAsync } from '../../../bin/service.js'
 import type { Activation } from '../../../bin/update-activation.js'
 import {
-  isProcessAlive,
+  isUpdateRunActive,
   readJsonIfPresent,
   readUpdateCheckCache,
   readUpdatePrefs,
@@ -35,7 +35,7 @@ import {
   type UpdateReleaseSummary,
   type UpdateServiceInfo,
 } from '../../../core/update.js'
-import { findInstallRoot, readInstallVersion } from '../../../core/version.js'
+import { findInstallRoot, readInstallVersion, readInstallVersionAsync, type InstallVersionInfo } from '../../../core/version.js'
 import { errorMessage } from '../../../util/errors.js'
 
 const execFileAsync = promisify(execFile)
@@ -43,6 +43,7 @@ const execFileAsync = promisify(execFile)
 const GIT_TIMEOUT_MS = 30_000
 const LOCK_STALE_MS = 120_000
 const AUTO_CHECK_INITIAL_DELAY_MS = 10_000
+const INFO_CACHE_TTL_MS = 10_000
 
 export interface UpdateSpawnRequest {
   installRoot: string
@@ -57,6 +58,7 @@ export interface UpdateSpawnRequest {
 export interface WebUpdateDeps {
   installRoot?: string
   detectService?: () => UpdateServiceInfo
+  detectServiceAsync?: () => Promise<UpdateServiceInfo>
   runGit?: (cwd: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>
   spawnWorker?: (request: UpdateSpawnRequest) => Promise<number | undefined>
   onBadgeChanged?: (summary: UpdateBadgeSummary) => void
@@ -192,23 +194,102 @@ function dirtyReason(): string {
 
 export class WebUpdateSettings {
   private readonly installRoot: string
-  private readonly detectService: () => UpdateServiceInfo
+  private readonly detectServiceAsync: () => Promise<UpdateServiceInfo>
   private readonly runGit: NonNullable<WebUpdateDeps['runGit']>
   private readonly spawnWorker: NonNullable<WebUpdateDeps['spawnWorker']>
   private readonly onBadgeChanged?: (summary: UpdateBadgeSummary) => void
   private readonly autoCheckInitialDelayMs: number
   private checkInFlight: Promise<UpdateCheckResult> | null = null
+  private statusInFlight: Promise<UpdateOverview> | null = null
+  private badgeInFlight: Promise<UpdateBadgeSummary> | null = null
+  private launchInFlight = false
+  private installedInFlight: { gen: number; promise: Promise<InstallVersionInfo> } | null = null
+  private serviceInFlight: { gen: number; promise: Promise<UpdateServiceInfo> } | null = null
+  private infoCacheGen = 0
+  private installedCache: { value: InstallVersionInfo; expiresAt: number } | null = null
+  private serviceCache: { value: UpdateServiceInfo; expiresAt: number } | null = null
+  private lastKnownActive = false
   private autoCheckTimer: NodeJS.Timeout | null = null
   private autoCheckEnabled = false
   private lastBroadcastKey = ''
 
   constructor(deps: WebUpdateDeps = {}) {
     this.installRoot = deps.installRoot ?? findInstallRoot()
-    this.detectService = deps.detectService ?? (() => detectInstalledService({ installRoot: this.installRoot }))
+    this.detectServiceAsync = deps.detectServiceAsync
+      ?? (deps.detectService
+        ? async () => deps.detectService!()
+        : () => detectInstalledServiceAsync({ installRoot: this.installRoot }))
     this.runGit = deps.runGit ?? defaultRunGit
     this.spawnWorker = deps.spawnWorker ?? defaultSpawnWorker
     this.onBadgeChanged = deps.onBadgeChanged
     this.autoCheckInitialDelayMs = deps.autoCheckInitialDelayMs ?? AUTO_CHECK_INITIAL_DELAY_MS
+  }
+
+  private invalidateInfoCache(): void {
+    this.infoCacheGen += 1
+    this.installedCache = null
+    this.serviceCache = null
+    this.installedInFlight = null
+    this.serviceInFlight = null
+  }
+
+  private async readCachedInstalledAsync(): Promise<InstallVersionInfo> {
+    const now = Date.now()
+    if (this.installedCache && this.installedCache.expiresAt > now) {
+      return this.installedCache.value
+    }
+    const gen = this.infoCacheGen
+    if (this.installedInFlight && this.installedInFlight.gen === gen) {
+      return this.installedInFlight.promise
+    }
+    const promise = readInstallVersionAsync(this.installRoot).then((value) => {
+      if (this.infoCacheGen === gen) {
+        this.installedCache = { value, expiresAt: Date.now() + INFO_CACHE_TTL_MS }
+      }
+      return value
+    })
+    const entry = { gen, promise }
+    this.installedInFlight = entry
+    try {
+      return await promise
+    } finally {
+      if (this.installedInFlight === entry) {
+        this.installedInFlight = null
+      }
+    }
+  }
+
+  private async readCachedServiceAsync(): Promise<UpdateServiceInfo> {
+    const now = Date.now()
+    if (this.serviceCache && this.serviceCache.expiresAt > now) {
+      return this.serviceCache.value
+    }
+    const gen = this.infoCacheGen
+    if (this.serviceInFlight && this.serviceInFlight.gen === gen) {
+      return this.serviceInFlight.promise
+    }
+    const promise = this.detectServiceAsync().then((value) => {
+      if (this.infoCacheGen === gen) {
+        this.serviceCache = { value, expiresAt: Date.now() + INFO_CACHE_TTL_MS }
+      }
+      return value
+    })
+    const entry = { gen, promise }
+    this.serviceInFlight = entry
+    try {
+      return await promise
+    } finally {
+      if (this.serviceInFlight === entry) {
+        this.serviceInFlight = null
+      }
+    }
+  }
+
+  private noteActiveTransition(active: boolean): void {
+    if (this.lastKnownActive && !active) {
+      this.invalidateInfoCache()
+    }
+    this.lastKnownActive = active
   }
 
   private resolveStateDir(): string | null {
@@ -236,21 +317,37 @@ export class WebUpdateSettings {
   }
 
   private isRunActive(snapshot: UpdateProgressSnapshot | null): boolean {
-    if (!snapshot) return false
-    if (snapshot.phase !== 'running' && snapshot.phase !== 'restarting') return false
-    if (snapshot.workerStale) return false
-    if (snapshot.pid) return isProcessAlive(snapshot.pid)
-    // Transient systemd unit may not record its PID until the worker boots.
-    return Date.now() - snapshot.startedAt < 15_000
+    return isUpdateRunActive(snapshot)
   }
 
   private currentIntervalMinutes(stateDir: string | null): UpdateCheckIntervalMinutes {
     return stateDir ? readUpdatePrefs(stateDir).checkIntervalMinutes : DEFAULT_UPDATE_CHECK_INTERVAL_MINUTES
   }
 
-  private notifyBadgeChanged(force = false): void {
+  private buildBadgeSummary(
+    installed: InstallVersionInfo,
+    stateDir: string | null,
+    active: boolean,
+  ): UpdateBadgeSummary {
+    const current = stateDir ? readJsonIfPresent<Activation>(path.join(stateDir, 'current.json')) : null
+    const cache = stateDir ? readUpdateCheckCache(stateDir) : null
+    const cacheFresh = cache && installed.commit && cache.currentCommit === installed.commit
+    const incoming = cacheFresh && !cache.upToDate ? cache.incoming : 0
+    return {
+      version: installed.version,
+      commit: installed.commit,
+      branch: installed.branch && installed.branch !== 'HEAD' ? installed.branch : undefined,
+      active,
+      hasUpdate: incoming > 0,
+      incoming,
+      canRollback: Boolean(current),
+      checkIntervalMinutes: this.currentIntervalMinutes(stateDir),
+    }
+  }
+
+  private async notifyBadgeChangedAsync(force = false): Promise<void> {
     if (!this.onBadgeChanged) return
-    const summary = this.badgeSummary()
+    const summary = await this.badgeSummary()
     const key = `${summary.version}:${summary.commit ?? ''}:${summary.incoming}:${summary.hasUpdate}:${summary.active}:${summary.canRollback}:${summary.checkIntervalMinutes ?? ''}`
     if (!force && key === this.lastBroadcastKey) return
     this.lastBroadcastKey = key
@@ -308,7 +405,7 @@ export class WebUpdateSettings {
 
   private async runBackgroundCheck(): Promise<void> {
     try {
-      const installed = readInstallVersion(this.installRoot)
+      const installed = await readInstallVersionAsync(this.installRoot)
       if (!installed.isGitRepo || installed.branch === 'HEAD') return
       const resolved = await this.resolveStateDirAsync()
       if (!resolved) return
@@ -332,44 +429,59 @@ export class WebUpdateSettings {
     const resolved = await this.resolveStateDirAsync()
     if (!resolved) throw new Error(notGitReason(this.installRoot))
     writeUpdatePrefs(resolved.stateDir, { checkIntervalMinutes: minutes })
+    this.invalidateInfoCache()
     if (this.autoCheckEnabled) this.scheduleNextAutoCheck(false)
-    this.notifyBadgeChanged(true)
-    return { checkIntervalMinutes: minutes, summary: this.badgeSummary() }
+    const summary = await this.badgeSummary()
+    await this.notifyBadgeChangedAsync(true)
+    return { checkIntervalMinutes: minutes, summary }
   }
 
   /** Fast local summary for Settings `overview`, `update-summary`, and live broadcasts. Never contacts GitHub. */
-  badgeSummary(): UpdateBadgeSummary {
-    const installed = readInstallVersion(this.installRoot)
-    const stateDir = this.resolveStateDir()
-    const current = stateDir ? readJsonIfPresent<Activation>(path.join(stateDir, 'current.json')) : null
-    const run = stateDir ? readUpdateStatus(updateStatusFilePath(stateDir)) : null
-    const cache = stateDir ? readUpdateCheckCache(stateDir) : null
-    const active = this.isRunActive(run)
-    const cacheFresh = cache && installed.commit && cache.currentCommit === installed.commit
-    const incoming = cacheFresh && !cache.upToDate ? cache.incoming : 0
-    return {
-      version: installed.version,
-      commit: installed.commit,
-      branch: installed.branch && installed.branch !== 'HEAD' ? installed.branch : undefined,
-      active,
-      hasUpdate: incoming > 0,
-      incoming,
-      canRollback: Boolean(current),
-      checkIntervalMinutes: this.currentIntervalMinutes(stateDir),
+  async badgeSummary(): Promise<UpdateBadgeSummary> {
+    if (this.badgeInFlight) return this.badgeInFlight
+    const task = (async () => {
+      const stateDir = this.resolveStateDir()
+      const run = stateDir ? readUpdateStatus(updateStatusFilePath(stateDir)) : null
+      const active = this.isRunActive(run)
+      // Invalidate before reading cached version info so the first summary after an update sees the new commit.
+      this.noteActiveTransition(active)
+      const installed = await this.readCachedInstalledAsync()
+      return this.buildBadgeSummary(installed, stateDir, active)
+    })()
+    this.badgeInFlight = task
+    try {
+      return await task
+    } finally {
+      this.badgeInFlight = null
     }
   }
 
   async status(): Promise<UpdateOverview> {
-    const installed = readInstallVersion(this.installRoot)
-    const service = this.detectService()
+    if (this.statusInFlight) return this.statusInFlight
+    const task = this.readStatus()
+    this.statusInFlight = task
+    try {
+      return await task
+    } finally {
+      this.statusInFlight = null
+    }
+  }
+
+  private async readStatus(): Promise<UpdateOverview> {
     const resolved = await this.resolveStateDirAsync()
     const stateDir = resolved?.stateDir ?? null
+    const run = stateDir ? readUpdateStatus(updateStatusFilePath(stateDir)) : null
+    const active = this.isRunActive(run)
+    this.noteActiveTransition(active)
+
+    const [installed, service] = await Promise.all([
+      this.readCachedInstalledAsync(),
+      this.readCachedServiceAsync(),
+    ])
     const current = stateDir ? readJsonIfPresent<Activation>(path.join(stateDir, 'current.json')) : null
     const rollbackTarget = summarizeRollback(current)
-    const run = stateDir ? readUpdateStatus(updateStatusFilePath(stateDir)) : null
     const cached = stateDir ? readUpdateCheckCache(stateDir) : null
     const lastCheck = cached && installed.commit && cached.currentCommit === installed.commit ? cached : null
-    const active = this.isRunActive(run)
     const checkIntervalMinutes = this.currentIntervalMinutes(stateDir)
 
     let canUpdate = true
@@ -414,7 +526,8 @@ export class WebUpdateSettings {
   }
 
   private async performCheck(): Promise<UpdateCheckResult> {
-    const installed = readInstallVersion(this.installRoot)
+    this.invalidateInfoCache()
+    const installed = await readInstallVersionAsync(this.installRoot)
     const resolved = await this.resolveStateDirAsync()
     if (!installed.isGitRepo || !resolved) {
       throw new Error(notGitReason(this.installRoot))
@@ -498,7 +611,8 @@ export class WebUpdateSettings {
       disabledReason,
     }
     writeUpdateCheckCache(stateDir, result)
-    this.notifyBadgeChanged()
+    this.invalidateInfoCache()
+    await this.notifyBadgeChangedAsync()
     return result
   }
 
@@ -511,7 +625,21 @@ export class WebUpdateSettings {
   }
 
   private async launch(mode: UpdateMode, force: boolean): Promise<{ id: string; run: UpdateProgressSnapshot }> {
-    const installed = readInstallVersion(this.installRoot)
+    if (this.launchInFlight) {
+      throw new Error('Another Milo update is in progress. Wait for it to finish before retrying.')
+    }
+    this.launchInFlight = true
+    try {
+      return await this.performLaunch(mode, force)
+    } finally {
+      this.launchInFlight = false
+    }
+  }
+
+  private async performLaunch(mode: UpdateMode, force: boolean): Promise<{ id: string; run: UpdateProgressSnapshot }> {
+    // Always read fresh working-tree state before launching an update or rollback.
+    this.invalidateInfoCache()
+    const installed = await readInstallVersionAsync(this.installRoot)
     const resolved = await this.resolveStateDirAsync()
     if (!installed.isGitRepo || !resolved) {
       throw new Error(notGitReason(this.installRoot))
@@ -544,7 +672,7 @@ export class WebUpdateSettings {
       throw new Error('Detached HEAD. Switch to a branch before updating from this screen.')
     }
 
-    const service = this.detectService()
+    const service = await this.detectServiceAsync()
     const id = randomUUID()
     const snapshot = createInitialUpdateSnapshot(id, mode)
     snapshot.fromCommit = installed.commit
@@ -575,7 +703,8 @@ export class WebUpdateSettings {
       throw new Error(snapshot.error)
     }
 
-    this.notifyBadgeChanged(true)
+    this.invalidateInfoCache()
+    await this.notifyBadgeChangedAsync(true)
     return { id, run: snapshot }
   }
 }

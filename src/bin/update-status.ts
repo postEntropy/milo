@@ -22,6 +22,8 @@ export const UPDATE_RUN_ID_ENV = 'MILO_UPDATE_RUN_ID'
 const MAX_LOG_LINES = 160
 const MAX_LINE_LENGTH = 400
 const LOG_FLUSH_INTERVAL_MS = 120
+/** Grace period allowing a freshly launched transient worker to record its PID. */
+export const MISSING_PID_GRACE_MS = 15_000
 
 export function updateStatusFilePath(stateDir: string): string {
   return path.join(stateDir, 'status.json')
@@ -77,23 +79,50 @@ export function isProcessAlive(pid: number | undefined): boolean {
   }
 }
 
+function isWithinMissingPidGrace(startedAt: unknown, now: number): boolean {
+  if (typeof startedAt !== 'number' || !Number.isFinite(startedAt) || startedAt <= 0) return false
+  return Math.abs(now - startedAt) < MISSING_PID_GRACE_MS
+}
+
+/** Shared activity predicate used by both snapshot normalization and server status checks. */
+export function isUpdateRunActive(snapshot: UpdateProgressSnapshot | null, now = Date.now()): boolean {
+  if (!snapshot) return false
+  if (snapshot.phase !== 'running' && snapshot.phase !== 'restarting') return false
+  if (snapshot.workerStale) return false
+  if (snapshot.pid) return isProcessAlive(snapshot.pid)
+  return isWithinMissingPidGrace(snapshot.startedAt, now)
+}
+
 /**
  * Reads the last update snapshot and detects a worker that exited abruptly
- * without writing a terminal phase (e.g. SIGKILL or power loss).
+ * without writing a terminal phase (e.g. SIGKILL or power loss) or never
+ * booted before the PID grace window expired.
  */
-export function readUpdateStatus(filePath: string): UpdateProgressSnapshot | null {
+export function readUpdateStatus(filePath: string, now = Date.now()): UpdateProgressSnapshot | null {
   const snapshot = readJsonIfPresent<UpdateProgressSnapshot>(filePath)
   if (!snapshot) return null
   if (snapshot.phase === 'running' || snapshot.phase === 'restarting') {
+    const durationMs = typeof snapshot.startedAt === 'number' && Number.isFinite(snapshot.startedAt)
+      ? Math.max(0, now - snapshot.startedAt)
+      : 0
     if (snapshot.pid && !isProcessAlive(snapshot.pid)) {
-      const now = Date.now()
       return {
         ...snapshot,
         phase: 'failed',
         workerStale: true,
         finishedAt: now,
-        durationMs: Math.max(0, now - snapshot.startedAt),
+        durationMs,
         error: snapshot.error ?? 'The update process exited unexpectedly before reporting completion. Check the update log or run `milo update --rollback`.',
+      }
+    }
+    if (!snapshot.pid && !isWithinMissingPidGrace(snapshot.startedAt, now)) {
+      return {
+        ...snapshot,
+        phase: 'failed',
+        workerStale: true,
+        finishedAt: now,
+        durationMs,
+        error: snapshot.error ?? 'The update worker did not report a running process before timing out. Check the update log or run `milo update --rollback`.',
       }
     }
   }

@@ -475,7 +475,7 @@ export class WebSettings {
       chatgpt: chatGptStatus(),
       providerAccounts: listAllProviderAccounts(),
       extensionGuide: extensionGuide(config.web, this.runtime.browserExtension?.status()),
-      updates: this.updates.badgeSummary(),
+      updates: await this.updates.badgeSummary(),
       config: sanitizeConfig(config),
       auth: {
         providers: maskRecord(auth.providers),

@@ -210,6 +210,24 @@ export default function App() {
   const [mailConnected, setMailConnected] = useState(false)
   /** Latest local update summary (incoming commit count & active state) for sidebar badge. */
   const [updateBadge, setUpdateBadge] = useState<UpdateBadgeSummary | null>(null)
+  const applyUpdateBadge = useCallback((next: UpdateBadgeSummary): void => {
+    setUpdateBadge((cur) => {
+      if (
+        cur
+        && cur.version === next.version
+        && cur.commit === next.commit
+        && cur.branch === next.branch
+        && cur.active === next.active
+        && cur.hasUpdate === next.hasUpdate
+        && cur.incoming === next.incoming
+        && cur.canRollback === next.canRollback
+        && cur.checkIntervalMinutes === next.checkIntervalMinutes
+      ) {
+        return cur
+      }
+      return next
+    })
+  }, [])
   const [updatesTick, setUpdatesTick] = useState(0)
   /** The section open in Settings; null is the index of them, which a phone shows first. */
   const [settingsSection, setSettingsSection] = useState<string | null>(() => settingsSectionFromPath(location.pathname))
@@ -1792,7 +1810,7 @@ export default function App() {
       </header>
       <Suspense fallback={<div className="panel-state" role="status">Loading…</div>}>
       {view === 'settings'
-        ? <Settings section={settingsSection} onSection={setSettingsSection} chatId={chatId} sessionId={sessionId} onClose={leaveSettings} onSessionChange={handleSessionChange} onOpenSession={(id) => void openSession(id)} onStartSession={startSessionFromSettings} theme={theme} onThemeChange={setTheme} palette={effectivePalette} paletteSync={sharedPalette.sync} onPaletteChange={changePalette} onPaletteSyncChange={changePaletteSync} onPaletteStateLoaded={syncSharedPalette} onDirtyChange={noteDirty} onWebTokenChange={() => socket.reconnect()} updateBadge={updateBadge} updatesTick={updatesTick} onUpdateBadgeChange={setUpdateBadge} />
+        ? <Settings section={settingsSection} onSection={setSettingsSection} chatId={chatId} sessionId={sessionId} onClose={leaveSettings} onSessionChange={handleSessionChange} onOpenSession={(id) => void openSession(id)} onStartSession={startSessionFromSettings} theme={theme} onThemeChange={setTheme} palette={effectivePalette} paletteSync={sharedPalette.sync} onPaletteChange={changePalette} onPaletteSyncChange={changePaletteSync} onPaletteStateLoaded={syncSharedPalette} onDirtyChange={noteDirty} onWebTokenChange={() => socket.reconnect()} updateBadge={updateBadge} updatesTick={updatesTick} onUpdateBadgeChange={applyUpdateBadge} />
         : view === 'routines'
         ? <Routines chatId={chatId} tick={routinesTick} route={routinesRoute} onRoute={setRoutinesRoute} chat={{ messages, thinking, busy, connection: connection.state, turnEnds, pendingPermission, send: askRoutine, decide }} />
         : view === 'analytics'

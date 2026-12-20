@@ -1,12 +1,15 @@
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
+import { promisify } from 'node:util'
 import { readConfig } from '../core/config/load.js'
 import { findInstallRoot } from '../core/version.js'
 import { errorMessage } from '../util/errors.js'
+
+const execFileAsync = promisify(execFile)
 
 export interface ServiceIo {
   out(line: string): void
@@ -153,6 +156,29 @@ function defaultRun(command: string, args: string[], inheritStdio = false): Serv
     code: result.status ?? (result.error ? 1 : 0),
     stdout: typeof result.stdout === 'string' ? result.stdout : '',
     stderr: result.error ? errorMessage(result.error) : (typeof result.stderr === 'string' ? result.stderr : ''),
+  }
+}
+
+async function defaultRunAsync(command: string, args: string[]): Promise<ServiceCommandResult> {
+  try {
+    const result = await execFileAsync(command, args, {
+      encoding: 'utf8',
+      timeout: 5_000,
+      windowsHide: true,
+    })
+    return {
+      code: 0,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    }
+  } catch (error) {
+    const failed = error as { code?: number | string; stdout?: string; stderr?: string; message?: string }
+    const code = typeof failed.code === 'number' ? failed.code : 1
+    return {
+      code,
+      stdout: typeof failed.stdout === 'string' ? failed.stdout : '',
+      stderr: typeof failed.stderr === 'string' ? failed.stderr : (failed.message ?? errorMessage(error)),
+    }
   }
 }
 
@@ -564,6 +590,47 @@ export function detectInstalledService(deps: ServiceDeps = {}): {
     }
     if (paths.platform === 'win32' && existsSync(paths.windowsTaskXml)) {
       const query = run('schtasks', ['/Query', '/TN', paths.windowsTaskName, '/FO', 'LIST'])
+      const pid = readServicePid(paths.windowsPidFile)
+      const running = (pid !== null && isPidRunning(pid)) || (query.code === 0 && isWindowsTaskRunningOutput(query.stdout))
+      return { kind: 'windows', installed: true, running, system: paths.system }
+    }
+    if (paths.system) break
+  }
+  return { kind: 'none', installed: false, running: false, system: false }
+}
+
+/**
+ * Async variant of `detectInstalledService` for server request handlers so
+ * checking service status never blocks the event loop.
+ */
+export async function detectInstalledServiceAsync(deps: ServiceDeps = {}): Promise<{
+  kind: 'systemd' | 'launchd' | 'windows' | 'none'
+  installed: boolean
+  running: boolean
+  system: boolean
+}> {
+  const run = deps.run
+    ? async (command: string, args: string[]) => deps.run!(command, args)
+    : defaultRunAsync
+  const isPidRunning = deps.isPidRunning ?? defaultIsPidRunning
+  for (const system of [false, true]) {
+    const paths = resolveServicePaths(deps, system)
+    if (paths.platform === 'linux' && existsSync(paths.systemdFile)) {
+      const active = await run('systemctl', systemctlArgs(paths.system, ['is-active', '--quiet', SYSTEMD_UNIT_NAME]))
+      return { kind: 'systemd', installed: true, running: active.code === 0, system: paths.system }
+    }
+    if (paths.platform === 'darwin' && existsSync(paths.launchdFile)) {
+      const target = launchdTarget(paths.system, paths.uid)
+      const status = await run('launchctl', ['print', target])
+      return {
+        kind: 'launchd',
+        installed: true,
+        running: status.code === 0 && /state = running/.test(status.stdout),
+        system: paths.system,
+      }
+    }
+    if (paths.platform === 'win32' && existsSync(paths.windowsTaskXml)) {
+      const query = await run('schtasks', ['/Query', '/TN', paths.windowsTaskName, '/FO', 'LIST'])
       const pid = readServicePid(paths.windowsPidFile)
       const running = (pid !== null && isPidRunning(pid)) || (query.code === 0 && isWindowsTaskRunningOutput(query.stdout))
       return { kind: 'windows', installed: true, running, system: paths.system }
