@@ -14,23 +14,16 @@ import { PageHeader } from '../ui/PageHeader.js'
 import { SkeletonList } from '../ui/Skeleton.js'
 import { Panel } from '../ui/Workspace.js'
 
-type FolderListing = {
-  path: string
-  name: string
-  parent?: string
-  folders: Array<{ name: string; path: string }>
-  truncated: boolean
-}
-type WorkNode = {
+type FolderNode = {
   kind: 'folder' | 'file'
   name: string
   rel: string
   size?: number
   mtimeMs?: number
-  children?: WorkNode[]
+  children?: FolderNode[]
 }
-type WorkTree = {
-  nodes: WorkNode[]
+type FolderTree = {
+  nodes: FolderNode[]
   files: number
   truncated: boolean
   warnings: string[]
@@ -54,7 +47,7 @@ type DiffFile = {
   hunks: DiffHunk[]
   note?: string
 }
-type WorkDiff =
+type FolderDiff =
   | { ok: true; source: 'git'; files: DiffFile[]; truncated: boolean; committed: boolean }
   | { ok: true; source: 'none'; reason: string }
 type ProjectRules = {
@@ -66,106 +59,15 @@ type ProjectRules = {
 
 type InspectorTab = 'files' | 'changes' | 'rules'
 
-export function FolderPicker({ onChoose, onClose }: { onChoose(path: string): void; onClose(): void }) {
-  const [listing, setListing] = useState<FolderListing | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [busy, setBusy] = useState(false)
-  const boxRef = useRef<HTMLDivElement>(null)
-  const seq = useRef(0)
-
-  const open = useCallback(async (path?: string): Promise<void> => {
-    const mine = ++seq.current
-    setBusy(true)
-    try {
-      const next = await api<FolderListing>('browse-folders', path ? { path } : {})
-      if (mine !== seq.current) return
-      setListing(next)
-      setError(null)
-    } catch (failure) {
-      if (mine !== seq.current) return
-      setError(message(failure))
-    } finally {
-      if (mine === seq.current) setBusy(false)
-    }
-  }, [])
-
-  useEffect(() => { void open() }, [open])
-
-  useEffect(() => {
-    const origin = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    boxRef.current?.focus({ preventScroll: true })
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        event.stopPropagation()
-        onClose()
-      }
-    }
-    document.addEventListener('keydown', onKeyDown, true)
-    return () => {
-      document.removeEventListener('keydown', onKeyDown, true)
-      if (origin?.isConnected) origin.focus({ preventScroll: true })
-    }
-  }, [onClose])
-
-  return <div className="folder-picker" role="dialog" aria-modal="true" aria-label="Choose a folder">
-    <button className="folder-picker-scrim" type="button" aria-label="Close" tabIndex={-1} onClick={onClose} />
-    <div className="folder-picker-inner" ref={boxRef} tabIndex={-1}>
-      <header className="folder-picker-head">
-        <div>
-          <h2 className="folder-picker-heading">Choose a folder</h2>
-          <p className="folder-picker-sub">On the machine Milo runs on.</p>
-        </div>
-        <button className="icon-button" type="button" aria-label="Close" onClick={onClose}><Icon name="x" size={16} /></button>
-      </header>
-
-      <div className="folder-picker-where">
-        <button className="folder-picker-up" type="button" disabled={!listing?.parent || busy} onClick={() => listing?.parent && void open(listing.parent)}>
-          <Icon name="arrow-left" size={15} /> Up
-        </button>
-        <span className="folder-picker-path" title={listing?.path}>{listing?.path ?? '…'}</span>
-      </div>
-
-      {error && (
-        <div className="folder-picker-error" role="alert">
-          <span>{error}</span>
-          <button className="button" type="button" onClick={() => void open(listing?.path)}>Retry</button>
-        </div>
-      )}
-
-      {listing === null
-        ? <SkeletonList rows={5} label="Reading folders…" />
-        : listing.folders.length === 0
-          ? <p className="list-empty">No folders inside this one.</p>
-          : <div className="folder-picker-list">
-            {listing.folders.map((folder) => <button className="folder-picker-row" key={folder.path} type="button" onClick={() => void open(folder.path)}>
-              <Icon name="folder" size={16} />
-              <span className="folder-picker-name">{folder.name}</span>
-              <Icon name="chevron" size={14} />
-            </button>)}
-          </div>}
-
-      {listing?.truncated && <p className="folder-picker-note">Only the first folders are shown — there are more than fit here.</p>}
-
-      <footer className="folder-picker-foot">
-        <span className="folder-picker-name-line">{listing ? listing.name : ''}</span>
-        <button className="button primary" type="button" disabled={!listing || busy} onClick={() => listing && onChoose(listing.path)}>
-          Use this folder
-        </button>
-      </footer>
-    </div>
-  </div>
-}
-
 export function FolderInspector({ project, tick, onClose, onAskRules }: { project: ProjectView; tick: number; onClose(): void; onAskRules(prompt: string): void }) {
   const [notice, setNotice] = useState<Notice | null>(null)
   useAutoDismiss(notice, setNotice)
   const [tab, setTab] = useState<InspectorTab>('files')
-  const [tree, setTree] = useState<WorkTree | null>(null)
+  const [tree, setTree] = useState<FolderTree | null>(null)
   const [treeError, setTreeError] = useState<string | null>(null)
   const [treeQuery, setTreeQuery] = useState('')
-  const [open, setOpen] = useState<WorkNode | null>(null)
-  const [diff, setDiff] = useState<WorkDiff | null>(null)
+  const [open, setOpen] = useState<FolderNode | null>(null)
+  const [diff, setDiff] = useState<FolderDiff | null>(null)
   const [diffError, setDiffError] = useState<string | null>(null)
   const [rules, setRules] = useState<ProjectRules | null>(null)
   const [rulesError, setRulesError] = useState<string | null>(null)
@@ -179,7 +81,7 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
   const readTree = useCallback(async (): Promise<void> => {
     const mine = ++treeSeq.current
     try {
-      const next = await api<WorkTree>('project-tree', { id: project.id })
+      const next = await api<FolderTree>('project-tree', { id: project.id })
       if (mine !== treeSeq.current) return
       setTree(next)
       setTreeError(null)
@@ -193,7 +95,7 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
   const readDiff = useCallback(async (): Promise<void> => {
     const mine = ++diffSeq.current
     try {
-      const next = await api<WorkDiff>('project-diff', { id: project.id })
+      const next = await api<FolderDiff>('project-diff', { id: project.id })
       if (mine !== diffSeq.current) return
       setDiff(next)
       setDiffError(null)
@@ -223,7 +125,7 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
   const track = useCallback(async (): Promise<void> => {
     setTracking(true)
     try {
-      const next = await api<WorkDiff>('project-track', { id: project.id })
+      const next = await api<FolderDiff>('project-track', { id: project.id })
       setDiff(next)
       setDiffError(null)
       setTreeError(null)
@@ -241,7 +143,7 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
     setFolderBusy(true)
     setFolderError(null)
     try {
-      const next = await api<WorkTree>('project-folder', { id: project.id, name })
+      const next = await api<FolderTree>('project-folder', { id: project.id, name })
       setTree(next)
       setFolderName(null)
     } catch (error) {
@@ -289,25 +191,25 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
       title={project.name}
       description={project.error ?? project.path}
       action={project.error === undefined ? (
-        <div className="work-tabs" role="tablist" aria-label="Folder sections">
-          <button type="button" role="tab" aria-selected={tab === 'files'} className={`work-tab ${tab === 'files' ? 'active' : ''}`} onClick={() => setTab('files')}>
+        <div className="folder-tabs" role="tablist" aria-label="Folder sections">
+          <button type="button" role="tab" aria-selected={tab === 'files'} className={`folder-tab ${tab === 'files' ? 'active' : ''}`} onClick={() => setTab('files')}>
             <span>Files</span>
-            {tree && <span className="work-tab-count">{tree.files}</span>}
+            {tree && <span className="folder-tab-count">{tree.files}</span>}
           </button>
-          <button type="button" role="tab" aria-selected={tab === 'changes'} className={`work-tab ${tab === 'changes' ? 'active' : ''}`} onClick={() => setTab('changes')}>
+          <button type="button" role="tab" aria-selected={tab === 'changes'} className={`folder-tab ${tab === 'changes' ? 'active' : ''}`} onClick={() => setTab('changes')}>
             <span>Changes</span>
-            {changedCount > 0 && <span className="work-tab-count">{changedCount}</span>}
+            {changedCount > 0 && <span className="folder-tab-count">{changedCount}</span>}
           </button>
-          <button type="button" role="tab" aria-selected={tab === 'rules'} className={`work-tab ${tab === 'rules' ? 'active' : ''}`} onClick={() => setTab('rules')}>
+          <button type="button" role="tab" aria-selected={tab === 'rules'} className={`folder-tab ${tab === 'rules' ? 'active' : ''}`} onClick={() => setTab('rules')}>
             <span>Rules</span>
           </button>
         </div>
       ) : undefined}
     />}
   >
-    {project.error === undefined && tab === 'rules' && <section className="work-changes" role="tabpanel" aria-label="Rules">
-      <header className="work-files-head">
-        <h2 className="work-files-title">Folder rules</h2>
+    {project.error === undefined && tab === 'rules' && <section className="folder-changes" role="tabpanel" aria-label="Rules">
+      <header className="folder-files-head">
+        <h2 className="folder-files-title">Folder rules</h2>
       </header>
 
       {rulesError
@@ -315,9 +217,9 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
         : rules === null
           ? <SkeletonList rows={1} label="Reading this folder’s rules…" />
           : rules.kind === 'present'
-            ? <div className="work-changes-none">
+            ? <div className="folder-changes-none">
               <p className="list-empty">This folder’s rules are in <code>{rules.file ?? 'AGENTS.md'}</code>. A Session started here follows them.</p>
-              <div className="work-rules-actions">
+              <div className="folder-rules-actions">
                 <button className="button primary" type="button" onClick={openRulesFile}>
                   <Icon name="file" size={14} /> Open {rules.file ?? 'AGENTS.md'}
                 </button>
@@ -328,7 +230,7 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
             </div>
             : rules.kind === 'unreadable'
               ? <p className="list-empty" role="alert">This folder has an <code>{rules.file ?? 'AGENTS.md'}</code> that could not be read: {rules.error}</p>
-              : <div className="work-changes-none">
+              : <div className="folder-changes-none">
                 <p className="list-empty">This folder has no <code>AGENTS.md</code> — the file that tells a Session started here how the project is worked in: its commands, its layout, and its conventions.</p>
                 <button className="button primary" type="button" onClick={() => onAskRules(rules.prompt)}>
                   <Icon name="edit" size={14} /> Write the rules
@@ -336,10 +238,10 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
               </div>}
     </section>}
 
-    {project.error === undefined && tab === 'changes' && <section className="work-changes" role="tabpanel" aria-label="Changes">
-      <header className="work-files-head">
-        <h2 className="work-files-title">Changes</h2>
-        <div className="work-files-side">
+    {project.error === undefined && tab === 'changes' && <section className="folder-changes" role="tabpanel" aria-label="Changes">
+      <header className="folder-files-head">
+        <h2 className="folder-files-title">Changes</h2>
+        <div className="folder-files-side">
           {changedCount > 0 && <button className="button" type="button" onClick={expandAllDiffs}>
             {openDiffs.size === changedCount ? 'Collapse all' : 'Expand all'}
           </button>}
@@ -354,20 +256,20 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
         : diff === null
           ? <SkeletonList rows={2} label="Reading the changes…" />
           : diff.source === 'none' || !diff.committed
-            ? <div className="work-changes-none">
+            ? <div className="folder-changes-none">
               <p className="list-empty">
                 {diff.source === 'none'
                   ? `${diff.reason} Milo reads a folder’s changes through git, so there is nothing here to compare this one to.`
                   : 'Nothing is recorded in this repository yet, so every file in it counts as new.'}
               </p>
-              <span className="work-changes-note">Git keeps the history locally, in a <code>.git</code> folder inside the project. Nothing is sent anywhere.</span>
+              <span className="folder-changes-note">Git keeps the history locally, in a <code>.git</code> folder inside the project. Nothing is sent anywhere.</span>
               <button className="button primary" type="button" disabled={tracking} onClick={() => void track()}>
                 <Icon name="branch" size={14} /> {tracking ? 'Recording…' : diff.source === 'none' ? 'Start a repository' : 'Record the first state'}
               </button>
             </div>
             : diff.files.length === 0
               ? <p className="list-empty">Working tree is clean — no changes.</p>
-              : <div className="work-diff-list">
+              : <div className="folder-diff-list">
                 {diff.files.map((file) => <DiffFileRow
                   key={file.path}
                   file={file}
@@ -376,12 +278,12 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
                 />)}
               </div>}
 
-      {diff?.source === 'git' && diff.committed && diff.truncated && <p className="work-files-note">Only the first {diff.files.length} changed files are shown — there are more than fit here.</p>}
+      {diff?.source === 'git' && diff.committed && diff.truncated && <p className="folder-files-note">Only the first {diff.files.length} changed files are shown — there are more than fit here.</p>}
     </section>}
 
-    {project.error === undefined && tab === 'files' && <section className="work-files" role="tabpanel" aria-label="Files">
-      <header className="work-files-head">
-        <label className="work-tree-search">
+    {project.error === undefined && tab === 'files' && <section className="folder-files" role="tabpanel" aria-label="Files">
+      <header className="folder-files-head">
+        <label className="folder-tree-search">
           <Icon name="search" size={14} />
           <input
             aria-label="Filter files"
@@ -391,8 +293,8 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
           />
           {treeQuery && <button type="button" className="icon-button" aria-label="Clear filter" onClick={() => setTreeQuery('')}><Icon name="x" size={13} /></button>}
         </label>
-        <div className="work-files-side">
-          {tree && <span className="work-files-count">{tree.files} {tree.files === 1 ? 'file' : 'files'}</span>}
+        <div className="folder-files-side">
+          {tree && <span className="folder-files-count">{tree.files} {tree.files === 1 ? 'file' : 'files'}</span>}
           <button
             className="icon-button"
             type="button"
@@ -411,38 +313,38 @@ export function FolderInspector({ project, tick, onClose, onAskRules }: { projec
         </div>
       </header>
 
-      {folderName !== null && <form className="work-rename" onSubmit={(event) => void createFolder(event)}>
+      {folderName !== null && <form className="folder-new-form" onSubmit={(event) => void createFolder(event)}>
         <Field label="Folder name"><input value={folderName} onChange={(event) => setFolderName(event.target.value)} maxLength={80} /></Field>
         <div className="save-actions">
           <button className="button" type="button" onClick={() => { setFolderName(null); setFolderError(null) }}>Cancel</button>
           <button className="button primary" type="submit" disabled={folderBusy || !folderName.trim()}>{folderBusy ? 'Creating…' : 'Create folder'}</button>
         </div>
       </form>}
-      {folderError && <p className="work-file-error" role="alert">{folderError}</p>}
+      {folderError && <p className="folder-file-error" role="alert">{folderError}</p>}
 
-      <div className={`work-files-split ${open ? 'has-file' : ''}`}>
-        <div className="work-tree-pane">
+      <div className={`folder-files-split ${open ? 'has-file' : ''}`}>
+        <div className="folder-tree-pane">
           {treeError
             ? <div className="panel-state"><p role="alert">Could not read this folder: {treeError}</p><button className="button" type="button" onClick={() => void readTree()}>Try again</button></div>
             : tree === null
               ? <SkeletonList rows={4} label="Reading this folder…" />
               : filteredNodes.length === 0
                 ? <p className="list-empty">{treeQuery ? 'No files match that filter.' : 'This folder is empty.'}</p>
-                : <div className="work-tree">
+                : <div className="folder-tree">
                   {filteredNodes.map((node) => <TreeNode key={node.rel} node={node} openRel={open?.rel ?? null} forceOpen={Boolean(treeQuery.trim())} onOpen={setOpen} />)}
                 </div>}
         </div>
         {open && <FileView project={project.id} node={open} onClose={() => setOpen(null)} />}
       </div>
 
-      {tree?.truncated && <p className="work-files-note">Only the first {tree.files} files are shown — the folder holds more than fits here.</p>}
-      {tree && tree.warnings.length > 0 && <p className="work-files-note">{tree.warnings.join(' · ')}</p>}
+      {tree?.truncated && <p className="folder-files-note">Only the first {tree.files} files are shown — the folder holds more than fits here.</p>}
+      {tree && tree.warnings.length > 0 && <p className="folder-files-note">{tree.warnings.join(' · ')}</p>}
     </section>}
   </Panel>
 }
 
-function filterTree(nodes: WorkNode[], query: string): WorkNode[] {
-  const result: WorkNode[] = []
+function filterTree(nodes: FolderNode[], query: string): FolderNode[] {
+  const result: FolderNode[] = []
   for (const node of nodes) {
     if (node.kind === 'file') {
       if (node.rel.toLowerCase().includes(query) || node.name.toLowerCase().includes(query)) result.push(node)
@@ -467,63 +369,63 @@ function Path({ value }: { value: string }) {
 function DiffFileRow({ file, open, onToggle }: { file: DiffFile; open: boolean; onToggle(): void }) {
   const moved = file.from === undefined ? '' : ` (was ${file.from})`
   const language = languageOf(file.path)
-  return <div className="work-diff-file">
-    <button className="work-diff-row" type="button" aria-expanded={open} onClick={onToggle}>
-      <Icon className="work-tree-twist" name="chevron" size={13} />
-      <span className="work-diff-path" title={file.path}><Path value={file.path} />{moved}</span>
-      {(file.additions > 0 || file.deletions > 0) && <span className="work-diff-count">
+  return <div className="folder-diff-file">
+    <button className="folder-diff-row" type="button" aria-expanded={open} onClick={onToggle}>
+      <Icon className="folder-tree-twist" name="chevron" size={13} />
+      <span className="folder-diff-path" title={file.path}><Path value={file.path} />{moved}</span>
+      {(file.additions > 0 || file.deletions > 0) && <span className="folder-diff-count">
         {file.additions > 0 && <span className="plus">+{file.additions}</span>}
         {file.deletions > 0 && <span className="minus">−{file.deletions}</span>}
       </span>}
     </button>
-    {open && <div className="work-diff-hunks">
-      {file.hunks.map((hunk) => <div className="work-diff-hunk" key={hunk.header}>
-        <div className="work-diff-hunk-head">@@ {hunk.header} @@</div>
-        {hunk.lines.map((line) => <div className={`work-diff-line ${line.kind}`} key={`${line.kind}:${line.old ?? ''}:${line.new ?? ''}`}>
-          <span className="work-diff-num">{line.old ?? ''}</span>
-          <span className="work-diff-num">{line.new ?? ''}</span>
-          <span className="work-diff-mark">{line.kind === 'add' ? '+' : line.kind === 'remove' ? '−' : ' '}</span>
-          <span className="work-diff-text">{line.text === '' ? ' ' : <Code code={line.text} language={language} />}</span>
+    {open && <div className="folder-diff-hunks">
+      {file.hunks.map((hunk) => <div className="folder-diff-hunk" key={hunk.header}>
+        <div className="folder-diff-hunk-head">@@ {hunk.header} @@</div>
+        {hunk.lines.map((line) => <div className={`folder-diff-line ${line.kind}`} key={`${line.kind}:${line.old ?? ''}:${line.new ?? ''}`}>
+          <span className="folder-diff-num">{line.old ?? ''}</span>
+          <span className="folder-diff-num">{line.new ?? ''}</span>
+          <span className="folder-diff-mark">{line.kind === 'add' ? '+' : line.kind === 'remove' ? '−' : ' '}</span>
+          <span className="folder-diff-text">{line.text === '' ? ' ' : <Code code={line.text} language={language} />}</span>
         </div>)}
       </div>)}
-      {file.note && <p className="work-diff-note">{file.note}</p>}
+      {file.note && <p className="folder-diff-note">{file.note}</p>}
     </div>}
   </div>
 }
 
 function TreeNode({ node, openRel, forceOpen, onOpen }: {
-  node: WorkNode
+  node: FolderNode
   openRel: string | null
   forceOpen?: boolean
-  onOpen(node: WorkNode): void
+  onOpen(node: FolderNode): void
 }) {
   const [folded, setFolded] = useState(true)
   const expanded = forceOpen || !folded
 
   if (node.kind === 'folder') {
     const children = node.children ?? []
-    return <div className="work-tree-branch">
-      <button className="work-tree-row folder" type="button" aria-expanded={expanded} onClick={() => setFolded((current) => !current)}>
-        <Icon className="work-tree-twist" name="chevron" size={13} />
-        <Icon className="work-tree-mark" name="folder" size={15} />
-        <span className="work-tree-name">{node.name}</span>
-        <span className="work-tree-count">{children.length}</span>
+    return <div className="folder-tree-branch">
+      <button className="folder-tree-row folder" type="button" aria-expanded={expanded} onClick={() => setFolded((current) => !current)}>
+        <Icon className="folder-tree-twist" name="chevron" size={13} />
+        <Icon className="folder-tree-mark" name="folder" size={15} />
+        <span className="folder-tree-name">{node.name}</span>
+        <span className="folder-tree-count">{children.length}</span>
       </button>
-      {expanded && <div className="work-tree-children">
+      {expanded && <div className="folder-tree-children">
         {children.map((child) => <TreeNode key={child.rel} node={child} openRel={openRel} forceOpen={forceOpen} onOpen={onOpen} />)}
       </div>}
     </div>
   }
 
-  return <button className={`work-tree-row file ${openRel === node.rel ? 'open' : ''}`} type="button" aria-current={openRel === node.rel ? 'true' : undefined} onClick={() => onOpen(node)}>
-    <span className="work-tree-twist" />
-    <Icon className="work-tree-mark" name="file" size={15} />
-    <span className="work-tree-name">{node.name}</span>
-    <span className="work-tree-size">{humanSize(node.size ?? 0)}</span>
+  return <button className={`folder-tree-row file ${openRel === node.rel ? 'open' : ''}`} type="button" aria-current={openRel === node.rel ? 'true' : undefined} onClick={() => onOpen(node)}>
+    <span className="folder-tree-twist" />
+    <Icon className="folder-tree-mark" name="file" size={15} />
+    <span className="folder-tree-name">{node.name}</span>
+    <span className="folder-tree-size">{humanSize(node.size ?? 0)}</span>
   </button>
 }
 
-function FileView({ project, node, onClose }: { project: string; node: WorkNode; onClose(): void }) {
+function FileView({ project, node, onClose }: { project: string; node: FolderNode; onClose(): void }) {
   const [pages, setPages] = useState<FilePage[]>([])
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -555,30 +457,30 @@ function FileView({ project, node, onClose }: { project: string; node: WorkNode;
   const { state: pathCopy, copy: copyPath } = useCopy(node.rel)
   const { state: bodyCopy, copy: copyBody } = useCopy(combined)
 
-  return <section className="work-file">
-    <header className="work-file-head">
-      <span className="work-file-name" title={node.rel}><Path value={node.rel} /></span>
-      <span className="work-file-meta">{first === undefined ? '' : first.total === 0 ? 'Empty' : `${first.total} lines · ${humanSize(first.size)}`}</span>
+  return <section className="folder-file">
+    <header className="folder-file-head">
+      <span className="folder-file-name" title={node.rel}><Path value={node.rel} /></span>
+      <span className="folder-file-meta">{first === undefined ? '' : first.total === 0 ? 'Empty' : `${first.total} lines · ${humanSize(first.size)}`}</span>
       <button className="icon-button" type="button" title={pathCopy === 'copied' ? 'Path copied' : 'Copy path'} aria-label="Copy path" onClick={copyPath}><Icon name={pathCopy === 'copied' ? 'check' : 'link'} size={14} /></button>
       {combined && <button className="icon-button" type="button" title={bodyCopy === 'copied' ? 'Copied' : 'Copy file'} aria-label="Copy file contents" onClick={copyBody}><Icon name={bodyCopy === 'copied' ? 'check' : 'copy'} size={14} /></button>}
       <button className={`icon-button ${wrap ? 'active' : ''}`} type="button" title="Toggle word wrap" aria-pressed={wrap} aria-label="Toggle word wrap" onClick={() => setWrap((w) => !w)}><Icon name="code" size={14} /></button>
       <button className="icon-button" type="button" aria-label="Close the file" onClick={onClose}><Icon name="x" size={16} /></button>
     </header>
     {error
-      ? <p className="work-file-error" role="alert">{error}</p>
+      ? <p className="folder-file-error" role="alert">{error}</p>
       : first === undefined
         ? <WaitLine label="Reading the file…" />
         : first.total === 0
           ? <p className="list-empty">This file is empty.</p>
           : <>
-            <div className={`work-file-code-wrap${wrap ? ' is-wrap' : ''}`}>
-              <div className="work-file-gutter" aria-hidden="true">
+            <div className={`folder-file-code-wrap${wrap ? ' is-wrap' : ''}`}>
+              <div className="folder-file-gutter" aria-hidden="true">
                 {Array.from({ length: lines.length }, (_, i) => first.from + i).map((lineNumber) => <span key={lineNumber}>{lineNumber}</span>)}
               </div>
-              <pre className="work-file-code"><Code code={combined} language={node.rel} /></pre>
+              <pre className="folder-file-code"><Code code={combined} language={node.rel} /></pre>
             </div>
-            <div className="work-file-foot">
-              <span className="work-file-where">Showing lines {first.from}–{first.from + Math.max(0, lines.length - 1)} of {first.total}</span>
+            <div className="folder-file-foot">
+              <span className="folder-file-where">Showing lines {first.from}–{first.from + Math.max(0, lines.length - 1)} of {first.total}</span>
               {last?.next !== undefined && <button className="button" type="button" disabled={busy} onClick={() => void read(last.next)}>Load more</button>}
             </div>
           </>}

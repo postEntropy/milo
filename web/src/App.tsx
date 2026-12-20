@@ -21,10 +21,8 @@ import type { BotAuthor, ClientFrame, ServerFrame, PermissionRequest, PanelInput
 import type { CrewBot } from '../../src/core/crew.js'
 import { BotAvatar, botAvatarOf } from './crew/BotAvatar.js'
 import { SessionRow } from './sessions/SessionRow.js'
-import { SessionFolder } from './sessions/Folder.js'
 import type { SessionSummary } from './sessions/types.js'
 import { chatSessions } from './sessions/scopes.js'
-import { projectMark } from './work/marks.js'
 import type { ProjectView } from '../../src/core/projects.ts'
 import { formatUpdateCount, type UpdateBadgeSummary } from '../../src/core/update.ts'
 import { Icon } from './ui/Icons.js'
@@ -40,7 +38,7 @@ const Crew = lazy(() => import('./crew/Crew.js').then((m) => ({ default: m.Crew 
 const Routines = lazy(() => import('./routines/Routines.js').then((m) => ({ default: m.Routines })))
 const TaskLists = lazy(() => import('./tasks/TaskLists.js').then((m) => ({ default: m.TaskLists })))
 const Settings = lazy(() => import('./settings/Settings.js').then((m) => ({ default: m.Settings })))
-const FolderInspector = lazy(() => import('./work/FolderInspector.js').then((m) => ({ default: m.FolderInspector })))
+const FolderInspector = lazy(() => import('./folder/FolderInspector.js').then((m) => ({ default: m.FolderInspector })))
 import {
   COLOR_PALETTE_PRESETS,
   DEFAULT_PALETTE_STATE,
@@ -77,10 +75,10 @@ type NewSessionContext = {
 /** A past turn the search box found, with the session it belongs to. */
 type HistoryHit = { session: string; at: string; kind: string; text: string }
 
-type View = 'chat' | 'settings' | 'routines' | 'tasks' | 'work' | 'email' | 'analytics' | 'crew'
+type View = 'chat' | 'settings' | 'routines' | 'tasks' | 'folder' | 'email' | 'analytics' | 'crew'
 
 /** The address each screen lives at, so a link can be shared and Back works. */
-const VIEW_PATH: Record<View, string> = { chat: '/', routines: '/routines', tasks: '/tasks', work: '/work', email: '/email', analytics: '/analytics', crew: '/crew', settings: '/settings' }
+const VIEW_PATH: Record<View, string> = { chat: '/', routines: '/routines', tasks: '/tasks', folder: '/folder', email: '/email', analytics: '/analytics', crew: '/crew', settings: '/settings' }
 
 /** Which screen a path names; anything that is not one of them is the chat. */
 function viewFromPath(pathname: string): View {
@@ -89,7 +87,7 @@ function viewFromPath(pathname: string): View {
   if (path === VIEW_PATH.email || path.startsWith(`${VIEW_PATH.email}/`)) return 'email'
   if (path === VIEW_PATH.tasks || path.startsWith(`${VIEW_PATH.tasks}/`)) return 'tasks'
   if (path === VIEW_PATH.routines || path.startsWith(`${VIEW_PATH.routines}/`)) return 'routines'
-  if (path === VIEW_PATH.work || path.startsWith(`${VIEW_PATH.work}/`)) return 'work'
+  if (path === VIEW_PATH.folder || path.startsWith(`${VIEW_PATH.folder}/`)) return 'folder'
   if (path === VIEW_PATH.crew || path.startsWith(`${VIEW_PATH.crew}/`)) return 'crew'
   for (const [view, at] of Object.entries(VIEW_PATH) as Array<[View, string]>) {
     if (at === path) return view
@@ -125,9 +123,9 @@ function routinesRouteFromPath(pathname: string): RoutinesRoute {
   }
 }
 
-function workRouteFromPath(pathname: string): string | null {
+function folderRouteFromPath(pathname: string): string | null {
   const path = pathname.replace(/\/+$/, '') || '/'
-  const match = /^\/work\/(.+)$/.exec(path)
+  const match = /^\/folder\/(.+)$/.exec(path)
   return match ? decodeURIComponent(match[1]!) : null
 }
 
@@ -204,7 +202,7 @@ export default function App() {
   const [emailRoute, setEmailRoute] = useState<string | null>(() => emailRouteFromPath(location.pathname))
   const [tasksRoute, setTasksRoute] = useState<string | null>(() => tasksRouteFromPath(location.pathname))
   const [routinesRoute, setRoutinesRoute] = useState<RoutinesRoute>(() => routinesRouteFromPath(location.pathname))
-  const [workRoute, setWorkRoute] = useState<string | null>(() => workRouteFromPath(location.pathname))
+  const [folderRoute, setFolderRoute] = useState<string | null>(() => folderRouteFromPath(location.pathname))
   const [crewRoute, setCrewRoute] = useState<CrewRoute>(() => crewRouteFromPath(location.pathname))
   const pendingSessionPath = useRef<string | null>(chatSessionFromPath(location.pathname))
   /** Mail that arrived since the person last looked at the inbox, for the Email tab's badge. */
@@ -240,7 +238,6 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try { return localStorage.getItem('milo-sidebar') === 'collapsed' } catch { return false }
   })
-  const [folderOpen, setFolderOpen] = useState(false)
   const [paletteMenuOpen, setPaletteMenuOpen] = useState(false)
   const [paletteMenuClosing, setPaletteMenuClosing] = useState(false)
   const paletteMenuRef = useRef<HTMLDivElement>(null)
@@ -534,8 +531,8 @@ export default function App() {
       target = routinesRoute.runId
         ? `${VIEW_PATH.routines}/${encodeURIComponent(routinesRoute.routineId)}/${encodeURIComponent(routinesRoute.runId)}`
         : `${VIEW_PATH.routines}/${encodeURIComponent(routinesRoute.routineId)}`
-    } else if (view === 'work' && workRoute) {
-      target = `${VIEW_PATH.work}/${encodeURIComponent(workRoute)}`
+    } else if (view === 'folder' && folderRoute) {
+      target = `${VIEW_PATH.folder}/${encodeURIComponent(folderRoute)}`
     } else if (view === 'crew' && crewRoute) {
       target = `${VIEW_PATH.crew}/bot/${encodeURIComponent(crewRoute.id)}`
     } else if (view === 'chat') {
@@ -547,7 +544,7 @@ export default function App() {
     // never drops it: an icon added from any of them has to carry it home.
     const address = withToken(target)
     window.history.pushState(null, '', address)
-  }, [view, settingsSection, emailRoute, tasksRoute, routinesRoute, workRoute, crewRoute, sessionId])
+  }, [view, settingsSection, emailRoute, tasksRoute, routinesRoute, folderRoute, crewRoute, sessionId])
 
   /** Bumped per read, so a slower earlier answer cannot overwrite a newer one. */
   const projectsSeq = useRef(0)
@@ -1452,7 +1449,7 @@ export default function App() {
       setEmailRoute(emailRouteFromPath(location.pathname))
       setTasksRoute(tasksRouteFromPath(location.pathname))
       setRoutinesRoute(routinesRouteFromPath(location.pathname))
-      setWorkRoute(workRouteFromPath(location.pathname))
+      setFolderRoute(folderRouteFromPath(location.pathname))
       setCrewRoute(crewRouteFromPath(location.pathname))
       if (nextView === 'chat') {
         const pathSession = chatSessionFromPath(location.pathname)
@@ -1719,13 +1716,8 @@ export default function App() {
     }} onDismissPending={(id) => { try { changePending((items) => items.filter((item) => item.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) } }} suggestions={suggestions} sessionBot={sessionBot} crewBots={crewBots} sessionId={sessionId || undefined} switchingSession={switchingSession} />
   </>
 
-  const workProject = (workRoute ? projects?.find((p) => p.id === workRoute) : null) ?? sessionProject ?? projects?.[0] ?? null
+  const folderProject = (folderRoute ? projects?.find((p) => p.id === folderRoute) : null) ?? sessionProject ?? projects?.[0] ?? null
   const projectNameById = useMemo(() => new Map((projects ?? []).map((p) => [p.id, p.name])), [projects])
-  const chooseSessionFolder = useCallback(async (path: string | null): Promise<void> => {
-    if (!sessionId) throw new Error('Wait for the session to finish opening.')
-    await api('session-folder', { id: sessionId, path })
-    await refreshProjects()
-  }, [sessionId, refreshProjects])
 
   return <div className={`app-shell ${sidebarOpen ? 'drawer-open' : ''} ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${view === 'chat' && panelOpen && panel && panel.tabs.length > 0 ? 'panel-open' : ''}`}>
     {sidebarOpen && <button className="sidebar-scrim" type="button" aria-label="Close menu" onClick={() => setSidebarOpen(false)} />}
@@ -1794,19 +1786,6 @@ export default function App() {
           )}
         </>}</div>
         <div className="topbar-actions">
-          {view === 'chat' && (
-            <button
-              className={`topbar-folder ${sessionProject ? 'has-folder' : ''}`}
-              type="button"
-              title={sessionProject ? sessionProject.path : 'Choose a folder for this session (/folder)'}
-              aria-label={sessionProject ? `Folder: ${sessionProject.name}` : 'Choose folder'}
-              disabled={!sessionId}
-              onClick={() => setFolderOpen(true)}
-            >
-              <Icon name={sessionProject ? projectMark(sessionProject.icon) : 'folder'} size={15} />
-              <span className="topbar-folder-label">{sessionProject ? sessionProject.name : 'Folder'}</span>
-            </button>
-          )}
           {view === 'chat' && panel && panel.tabs.length > 0 && <button className={`panel-toggle ${panelOpen ? 'active' : ''} ${panelNew ? 'has-new' : ''}`} type="button" title={panelOpen ? 'Hide panel' : 'Show panel'} aria-label={panelOpen ? 'Hide panel' : 'Show panel'} aria-pressed={panelOpen} onClick={() => setPanelVisible(!panelOpen)}><Icon name="panel-right" size={18} /></button>}
           {view === 'chat' && <button className="topbar-new" type="button" title="New session (⌘K)" aria-label="New session" onClick={() => void newSessionHere()}><Icon name="plus" size={18} /></button>}
           {view === 'chat' && <ConnectionChip state={connection.state} reason={connection.reason} onReconnect={() => socket.reconnect()} />}
@@ -1823,8 +1802,8 @@ export default function App() {
         ? <Crew tick={crewTick} route={crewRoute} onRoute={setCrewRoute} onChatWithBot={(botId) => void newChat({ botId })} />
         : view === 'tasks'
         ? <TaskLists tick={turnEnds} selectedId={tasksRoute} onSelect={setTasksRoute} />
-        : view === 'work' && workProject
-        ? <FolderInspector project={workProject} tick={turnEnds} onClose={() => { setWorkRoute(null); setView('chat') }} onAskRules={(prompt) => { void send(prompt, 'queue'); setWorkRoute(null); setView('chat') }} />
+        : view === 'folder' && folderProject
+        ? <FolderInspector project={folderProject} tick={turnEnds} onClose={() => { setFolderRoute(null); setView('chat') }} onAskRules={(prompt) => { void send(prompt, 'queue'); setFolderRoute(null); setView('chat') }} />
         : view === 'chat'
         ? <section className="chat-view">
           <div className="messages" id="messages" ref={messagesRef} onScroll={handleThreadScroll}>{thread}</div>
@@ -1845,24 +1824,6 @@ export default function App() {
       <Email active={view === 'email'} route={emailRoute} onRoute={setEmailRoute} onSeen={clearMailBadge} onStatus={setMailConnected} />
     </main>
     {view === 'chat' && panelOpen && panel && panel.tabs.length > 0 && <Panel view={panel} onClose={() => setPanelVisible(false)} onInput={panelInput} onActivateTab={activateTab} onCloseTab={closeTab} />}
-    {folderOpen && (
-      <SessionFolder
-        current={sessionProject}
-        recent={projects ?? []}
-        disabled={busy || jobs.length > 0}
-        onChoose={chooseSessionFolder}
-        onInspect={(id) => {
-          setFolderOpen(false)
-          setWorkRoute(id)
-          setView('work')
-        }}
-        onStart={(id) => {
-          setFolderOpen(false)
-          void newChat({ project: id })
-        }}
-        onClose={() => setFolderOpen(false)}
-      />
-    )}
     <ConfirmHost />
   </div>
 }
