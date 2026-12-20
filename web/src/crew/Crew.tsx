@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from 're
 import type { CrewAvatar, CrewBot } from '../../../src/core/crew.js'
 import type { SensorOutcome, TriggerView } from '../../../src/core/triggers/index.js'
 import { api } from '../lib/api.js'
+import { copyText } from '../lib/clipboard.js'
 import { formatDuration, stripMarkdown } from '../../../src/util/format.ts'
 import { message } from '../lib/format.js'
+import { Drawer } from '../ui/Drawer.js'
 import { Icon } from '../ui/Icons.js'
 import { PageHeader } from '../ui/PageHeader.js'
 import { SkeletonList } from '../ui/Skeleton.js'
@@ -177,6 +179,7 @@ export function Crew({
     setRefreshError(failed ? message(failed.reason) : null)
   }, [])
 
+  const hasRunningBot = Boolean(bots?.some((entry) => entry.assignments.some((a) => a.state === 'running')))
   useEffect(() => {
     let controller: AbortController | null = null
     const pull = () => {
@@ -186,7 +189,7 @@ export function Crew({
       void refresh(controller.signal)
     }
     pull()
-    const timer = window.setInterval(pull, 3000)
+    const timer = window.setInterval(pull, hasRunningBot ? 3000 : 15_000)
     const onVisibility = () => { if (document.visibilityState === 'visible') pull() }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
@@ -194,7 +197,7 @@ export function Crew({
       document.removeEventListener('visibilitychange', onVisibility)
       controller?.abort()
     }
-  }, [refresh])
+  }, [refresh, hasRunningBot])
 
   useEffect(() => {
     if (!tick || document.visibilityState === 'hidden') return
@@ -577,13 +580,18 @@ export function Crew({
     setExpandedTriggers((current) => (current.includes(id) ? current.filter((entry) => entry !== id) : [...current, id]))
   }
 
+  const copyTimerRef = useRef<number | undefined>(undefined)
+  useEffect(() => () => window.clearTimeout(copyTimerRef.current), [])
   const copySecret = async (secret: string) => {
-    try {
-      await navigator.clipboard.writeText(secret)
-      setCopiedSecret(true)
-    } catch {
+    window.clearTimeout(copyTimerRef.current)
+    const ok = await copyText(secret)
+    if (!ok) {
       setCopiedSecret(false)
+      setError('Could not copy the webhook secret. Select it and copy manually.')
+      return
     }
+    setCopiedSecret(true)
+    copyTimerRef.current = window.setTimeout(() => setCopiedSecret(false), 2000)
   }
 
   const openCreate = () => {
@@ -597,7 +605,11 @@ export function Crew({
 
   const head = bot
     ? <PageHeader title={bot.name} description="Bot triggers, assignments, and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false); setEditing(false); setCreatingTrigger(false); setOpenTriggerRun(null) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
-    : <PageHeader title="Crew" description="Bots you can chat with, automate with triggers, or delegate tasks to." />
+    : <PageHeader
+        title="Crew"
+        description="Bots you can chat with, automate with triggers, or delegate tasks to."
+        action={bots && bots.length > 0 ? <button className="button primary" type="button" onClick={openCreate}><Icon name="plus" size={15} /> New bot</button> : undefined}
+      />
 
   return <div className={`crew-page ${bot ? 'is-bot' : 'is-list'}`}><Panel head={head}>
     {((!creating && error) || (refreshError && bots !== null)) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}
@@ -609,9 +621,10 @@ export function Crew({
           </div>
         : <SkeletonList rows={4} label="Loading Crew…" />)
       : !creating && bots.length === 0 ? <div className="panel-empty">
+      <span className="panel-empty-mark"><Icon name="crew" size={22} /></span>
       <h3>No bots yet</h3>
       <p className="panel-empty-copy">Create a bot with permanent instructions to chat with it or mention it with @, or ask Milo to delegate a task.</p>
-      <button className="button primary" type="button" onClick={() => setCreating(true)}>New bot</button>
+      <button className="button primary" type="button" onClick={openCreate}><Icon name="plus" size={15} /> New bot</button>
     </div> : bot && botAvatar ? <div className="crew-bot-layout"><div className="crew-bot-side">
       <div className="crew-bot-hero">
         <span className="crew-bot-stage is-hero" style={{ '--bot-tone': botToneOf(botAvatar) } as CSSProperties}>
@@ -924,7 +937,7 @@ export function Crew({
         </div>
       </form>}
 
-      {botTriggers.length === 0 && !creatingTrigger && <p className="routine-row-meta">No triggers yet. Add one to let {bot.name} wake up automatically on schedules, mail, commands, read-only MCP calls, or webhooks.</p>}
+      {botTriggers.length === 0 && !creatingTrigger && <p className="crew-no-match">No triggers yet. Add one to let {bot.name} wake up automatically on schedules, mail, commands, read-only MCP calls, or webhooks.</p>}
 
       {botTriggers.map((trigger) => {
         const isBusy = triggerBusyId === trigger.id
@@ -1030,20 +1043,13 @@ export function Crew({
         </section>
       })}
     </div></div> : <>
-    {bots.length === 0 ? <div className="crew-empty-card">
-      <h3>No bots yet</h3>
-      <p>Create a bot with permanent instructions to chat with it or mention it with @, or ask Milo to delegate a task.</p>
-      <div className="crew-actions-row">
-        <button className="button primary" type="button" onClick={openCreate}><Icon name="plus" size={15} /> New bot</button>
-      </div>
-    </div> : <div className="crew-toolbar">
+    <div className="crew-toolbar">
       <div className="routine-search crew-search">
         <Icon name="search" size={14} className="routine-search-icon" />
         <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Filter bots…" aria-label="Filter bots" />
         {query && <button className="routine-search-clear" type="button" aria-label="Clear filter" onClick={() => setQuery('')}><Icon name="x" size={13} /></button>}
       </div>
-      <button className="button primary" type="button" onClick={openCreate}><Icon name="plus" size={15} /> New bot</button>
-    </div>}
+    </div>
     {needle && activeBots.length === 0 && archivedBots.length === 0 && <p className="crew-no-match">No bots match “{query.trim()}”.</p>}
     {activeBots.length > 0 && <>
       <h3 className="crew-section-title">Bots <span className="crew-count">{activeBots.length}</span></h3>
@@ -1109,52 +1115,11 @@ function NewBotDrawer({
   onClose: () => void
   onSubmit: () => void
 }) {
-  const closeRef = useRef(onClose)
-  closeRef.current = onClose
-  const drawerRef = useRef<HTMLDivElement>(null)
-  const nameRef = useRef<HTMLInputElement>(null)
-
-  useEffect(() => {
-    const previous = document.activeElement
-    nameRef.current?.focus()
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        closeRef.current()
-        return
-      }
-      if (event.key === 'Tab' && drawerRef.current) {
-        const focusable = Array.from(
-          drawerRef.current.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
-          ),
-        )
-        if (focusable.length === 0) return
-        const first = focusable[0]
-        const last = focusable[focusable.length - 1]
-        if (event.shiftKey && document.activeElement === first) {
-          event.preventDefault()
-          last.focus()
-        } else if (!event.shiftKey && document.activeElement === last) {
-          event.preventDefault()
-          first.focus()
-        }
-      }
-    }
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('keydown', onKey)
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus()
-    }
-  }, [])
-
   const trimmedName = name.trim()
   const normalizedHandle = normalizeBotHandle(handle)
   const previewHandle = normalizedHandle || (trimmedName ? slugifyBotHandle(trimmedName) : 'bot')
 
-  return <div className="routine-drawer-layer" role="dialog" aria-modal="true" aria-label="New bot">
-    <button className="routine-drawer-scrim" type="button" aria-label="Close new bot" onClick={onClose} />
-    <div ref={drawerRef} className="routine-drawer">
+  return <Drawer label="New bot" closeLabel="Close new bot" onClose={onClose}>
       <Panel head={<PageHeader
         back={<button className="settings-back" type="button" onClick={onClose}><Icon name="x" /><span>Close</span></button>}
         title="New bot"
@@ -1177,7 +1142,7 @@ function NewBotDrawer({
           </div>
           <div className="crew-profile-card crew-new-identity">
             <Field label="Display name">
-              <input ref={nameRef} value={name} onChange={(event) => onNameChange(event.target.value)} placeholder="e.g. Scout" />
+              <input data-autofocus value={name} onChange={(event) => onNameChange(event.target.value)} placeholder="e.g. Scout" />
             </Field>
             <Field label="Mention handle">
               <div className="crew-handle-input">
@@ -1222,6 +1187,5 @@ function NewBotDrawer({
           </div>
         </form>
       </Panel>
-    </div>
-  </div>
+  </Drawer>
 }

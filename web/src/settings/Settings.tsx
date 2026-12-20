@@ -624,7 +624,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
     let active = true
     let pending = false
     const refresh = () => {
-      if (pending) return
+      if (pending || document.visibilityState === 'hidden') return
       pending = true
       void api<ExtensionRelease>('extension-status')
         .then((res) => { if (active) setLiveRelease(res) })
@@ -645,6 +645,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   const restartReasons: string[] = !draft || !saved ? [] : [
     ...(JSON.stringify(draft.browser) !== JSON.stringify(saved.browser) ? ['Browser'] : []),
     ...(JSON.stringify(draft.computer) !== JSON.stringify(saved.computer) ? ['Computer Use'] : []),
+    ...(JSON.stringify(draft.search) !== JSON.stringify(saved.search) ? ['Web search'] : []),
     ...(JSON.stringify(draft.web) !== JSON.stringify(saved.web) ? ['Web host and port'] : []),
     ...(JSON.stringify(draft.classifier) !== JSON.stringify(saved.classifier) ? ['Reviewer model'] : []),
     ...(JSON.stringify(draft.google) !== JSON.stringify(saved.google) ? ['Google tools'] : []),
@@ -821,24 +822,28 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
     catch (error) { setNotice({ text: message(error), error: true }) }
   }
 
-  async function install(source: string, skill?: string): Promise<void> {
+  async function install(source: string, skill?: string): Promise<boolean> {
     if (!skill && !(await confirm({
       title: 'Install skill?',
       message: `Install skill instructions from this source?\n\n${source}\n\nRead the skill before trusting it.`,
       confirmLabel: 'Install',
-    }))) return
+    }))) return false
     try {
       const result = await api<{ needChoice?: string[] }>('install-skill', { source, skill })
       if (result.needChoice) {
         setSkillChoice(result.needChoice)
         setNotice({ text: 'That source holds several skills — pick one.', error: false })
-        return
+        return false
       }
       setSkillChoice(null)
       setSkillSource('')
       await load()
       setNotice({ text: 'Skill installed. Restart Milo to index it in the session.', error: false })
-    } catch (error) { setNotice({ text: message(error), error: true }) }
+      return true
+    } catch (error) {
+      setNotice({ text: message(error), error: true })
+      return false
+    }
   }
 
   async function remove(name: string): Promise<void> {
@@ -853,6 +858,12 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   }
 
   async function forgetNote(id: string): Promise<void> {
+    if (!(await confirm({
+      title: 'Forget note?',
+      message: 'Remove this saved memory note permanently?',
+      confirmLabel: 'Forget',
+      tone: 'danger',
+    }))) return
     try { await api('forget-note', { id }); await refreshNotes() }
     catch (error) { setNotice({ text: message(error), error: true }) }
   }
@@ -894,8 +905,13 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
 
   const embeddingMode = draft?.memory.embedding?.provider ?? 'off'
 
+  const settingsInnerRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (current !== null) settingsInnerRef.current?.scrollTo({ top: 0 })
+  }, [current])
+
   return <div className="settings-workspace">
-    {busy && <div className="settings-inner"><p className="settings-loading" role="status">Reading Milo’s settings…</p></div>}
+    {busy && !data && <div className="settings-inner"><p className="settings-loading" role="status">Reading Milo’s settings…</p></div>}
     {!busy && !data && <div className="settings-inner"><div className="notice error">{notice?.text ?? 'Could not open settings.'} <button className="button settings-btn-sm" type="button" onClick={() => void load()}>Try again</button></div></div>}
     {data && draft && <div className="settings-layout">
       {(!phone || current === null) && <SettingsIndex
@@ -905,7 +921,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
         onSelect={onSection}
         onBack={onClose}
       >{phone && notices}</SettingsIndex>}
-      {current !== null && <div className="settings-inner">
+      {current !== null && <div className="settings-inner" ref={settingsInnerRef}>
         {phone && <header className="settings-mobile-head">
           <button className="settings-strip-back" type="button" aria-label="Settings" title="Settings" onClick={() => onSection(null)}><Icon name="arrow-left" size={17} /></button>
           <h1>{settingsSections.find(([id]) => id === current)?.[2]}</h1>
@@ -1262,11 +1278,22 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                                   className="button danger settings-btn-sm"
                                   type="button"
                                   onClick={async () => {
-                                    const res = await api<SecretMutationResult>('remove-secret', { group, id })
-                                    applyRotatedToken(res)
-                                    setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
-                                    setEditingSecret(null)
-                                    await load()
+                                    if (!(await confirm({
+                                      title: 'Remove key?',
+                                      message: `Remove the stored key for ${label}?`,
+                                      confirmLabel: 'Remove',
+                                      tone: 'danger',
+                                    }))) return
+                                    try {
+                                      const res = await api<SecretMutationResult>('remove-secret', { group, id })
+                                      applyRotatedToken(res)
+                                      setSecrets((cur) => { const next = { ...cur }; delete next[slot]; return next })
+                                      setEditingSecret(null)
+                                      await load()
+                                      setNotice({ text: 'Key removed.', error: false })
+                                    } catch (error) {
+                                      setNotice({ text: message(error), error: true })
+                                    }
                                   }}
                                 >
                                   Remove
@@ -1456,13 +1483,13 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                 footer={paletteSync ? 'Shared between Web and iPhone.' : 'Applies to this browser while sync is off. Peach is the default.'}
               >
                 <div className="settings-row settings-row-stack">
-                  <div className="palette-picker" role="radiogroup" aria-label="Colour palette">
+                  <fieldset className="palette-picker" aria-label="Colour palette">
                     {COLOR_PALETTES.map((option) => (
                       <button
                         key={option.id}
                         type="button"
-                        className={`palette-option ${palette === option.id ? 'active' : ''}`}
                         aria-pressed={palette === option.id}
+                        className={`palette-option ${palette === option.id ? 'active' : ''}`}
                         disabled={paletteSaving}
                         onClick={() => void selectPalette(option.id)}
                       >
@@ -1470,7 +1497,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                         <span className="palette-option-name">{option.label}</span>
                       </button>
                     ))}
-                  </div>
+                  </fieldset>
                 </div>
                 <SettingRow
                   label="Sync across Web and iPhone"
@@ -2527,11 +2554,32 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                       description={`${session.messageCount} msgs · ${formatWhen(session.updatedAt)}`}
                     >
                       <div className="settings-inline-actions">
-                        <button className="button settings-btn-sm" type="button" onClick={async () => { await api('resume-session', { chatId, id: session.id }); onSessionChange(session.id) }}>Open</button>
+                        <button className="button settings-btn-sm" type="button" onClick={async () => {
+                          try {
+                            await api('resume-session', { chatId, id: session.id })
+                            onSessionChange(session.id)
+                          } catch (error) {
+                            setNotice({ text: message(error), error: true })
+                          }
+                        }}>Open</button>
                         <button className="button settings-btn-sm" type="button" title="Export markdown" onClick={() => void exportSession(session.id)}>Export</button>
                         {session.id === sessionId
                           ? (
-                            <button className="button settings-btn-sm" type="button" onClick={async () => { await api('clear-session', { chatId }); await load(); setNotice({ text: 'Session cleared.', error: false }) }}>Clear</button>
+                            <button className="button settings-btn-sm" type="button" onClick={async () => {
+                              if (!(await confirm({
+                                title: 'Clear this session?',
+                                message: 'Clear the current session transcript? This cannot be undone.',
+                                confirmLabel: 'Clear',
+                                tone: 'danger',
+                              }))) return
+                              try {
+                                await api('clear-session', { chatId })
+                                await load()
+                                setNotice({ text: 'Session cleared.', error: false })
+                              } catch (error) {
+                                setNotice({ text: message(error), error: true })
+                              }
+                            }}>Clear</button>
                           )
                           : (
                             <button className="button danger button-icon settings-btn-icon" type="button" title="Delete session" aria-label="Delete session" onClick={() => void deleteSession(session.id)}><Icon name="trash" size={14} /></button>
@@ -2846,8 +2894,8 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
         busy={busy}
         onClose={() => setSelectedSkill(null)}
         onInstall={async (source, name) => {
-          await install(source, name)
-          setSelectedSkill((current) => current ? { ...current, installed: true } : null)
+          const ok = await install(source, name)
+          if (ok) setSelectedSkill((current) => current ? { ...current, installed: true } : null)
         }}
         onRemove={async (name) => {
           await remove(name)
@@ -2871,15 +2919,46 @@ function SettingsIndex({ current, isDirty, updateBadge, onSelect, onBack, childr
   onBack(): void
   children?: ReactNode
 }) {
+  const [query, setQuery] = useState('')
+  const needle = query.trim().toLowerCase()
   const byId = new Map<string, (typeof settingsSections)[number]>(settingsSections.map((entry) => [entry[0], entry]))
+  const filteredGroups = settingsSectionGroups
+    .map((group) => ({
+      ...group,
+      ids: group.ids.filter((id) => {
+        if (!needle) return true
+        const entry = byId.get(id)
+        if (!entry) return false
+        return `${entry[2]} ${entry[0]} ${group.label}`.toLowerCase().includes(needle)
+      }),
+    }))
+    .filter((group) => group.ids.length > 0)
+
   return <nav className="settings-index" aria-label="Settings sections">
     <header className="settings-index-head">
       <button className="settings-strip-back" type="button" aria-label="Back to chat" title="Back to chat" onClick={onBack}><Icon name="arrow-left" size={17} /></button>
       <h1>Settings</h1>
     </header>
     {children}
+    <label className="settings-index-search">
+      <Icon name="search" size={14} />
+      <input
+        type="search"
+        aria-label="Search settings"
+        placeholder="Find a setting…"
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+      />
+      {query && (
+        <button className="icon-button" type="button" aria-label="Clear search" onClick={() => setQuery('')}>
+          <Icon name="x" size={13} />
+        </button>
+      )}
+    </label>
     <div className="settings-index-groups">
-      {settingsSectionGroups.map((group) => (
+      {filteredGroups.length === 0 ? (
+        <p className="settings-empty-inline settings-index-empty">No sections match “{query.trim()}”.</p>
+      ) : filteredGroups.map((group) => (
         <div className="settings-index-group" key={group.label}>
           <div className="settings-index-group-label">{group.label}</div>
           <div className="settings-index-list">
@@ -2956,13 +3035,21 @@ function useJob(onFinished: () => void): { job: JobView | null; run(kind: string
 
   const run = useCallback(async (kind: string, body: Record<string, unknown>): Promise<void> => {
     stop()
+    let failures = 0
     const started = await api<{ id: string }>('job-start', { kind, ...body })
     setJob({ id: started.id, kind, status: 'running', lines: [] })
     timer.current = window.setInterval(() => {
       void api<JobView>('job-status', { id: started.id }).then((view) => {
+        failures = 0
         setJob(view)
         if (view.status !== 'running') { stop(); onFinished() }
-      }).catch(() => undefined)
+      }).catch((error: unknown) => {
+        failures += 1
+        if (failures >= 3) {
+          stop()
+          setJob((current) => current ? { ...current, status: 'error', error: message(error) } : current)
+        }
+      })
     }, 700)
   }, [onFinished, stop])
 

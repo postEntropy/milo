@@ -9,6 +9,7 @@ export interface ConfirmOptions {
 }
 
 interface PendingConfirm {
+  id: number
   options: ConfirmOptions
   resolve: (confirmed: boolean) => void
 }
@@ -16,6 +17,7 @@ interface PendingConfirm {
 type Listener = (pending: PendingConfirm | null) => void
 
 let current: PendingConfirm | null = null
+let nextConfirmId = 1
 const listeners = new Set<Listener>()
 
 function notify(): void {
@@ -37,7 +39,7 @@ export function confirm(options: ConfirmOptions): Promise<boolean> {
     current = null
   }
   return new Promise<boolean>((resolve) => {
-    current = { options, resolve }
+    current = { id: nextConfirmId++, options, resolve }
     notify()
   })
 }
@@ -54,26 +56,28 @@ export function ConfirmHost() {
   }, [])
 
   if (!pending) return null
-  return <ConfirmDialog key={pending.options.title + pending.options.message} options={pending.options} onChoice={settle} />
+  return <ConfirmDialog key={pending.id} options={pending.options} onChoice={settle} />
 }
 
 function ConfirmDialog({ options, onChoice }: { options: ConfirmOptions; onChoice: (confirmed: boolean) => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
+  const cancelRef = useRef<HTMLButtonElement>(null)
   const titleId = useId()
   const messageId = useId()
+  const tone = options.tone ?? 'default'
 
   useEffect(() => {
     const origin = document.activeElement
     const el = dialog.current
     if (el && !el.open) el.showModal()
+    if (tone === 'danger') cancelRef.current?.focus()
     return () => {
       if (origin instanceof HTMLElement && origin.isConnected) origin.focus()
     }
-  }, [])
-
-  const tone = options.tone ?? 'default'
+  }, [tone])
 
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Escape is handled via onCancel; backdrop click is a pointer convenience
     <dialog
       ref={dialog}
       className="confirm-dialog"
@@ -83,12 +87,6 @@ function ConfirmDialog({ options, onChoice }: { options: ConfirmOptions; onChoic
         event.preventDefault()
         onChoice(false)
       }}
-      onKeyDown={(event) => {
-        if (event.key === 'Escape') {
-          event.preventDefault()
-          onChoice(false)
-        }
-      }}
       onClick={(event) => {
         if (event.target === dialog.current) onChoice(false)
       }}
@@ -96,7 +94,7 @@ function ConfirmDialog({ options, onChoice }: { options: ConfirmOptions; onChoic
       <h2 id={titleId} className="confirm-title">{options.title}</h2>
       <p id={messageId} className="confirm-message">{options.message}</p>
       <div className="confirm-actions">
-        <button className="button" type="button" onClick={() => onChoice(false)}>
+        <button ref={cancelRef} className="button" type="button" onClick={() => onChoice(false)}>
           {options.cancelLabel ?? 'Cancel'}
         </button>
         <button className={`button ${tone === 'danger' ? 'danger' : 'primary'}`} type="button" onClick={() => onChoice(true)}>

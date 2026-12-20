@@ -41,15 +41,26 @@ export function ModelPicker({ presets, provider, model, browsing, catalog, onBro
   }, [compact])
   const trimmedFilter = filter.trim()
   const query = trimmedFilter.toLowerCase()
-  const shown = (catalog ?? []).filter((item) => `${item.id} ${item.name ?? ''}`.toLowerCase().includes(query))
+  const orderedPresets = [...presets].sort((a, b) => (a.id === provider ? -1 : b.id === provider ? 1 : 0))
+  const shown = (catalog ?? [])
+    .filter((item) => {
+      if (!query) return true
+      const displayName = modelDisplayName(item)
+      return `${item.id} ${item.name ?? ''} ${displayName}`.toLowerCase().includes(query)
+    })
+    .sort((a, b) => {
+      const aChosen = browsing === provider && a.id === model
+      const bChosen = browsing === provider && b.id === model
+      return aChosen ? -1 : bChosen ? 1 : 0
+    })
   const canUseManual = catalog !== null && trimmedFilter.length > 0 && !catalog.some((item) => item.id === trimmedFilter)
 
   return <div className={className}>
     <div className="model-picker-pane">
       {!compact && <h3>Providers</h3>}
       <div className="model-picker-list">
-        {presets.length === 0 ? <p className="model-picker-note">No provider with a key is configured yet. Add one in Settings.</p>
-          : presets.map((preset) => <button
+        {orderedPresets.length === 0 ? <p className="model-picker-note">No provider with a key is configured yet. Add one in Settings.</p>
+          : orderedPresets.map((preset) => <button
           key={preset.id}
           type="button"
           className={`model-picker-row ${preset.id === browsing ? 'browsing' : ''} ${preset.id === provider ? 'chosen' : ''}`}

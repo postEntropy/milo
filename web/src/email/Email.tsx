@@ -242,12 +242,12 @@ export function Email({ active, route, onRoute, onSeen, onStatus }: { active: bo
     loadingMore.current = true
     setPageLoading(true)
     void loadInbox(token).finally(() => {
-      if (seq === inboxSeq.current || !pageLoading) {
+      if (seq === inboxSeq.current) {
         loadingMore.current = false
         setPageLoading(false)
       }
     })
-  }, [nextPage, loadInbox, pageLoading])
+  }, [nextPage, loadInbox])
 
   // What was typed becomes the query a beat after typing stops, so a search is one
   // Gmail call rather than one per keystroke.
@@ -342,17 +342,27 @@ export function Email({ active, route, onRoute, onSeen, onStatus }: { active: bo
     }
   }
 
-  // The thread the address bar names. Leaving it — Back, or the Inbox button —
-  // drops it, and the list is what is left.
+  const [threadError, setThreadError] = useState<string | null>(null)
+  const [threadRetry, setThreadRetry] = useState(0)
+  // biome-ignore lint/correctness/useExhaustiveDependencies: threadRetry explicitly re-fetches the thread
   useEffect(() => {
-    if (!connected || threadId === null) return
+    if (!connected || threadId === null) {
+      setThreadError(null)
+      return
+    }
     let live = true
     setAssist(null)
+    setThreadError(null)
     void api<MailThread>('email-thread', { threadId })
       .then((loaded) => { if (live) setThread(loaded) })
-      .catch((error) => { if (live) setNotice({ text: message(error), error: true }) })
+      .catch((error) => {
+        if (!live) return
+        const text = message(error)
+        setThreadError(text)
+        setNotice({ text, error: true })
+      })
     return () => { live = false }
-  }, [threadId, connected])
+  }, [threadId, connected, threadRetry])
 
   /**
    * A move, applied to the list in place. Reading the inbox again here used to
@@ -510,14 +520,15 @@ export function Email({ active, route, onRoute, onSeen, onStatus }: { active: bo
 
   const head = <PageHeader
     back={route !== null
-      ? <button className="settings-back" type="button" onClick={() => toInbox()}><Icon name="arrow-left" /><span>Inbox</span></button>
+      ? <button className="settings-back" type="button" onClick={() => toInbox()}><Icon name="arrow-left" /><span>Email</span></button>
       : undefined}
-    title={route === null ? 'Inbox' : undefined}
+    title={route === null ? 'Email' : undefined}
+    description={route === null ? (connected ? connected.email : 'Your connected Gmail inbox, ready for triage and replies.') : undefined}
     action={connected && route === null ? <div className="panel-count">
       <strong>{visible?.length ?? 0}</strong><span>shown</span>
       <span className="panel-count-divider" />
       <button className="mail-head-action" type="button" title="Refresh" aria-label="Refresh the inbox" onClick={() => void loadInbox()}><Icon name="refresh" size={16} /></button>
-      <button className="mail-head-action" type="button" title="New message" aria-label="New message" disabled={!can(access, 'compose')} onClick={() => { setDraft(EMPTY_DRAFT); onRoute('new') }}><Icon name="edit" size={16} /></button>
+      <button className="mail-head-action" type="button" title={can(access, 'compose') ? 'New message' : 'Writing drafts needs “Write drafts” access'} aria-label="New message" disabled={!can(access, 'compose')} onClick={() => { setDraft(EMPTY_DRAFT); onRoute('new') }}><Icon name="edit" size={16} /></button>
       <button className="button mail-head-summarize" type="button" disabled={busy} onClick={() => void ask('summarize-unread', 'Unread summary', {})}><Icon name="spark" size={15} /> Summarize unread</button>
     </div> : undefined}
   />
@@ -532,6 +543,7 @@ export function Email({ active, route, onRoute, onSeen, onStatus }: { active: bo
             <label className="mail-search">
               <Icon name="search" size={16} />
               <input type="text" aria-label="Search mail" placeholder="Search mail" value={search} onChange={(event) => setSearch(event.target.value)} />
+              {search && <button className="icon-button mail-search-clear" type="button" aria-label="Clear search" onClick={() => setSearch('')}><Icon name="x" size={14} /></button>}
             </label>
             <fieldset className="mail-filters" aria-label="Filter the inbox">
               <button className={`mail-filter ${filter === null ? 'active' : ''}`} type="button" aria-pressed={filter === null} onClick={() => setFilter(null)}>All</button>
@@ -546,19 +558,6 @@ export function Email({ active, route, onRoute, onSeen, onStatus }: { active: bo
           </div>}
           {connected && route === null && <Labels labels={labels} colors={colors} active={labelFilter} sorting={connected.sorting} onFilter={setLabelFilter} onCreate={createLabel} onDelete={removeLabel} />}
           <div className="panel-body">
-            {status === null
-              ? statusError
-                ? <div className="panel-empty"><p className="panel-empty-copy">{statusError}</p><button className="button" type="button" onClick={() => void loadStatus()}>Try again</button></div>
-                : <div className="mail-wait"><WaitLine label="Reading the connection…" /></div>
-              : connected === null
-              ? <NotConnected status={status} />
-              : composing
-              ? <Compose draft={draft ?? EMPTY_DRAFT} access={access} busy={sending} confirmingSend={confirmSend} confirmingDiscard={confirmDiscard} onCancelConfirm={() => { setConfirmSend(false); setConfirmDiscard(false) }} onConfirmSend={() => void confirmAndSend()} onConfirmDiscard={() => toInbox(true)} onChange={setDraft} onSave={() => void saveDraft()} onSend={requestSend} onDiscard={() => toInbox()} />
-              : threadId !== null
-              ? thread?.id === threadId
-                ? <ThreadView thread={thread} access={access} busy={busy} labels={labels} readingMore={readingMore} onReply={reply} onDraft={() => void draftReply()} onModify={modify} onAsk={ask} onAssign={assign} onReadMore={(mail) => void readMore(mail)} />
-                : <div className="mail-wait"><WaitLine label="Reading the thread…" /></div>
-              : <Inbox inbox={visible} error={inboxError} onRetry={() => void loadInbox()} access={access} onOpen={(mail) => onRoute(mail.threadId)} onModify={modify} onMore={loadMore} loading={pageLoading} nextPage={nextPage} narrowed={narrowed} onClear={clearNarrowing} />}
             {asking && <section className="mail-assist">
               <h3>{asking.title}</h3>
               <div className="mail-assist-wait"><WaitLine label={asking.label} /></div>
@@ -568,6 +567,21 @@ export function Email({ active, route, onRoute, onSeen, onStatus }: { active: bo
               <p className="mail-assist-text">{assist.text || 'The model had nothing to add.'}</p>
               <button className="button" type="button" onClick={() => setAssist(null)}>Dismiss</button>
             </section>}
+            {status === null
+              ? statusError
+                ? <div className="panel-empty"><p className="panel-empty-copy" role="alert">{statusError}</p><button className="button" type="button" onClick={() => void loadStatus()}>Try again</button></div>
+                : <div className="mail-wait"><WaitLine label="Reading the connection…" /></div>
+              : connected === null
+              ? <NotConnected status={status} onRefresh={() => void loadStatus()} />
+              : composing
+              ? <Compose draft={draft ?? EMPTY_DRAFT} access={access} busy={sending} confirmingSend={confirmSend} confirmingDiscard={confirmDiscard} onCancelConfirm={() => { setConfirmSend(false); setConfirmDiscard(false) }} onConfirmSend={() => void confirmAndSend()} onConfirmDiscard={() => toInbox(true)} onChange={setDraft} onSave={() => void saveDraft()} onSend={requestSend} onDiscard={() => toInbox()} />
+              : threadId !== null
+              ? thread?.id === threadId
+                ? <ThreadView thread={thread} access={access} busy={busy} labels={labels} readingMore={readingMore} onReply={reply} onDraft={() => void draftReply()} onModify={modify} onAsk={ask} onAssign={assign} onReadMore={(mail) => void readMore(mail)} />
+                : threadError
+                  ? <div className="panel-empty"><p className="panel-empty-copy" role="alert">Could not read this thread: {threadError}</p><button className="button" type="button" onClick={() => setThreadRetry((n) => n + 1)}>Try again</button></div>
+                  : <div className="mail-wait"><WaitLine label="Reading the thread…" /></div>
+              : <Inbox inbox={visible} error={inboxError} onRetry={() => void loadInbox()} access={access} onOpen={(mail) => onRoute(mail.threadId)} onModify={modify} onMore={loadMore} loading={pageLoading} nextPage={nextPage} narrowed={narrowed} onClear={clearNarrowing} />}
           </div>
         </section>
       </div>
@@ -576,9 +590,9 @@ export function Email({ active, route, onRoute, onSeen, onStatus }: { active: bo
 }
 
 /** What to do before there is anything to draw: the command to run, and the levels. */
-function NotConnected({ status }: { status: Status }) {
+function NotConnected({ status, onRefresh }: { status: Status; onRefresh(): void }) {
   const { state, copy } = useCopy('milo google connect')
-  return <div className="panel-empty">
+  return <div className="panel-empty mail-setup-empty">
     <span className="panel-empty-mark"><Icon name="mail" size={22} /></span>
     <h3>{status.kind === 'wanted' ? 'Google is on, but no account answered' : 'Connect Gmail'}</h3>
     <p className="panel-empty-copy">
@@ -598,6 +612,9 @@ function NotConnected({ status }: { status: Status }) {
         <span className="mail-setup-note">{status.tiers.map((tier) => tier.label).join(', ')}. Reading is the base, and you can reconnect for more.</span>
       </li>
     </ol>
+    <button className="button primary mail-setup-refresh" type="button" onClick={onRefresh}>
+      <Icon name="refresh" size={14} /> Check connection
+    </button>
   </div>
 }
 
@@ -714,6 +731,12 @@ function MailRow({
     gesture.current = { id: event.pointerId, x: event.clientX, y: event.clientY, across: null }
   }
 
+  const dxRef = useRef(0)
+  function updateDx(next: number): void {
+    dxRef.current = next
+    setDx(next)
+  }
+
   function move(event: React.PointerEvent<HTMLDivElement>): void {
     const started = gesture.current
     if (!started || started.id !== event.pointerId) return
@@ -721,36 +744,33 @@ function MailRow({
     const along = event.clientY - started.y
     if (started.across === null) {
       if (Math.hypot(across, along) < SWIPE_SLOP) return
-      // The first direction wins: a scroll must not turn into a sweep half-way, and a
-      // sweep must not drag the page with it.
       started.across = Math.abs(across) > Math.abs(along)
       if (!started.across) { gesture.current = null; return }
       swept.current = true
       setDragging(true)
       event.currentTarget.setPointerCapture(event.pointerId)
     }
-    setDx(Math.max(-SWIPE_LIMIT, Math.min(SWIPE_LIMIT, across)))
+    updateDx(Math.max(-SWIPE_LIMIT, Math.min(SWIPE_LIMIT, across)))
   }
 
   function release(event: React.PointerEvent<HTMLDivElement>): void {
     const started = gesture.current
     gesture.current = null
     setDragging(false)
-    if (started?.across !== true) { setDx(0); return }
+    if (started?.across !== true) { updateDx(0); return }
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
-    if (Math.abs(dx) < SWIPE_COMMIT) { setDx(0); return }
-    const archive = dx < 0
-    setDx(archive ? -SWIPE_LIMIT - 60 : SWIPE_LIMIT + 60)
-    // Whatever the call answers, the row goes back where it belongs — unless the list
-    // took it away first, which is what a successful archive does.
-    void onModify(mail.id, archive ? 'archive' : unread ? 'read' : 'unread').finally(() => setDx(0))
+    const finalDx = dxRef.current
+    if (Math.abs(finalDx) < SWIPE_COMMIT) { updateDx(0); return }
+    const archive = finalDx < 0
+    updateDx(archive ? -SWIPE_LIMIT - 60 : SWIPE_LIMIT + 60)
+    void onModify(mail.id, archive ? 'archive' : unread ? 'read' : 'unread').finally(() => updateDx(0))
   }
 
   /** A gesture the browser took back — a system swipe, a lost pointer — never acts. */
   function cancel(): void {
     gesture.current = null
     setDragging(false)
-    setDx(0)
+    updateDx(0)
   }
 
   function open(event: React.MouseEvent): void {
@@ -975,7 +995,10 @@ function ThreadView({
     <div className="mail-thread">
       {thread.messages.map((mail) => <article className="mail-message" key={mail.id}>
         <div className="mail-message-head">
-          <strong className="mail-sender">{displaySender(mail.from)}</strong>
+          <span className="mail-sender-group">
+            <strong className="mail-sender">{displaySender(mail.from)}</strong>
+            {mail.from?.includes('<') && <span className="mail-sender-addr" title={mail.from}>{mail.from.replace(/^.*<([^>]+)>.*$/, '$1')}</span>}
+          </span>
           <span className="mail-message-labels">
             {(mail.labels ?? []).map((label) => <LabelChip label={label} key={label.id} />)}
             <button className="mail-label-add" type="button" title="Label this message" aria-label="Label this message" onClick={() => setPicking(picking === mail.id ? null : mail.id)}><Icon name={picking === mail.id ? 'x' : 'plus'} size={12} /></button>
@@ -984,7 +1007,7 @@ function ThreadView({
         </div>
         {picking === mail.id && <div className="mail-label-picker">
           {labels.length === 0
-            ? <span className="mail-labels-empty">No labels yet — add one above, or let Milo make them as it sorts.</span>
+            ? <span className="mail-labels-empty">No labels yet — create one from the inbox view, or let Milo make them as it sorts.</span>
             : labels.map((label) => {
                 const assigned = (mail.labels ?? []).some((entry) => entry.id === label.id)
                 return <button className={`mail-label-pick ${assigned ? 'active' : ''}`} data-color={label.color} type="button" key={label.id} aria-pressed={assigned} onClick={() => onAssign(mail.id, label.id, !assigned)}>

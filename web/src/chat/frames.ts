@@ -47,9 +47,17 @@ export function applyEvent(message: ChatMessage, event: AgentEvent, says?: strin
     const preview = event.preview ? { preview: event.preview, callId: event.id } : {}
     const images = event.images && event.images.length > 0 ? { images: event.images } : {}
     let running = -1
-    for (let index = message.parts.length - 1; index >= 0; index -= 1) {
-      const part = message.parts[index]
-      if (part?.kind === 'tool' && part.tool.state === 'running') { running = index; break }
+    if (event.id) {
+      for (let index = message.parts.length - 1; index >= 0; index -= 1) {
+        const part = message.parts[index]
+        if (part?.kind === 'tool' && part.tool.state === 'running' && part.tool.callId === event.id) { running = index; break }
+      }
+    }
+    if (running === -1) {
+      for (let index = message.parts.length - 1; index >= 0; index -= 1) {
+        const part = message.parts[index]
+        if (part?.kind === 'tool' && part.tool.state === 'running') { running = index; break }
+      }
     }
     const parts: TranscriptPart[] = running === -1
       // A call whose own line is not drawn — the plan, a widget — still has a

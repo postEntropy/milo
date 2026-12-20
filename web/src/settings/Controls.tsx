@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useId, type ReactNode } from 'react'
 
 /** A titled surface grouping related settings rows with hairline dividers between them. */
 export function SettingsGroup({
@@ -16,12 +16,14 @@ export function SettingsGroup({
   id?: string
   children: ReactNode
 }) {
+  const autoId = useId()
+  const headingId = title ? (id ?? autoId) : id
   return (
-    <section className="settings-group" aria-labelledby={id}>
+    <section className="settings-group" aria-labelledby={headingId}>
       {(title || meta || action) && (
         <div className="settings-group-head">
           <div className="settings-group-head-left">
-            {title && <h3 id={id} className="settings-group-title">{title}</h3>}
+            {title && <h3 id={headingId} className="settings-group-title">{title}</h3>}
             {meta && <span className="settings-group-meta">{meta}</span>}
           </div>
           {action && <div className="settings-group-action">{action}</div>}
@@ -50,7 +52,7 @@ export function SettingRow({
   disabled?: boolean
 }) {
   return (
-    <div className={`settings-row${disabled ? ' is-disabled' : ''}`}>
+    <div className={`settings-row${disabled ? ' is-disabled' : ''}`} aria-disabled={disabled || undefined}>
       <div className="settings-row-info">
         {htmlFor ? (
           <label className="settings-row-label" htmlFor={htmlFor}>
@@ -65,7 +67,7 @@ export function SettingRow({
         )}
         {description && <p className="settings-row-desc">{description}</p>}
       </div>
-      <div className="settings-row-control">{children}</div>
+      <div className="settings-row-control" inert={disabled || undefined}>{children}</div>
     </div>
   )
 }
@@ -130,20 +132,23 @@ export function Segmented<T extends string>({
   choices,
   onChange,
   label,
+  disabled = false,
 }: {
   value: T
   choices: ReadonlyArray<{ value: T; label: string }>
   onChange(next: T): void
   label: string
+  disabled?: boolean
 }) {
   return (
-    <fieldset className="settings-segmented" aria-label={label}>
+    <fieldset className="settings-segmented" aria-label={label} disabled={disabled}>
       {choices.map((choice) => {
         const active = choice.value === value
         return (
           <button
             key={choice.value}
             type="button"
+            disabled={disabled}
             aria-pressed={active}
             className={`settings-segmented-item${active ? ' active' : ''}`}
             onClick={() => onChange(choice.value)}

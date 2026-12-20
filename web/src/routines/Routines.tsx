@@ -10,6 +10,7 @@ import { usePhone } from '../lib/phone.js'
 import { Field } from '../ui/Form.js'
 import { ConnectionChip } from '../ui/ConnectionChip.js'
 import { confirm } from '../ui/Confirm.js'
+import { Drawer } from '../ui/Drawer.js'
 import { Icon, type IconName } from '../ui/Icons.js'
 import { Notice, useAutoDismiss } from '../ui/Notice.js'
 import { PageHeader } from '../ui/PageHeader.js'
@@ -208,7 +209,7 @@ export function Routines({
       .then((entries) => { if (live) setFeed(entries) })
       .catch((error) => { if (live) setNotice({ text: message(error), error: true }) })
     return () => { live = false }
-  }, [tick, routines])
+  }, [tick])
 
   /** Fire one now and open its run so the person can follow it live. */
   const runNow = useCallback(async (id: string): Promise<void> => {
@@ -316,7 +317,7 @@ export function Routines({
       <div className="panel-count"><strong>{enabled}</strong><span>active</span><span className="panel-count-divider" /><strong>{routines.length}</strong><span>total</span></div>
       {feed.length > 0 && (activeRoutine !== undefined || composing) && <button className="workspace-rail-link" type="button" onClick={close}>Recent outputs</button>}
     </div>}
-    {routines.length >= 3 && <RoutineFilterBar
+    {routines.length >= 2 && <RoutineFilterBar
       query={query}
       status={statusFilter}
       hasPaused={hasPaused}
@@ -357,6 +358,7 @@ export function Routines({
       tick={tick}
       initialRun={openedRun ?? undefined}
       onChanged={() => void refresh()}
+      onNotice={setNotice}
       inSplit
     /> : <RoutineFeedSection
       feed={feed}
@@ -601,6 +603,7 @@ function RoutineDetail({
   initialRun,
   onBack,
   onChanged,
+  onNotice,
   inSplit,
 }: {
   routine: RoutineSummary
@@ -611,6 +614,7 @@ function RoutineDetail({
   initialRun?: string
   onBack?(): void
   onChanged(): void
+  onNotice?: (notice: Notice | null) => void
   inSplit?: boolean
 }) {
   const [runs, setRuns] = useState<RunEntry[] | null>(null)
@@ -628,8 +632,10 @@ function RoutineDetail({
   const [editing, setEditing] = useState(false)
   const [iconMenuOpen, setIconMenuOpen] = useState(false)
   const iconMenuRef = useRef<HTMLDivElement>(null)
-  const [notice, setNotice] = useState<Notice | null>(null)
-  useAutoDismiss(notice, setNotice)
+  const [localNotice, setLocalNotice] = useState<Notice | null>(null)
+  useAutoDismiss(localNotice, setLocalNotice)
+  const notice = inSplit && onNotice ? null : localNotice
+  const setNotice = onNotice ?? setLocalNotice
 
   useEffect(() => {
     if (!iconMenuOpen) return
@@ -1015,9 +1021,7 @@ function EditRoutine({
     }
   }
 
-  return <div className="routine-drawer-layer" role="dialog" aria-modal="true" aria-label="Edit routine">
-    <button className="routine-drawer-scrim" type="button" aria-label="Close edit routine" onClick={onClose} />
-    <div className="routine-drawer">
+  return <Drawer label="Edit routine" closeLabel="Close edit routine" onClose={onClose}>
       <Panel
         notice={error ? { text: error, error: true } : null}
         onDismiss={() => setError(null)}
@@ -1029,7 +1033,7 @@ function EditRoutine({
       >
         <div className="routine-create-form">
           <Field className="full" label="Name">
-            <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Short title" />
+            <input data-autofocus value={name} onChange={(event) => setName(event.target.value)} placeholder="Short title" />
           </Field>
 
           <div className="routine-edit-section">
@@ -1055,8 +1059,8 @@ function EditRoutine({
           <div className="routine-edit-section">
             <span className="routine-form-heading"><Icon name="clock" size={15} /><span>Schedule</span></span>
             <fieldset className="routine-filter-pills" aria-label="Schedule type">
-              <button type="button" className={`routine-filter-pill${scheduleKind === 'every' ? ' active' : ''}`} onClick={() => setScheduleKind('every')}>Interval</button>
-              <button type="button" className={`routine-filter-pill${scheduleKind === 'at' ? ' active' : ''}`} onClick={() => setScheduleKind('at')}>Clock time</button>
+              <button type="button" aria-pressed={scheduleKind === 'every'} className={`routine-filter-pill${scheduleKind === 'every' ? ' active' : ''}`} onClick={() => setScheduleKind('every')}>Interval</button>
+              <button type="button" aria-pressed={scheduleKind === 'at'} className={`routine-filter-pill${scheduleKind === 'at' ? ' active' : ''}`} onClick={() => setScheduleKind('at')}>Clock time</button>
             </fieldset>
             {scheduleKind === 'every' ? <Field label="Every">
               <input value={every} onChange={(event) => setEvery(event.target.value)} placeholder="2h, 30m, 1d" />
@@ -1107,7 +1111,11 @@ function EditRoutine({
                   else setTarget('')
                 }}
               /></Field>
-              <Field label="Chat id"><input value={target} onChange={(event) => setTarget(event.target.value)} placeholder="a chat or channel id" disabled={gateway === 'web' || gateway === 'none'} /><small>{gateway === 'web' ? 'Web chat.' : gateway === 'none' ? 'Kept on the Routines screen — no chat.' : 'The chat to post into.'}</small></Field>
+              {gateway !== 'web' && gateway !== 'none' ? (
+                <Field label="Chat id"><input value={target} onChange={(event) => setTarget(event.target.value)} placeholder="a chat or channel id" /><small>The chat to post into.</small></Field>
+              ) : (
+                <p className="routine-destination-hint">{gateway === 'web' ? 'Delivered to this web Session.' : 'Kept on the Routines screen — no chat message.'}</p>
+              )}
             </div>
           </div>
 
@@ -1122,53 +1130,28 @@ function EditRoutine({
           </div>
         </div>
       </Panel>
-    </div>
-  </div>
+  </Drawer>
 }
 
-function NewRoutine({ chatId, chat, initialAsk = '', onBack, inSplit }: { chatId: string; chat: RoutinesChat; initialAsk?: string; onBack(): void; inSplit?: boolean }) {
+function NewRoutine({ chatId, chat, initialAsk = '', onBack }: { chatId: string; chat: RoutinesChat; initialAsk?: string; onBack(): void; inSplit?: boolean }) {
   const [ask, setAsk] = useState(initialAsk)
   const [gateway, setGateway] = useState<SendTarget['gateway']>('web')
   const [target, setTarget] = useState(chatId)
-  /** Where the creation turn starts in the chat's transcript; null until asked. */
   const [createdFrom, setCreatedFrom] = useState<number | null>(null)
 
   function create(): void {
     const text = ask.trim()
     if (!text) return
-    // Taken before the turn starts: everything from here on is this ask and
-    // Milo's answer to it, so the wait and the permission prompt stay beside it.
     setCreatedFrom((from) => from ?? chat.messages.length)
     setAsk('')
-    // The destination is the one thing the sentence does not have to carry. It
-    // is pinned on the turn, so a routine named for Telegram is made for
-    // Telegram even though the chat it was asked in is this one.
     chat.send(text, gateway === 'web'
       ? { gateway: 'web', chatId }
       : { gateway, chatId: gateway === 'none' ? chatId : target.trim() })
   }
 
-  /** What has been asked here and answered here: nothing until the first ask. */
   const thread = createdFrom === null ? [] : chat.messages.slice(createdFrom)
 
-  useEffect(() => {
-    const previous = document.activeElement
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        onBack()
-      }
-    }
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('keydown', onKey)
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus()
-    }
-  }, [onBack])
-
-  return <div className="routine-drawer-layer" role="dialog" aria-modal="true" aria-label="New routine">
-  <button className="routine-drawer-scrim" type="button" aria-label="Close new routine" onClick={onBack} />
-  <div className="routine-drawer">
+  return <Drawer label="New routine" closeLabel="Close new routine" onClose={onBack}>
   <Panel head={<PageHeader
     back={<button className="settings-back" type="button" onClick={onBack}><Icon name="x" /><span>Close</span></button>}
     title="New routine"
@@ -1176,18 +1159,21 @@ function NewRoutine({ chatId, chat, initialAsk = '', onBack, inSplit }: { chatId
   />}>
     <div className="routine-create-form">
       <Field className="full" label="What should Milo do, and when?">
-        <textarea value={ask} onChange={(event) => setAsk(event.target.value)} rows={3} placeholder="Every weekday at 8, look at the repo and tell me what moved." />
+        <textarea data-autofocus value={ask} onChange={(event) => setAsk(event.target.value)} rows={3} placeholder="Every weekday at 8, look at the repo and tell me what moved." />
       </Field>
-      {createdFrom === null && <div className="suggestion-grid routine-starters">
+      {createdFrom === null && <div className="routine-starter-list">
         {ROUTINE_STARTERS.map((starter) => <button
           key={starter.title}
           type="button"
-          className="suggestion"
+          className="routine-starter-row"
           title={starter.detail}
           onClick={() => setAsk(starter.prompt)}
         >
-          <Icon name={starter.icon} size={16} />
-          <span>{starter.title}</span>
+          <span className="routine-starter-icon"><Icon name={starter.icon} size={15} /></span>
+          <span className="routine-starter-copy">
+            <strong>{starter.title}</strong>
+            <span>{starter.detail}</span>
+          </span>
         </button>)}
       </div>}
       <div className="routine-destination">
@@ -1203,12 +1189,15 @@ function NewRoutine({ chatId, chat, initialAsk = '', onBack, inSplit }: { chatId
               setTarget(picked === 'web' ? chatId : '')
             }}
           /></Field>
-          <Field label="Chat id"><input value={target} onChange={(event) => setTarget(event.target.value)} placeholder="a chat or channel id" disabled={gateway === 'web' || gateway === 'none'} /><small>{gateway === 'web' ? 'This browser’s chat.' : gateway === 'none' ? 'Kept on the Routines screen — no chat.' : 'The chat to post into.'}</small></Field>
+          {gateway !== 'web' && gateway !== 'none' ? (
+            <Field label="Chat id"><input value={target} onChange={(event) => setTarget(event.target.value)} placeholder="a chat or channel id" /><small>The chat to post into.</small></Field>
+          ) : (
+            <p className="routine-destination-hint">{gateway === 'web' ? 'Delivered to this browser’s Session.' : 'Kept on the Routines screen — no chat message.'}</p>
+          )}
         </div>
       </div>
       <div className="ask-actions">
         <button className="button primary" type="button" disabled={!ask.trim() || chat.busy || chat.connection !== 'online'} onClick={create}>{chat.busy ? 'Milo is on it…' : 'Create routine'}</button>
-        {inSplit && <button className="button" type="button" onClick={onBack}>Cancel</button>}
         {chat.connection !== 'online' && <ConnectionChip state={chat.connection} />}
       </div>
     </div>
@@ -1220,6 +1209,5 @@ function NewRoutine({ chatId, chat, initialAsk = '', onBack, inSplit }: { chatId
       </article>}
     </div>}
   </Panel>
-  </div>
-  </div>
+  </Drawer>
 }

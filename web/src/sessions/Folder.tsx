@@ -16,6 +16,7 @@ export function SessionFolder({ current, recent, disabled, onChoose, onInspect, 
   onClose(): void
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
+  const pathInputRef = useRef<HTMLInputElement>(null)
   const [path, setPath] = useState(current?.path ?? '')
   const [browsing, setBrowsing] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -23,20 +24,34 @@ export function SessionFolder({ current, recent, disabled, onChoose, onInspect, 
   useEffect(() => {
     const origin = document.activeElement
     dialog.current?.showModal()
+    if (!current) pathInputRef.current?.focus({ preventScroll: true })
     return () => { if (origin instanceof HTMLElement && origin.isConnected) origin.focus() }
-  }, [])
-  async function choose(path: string | null): Promise<void> {
+  }, [current])
+  async function choose(nextPath: string | null): Promise<void> {
     if (saving || disabled) return
     setSaving(true)
     setError(null)
-    try { await onChoose(path); onClose() }
-    catch (error) { setError(message(error)) }
+    try { await onChoose(nextPath); onClose() }
+    catch (err) { setError(message(err)) }
     finally { setSaving(false) }
   }
-  return <dialog className="session-folder-dialog" ref={dialog} aria-label="Session folder" onCancel={(event) => {
-    event.preventDefault()
-    if (!saving) onClose()
-  }}>
+  // biome-ignore lint/a11y/useKeyWithClickEvents: Escape is handled via onCancel; backdrop click is a pointer convenience
+  return <dialog
+    className="session-folder-dialog"
+    ref={dialog}
+    aria-label="Session folder"
+    onCancel={(event) => {
+      event.preventDefault()
+      if (browsing) {
+        setBrowsing(false)
+        return
+      }
+      if (!saving) onClose()
+    }}
+    onClick={(event) => {
+      if (!browsing && !saving && event.target === dialog.current) onClose()
+    }}
+  >
     <header className="folder-picker-head"><h2 className="folder-picker-heading">Folder</h2><button className="icon-button" type="button" aria-label="Close" disabled={saving} onClick={onClose}><Icon name="x" size={16} /></button></header>
     {error && <p className="session-folder-error" role="alert">{error}</p>}
     {current && <section className="session-folder-current">
@@ -51,7 +66,7 @@ export function SessionFolder({ current, recent, disabled, onChoose, onInspect, 
       </div>
     </section>}
     <form className="session-folder-form" onSubmit={(event) => { event.preventDefault(); void choose(path.trim()) }}>
-      <label className="field"><span>Folder on the host</span><input value={path} placeholder="/path/to/folder" onChange={(event) => setPath(event.target.value)} /></label>
+      <label className="field"><span>Folder on the host</span><input ref={pathInputRef} value={path} placeholder="/path/to/folder" onChange={(event) => setPath(event.target.value)} /></label>
       <div className="save-actions">
         <button className="button" type="button" disabled={saving || disabled} onClick={() => setBrowsing(true)}>Browse…</button>
         <button className="button primary" type="submit" disabled={saving || disabled || !path.trim()}>{saving ? 'Changing folder…' : 'Use folder'}</button>

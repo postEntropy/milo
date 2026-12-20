@@ -21,8 +21,10 @@ import type { BotAuthor, ClientFrame, ServerFrame, PermissionRequest, PanelInput
 import type { CrewBot } from '../../src/core/crew.js'
 import { BotAvatar, botAvatarOf } from './crew/BotAvatar.js'
 import { SessionRow } from './sessions/SessionRow.js'
+import { SessionFolder } from './sessions/Folder.js'
 import type { SessionSummary } from './sessions/types.js'
 import { chatSessions } from './sessions/scopes.js'
+import { projectMark } from './work/marks.js'
 import type { ProjectView } from '../../src/core/projects.ts'
 import { formatUpdateCount, type UpdateBadgeSummary } from '../../src/core/update.ts'
 import { Icon } from './ui/Icons.js'
@@ -238,6 +240,7 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     try { return localStorage.getItem('milo-sidebar') === 'collapsed' } catch { return false }
   })
+  const [folderOpen, setFolderOpen] = useState(false)
   const [paletteMenuOpen, setPaletteMenuOpen] = useState(false)
   const [paletteMenuClosing, setPaletteMenuClosing] = useState(false)
   const paletteMenuRef = useRef<HTMLDivElement>(null)
@@ -1717,13 +1720,19 @@ export default function App() {
   </>
 
   const workProject = (workRoute ? projects?.find((p) => p.id === workRoute) : null) ?? sessionProject ?? projects?.[0] ?? null
+  const projectNameById = useMemo(() => new Map((projects ?? []).map((p) => [p.id, p.name])), [projects])
+  const chooseSessionFolder = useCallback(async (path: string | null): Promise<void> => {
+    if (!sessionId) throw new Error('Wait for the session to finish opening.')
+    await api('session-folder', { id: sessionId, path })
+    await refreshProjects()
+  }, [sessionId, refreshProjects])
 
   return <div className={`app-shell ${sidebarOpen ? 'drawer-open' : ''} ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${view === 'chat' && panelOpen && panel && panel.tabs.length > 0 ? 'panel-open' : ''}`}>
     {sidebarOpen && <button className="sidebar-scrim" type="button" aria-label="Close menu" onClick={() => setSidebarOpen(false)} />}
     <aside className="sidebar" aria-label="Main navigation" inert={(phone && !sidebarOpen) || (!phone && sidebarCollapsed) ? true : undefined} aria-hidden={(phone && !sidebarOpen) || (!phone && sidebarCollapsed) ? true : undefined}>
       <div className="sidebar-chat-nav">
         <div className="brand-row"><button ref={paletteMenuTriggerRef} className="brand-mark-button" type="button" aria-label="Choose colour palette" aria-expanded={paletteMenuOpen} onClick={() => { if (paletteMenuOpen) closePaletteMenu(); else { setPaletteMenuClosing(false); setPaletteMenuOpen(true) } }}><MiloMark size={30} className="brand-mark" /></button><span className="brand-name" translate="no">Milo</span><button className="sidebar-toggle" type="button" aria-label={sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar'} title={sidebarCollapsed ? 'Show sidebar' : 'Hide sidebar'} aria-pressed={sidebarCollapsed} onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}><Icon name="panel-left" size={17} /></button>
-          {(paletteMenuOpen || paletteMenuClosing) && <div ref={paletteMenuRef} className={`brand-palette-menu ${paletteMenuClosing && !paletteMenuOpen ? 'closing' : ''}`} role="menu" aria-label="Colour palette" onAnimationEnd={(event) => { if (event.currentTarget === event.target && !paletteMenuOpen) setPaletteMenuClosing(false) }}>{COLOR_PALETTE_PRESETS.map((option) => <button key={option.id} type="button" role="menuitemradio" aria-checked={effectivePalette === option.id} className={`brand-palette-option ${effectivePalette === option.id ? 'active' : ''}`} onClick={() => { closePaletteMenu(); void changePalette(option.id).catch((error: unknown) => setNotice({ text: error instanceof Error ? error.message : 'Could not change colour palette.', error: true })) }}><MiloMark palette={option.id} size={22} /><span>{option.label}{option.id === 'peach' ? ' (Default)' : ''}</span>{effectivePalette === option.id && <Icon name="check" size={15} />}</button>)}</div>}
+          {(paletteMenuOpen || paletteMenuClosing) && <div ref={paletteMenuRef} className={`brand-palette-menu ${paletteMenuClosing && !paletteMenuOpen ? 'closing' : ''}`} role="menu" aria-label="Colour palette" onAnimationEnd={(event) => { if (event.currentTarget === event.target && !paletteMenuOpen) setPaletteMenuClosing(false) }}>{COLOR_PALETTE_PRESETS.map((option) => <button key={option.id} type="button" role="menuitemradio" aria-checked={effectivePalette === option.id} className={`brand-palette-option ${effectivePalette === option.id ? 'active' : ''}`} onClick={() => { closePaletteMenu(); void changePalette(option.id).catch((error: unknown) => setNotice({ text: error instanceof Error ? error.message : 'Could not change colour palette.', error: true })) }}><MiloMark palette={option.id} size={20} /><span className="brand-palette-label">{option.label}{option.id === 'peach' && <span className="brand-palette-default">Default</span>}</span>{effectivePalette === option.id && <Icon name="check" size={14} />}</button>)}</div>}
         </div>
         {/* The sidebar's one action row, under the brand: start a session, or find one.
             The search folds behind its icon until asked for, taking the row whole. */}
@@ -1737,11 +1746,12 @@ export default function App() {
           <button className="sidebar-search-toggle" type="button" title="Search sessions" aria-label="Search sessions" aria-expanded={searchOpen} onClick={() => setSearchOpen((open) => !open)}><Icon name="search" size={18} /></button>
         </div>
         <div className="sidebar-pad">
-          <button className={`sidebar-tab ${view === 'analytics' ? 'active' : ''}`} type="button" onClick={() => { setAnalyticsSession(null); setView(view === 'analytics' ? 'chat' : 'analytics'); setSidebarOpen(false) }}><Icon name="chart" size={18} /><span>Analytics</span></button>
-          <button className={`sidebar-tab ${view === 'crew' ? 'active' : ''}`} type="button" onClick={() => { setView(view === 'crew' ? 'chat' : 'crew'); setSidebarOpen(false) }}><Icon name="crew" size={18} /><span>Crew</span></button>
-          <button className={`sidebar-tab ${view === 'routines' ? 'active' : ''}`} type="button" onClick={() => { setView(view === 'routines' ? 'chat' : 'routines'); setSidebarOpen(false) }}><Icon name="repeat" size={18} /><span>Routines</span></button>
-          <button className={`sidebar-tab ${view === 'tasks' ? 'active' : ''}`} type="button" onClick={() => { setView(view === 'tasks' ? 'chat' : 'tasks'); setSidebarOpen(false) }}><Icon name="list-check" size={18} /><span>Task lists</span></button>
-          <button className={`sidebar-tab ${view === 'email' ? 'active' : ''}`} type="button" onClick={() => { setEmailRoute(null); setView(view === 'email' ? 'chat' : 'email'); setSidebarOpen(false) }}><Icon name="mail" size={18} /><span>Email</span>{mailUnread !== null && mailUnread.count > 0 && <span className="sidebar-badge">{mailUnread.more ? `${mailUnread.count}+` : mailUnread.count}</span>}</button>
+          <button className={`sidebar-tab ${view === 'chat' ? 'active' : ''}`} type="button" aria-current={view === 'chat' ? 'page' : undefined} onClick={() => { setView('chat'); setSidebarOpen(false) }}><Icon name="chat" size={18} /><span>Chat</span></button>
+          <button className={`sidebar-tab ${view === 'analytics' ? 'active' : ''}`} type="button" aria-current={view === 'analytics' ? 'page' : undefined} onClick={() => { setAnalyticsSession(null); setView(view === 'analytics' ? 'chat' : 'analytics'); setSidebarOpen(false) }}><Icon name="chart" size={18} /><span>Analytics</span></button>
+          <button className={`sidebar-tab ${view === 'crew' ? 'active' : ''}`} type="button" aria-current={view === 'crew' ? 'page' : undefined} onClick={() => { setView(view === 'crew' ? 'chat' : 'crew'); setSidebarOpen(false) }}><Icon name="crew" size={18} /><span>Crew</span></button>
+          <button className={`sidebar-tab ${view === 'routines' ? 'active' : ''}`} type="button" aria-current={view === 'routines' ? 'page' : undefined} onClick={() => { setView(view === 'routines' ? 'chat' : 'routines'); setSidebarOpen(false) }}><Icon name="repeat" size={18} /><span>Routines</span></button>
+          <button className={`sidebar-tab ${view === 'tasks' ? 'active' : ''}`} type="button" aria-current={view === 'tasks' ? 'page' : undefined} onClick={() => { setView(view === 'tasks' ? 'chat' : 'tasks'); setSidebarOpen(false) }}><Icon name="list-check" size={18} /><span>Task lists</span></button>
+          <button className={`sidebar-tab ${view === 'email' ? 'active' : ''}`} type="button" aria-current={view === 'email' ? 'page' : undefined} onClick={() => { setEmailRoute(null); setView(view === 'email' ? 'chat' : 'email'); setSidebarOpen(false) }}><Icon name="mail" size={18} /><span>Email</span>{mailUnread !== null && mailUnread.count > 0 && <span className="sidebar-badge">{mailUnread.more ? `${mailUnread.count}+` : mailUnread.count}</span>}</button>
         </div>
         <div className="session-region">
           <nav className="session-list" aria-label="Sessions">
@@ -1752,7 +1762,7 @@ export default function App() {
                 <span className="history-hit-where">{hit.kind} · {hit.session}</span>
               </button>)}
             </div>}
-            {sessionGroups.map((group) => <div className="session-group" key={group.label}><div className="section-label">{group.label}</div>{group.sessions.map((session) => <SessionRow key={session.id} session={session} active={session.id === sessionId} onClick={() => void openSession(session.id)} onRename={renameSession} onTraces={(id) => { setAnalyticsSession({ id, label: session.label }); setView('analytics'); setSidebarOpen(false) }} onExport={exportSession} onCopy={copySessionId} onDelete={deleteSession} />)}</div>)}
+            {sessionGroups.map((group) => <div className="session-group" key={group.label}><div className="section-label">{group.label}</div>{group.sessions.map((session) => <SessionRow key={session.id} session={session} projectName={session.project ? projectNameById.get(session.project) : undefined} active={session.id === sessionId} onClick={() => void openSession(session.id)} onRename={renameSession} onTraces={(id) => { setAnalyticsSession({ id, label: session.label }); setView('analytics'); setSidebarOpen(false) }} onExport={exportSession} onCopy={copySessionId} onDelete={deleteSession} />)}</div>)}
             {chatList.length === 0 && <p className="list-empty">{search ? 'No sessions found.' : 'Your saved sessions show up here.'}</p>}
           </nav>
         </div>
@@ -1770,7 +1780,7 @@ export default function App() {
       </div>
     </aside>
 
-    <main className={`main ${view === 'settings' ? 'in-settings' : ''}`}>
+    <main className={`main ${view === 'settings' ? 'in-settings' : ''} ${view !== 'chat' ? 'in-workspace' : ''}`}>
       <header className="topbar">
         <button className="mobile-menu" type="button" aria-label="Open menu" onClick={() => setSidebarOpen(true)}><Icon name="menu" /></button>
         <button className="sidebar-expand" type="button" aria-label="Show sidebar" title="Show sidebar" onClick={() => setSidebarCollapsed(false)}><Icon name="panel-left" size={17} /></button>
@@ -1784,6 +1794,19 @@ export default function App() {
           )}
         </>}</div>
         <div className="topbar-actions">
+          {view === 'chat' && (
+            <button
+              className={`topbar-folder ${sessionProject ? 'has-folder' : ''}`}
+              type="button"
+              title={sessionProject ? sessionProject.path : 'Choose a folder for this session (/folder)'}
+              aria-label={sessionProject ? `Folder: ${sessionProject.name}` : 'Choose folder'}
+              disabled={!sessionId}
+              onClick={() => setFolderOpen(true)}
+            >
+              <Icon name={sessionProject ? projectMark(sessionProject.icon) : 'folder'} size={15} />
+              <span className="topbar-folder-label">{sessionProject ? sessionProject.name : 'Folder'}</span>
+            </button>
+          )}
           {view === 'chat' && panel && panel.tabs.length > 0 && <button className={`panel-toggle ${panelOpen ? 'active' : ''} ${panelNew ? 'has-new' : ''}`} type="button" title={panelOpen ? 'Hide panel' : 'Show panel'} aria-label={panelOpen ? 'Hide panel' : 'Show panel'} aria-pressed={panelOpen} onClick={() => setPanelVisible(!panelOpen)}><Icon name="panel-right" size={18} /></button>}
           {view === 'chat' && <button className="topbar-new" type="button" title="New session (⌘K)" aria-label="New session" onClick={() => void newSessionHere()}><Icon name="plus" size={18} /></button>}
           {view === 'chat' && <ConnectionChip state={connection.state} reason={connection.reason} onReconnect={() => socket.reconnect()} />}
@@ -1822,6 +1845,24 @@ export default function App() {
       <Email active={view === 'email'} route={emailRoute} onRoute={setEmailRoute} onSeen={clearMailBadge} onStatus={setMailConnected} />
     </main>
     {view === 'chat' && panelOpen && panel && panel.tabs.length > 0 && <Panel view={panel} onClose={() => setPanelVisible(false)} onInput={panelInput} onActivateTab={activateTab} onCloseTab={closeTab} />}
+    {folderOpen && (
+      <SessionFolder
+        current={sessionProject}
+        recent={projects ?? []}
+        disabled={busy || jobs.length > 0}
+        onChoose={chooseSessionFolder}
+        onInspect={(id) => {
+          setFolderOpen(false)
+          setWorkRoute(id)
+          setView('work')
+        }}
+        onStart={(id) => {
+          setFolderOpen(false)
+          void newChat({ project: id })
+        }}
+        onClose={() => setFolderOpen(false)}
+      />
+    )}
     <ConfirmHost />
   </div>
 }

@@ -44,7 +44,7 @@ export function MobileModelSheet({
       if (event.key === 'Tab' && sheetRef.current) {
         const focusable = Array.from(
           sheetRef.current.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+            'button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
           ),
         )
         if (focusable.length === 0) return
@@ -65,11 +65,20 @@ export function MobileModelSheet({
       if (previous instanceof HTMLElement && previous.isConnected) previous.focus()
     }
   }, [onClose])
+  const orderedPresets = [...presets].sort((a, b) => (a.id === provider ? -1 : b.id === provider ? 1 : 0))
   const trimmedFilter = filter.trim()
   const query = trimmedFilter.toLowerCase()
-  const shown = (catalog ?? []).filter((item) =>
-    `${item.id} ${item.name ?? ''}`.toLowerCase().includes(query),
-  )
+  const shown = (catalog ?? [])
+    .filter((item) => {
+      if (!query) return true
+      const displayName = modelDisplayName(item)
+      return `${item.id} ${item.name ?? ''} ${displayName}`.toLowerCase().includes(query)
+    })
+    .sort((a, b) => {
+      const aChosen = browsing === provider && a.id === model
+      const bChosen = browsing === provider && b.id === model
+      return aChosen ? -1 : bChosen ? 1 : 0
+    })
   const canUseManual = catalog !== null && trimmedFilter.length > 0 && !catalog.some((item) => item.id === trimmedFilter)
 
   return (
@@ -88,8 +97,20 @@ export function MobileModelSheet({
         <h2>Select model</h2>
       </header>
 
-      <div className="mobile-model-chips" role="tablist" aria-label="Providers">
-        {presets.map((preset) => (
+      <div
+        className="mobile-model-chips"
+        role="tablist"
+        aria-label="Providers"
+        onKeyDown={(event) => {
+          if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+          const index = orderedPresets.findIndex((p) => p.id === browsing)
+          if (index < 0) return
+          event.preventDefault()
+          const next = orderedPresets[(index + (event.key === 'ArrowRight' ? 1 : -1) + orderedPresets.length) % orderedPresets.length]
+          if (next) onBrowse(next.id)
+        }}
+      >
+        {orderedPresets.map((preset) => (
           <button
             key={preset.id}
             type="button"

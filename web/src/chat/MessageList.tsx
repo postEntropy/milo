@@ -774,7 +774,7 @@ export const MessageList = memo(function MessageList({
 
   return <>
     <div className={`thread-inner${messages[0]?.loaded ? ' is-opened' : ''}`}>
-      {visibleMessages.map((message, index) => (
+      {visibleMessages.map((message) => (
         <MessageRow
           key={message.id}
           message={message}
@@ -790,7 +790,7 @@ export const MessageList = memo(function MessageList({
           onRegenerate={onRegenerate}
           onDismissPending={onDismissPending}
           onRestorePending={onRestorePending}
-          onQuote={index === visibleMessages.length - 1 ? undefined : onQuote}
+          onQuote={onQuote}
           onSend={onPrompt}
           regenPrompt={message.id === regen?.id ? regen.prompt : undefined}
           regenUpToTurn={message.id === regen?.id ? regen.upToTurn : undefined}
@@ -821,7 +821,9 @@ function QuoteButton({ onQuote }: { onQuote?(text: string): void }) {
       // copy, not a quotation aimed at a reply.
       if (!element?.closest('.message-prose')) { setSpot(null); return }
       const rect = range.getBoundingClientRect()
-      setSpot({ text, x: rect.left + rect.width / 2, y: rect.top })
+      const x = Math.max(52, Math.min(window.innerWidth - 52, rect.left + rect.width / 2))
+      const y = rect.top < 56 ? Math.min(window.innerHeight - 40, rect.bottom + 44) : rect.top
+      setSpot({ text, x, y })
     }
     const hide = (): void => setSpot(null)
     document.addEventListener('selectionchange', read)
@@ -1062,21 +1064,9 @@ function Reasoning({ text, label = 'Thought', open }: { text: string; label?: st
  * at the scroller's edge.
  */
 function SourceFavicon({ domain }: { domain: string }): ReactNode {
-  const [failed, setFailed] = useState(false)
-  const fallback = domain.charAt(0).toUpperCase() || '?'
+  const letter = domain.replace(/^www\./i, '').charAt(0).toUpperCase() || '?'
   return (
-    <span className="sources-favicon" aria-hidden="true">
-      {failed ? fallback : (
-        <img
-          src={`https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`}
-          alt=""
-          width={14}
-          height={14}
-          loading="lazy"
-          onError={() => setFailed(true)}
-        />
-      )}
-    </span>
+    <span className="sources-favicon" aria-hidden="true">{letter}</span>
   )
 }
 
@@ -1481,5 +1471,6 @@ function hasContent(message: ChatMessage): boolean {
   if (message.actions && message.actions.length > 0) return true
   if (message.waitPhase !== undefined) return true
   if (message.status) return true
+  if (message.error) return true
   return false
 }

@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { formatWhen } from '../../../src/core/time.js'
 import { Icon } from '../ui/Icons.js'
+import { useFloatingMenu } from '../ui/useFloatingMenu.js'
 import { BotAvatar, botAvatarOf } from '../crew/BotAvatar.js'
 import type { SessionSummary } from './types.js'
 
@@ -14,8 +16,6 @@ export function sessionMeta(session: SessionSummary): string {
  * The mark a session's row wears, read off the session's own state: one dot, never
  * two. Running outranks unread — it is the newer news — so a session that is both
  * drawing a turn and holding something unread reads as running until the turn ends.
- * The pulse is the whole difference: it says something is happening now, while the
- * still dot says something is waiting to be read.
  */
 export function SessionMark({ running, unread }: { running?: boolean; unread?: boolean }) {
   if (running) return <span className="session-running" role="img" aria-label="Running" />
@@ -24,8 +24,8 @@ export function SessionMark({ running, unread }: { running?: boolean; unread?: b
 }
 
 /**
- * A session row, wherever a list draws one in the drawer. One declaration, so the
- * name, the second line, the running dot and the actions under the dots cannot drift.
+ * A session row in the sidebar or drawer. Its actions menu renders in a portal so
+ * rows near the bottom of the scrolling list are never clipped.
  */
 export function SessionRow({
   session,
@@ -51,56 +51,27 @@ export function SessionRow({
   const [editing, setEditing] = useState(false)
   const [editTitle, setEditTitle] = useState(session.title ?? '')
   const [menuOpen, setMenuOpen] = useState(false)
-  const menuRef = useRef<HTMLDivElement>(null)
-  const moreBtnRef = useRef<HTMLButtonElement>(null)
+  const cancelledRef = useRef(false)
 
-  useEffect(() => {
-    if (!menuOpen) return
-    const items = (): HTMLButtonElement[] =>
-      Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])
-    items()[0]?.focus()
-    const onDocClick = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false)
-      }
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        setMenuOpen(false)
-        moreBtnRef.current?.focus()
-        return
-      }
-      if (!menuRef.current?.contains(document.activeElement)) return
-      const list = items()
-      if (list.length === 0) return
-      const index = list.indexOf(document.activeElement as HTMLButtonElement)
-      if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        list[(index + 1) % list.length]?.focus()
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        list[(index - 1 + list.length) % list.length]?.focus()
-      } else if (e.key === 'Home') {
-        e.preventDefault()
-        list[0]?.focus()
-      } else if (e.key === 'End') {
-        e.preventDefault()
-        list[list.length - 1]?.focus()
-      }
-    }
-    window.addEventListener('click', onDocClick)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('click', onDocClick)
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [menuOpen])
+  const closeMenu = useCallback((): void => setMenuOpen(false), [])
+  const { triggerRef, menuRef, style, onMenuKeyDown } = useFloatingMenu({
+    open: menuOpen,
+    onClose: closeMenu,
+    placement: 'bottom-end',
+    offset: 4,
+  })
+
+  const meta = projectName ? `${sessionMeta(session)} · ${projectName}` : sessionMeta(session)
 
   const handleSaveRename = async () => {
+    if (cancelledRef.current) {
+      cancelledRef.current = false
+      return
+    }
     setEditing(false)
-    if (editTitle.trim() !== (session.title ?? '')) {
-      await onRename(session.id, editTitle.trim())
+    const next = editTitle.trim()
+    if (next !== (session.title ?? '')) {
+      await onRename(session.id, next)
     }
   }
 
@@ -116,6 +87,7 @@ export function SessionRow({
         >
           <input
             className="session-rename-input"
+            aria-label="Rename session"
             // biome-ignore lint/a11y/noAutofocus: intentional focus for inline rename
             autoFocus
             value={editTitle}
@@ -123,6 +95,8 @@ export function SessionRow({
             onBlur={() => void handleSaveRename()}
             onKeyDown={(e) => {
               if (e.key === 'Escape') {
+                e.preventDefault()
+                cancelledRef.current = true
                 setEditing(false)
                 setEditTitle(session.title ?? '')
               }
@@ -130,16 +104,16 @@ export function SessionRow({
           />
         </form>
       ) : (
-        <button className="session-row" type="button" aria-current={active ? 'page' : undefined} aria-label={session.label} onClick={onClick}>
+        <button className="session-row" type="button" aria-current={active ? 'page' : undefined} onClick={onClick}>
           {session.bot && <BotAvatar avatar={botAvatarOf(session.bot)} size={30} />}
           <span className="session-content">
             <span className="session-title-row">
-              <span className="session-title">{session.label}</span>
+              <span className="session-title" title={session.label}>{session.label}</span>
               {session.bot && <span className="session-bot-badge">{session.bot.name}</span>}
               {session.surface === 'spotlight' && <span className="session-surface">Spotlight</span>}
             </span>
             <span className="session-preview-row">
-              <span className="session-preview">{projectName ? `${sessionMeta(session)} · ${projectName}` : sessionMeta(session)}</span>
+              <span className="session-preview" title={meta}>{meta}</span>
             </span>
           </span>
         </button>
@@ -147,13 +121,13 @@ export function SessionRow({
 
       <SessionMark running={session.running} unread={session.unread} />
 
-      <div className="session-row-actions" ref={menuRef}>
+      <div className="session-row-actions">
         <button
-          ref={moreBtnRef}
+          ref={triggerRef}
           className={`session-more-btn ${menuOpen ? 'open' : ''}`}
           type="button"
           title="Session actions"
-          aria-label="Session actions"
+          aria-label={`Actions for ${session.label}`}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           onClick={(e) => {
@@ -164,8 +138,15 @@ export function SessionRow({
           <Icon name="dots" size={16} />
         </button>
 
-        {menuOpen && (
-          <div className="session-dropdown" role="menu">
+        {menuOpen && createPortal(
+          <div
+            ref={menuRef}
+            className="session-dropdown session-dropdown-portal"
+            role="menu"
+            aria-label={`Actions for ${session.label}`}
+            style={style ?? { position: 'fixed', visibility: 'hidden' }}
+            onKeyDown={onMenuKeyDown}
+          >
             <button
               className="session-dropdown-item"
               type="button"
@@ -173,6 +154,7 @@ export function SessionRow({
               onClick={(e) => {
                 e.stopPropagation()
                 setMenuOpen(false)
+                cancelledRef.current = false
                 setEditTitle(session.title || session.preview || '')
                 setEditing(true)
               }}
@@ -232,7 +214,8 @@ export function SessionRow({
               <Icon name="trash" size={16} />
               <span>Delete</span>
             </button>
-          </div>
+          </div>,
+          document.body,
         )}
       </div>
     </div>

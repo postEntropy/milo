@@ -88,6 +88,7 @@ export function Select({
   const box = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const search = useRef<HTMLInputElement>(null)
+  const optionsRef = useRef<HTMLDivElement>(null)
 
   const current = choices.find((choice) => choice.value === value)
   const query = filter.trim().toLowerCase()
@@ -100,13 +101,14 @@ export function Select({
     onClose?.()
   }, [onClose])
 
-  // Opened, the menu is the only thing that takes a click: anywhere else is the
-  // way out, the same as pressing Escape. The key is heard on the document
-  // because the focus may be anywhere inside the menu — including controls the
-  // caller put in the body, which this component never sees.
   useEffect(() => {
     if (!open) return
-    search.current?.focus()
+    if (search.current) {
+      search.current.focus()
+    } else if (!body) {
+      const selected = optionsRef.current?.querySelector<HTMLElement>('[aria-selected="true"], [role="option"]')
+      selected?.focus({ preventScroll: true })
+    }
     const onDown = (event: MouseEvent): void => {
       if (!box.current?.contains(event.target as Node)) close()
     }
@@ -123,7 +125,13 @@ export function Select({
       document.removeEventListener('mousedown', onDown)
       document.removeEventListener('keydown', onKey)
     }
-  }, [open, close])
+  }, [open, close, body])
+
+  useEffect(() => {
+    if (!open || body) return
+    const active = optionsRef.current?.children[highlight]
+    if (active instanceof HTMLElement) active.scrollIntoView({ block: 'nearest' })
+  }, [open, body, highlight])
 
   function expand(): void {
     setFilter('')
@@ -149,11 +157,24 @@ export function Select({
       })
       return
     }
+    if (event.key === 'Home') {
+      event.preventDefault()
+      setHighlight(0)
+      return
+    }
+    if (event.key === 'End') {
+      event.preventDefault()
+      setHighlight(Math.max(shown.length - 1, 0))
+      return
+    }
     if (event.key === 'Enter' && shown[highlight]) {
       event.preventDefault()
       pick(shown[highlight].value)
     }
   }
+
+  const listId = id ? `${id}-listbox` : undefined
+  const activeOptionId = listId && shown[highlight] ? `${listId}-opt-${highlight}` : undefined
 
   return <div className={`select ${open ? 'is-open' : ''}`} ref={box}>
     <button
@@ -164,6 +185,7 @@ export function Select({
       aria-label={label}
       aria-haspopup={body ? 'dialog' : 'listbox'}
       aria-expanded={open}
+      aria-controls={open ? listId : undefined}
       disabled={disabled}
       onClick={() => (open ? close() : expand())}
       onKeyDown={(event) => {
@@ -182,10 +204,6 @@ export function Select({
       {current?.meta}
       {caret && <Icon className="select-caret" name="chevron" size={15} />}
     </button>
-    {/* A body is not a list of options, so it is not marked as one: the panel is a
-        dialog holding whatever the caller drew, and the trigger says so. The plain
-        menu keeps its role on the rows themselves, where a listbox belongs — the
-        panel also holds the filter, which a listbox has no room for. */}
     {open && (body
       ? <div className="select-menu select-menu-panel" role="dialog" aria-label={label}>
         {body(close)}
@@ -198,6 +216,8 @@ export function Select({
             <input
               ref={search}
               aria-label={`Filter ${label.toLowerCase()}`}
+              aria-controls={listId}
+              aria-activedescendant={activeOptionId}
               placeholder="Filter"
               value={filter}
               onChange={(event) => { setFilter(event.target.value); setHighlight(0) }}
@@ -206,11 +226,12 @@ export function Select({
           </label>}
           {filterExtra}
         </div>}
-        <div className="select-options" role="listbox" aria-label={label} onKeyDown={key}>
+        <div id={listId} ref={optionsRef} className="select-options" role="listbox" aria-label={label} onKeyDown={key}>
           {shown.length === 0
             ? <div className="select-note">{note ?? 'Nothing here.'}</div>
             : shown.map((choice, index) => <button
               key={choice.value}
+              id={listId ? `${listId}-opt-${index}` : undefined}
               type="button"
               role="option"
               aria-selected={choice.value === value}

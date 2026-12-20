@@ -22,10 +22,8 @@ const TASK_LIST_STARTERS: ReadonlyArray<{ icon: IconName; title: string; detail:
 ]
 
 /**
- * The task lists surface, drawn like its sibling workspace: the lists as a panel,
- * and one list's own page — its tasks to tick off and its name to change — one
- * level in. Everything lives in the store, so every action reads the whole set
- * back rather than guessing at what it became.
+ * Shared task lists synced with Milo across Sessions.
+ * Uses per-item pending state so checking off one task never freezes the whole list.
  */
 export function TaskLists({
   tick,
@@ -37,6 +35,8 @@ export function TaskLists({
   onSelect?: (id: string | null) => void
 }) {
   const [lists, setLists] = useState<TaskList[] | null>(null)
+  const listsRef = useRef<TaskList[] | null>(null)
+  listsRef.current = lists
   const [localSelectedId, setLocalSelectedId] = useState<string | null>(null)
   const selectedId = controlledSelectedId !== undefined ? controlledSelectedId : localSelectedId
   const selectedIdRef = useRef(selectedId)
@@ -51,13 +51,11 @@ export function TaskLists({
   )
   const [notice, setNotice] = useState<Notice | null>(null)
   useAutoDismiss(notice, setNotice)
-  const [saving, setSaving] = useState(false)
-  /** Why the lists could not be read, held apart from the transient notice so a
-      failed read keeps its own sentence and its way to try again. */
+  const [pendingKey, setPendingKey] = useState<string | null>(null)
+  const [pendingItems, setPendingItems] = useState<ReadonlySet<string>>(() => new Set())
   const [loadError, setLoadError] = useState<string | null>(null)
   const phone = usePhone()
 
-  /** Bumped per read, so a slower earlier answer cannot overwrite a newer one. */
   const loadSeq = useRef(0)
   const refresh = useCallback(async (): Promise<void> => {
     const mine = ++loadSeq.current
@@ -74,48 +72,63 @@ export function TaskLists({
   }, [setSelectedId])
 
   useEffect(() => { void refresh() }, [refresh])
-  // A chat turn may have changed a list through Milo; redraw its persisted state.
   // biome-ignore lint/correctness/useExhaustiveDependencies: tick is a change signal only
   useEffect(() => { void refresh() }, [tick, refresh])
 
-  /** One action, the whole set back: the store is the one that decides. */
-  const act = useCallback(async (body: Record<string, unknown>): Promise<boolean> => {
-    setSaving(true)
-    setNotice(null)
+  const act = useCallback(async (
+    body: Record<string, unknown>,
+    options: { quiet?: boolean; itemId?: string } = {},
+  ): Promise<boolean> => {
+    const itemId = options.itemId
+    if (itemId) {
+      setPendingItems((current) => new Set(current).add(itemId))
+    } else {
+      setPendingKey(String(body.action ?? 'busy'))
+    }
+    setNotice((current) => (current?.error ? null : current))
     try {
+      const previous = listsRef.current ?? []
       const result = await api<{ result: string; lists: TaskList[] }>('task-list-action', body)
       setLists(result.lists)
       if (body.action === 'create') {
-        // The one that was not there before is the one this call made, whatever
-        // else already shares its name.
-        const known = new Set((lists ?? []).map((list) => list.id))
+        const known = new Set(previous.map((list) => list.id))
         const created = result.lists.find((list) => !known.has(list.id))
         if (created) setSelectedId(created.id)
       } else {
         setSelectedId((current) => (current && result.lists.some((list) => list.id === current) ? current : null))
       }
-      setNotice({ text: result.result, error: false })
+      if (!options.quiet) setNotice({ text: result.result, error: false })
       return true
     } catch (error) {
       setNotice({ text: message(error), error: true })
       return false
     } finally {
-      setSaving(false)
+      if (itemId) {
+        setPendingItems((current) => {
+          const next = new Set(current)
+          next.delete(itemId)
+          return next
+        })
+      } else {
+        setPendingKey(null)
+      }
     }
-  }, [lists, setSelectedId])
+  }, [setSelectedId])
 
   const selected = lists?.find((list) => list.id === selectedId) ?? null
   const openCount = useMemo(
     () => lists?.reduce((sum, list) => sum + list.items.filter((item) => !item.completed).length, 0) ?? 0,
     [lists],
   )
+  const savingList = pendingKey !== null
 
   if (phone || lists === null || lists.length === 0) {
     if (selected) return <TaskListDetail
       key={selected.id}
       list={selected}
       notice={notice}
-      saving={saving}
+      saving={savingList}
+      pendingItems={pendingItems}
       onDismiss={() => setNotice(null)}
       onBack={() => setSelectedId(null)}
       onAct={act}
@@ -125,10 +138,10 @@ export function TaskLists({
       openCount={openCount}
       notice={notice}
       loadError={loadError}
-      saving={saving}
+      saving={savingList}
       onDismiss={() => setNotice(null)}
       onSelect={setSelectedId}
-      onCreate={(name) => void act({ action: 'create', name })}
+      onCreate={(name) => act({ action: 'create', name }, { quiet: true })}
       onRetry={() => { setLoadError(null); void refresh() }}
     />
   }
@@ -136,11 +149,13 @@ export function TaskLists({
   const activeList = selected ?? lists[0]!
 
   const rail = <>
-    <PageHeader
-      title="Task lists"
-      description="Keep the things you and Milo are working on, together across sessions."
-      action={<div className="panel-count"><strong>{openCount}</strong><span>open</span></div>}
-    />
+    <header className="workspace-rail-head">
+      <div>
+        <h2 className="workspace-rail-title">Task lists</h2>
+        <p className="workspace-rail-desc">Shared across Sessions</p>
+      </div>
+      <div className="panel-count"><strong>{openCount}</strong><span>open</span></div>
+    </header>
     <div className="tasklist-list">
       {lists.map((list) => <TaskListRow
         key={list.id}
@@ -150,7 +165,7 @@ export function TaskLists({
       />)}
     </div>
     <div className="tasklist-footer">
-      <TaskListCreate saving={saving} onCreate={(name) => void act({ action: 'create', name })} />
+      <TaskListCreate saving={savingList} onCreate={(name) => act({ action: 'create', name }, { quiet: true })} />
     </div>
   </>
 
@@ -160,7 +175,8 @@ export function TaskLists({
       key={activeList.id}
       list={activeList}
       notice={notice}
-      saving={saving}
+      saving={savingList}
+      pendingItems={pendingItems}
       onDismiss={() => setNotice(null)}
       onBack={() => setSelectedId(null)}
       onAct={act}
@@ -180,16 +196,14 @@ function TaskListIndex({
   onCreate,
   onRetry,
 }: {
-  /** Null until the lists have been read once: "none" and "not yet" are not the same. */
   lists: TaskList[] | null
   openCount: number
   notice: Notice | null
-  /** Set when the lists could not be read; null once one has been. */
   loadError: string | null
   saving: boolean
   onDismiss(): void
   onSelect(id: string): void
-  onCreate(name: string): void
+  onCreate(name: string): Promise<boolean>
   onRetry(): void
 }) {
   return <Panel
@@ -197,13 +211,13 @@ function TaskListIndex({
     onDismiss={onDismiss}
     head={<PageHeader
       title="Task lists"
-      description="Keep the things you and Milo are working on, together across sessions."
+      description="Keep the things you and Milo are working on, together across Sessions."
       action={lists && lists.length > 0 ? <div className="panel-count"><strong>{openCount}</strong><span>open</span></div> : undefined}
     />}
   >
     {lists === null
       ? loadError
-        ? <div className="panel-state"><p>Could not read your task lists: {loadError}</p><button className="button" type="button" onClick={onRetry}>Try again</button></div>
+        ? <div className="panel-state"><p role="alert">Could not read your task lists: {loadError}</p><button className="button" type="button" onClick={onRetry}>Try again</button></div>
         : <SkeletonList rows={3} label="Reading your task lists…" />
       : lists.length === 0
         ? <div className="panel-empty">
@@ -218,7 +232,7 @@ function TaskListIndex({
               className="suggestion"
               title={starter.detail}
               disabled={saving}
-              onClick={() => onCreate(starter.title)}
+              onClick={() => void onCreate(starter.title)}
             >
               <Icon name={starter.icon} size={16} />
               <span>{starter.title}</span>
@@ -234,34 +248,35 @@ function TaskListIndex({
   </Panel>
 }
 
-/** One list as the index draws it: its name, what it holds, and how much is left. */
 function TaskListRow({ list, active, onClick }: { list: TaskList; active?: boolean; onClick(): void }) {
   const total = list.items.length
   const open = list.items.filter((item) => !item.completed).length
+  const done = total - open
+  const ratio = total === 0 ? 0 : Math.round((done / total) * 100)
   const activity = list.items.reduce((latest, item) => Math.max(latest, item.createdAt), list.createdAt)
   return <button className={`tasklist-card${active ? ' active' : ''}`} type="button" aria-current={active ? 'true' : undefined} onClick={onClick}>
     <span className="tasklist-card-main">
       <span className="tasklist-card-name">{list.name}</span>
-      <span className="tasklist-card-meta">{total === 0 ? 'No tasks yet' : `${total} ${total === 1 ? 'task' : 'tasks'} · last added ${formatWhen(activity)}`}</span>
+      <span className="tasklist-card-meta">{total === 0 ? 'No tasks yet' : `${total} ${total === 1 ? 'task' : 'tasks'} · ${formatWhen(activity)}`}</span>
+      {total > 0 && <span className="tasklist-mini-track" aria-hidden="true"><span className="tasklist-mini-fill" style={{ width: `${ratio}%` }} /></span>}
     </span>
     <span className="tasklist-card-count"><span className="tasklist-open">{open}</span><span>open</span></span>
     <Icon className="tasklist-card-chevron" name="chevron" size={16} />
   </button>
 }
 
-/** The one field that makes a list, used by the empty state and the list's foot. */
-function TaskListCreate({ saving, onCreate }: { saving: boolean; onCreate(name: string): void }) {
+function TaskListCreate({ saving, onCreate }: { saving: boolean; onCreate(name: string): Promise<boolean> }) {
   const [name, setName] = useState('')
-  function submit(event: FormEvent<HTMLFormElement>): void {
+  async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
     const trimmed = name.trim()
     if (!trimmed) return
-    onCreate(trimmed)
-    setName('')
+    const ok = await onCreate(trimmed)
+    if (ok) setName('')
   }
-  return <form className="tasklist-new" onSubmit={submit}>
+  return <form className="tasklist-new" onSubmit={(event) => void submit(event)}>
     <input className="tasklist-input" aria-label="New list name" placeholder="New list name" value={name} onChange={(event) => setName(event.target.value)} maxLength={80} />
-    <button className="button primary" type="submit" disabled={saving || !name.trim()}><Icon name="plus" size={15} /> Create list</button>
+    <button className="button primary" type="submit" disabled={saving || !name.trim()}><Icon name="plus" size={15} /><span>Create</span></button>
   </form>
 }
 
@@ -269,6 +284,7 @@ function TaskListDetail({
   list,
   notice,
   saving,
+  pendingItems,
   onDismiss,
   onBack,
   onAct,
@@ -277,23 +293,32 @@ function TaskListDetail({
   list: TaskList
   notice: Notice | null
   saving: boolean
+  pendingItems: ReadonlySet<string>
   onDismiss(): void
   onBack(): void
-  onAct(body: Record<string, unknown>): Promise<boolean>
+  onAct(body: Record<string, unknown>, options?: { quiet?: boolean; itemId?: string }): Promise<boolean>
   inSplit?: boolean
 }) {
   const [newTask, setNewTask] = useState('')
   const [renaming, setRenaming] = useState(false)
   const [rename, setRename] = useState(list.name)
+  const [clearingCompleted, setClearingCompleted] = useState(false)
+  const renameRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (renaming) renameRef.current?.focus()
+  }, [renaming])
 
   const todo = list.items.filter((item) => !item.completed)
   const completed = list.items.filter((item) => item.completed)
+  const total = list.items.length
+  const pct = total === 0 ? 0 : Math.round((completed.length / total) * 100)
 
   function addTask(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault()
     const content = newTask.trim()
     if (!content) return
-    void onAct({ action: 'add', name: list.name, item: content }).then((ok) => { if (ok) setNewTask('') })
+    void onAct({ action: 'add', name: list.name, item: content }, { quiet: true }).then((ok) => { if (ok) setNewTask('') })
   }
 
   function saveRename(event: FormEvent<HTMLFormElement>): void {
@@ -312,6 +337,25 @@ function TaskListDetail({
     })) void onAct({ action: 'delete', name: list.name })
   }
 
+  async function clearCompleted(): Promise<void> {
+    if (completed.length === 0) return
+    if (!(await confirm({
+      title: 'Clear completed tasks?',
+      message: `Remove ${completed.length} completed ${completed.length === 1 ? 'task' : 'tasks'} from “${list.name}”?`,
+      confirmLabel: 'Clear',
+      tone: 'danger',
+    }))) return
+    setClearingCompleted(true)
+    try {
+      for (const item of completed) {
+        const ok = await onAct({ action: 'remove', name: list.name, itemId: item.id }, { quiet: true, itemId: item.id })
+        if (!ok) break
+      }
+    } finally {
+      setClearingCompleted(false)
+    }
+  }
+
   return <Panel
     inSplit={inSplit}
     notice={notice}
@@ -319,15 +363,29 @@ function TaskListDetail({
     head={<PageHeader
       back={!inSplit ? <button className="settings-back" type="button" onClick={onBack}><Icon name="arrow-left" /><span>Task lists</span></button> : undefined}
       title={list.name}
-      description={list.items.length === 0 ? 'No tasks yet' : `${todo.length} open · ${completed.length} completed`}
+      description={total === 0 ? 'No tasks yet' : `${todo.length} open · ${completed.length} completed (${pct}%)`}
       action={<div className="tasklist-actions">
         <button className="button" type="button" onClick={() => { setRename(list.name); setRenaming(true) }}><Icon name="edit" size={14} /> Rename</button>
         <button className="button danger" type="button" disabled={saving} onClick={removeList}><Icon name="trash" size={14} /> Delete</button>
       </div>}
     />}
   >
-    {renaming && <form className="tasklist-rename" onSubmit={saveRename}>
-      <Field label="List name"><input value={rename} onChange={(event) => setRename(event.target.value)} maxLength={80} /></Field>
+    {total > 0 && (
+      <div className="tasklist-progress" role="progressbar" aria-label="List progress" aria-valuemin={0} aria-valuemax={total} aria-valuenow={completed.length}>
+        <span className="tasklist-progress-fill" style={{ width: `${pct}%` }} />
+      </div>
+    )}
+    {renaming && <form
+      className="tasklist-rename"
+      onSubmit={saveRename}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          setRenaming(false)
+        }
+      }}
+    >
+      <Field label="List name"><input ref={renameRef} value={rename} onChange={(event) => setRename(event.target.value)} maxLength={80} /></Field>
       <div className="save-actions">
         <button className="button" type="button" onClick={() => setRenaming(false)}>Cancel</button>
         <button className="button primary" type="submit" disabled={saving || !rename.trim()}>Save name</button>
@@ -337,32 +395,62 @@ function TaskListDetail({
       <input className="tasklist-input" aria-label="Add a task" placeholder="Add something to this list…" value={newTask} onChange={(event) => setNewTask(event.target.value)} maxLength={300} />
       <button className="button primary" type="submit" disabled={saving || !newTask.trim()}><Icon name="plus" size={15} /> Add task</button>
     </form>
-    {list.items.length === 0
+    {total === 0
       ? <div className="routine-runs-empty"><Icon name="list-check" size={18} /><span>This list is ready when you are. Add a task above, or ask Milo to remember one for you.</span></div>
       : <div className="tasklist-groups">
         {todo.length > 0 && <section className="tasklist-group">
-          <h3 className="section-label">To do <span>{todo.length}</span></h3>
+          <div className="tasklist-group-head">
+            <h3 className="section-label">To do <span>{todo.length}</span></h3>
+          </div>
           {todo.map((item) => <TaskRow
             key={item.id}
             item={item}
-            saving={saving}
-            onComplete={() => void onAct({ action: 'complete', name: list.name, itemId: item.id })}
-            onRemove={() => void onAct({ action: 'remove', name: list.name, itemId: item.id })}
+            busy={pendingItems.has(item.id) || clearingCompleted}
+            onToggle={() => void onAct({ action: 'complete', name: list.name, itemId: item.id }, { quiet: true, itemId: item.id })}
+            onRemove={() => void onAct({ action: 'remove', name: list.name, itemId: item.id }, { quiet: true, itemId: item.id })}
           />)}
         </section>}
         {completed.length > 0 && <section className="tasklist-group">
-          <h3 className="section-label">Completed <span>{completed.length}</span></h3>
-          {completed.map((item) => <TaskRow key={item.id} item={item} saving={saving} onComplete={() => void onAct({ action: 'reopen', name: list.name, itemId: item.id })} onRemove={() => void onAct({ action: 'remove', name: list.name, itemId: item.id })} />)}
+          <div className="tasklist-group-head">
+            <h3 className="section-label">Completed <span>{completed.length}</span></h3>
+            <button className="tasklist-clear-btn" type="button" disabled={clearingCompleted} onClick={() => void clearCompleted()}>
+              {clearingCompleted ? 'Clearing…' : 'Clear completed'}
+            </button>
+          </div>
+          {completed.map((item) => <TaskRow
+            key={item.id}
+            item={item}
+            busy={pendingItems.has(item.id) || clearingCompleted}
+            onToggle={() => void onAct({ action: 'reopen', name: list.name, itemId: item.id }, { quiet: true, itemId: item.id })}
+            onRemove={() => void onAct({ action: 'remove', name: list.name, itemId: item.id }, { quiet: true, itemId: item.id })}
+          />)}
         </section>}
       </div>}
   </Panel>
 }
 
-/** One task: the box that closes it, its own words, and the way to drop it. */
-function TaskRow({ item, saving, onComplete, onRemove }: { item: TaskItem; saving: boolean; onComplete?(): void; onRemove(): void }) {
-  return <div className={`tasklist-row ${item.completed ? 'completed' : ''}`}>
-    <button className="tasklist-check" type="button" disabled={saving} aria-label={item.completed ? `Reopen ${item.content}` : `Complete ${item.content}`} onClick={onComplete}>{item.completed && <Icon name="check" size={13} />}</button>
+function TaskRow({ item, busy, onToggle, onRemove }: { item: TaskItem; busy: boolean; onToggle(): void; onRemove(): void }) {
+  return <div className={`tasklist-row ${item.completed ? 'completed' : ''} ${busy ? 'is-pending' : ''}`}>
+    <button
+      className="tasklist-check"
+      type="button"
+      aria-pressed={item.completed}
+      disabled={busy}
+      aria-label={item.completed ? `Reopen ${item.content}` : `Complete ${item.content}`}
+      onClick={onToggle}
+    >
+      {item.completed && <Icon name="check" size={12} />}
+    </button>
     <span className="tasklist-row-text">{item.content}</span>
-    <button className="icon-button tasklist-row-remove" type="button" title="Remove task" aria-label={`Remove ${item.content}`} disabled={saving} onClick={onRemove}><Icon name="trash" size={14} /></button>
+    <button
+      className="icon-button tasklist-row-remove"
+      type="button"
+      title="Remove task"
+      aria-label={`Remove ${item.content}`}
+      disabled={busy}
+      onClick={onRemove}
+    >
+      <Icon name="trash" size={14} />
+    </button>
   </div>
 }

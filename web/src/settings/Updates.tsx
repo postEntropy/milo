@@ -290,9 +290,7 @@ export function UpdatesSection({
         error: false,
       })
     } catch (err) {
-      const text = message(err)
-      setError(text)
-      onNotice?.({ text, error: true })
+      setError(message(err))
     } finally {
       setSavingInterval(false)
     }
@@ -316,9 +314,7 @@ export function UpdatesSection({
         onNotice?.({ text: `${result.incoming} new commit${result.incoming === 1 ? '' : 's'} available.`, error: false })
       }
     } catch (err) {
-      const text = message(err)
-      setError(text)
-      onNotice?.({ text, error: true })
+      setError(message(err))
     } finally {
       setChecking(false)
     }
@@ -343,9 +339,7 @@ export function UpdatesSection({
       setOverview((cur) => cur ? { ...cur, active: true, canUpdate: false, canRollback: false, run: started.run } : cur)
       schedulePoll()
     } catch (err) {
-      const text = message(err)
-      setError(text)
-      onNotice?.({ text, error: true })
+      setError(message(err))
     } finally {
       setLaunching(false)
     }
@@ -371,9 +365,7 @@ export function UpdatesSection({
       setOverview((cur) => cur ? { ...cur, active: true, canUpdate: false, canRollback: false, run: started.run } : cur)
       schedulePoll()
     } catch (err) {
-      const text = message(err)
-      setError(text)
-      onNotice?.({ text, error: true })
+      setError(message(err))
     } finally {
       setLaunching(false)
     }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { PanelInput, PanelTab, PanelView } from '@protocol'
 import { attachmentUrl, authHeaders, browserFramesUrl, issuePanelTicket, panelApiUrl, panelTicketUrl } from '../lib/api.js'
+import { useCopy } from '../lib/clipboard.js'
 import { boundaryOf, frameParser } from './frames.js'
 import { panelInputFor, typedInput } from './keys.js'
 import { Markdown } from '../chat/Markdown.js'
@@ -40,9 +41,17 @@ export function Panel({ view, onClose, onInput, onActivateTab, onCloseTab }: {
   // name says nothing the title beside it does not.
   const strip = view.tabs.length > 1
   return <section className="panel" aria-label="Panel">
-    {strip && <div className="panel-tabs">
+    {strip && <div className="panel-tabs" role="tablist" aria-label="Panel tabs">
       {view.tabs.map((tab, index) => <span className={`panel-tab ${index === view.active ? 'active' : ''}`} key={tab.key}>
-        <button className="panel-tab-name" type="button" title={tab.title ?? 'Panel'} aria-current={index === view.active ? 'true' : undefined} onClick={() => onActivateTab(tab.key)}>
+        <button
+          className="panel-tab-name"
+          type="button"
+          role="tab"
+          aria-selected={index === view.active}
+          title={tab.title ?? 'Panel'}
+          onClick={() => onActivateTab(tab.key)}
+          onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); onCloseTab(tab.key) } }}
+        >
           <Icon name={KIND_ICON[tab.kind]} size={14} />
           <span>{tab.title ?? 'Panel'}</span>
         </button>
@@ -85,8 +94,9 @@ function renderBody(state: PanelTab, nonce: number, onInput: (input: PanelInput)
 function ArtifactFrame({ kind, id, name, nonce }: { kind: 'image' | 'pdf' | 'page'; id: string; name: string; nonce: number }) {
   const [url, setUrl] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `nonce` refreshes the artifact with a fresh ticket
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `nonce` and `attempt` refresh the artifact with a fresh ticket
   useEffect(() => {
     let live = true
     setUrl(null)
@@ -97,9 +107,9 @@ function ArtifactFrame({ kind, id, name, nonce }: { kind: 'image' | 'pdf' | 'pag
         if (live) setError(failure instanceof Error ? failure.message : String(failure))
       })
     return () => { live = false }
-  }, [id, nonce])
+  }, [id, nonce, attempt])
 
-  if (error) return <p className="panel-state">{error}</p>
+  if (error) return <p className="panel-state" role="alert">{error} <button className="button" type="button" onClick={() => setAttempt((n) => n + 1)}>Retry</button></p>
   if (!url) return <p className="panel-state">Loading…</p>
   if (kind === 'image') return <div className="panel-image"><img src={url} alt={name} /></div>
   if (kind === 'pdf') return <iframe className="panel-frame" src={url} title={name} />
@@ -192,9 +202,16 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
   // once the view has tried and failed enough times to stop on its own.
   const [run, setRun] = useState(0)
   const [dead, setDead] = useState(false)
+  const [hasFrame, setHasFrame] = useState(false)
+  const [controlling, setControlling] = useState(false)
   const image = useRef<HTMLImageElement>(null)
   const layer = useRef<HTMLDivElement>(null)
   const lastFrame = useRef<string | null>(null)
+  const lastFrameAt = useRef(0)
+  const deadRef = useRef(false)
+  deadRef.current = dead
+  const urlText = readableUrl(state.url)
+  const { state: copyState, copy: copyUrl } = useCopy(state.url ?? '')
   /** One pointer move a frame at most: a stream of them would swamp the socket. */
   const moving = useRef(false)
 
@@ -205,6 +222,7 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
 
   const retry = useCallback((): void => {
     setDead(false)
+    setHasFrame(false)
     setRun((n) => n + 1)
   }, [])
 
@@ -227,9 +245,6 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
     return () => node.removeEventListener('wheel', onWheel)
   }, [onInput, dead])
 
-  // The frames, read rather than handed to an `<img>`: each JPEG is drawn the moment
-  // its bytes land, a stall or a drop reopens the stream a few times, and only then
-  // does the view give up — with a retry — instead of freezing on the last frame.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `run` is the reopen signal — a new value reopens the stream
   useEffect(() => {
     let live = true
@@ -240,13 +255,17 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
     const draw = (frame: Uint8Array<ArrayBuffer>): void => {
       const node = image.current
       if (!node) return
+      lastFrameAt.current = Date.now()
       const url = URL.createObjectURL(new Blob([frame], { type: 'image/jpeg' }))
       const previous = lastFrame.current
       lastFrame.current = url
       const release = (): void => {
         if (previous) URL.revokeObjectURL(previous)
       }
-      node.addEventListener('load', release, { once: true })
+      node.addEventListener('load', () => {
+        release()
+        if (live) setHasFrame(true)
+      }, { once: true })
       node.addEventListener('error', release, { once: true })
       node.src = url
     }
@@ -287,7 +306,6 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
         }
         if (live && !signal.aborted) fail()
       } catch {
-        // An abort is this view's own doing — `fail` or the cleanup — not a fault.
         if (live && !signal.aborted) fail()
       }
     }
@@ -304,25 +322,38 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
     }
   }, [run])
 
-  // Coming back to the tab reopens the stream: a stream cut while the tab was in the
-  // background is the common case, and its watchdog is throttled while it is away.
+  // Only reopen on tab return if the stream died or went stale while hidden.
   useEffect(() => {
     const onVisible = (): void => {
-      if (document.visibilityState === 'visible') retry()
+      if (document.visibilityState !== 'visible') return
+      if (deadRef.current || (lastFrameAt.current > 0 && Date.now() - lastFrameAt.current > STREAM_STALL_MS)) {
+        retry()
+      }
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => document.removeEventListener('visibilitychange', onVisible)
   }, [retry])
 
   return <div className="panel-browser">
-    <div className="panel-url"><Icon name="globe" size={14} /><span>{readableUrl(state.url)}</span></div>
+    <div className="panel-url">
+      <Icon name="globe" size={14} />
+      <span title={urlText}>{urlText}</span>
+      {state.url && <button
+        className="panel-icon-btn"
+        type="button"
+        title={copyState === 'copied' ? 'Copied' : copyState === 'failed' ? 'Could not copy' : 'Copy URL'}
+        aria-label={copyState === 'copied' ? 'URL copied' : 'Copy URL'}
+        onClick={copyUrl}
+      ><Icon name={copyState === 'copied' ? 'check' : 'copy'} size={13} /></button>}
+    </div>
     <div className="panel-view">
       {dead
-        ? <p className="panel-state">The live view is unavailable — the browser may be off.{' '}
+        ? <p className="panel-state" role="alert">The live view is unavailable — the browser may be off.{' '}
             <button className="button" type="button" onClick={retry}>Retry</button>
           </p>
-        : <div className="panel-stage">
-            <img ref={image} className="panel-browser-img" alt="Live browser" />
+        : <div className={`panel-stage${controlling ? ' is-controlling' : ''}`}>
+            {!hasFrame && <div className="panel-stage-loading" role="status">Connecting to browser…</div>}
+            <img ref={image} className="panel-browser-img" alt="Live browser" style={{ opacity: hasFrame ? 1 : 0 }} />
             <div
               ref={layer}
               className="panel-input-layer"
@@ -331,6 +362,8 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
               // biome-ignore lint/a11y/noNoninteractiveTabindex: the layer is the live browser's interactive surface — it takes focus to receive keys
               tabIndex={0}
               title="Click the page to take over — Milo hands over logins, 2FA and payments here"
+              onFocus={() => setControlling(true)}
+              onBlur={() => setControlling(false)}
               onClick={(event) => { layer.current?.focus(); onInput({ kind: 'click', ...point(event) }) }}
               onMouseMove={(event) => {
                 if (moving.current) return
@@ -340,6 +373,11 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
                 onInput({ kind: 'move', ...at })
               }}
               onKeyDown={(event) => {
+                if (event.key === 'Escape' && event.shiftKey) {
+                  event.preventDefault()
+                  layer.current?.blur()
+                  return
+                }
                 const input = panelInputFor(event)
                 if (!input) return
                 event.preventDefault()
@@ -357,6 +395,7 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
                 onInput(input)
               }}
             />
+            {controlling && <span className="panel-control-hint" aria-hidden="true">Controlling page · Shift+Esc to leave</span>}
           </div>}
     </div>
   </div>

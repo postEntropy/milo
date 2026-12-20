@@ -15,7 +15,25 @@ export function ImageViewer({ src, name, onClose }: { src: string; name: string;
   const origin = useRef<HTMLElement | null>(null)
   /** The picture is on its way out: the animation plays, and only then it is taken off. */
   const [closing, setClosing] = useState(false)
-  const close = useCallback((): void => setClosing(true), [])
+  const closedRef = useRef(false)
+  const finishClose = useCallback((): void => {
+    if (closedRef.current) return
+    closedRef.current = true
+    onClose()
+  }, [onClose])
+  const close = useCallback((): void => {
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      finishClose()
+      return
+    }
+    setClosing(true)
+  }, [finishClose])
+
+  useEffect(() => {
+    if (!closing) return
+    const timer = window.setTimeout(finishClose, 260)
+    return () => window.clearTimeout(timer)
+  }, [closing, finishClose])
 
   useEffect(() => {
     if (!origin.current) origin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -44,7 +62,7 @@ export function ImageViewer({ src, name, onClose }: { src: string; name: string;
       aria-modal="true"
       aria-label={name}
       // The picture is only taken off the screen once it has finished leaving it.
-      onAnimationEnd={(event) => { if (event.animationName === 'image-viewer-out') onClose() }}
+      onAnimationEnd={(event) => { if (event.animationName === 'image-viewer-out') finishClose() }}
     >
       {/* The way out by the back of the picture. Out of the accessibility tree,
           so it is not announced twice: the X is the control a person reaches for. */}

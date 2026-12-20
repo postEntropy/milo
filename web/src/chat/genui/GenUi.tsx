@@ -238,12 +238,13 @@ function Node({
   }
   if (node.kind === 'slider') {
     const value = numeric(values[node.id], node.value)
+    const valueText = `${node.prefix ?? ''}${formatNumber(value)}${node.suffix ?? ''}`
     return (
       <label className="genui-field">
         <span className="genui-field-label">{node.label}</span>
         <span className="genui-field-row">
-          <input className="genui-slider" type="range" min={node.min} max={node.max} step={node.step ?? 1} value={value} onChange={(event) => set(node.id, Number(event.target.value))} />
-          <span className="genui-field-value">{node.prefix ?? ''}{formatNumber(value)}{node.suffix ?? ''}</span>
+          <input className="genui-slider" type="range" min={node.min} max={node.max} step={node.step ?? 1} value={value} aria-valuetext={valueText} onChange={(event) => set(node.id, Number(event.target.value))} />
+          <span className="genui-field-value">{valueText}</span>
         </span>
       </label>
     )
@@ -254,7 +255,11 @@ function Node({
       <label className="genui-field">
         <span className="genui-field-label">{node.label}</span>
         <span className="genui-field-row">
-          <input className="genui-number" type="number" value={value} min={node.min} max={node.max} onChange={(event) => set(node.id, Number(event.target.value))} />
+          <input className="genui-number" type="number" value={Number.isFinite(value) ? value : ''} min={node.min} max={node.max} onChange={(event) => {
+            const raw = event.target.value
+            const parsed = raw === '' ? node.value : Number(raw)
+            set(node.id, Number.isFinite(parsed) ? parsed : node.value)
+          }} />
           {(node.prefix || node.suffix) && <span className="genui-field-value">{node.prefix ?? ''}{node.suffix ?? ''}</span>}
         </span>
       </label>
@@ -326,7 +331,14 @@ function ProgressView({ node, values }: { node: GenUiProgress; values: GenUiValu
           {value === null ? '—' : `${formatNumber(value)}${node.suffix ?? ''}`}
         </span>
       </div>
-      <div className="genui-progress-track">
+      <div
+        className="genui-progress-track"
+        role="progressbar"
+        aria-label={node.label || 'Progress'}
+        aria-valuemin={0}
+        aria-valuemax={max}
+        aria-valuenow={value === null ? undefined : value}
+      >
         <div className="genui-progress-fill" style={{ '--genui-fill': `${ratio * 100}%` } as CSSProperties} />
       </div>
     </div>

@@ -284,7 +284,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
       drafts.current.set(draftKey, combined)
       setDraft(combined)
       const nextFiles = [...(fileDrafts.current.get(draftKey) ?? []), ...restoredFiles]
-      fileDrafts.current.set(draftKey, nextFiles)
+      setBoundedFileDraft(fileDrafts.current, draftKey, nextFiles)
       setFiles(nextFiles)
       requestAnimationFrame(() => ref.current?.focus())
       return true
@@ -589,10 +589,14 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
     providersLoaded.current = true
     try {
       setProviders(await api<{ id: string; name: string }[]>('providers'))
-    } catch {
+    } catch (failure) {
       providersLoaded.current = false
+      setError(failure instanceof Error ? failure.message : 'Could not load providers.')
     }
   }
+
+  const [dragging, setDragging] = useState(false)
+  const dragDepth = useRef(0)
 
   return (
     <div className="composer-shell">
@@ -619,7 +623,33 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
         <span className="plan-banner-text">Reading and proposing — Milo is not changing anything.</span>
         <button type="button" className="plan-approve" disabled={!planReady || busy} onClick={onApprovePlan}>Approve plan</button>
       </div>}
-      <div className="composer-box">
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: drag-and-drop supplements the keyboard-accessible Attach button */}
+      <div
+        className={`composer-box${dragging ? ' is-dragging' : ''}`}
+        onDragEnter={(event) => {
+          if (!Array.from(event.dataTransfer.types).includes('Files')) return
+          event.preventDefault()
+          dragDepth.current += 1
+          setDragging(true)
+        }}
+        onDragOver={(event) => {
+          if (!Array.from(event.dataTransfer.types).includes('Files')) return
+          event.preventDefault()
+          event.dataTransfer.dropEffect = 'copy'
+        }}
+        onDragLeave={() => {
+          dragDepth.current = Math.max(0, dragDepth.current - 1)
+          if (dragDepth.current === 0) setDragging(false)
+        }}
+        onDrop={(event) => {
+          event.preventDefault()
+          dragDepth.current = 0
+          setDragging(false)
+          const dropped = Array.from(event.dataTransfer.files)
+          if (dropped.length > 0) appendFiles(dropped)
+        }}
+      >
+        {dragging && <div className="composer-drop-hint" aria-hidden="true"><Icon name="download" size={18} /><span>Drop files to attach</span></div>}
         <div role="status" className="composer-queue">
           {queued > 0 && <><Icon name="clock" size={14} />{queued} {queued === 1 ? 'message queued' : 'messages queued'}</>}
         </div>
@@ -627,7 +657,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
         {uploadError && <div className="composer-upload-error" role="alert">{uploadError}</div>}
         {files.length > 0 && <div className="composer-files" aria-live="polite">{files.map((file, index) => {
           const image = isImage(file.type)
-          return <span className={`composer-file${image ? ' is-image' : ''}`} key={`${file.name}-${file.size}-${file.lastModified}`}>{image ? <LocalImage file={file} /> : file.name}<button className="composer-file-remove" type="button" aria-label={`Remove ${file.name}`} title={`Remove ${file.name}`} onClick={() => setFiles((current) => { const next = current.filter((_, item) => item !== index); setBoundedFileDraft(fileDrafts.current, draftKey, next); return next })}><Icon name="x" size={12} /></button></span>
+          return <span className={`composer-file${image ? ' is-image' : ''}`} key={`${file.name}-${file.size}-${file.lastModified}`} title={file.name}>{image ? <LocalImage file={file} /> : file.name}<button className="composer-file-remove" type="button" aria-label={`Remove ${file.name}`} title={`Remove ${file.name}`} onClick={() => setFiles((current) => { const next = current.filter((_, item) => item !== index); setBoundedFileDraft(fileDrafts.current, draftKey, next); return next })}><Icon name="x" size={12} /></button></span>
         })}</div>}
         {palette.length > 0 && <div className="command-menu" role="listbox" aria-label="Commands">
           {palette.map((command, index) => <button className={`command-option ${index === highlight ? 'active' : ''}`} type="button" role="option" aria-selected={index === highlight} key={command.name} onMouseEnter={() => setHighlight(index)} onClick={() => choose(command.name)}><code className="command-name">/{command.name}</code><small>{command.hint}</small></button>)}
@@ -685,7 +715,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
           <div className="composer-trail">
             <div className="composer-model-wrap">
               <Select
-                className={`composer-pill composer-model-pill${folded ? ' icon-only' : ''}${model ? '' : ' is-empty'}`}
+                className={`composer-pill composer-model-pill${folded ? ' is-compact' : ''}${model ? '' : ' is-empty'}`}
                 label="Model and reasoning effort"
                 leading={provider && provider !== 'milo' ? <ProviderMark id={provider} size={14} /> : <Icon name="spark" size={14} />}
                 body={wide ? (close) => <ModelPicker
@@ -716,7 +746,7 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
                   <ReasoningSlider value={effort} onChange={onEffortChange} />
                 </div>}
                 value={model}
-                triggerLabel={folded ? '' : (model ? shortModel(model) : 'Model')}
+                triggerLabel={model ? shortModel(model) : 'Model'}
                 choices={(catalog ?? []).map((item) => ({
                   value: item.id, label: item.id, meta: <ModelDetails model={item} />,
                 }))}
@@ -726,10 +756,10 @@ export const Composer = forwardRef<ComposerHandle, Props>(function Composer(
               />
             </div>
             {busy && (draft.trim() !== '' || files.length > 0) && <>
-              <button className="composer-send-action" type="button" onClick={() => void submit('queue')} title="Send after the current turn finishes"><Icon name="history" size={14} />Queue</button>
-              <button className="composer-send-action" type="button" onClick={() => void submit('steer')} title="Send guidance to the running turn"><Icon name="reply" size={14} />Steer</button>
+              <button className="composer-send-action" type="button" onClick={() => void submit('queue')} title="Send after the current turn finishes (Enter)"><Icon name="history" size={14} />Queue</button>
+              <button className="composer-send-action" type="button" onClick={() => void submit('steer')} title="Send guidance to the running turn (Ctrl/⌘+Enter)"><Icon name="reply" size={14} />Steer</button>
             </>}
-            {context && context.budget > 0 && <span className={`composer-context${context.used / context.budget >= 0.8 ? ' full' : ''}`} title={`${context.used.toLocaleString()} of ${context.budget.toLocaleString()} tokens — Milo tidies the oldest turns at ${context.budget.toLocaleString()}`}>
+            {context && context.budget > 0 && <span className={`composer-context${context.used / context.budget >= 0.8 ? ' full' : ''}`} role="img" aria-label={`Context usage: ${formatTokens(context.used)} of ${formatTokens(context.budget)} tokens`} title={`${context.used.toLocaleString()} of ${context.budget.toLocaleString()} tokens — Milo tidies the oldest turns at ${context.budget.toLocaleString()}`}>
               <svg className="composer-context-ring" width="22" height="22" viewBox="0 0 22 22" aria-hidden="true">
                 <circle className="composer-context-track" cx="11" cy="11" r="9" />
                 <circle className="composer-context-arc" cx="11" cy="11" r="9" strokeDasharray={RING_CIRCUMFERENCE} strokeDashoffset={RING_CIRCUMFERENCE * (1 - Math.min(1, context.used / context.budget))} />

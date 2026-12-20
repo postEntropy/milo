@@ -226,10 +226,19 @@ export function Sparkline({ values, tone }: { values: number[]; tone?: 'good' | 
   const height = 26
   const pad = 2
   const bounds = chartBounds([values], false)
-  const x = (index: number): number => pad + (index / (values.length - 1)) * (width - pad * 2)
-  const y = (value: number): number => pad + (1 - (value - bounds.min) / (bounds.max - bounds.min)) * (height - pad * 2)
-  const path = values.map((value, index) => `${index === 0 ? 'M' : 'L'}${x(index)},${y(value)}`).join(' ')
+  const span = Math.max(1, bounds.max - bounds.min)
+  const x = (index: number): number => (values.length <= 1 ? width / 2 : pad + (index / (values.length - 1)) * (width - pad * 2))
+  const y = (value: number): number => pad + (1 - (value - bounds.min) / span) * (height - pad * 2)
   const stroke = tone === 'good' ? 'var(--success)' : tone === 'bad' ? 'var(--danger)' : 'var(--muted)'
+  if (values.length === 0) return null
+  if (values.length === 1) {
+    return (
+      <svg className="genui-sparkline" width={width} height={height} aria-hidden="true">
+        <circle cx={x(0)} cy={y(values[0]!)} r={2.5} fill={stroke} />
+      </svg>
+    )
+  }
+  const path = values.map((value, index) => `${index === 0 ? 'M' : 'L'}${x(index)},${y(value)}`).join(' ')
   return (
     <svg className="genui-sparkline" width={width} height={height} aria-hidden="true">
       <path d={path} fill="none" stroke={stroke} strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" pathLength={1} />
