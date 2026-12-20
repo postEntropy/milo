@@ -19,6 +19,12 @@ folder. No build step is needed. Keep the folder in place while using it.
 
 Open **Tools → Browser → Lend a tab** in Milo Web and click **Install in Firefox**. Choose **Add** once in Firefox — the add-on is signed by Mozilla (unlisted) and stays installed across restarts.
 
+With the extension connected, **Settings → Tools → Browser → Lend a tab** shows
+**Update available** when Milo includes a newer signed version. Open Milo Web in Firefox
+on the computer running Milo, choose **Update to** followed by the version number and
+confirm in Firefox. The notice clears when the updated extension reconnects. Updating
+can end an active loan, so lend the tab again if needed.
+
 From a terminal, you can also open the bundled package directly:
 
 ```bash

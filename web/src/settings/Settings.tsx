@@ -30,8 +30,8 @@ import { CLASSIFIER_BACKENDS, PERMISSION_MODES, SEARCH_PROVIDERS, THINKING_LEVEL
 import { GOOGLE_SHORTCUT, GOOGLE_STEPS } from '../../../src/core/google/walkthrough.ts'
 import { chatGptPlanName } from '../../../src/core/chatgpt/plan.ts'
 import { computerSetupHelp, type ComputerStatusWithHelp } from '../../../src/core/computer/setup-help.ts'
-import type { ExtensionGuide } from '../../../src/core/browser/extension-guide.ts'
-import { extensionStatusLabel, type ExtensionStatus } from '../../../src/core/browser/extension-protocol.ts'
+import type { ExtensionGuide, ExtensionRelease } from '../../../src/core/browser/extension-guide.ts'
+import { extensionStatusLabel } from '../../../src/core/browser/extension-protocol.ts'
 import { noteAnnotations, type Category } from '../../../src/core/memory/types.ts'
 
 type ProviderWire = 'openai' | 'anthropic' | 'responses' | 'auto'
@@ -442,8 +442,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
     if (agent.includes('Firefox/')) return 'firefox'
     return /(?:Chrome|Chromium)\//.test(agent) ? 'chromium' : ''
   })
-  const [extensionOpen, setExtensionOpen] = useState(false)
-  const [liveExtensionStatus, setLiveExtensionStatus] = useState<ExtensionStatus | undefined>(undefined)
+  const [liveRelease, setLiveRelease] = useState<ExtensionRelease>()
   const [browsers, setBrowsers] = useState<Browser[] | null>(null)
   const [profiles, setProfiles] = useState<Profile[] | null>(null)
   const [modelSheetOpen, setModelSheetOpen] = useState(false)
@@ -593,7 +592,8 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   }, [current, browsedProvider])
 
   const extensionFolder = data?.extensionGuide?.folder
-  const extensionStatus = liveExtensionStatus ?? data?.extensionGuide?.status
+  const release = liveRelease ?? data?.extensionGuide
+  const extensionStatus = release?.status
   const hasActiveWebToken = Boolean(data?.webToken?.masked || data?.auth.gateways?.web?.set)
 
   const copyWebToken = useCallback(async (): Promise<void> => {
@@ -610,16 +610,20 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
   }, [revealedWebToken])
 
   useEffect(() => {
-    if (data?.extensionGuide?.status) setLiveExtensionStatus(data.extensionGuide.status)
-  }, [data?.extensionGuide?.status])
+    setLiveRelease(data?.extensionGuide)
+  }, [data?.extensionGuide])
 
   useEffect(() => {
-    if (current !== 'tools' || !extensionOpen) return
+    if (current !== 'tools') return
     let active = true
+    let pending = false
     const refresh = () => {
-      void api<{ status: ExtensionStatus }>('extension-status')
-        .then((res) => { if (active && res?.status) setLiveExtensionStatus(res.status) })
-        .catch(() => {})
+      if (pending) return
+      pending = true
+      void api<ExtensionRelease>('extension-status')
+        .then((res) => { if (active) setLiveRelease(res) })
+        .catch(() => { if (active) setLiveRelease({ versionError: 'Could not check extension status.' }) })
+        .finally(() => { pending = false })
     }
     refresh()
     const timer = window.setInterval(refresh, 3_000)
@@ -629,7 +633,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
       window.clearInterval(timer)
       window.removeEventListener('focus', refresh)
     }
-  }, [current, extensionOpen])
+  }, [current])
 
   const saved = data?.config
   const restartReasons: string[] = !draft || !saved ? [] : [
@@ -1703,17 +1707,31 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                     <div className="settings-row settings-row-stack">
                       <Disclosure
                         label="Lend a tab"
-                        onToggle={setExtensionOpen}
                         meta={
                           statusLabel ? (
                             <span className="settings-status-label">
                               <span className={dotClass} aria-hidden="true" />
-                              <span>{statusLabel}</span>
+                              <span>{statusLabel}{release?.updateVersion && ' · Update available'}</span>
                             </span>
                           ) : 'Desktop extension'
                         }
                       >
                         <div className="settings-subfields">
+                          {release?.versionError && <p className="settings-row-desc">{release.versionError}</p>}
+                          {release?.updateVersion && extensionStatus && extensionStatus.state !== 'disconnected' && (
+                            <div className="settings-ext-copy-row">
+                              <span className="settings-ext-value">
+                                Milo Browser Bridge{extensionStatus.extensionVersion && ` ${extensionStatus.extensionVersion}`}
+                              </span>
+                              {extensionStatus.browser === 'firefox' ? (
+                                <a className="button settings-btn-sm" href={guide.firefoxInstallUrl}>
+                                  Update to {release.updateVersion}
+                                </a>
+                              ) : (
+                                <span className="settings-row-desc">Reload the extension in chrome://extensions for {release.updateVersion}.</span>
+                              )}
+                            </div>
+                          )}
                           {browserDisabled && (
                             <p className="settings-row-desc settings-ext-prereq">{guide.prerequisite}</p>
                           )}

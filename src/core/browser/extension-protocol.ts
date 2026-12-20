@@ -23,8 +23,12 @@ export type ExtensionBrowser = 'firefox' | 'chromium'
  */
 export type ExtensionStatus =
   | { state: 'disconnected' }
-  | { state: 'connected'; browser: ExtensionBrowser }
-  | { state: 'lent'; browser: ExtensionBrowser; host: string }
+  | { state: 'connected'; browser: ExtensionBrowser; extensionVersion?: string }
+  | { state: 'lent'; browser: ExtensionBrowser; host: string; extensionVersion?: string }
+
+export function isExtensionVersion(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{1,5}(?:\.\d{1,5}){0,3}$/.test(value)
+}
 
 export function extensionBrowserLabel(browser: ExtensionBrowser): string {
   return browser === 'firefox' ? 'Firefox' : 'Chromium'
@@ -40,7 +44,7 @@ export function extensionStatusLabel(status?: ExtensionStatus): string | null {
 export type ExtensionMethod = 'navigate' | 'snapshot' | 'text' | 'screenshot' | 'act'
 
 export type ExtensionToServerMessage =
-  | { type: 'hello'; version: number; browser: ExtensionBrowser }
+  | { type: 'hello'; version: number; browser: ExtensionBrowser; extensionVersion?: string }
   | { type: 'lend'; tabId: number; url: string; title: string }
   | { type: 'release'; tabId: number; reason: string }
   | { type: 'tab_updated'; tabId: number; url: string; title: string }
@@ -82,7 +86,9 @@ export function parseExtensionMessage(raw: unknown): ExtensionToServerMessage | 
     case 'hello': {
       if (typeof raw.version !== 'number' || !Number.isInteger(raw.version)) return null
       if (raw.browser !== 'firefox' && raw.browser !== 'chromium') return null
-      return { type: 'hello', version: raw.version, browser: raw.browser }
+      const extensionVersion = raw.extensionVersion
+      if (extensionVersion !== undefined && !isExtensionVersion(extensionVersion)) return null
+      return { type: 'hello', version: raw.version, browser: raw.browser, extensionVersion }
     }
     case 'lend': {
       if (!isTabId(raw.tabId)) return null

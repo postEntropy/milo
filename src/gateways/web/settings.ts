@@ -73,7 +73,7 @@ import {
   type Config,
   type WireInput,
 } from '../../core/config/schema.js'
-import { extensionGuide } from '../../core/browser/extension-guide.js'
+import { extensionGuide, extensionRelease } from '../../core/browser/extension-guide.js'
 import { chromeVersion, copyProfile, findProfiles, listBrowsers, tryInstall } from '../../core/browser/index.js'
 import { INSTALL_SCOPE, memoryStatus } from '../../core/memory/index.js'
 import { provisionEmbedding } from '../../core/memory/provision.js'
@@ -152,7 +152,7 @@ export class WebSettings {
   async handle(action: string, body: Record<string, unknown> = {}, context?: { principal?: string }): Promise<unknown> {
     switch (action) {
       case 'overview': return this.overview()
-      case 'extension-status': return { status: this.runtime.browserExtension?.status() ?? { state: 'disconnected' } }
+      case 'extension-status': return extensionRelease(this.runtime.browserExtension?.status() ?? { state: 'disconnected' })
       case 'web-token': return this.readWebToken()
       case 'save-config': return this.saveConfig(body)
       case 'set-model': return this.setModel(body)

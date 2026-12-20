@@ -1,8 +1,10 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import { unzipSync } from 'fflate'
 import { findInstallRoot } from '../version.js'
 import {
   extensionBrowserLabel,
+  isExtensionVersion,
   extensionStatusLabel,
   type ExtensionStatus,
 } from './extension-protocol.js'
@@ -16,6 +18,42 @@ export interface ExtensionGuideStep {
   id: ExtensionGuideStepId
   label: string
   text: string
+}
+
+function newerVersion(available: string, installed: string): boolean {
+  const parts = installed.split('.').map(Number)
+  for (const [index, value] of available.split('.').map(Number).entries()) {
+    const current = parts[index] ?? 0
+    if (value !== current) return value > current
+  }
+  return false
+}
+
+export interface ExtensionRelease {
+  status?: ExtensionStatus
+  updateVersion?: string
+  versionError?: string
+}
+
+export function extensionRelease(status?: ExtensionStatus): ExtensionRelease {
+  if (!status || status.state === 'disconnected') return { status }
+  const folder = path.join(findInstallRoot(), 'extension')
+  const firefox = status.browser === 'firefox'
+  const file = path.join(folder, firefox ? FIREFOX_XPI_NAME : 'manifest.json')
+  if (!existsSync(file)) return { status, versionError: 'Extension package missing. Run milo update.' }
+  try {
+    const bytes = readFileSync(file)
+    const manifest = firefox
+      ? unzipSync(bytes, { filter: entry => entry.name === 'manifest.json' })['manifest.json']
+      : bytes
+    const { version } = JSON.parse(Buffer.from(manifest).toString('utf8'))
+    if (!isExtensionVersion(version)) throw new Error('Invalid extension version')
+    // Only 0.1.0 and 0.1.1 shipped without an extension version in hello.
+    const update = newerVersion(version, status.extensionVersion ?? '0.1.1')
+    return { status, updateVersion: update ? version : undefined }
+  } catch {
+    return { status, versionError: 'Could not read the bundled extension version.' }
+  }
 }
 
 export function extensionGuide(web: { host: string; port: number }, status?: ExtensionStatus) {
@@ -53,7 +91,7 @@ export function extensionGuide(web: { host: string; port: number }, status?: Ext
       },
     ] satisfies ExtensionGuideStep[],
     address: `ws://${host}:${web.port}/browser-ext/ws`,
-    ...(status ? { status } : {}),
+    ...extensionRelease(status),
   }
 }
 

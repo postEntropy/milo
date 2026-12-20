@@ -311,7 +311,7 @@ function connect() {
   socket = nextSocket
   // Chromium suspends idle MV3 workers after 30 seconds. Refresh the
   // handshake while connected so an idle lent tab stays available.
-  const hello = () => sendJson({ type: 'hello', version: PROTOCOL_VERSION, browser: BROWSER_KIND })
+  const hello = () => sendJson({ type: 'hello', version: PROTOCOL_VERSION, browser: BROWSER_KIND, extensionVersion: api.runtime.getManifest().version })
   let heartbeat
   nextSocket.addEventListener('open', () => {
     if (socket !== nextSocket) return

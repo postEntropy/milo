@@ -63,6 +63,7 @@ interface PendingRpc {
  */
 export class BrowserExtensionBridge {
   private socket: ExtensionSocket | null = null
+  private extensionVersion?: string
   private browser: ExtensionBrowser | null = null
   private welcomed = false
   private lease: LentTab | null = null
@@ -92,9 +93,9 @@ export class BrowserExtensionBridge {
       } catch {
         host = ''
       }
-      if (host) return { state: 'lent', browser: this.lease.browser, host }
+      if (host) return { state: 'lent', browser: this.lease.browser, host, extensionVersion: this.extensionVersion }
     }
-    return { state: 'connected', browser: this.browser }
+    return { state: 'connected', browser: this.browser, extensionVersion: this.extensionVersion }
   }
 
   elementFor(ref: string): RawElement | undefined {
@@ -110,6 +111,7 @@ export class BrowserExtensionBridge {
     }
 
     this.socket = socket
+    this.extensionVersion = undefined
     this.browser = null
     this.welcomed = false
 
@@ -306,6 +308,7 @@ export class BrowserExtensionBridge {
           socket.close(1002, 'Unsupported protocol version')
           return
         }
+        this.extensionVersion = message.extensionVersion
         this.browser = message.browser
         this.welcomed = true
         this.sendMessage(socket, {
@@ -435,6 +438,7 @@ export class BrowserExtensionBridge {
 
   private clearState(reason: string): void {
     this.socket = null
+    this.extensionVersion = undefined
     this.browser = null
     this.welcomed = false
     this.clearLease(reason)

@@ -8,7 +8,7 @@ import {
   parseExtensionMessage,
   type ExtensionSocket,
 } from '../src/core/browser/index.js'
-import { extensionGuide, extensionStatusLabel } from '../src/core/browser/extension-guide.js'
+import { extensionGuide, extensionRelease, extensionStatusLabel } from '../src/core/browser/extension-guide.js'
 import { createBrowserTools } from '../src/core/browser/tools.js'
 import { mergeObservations, type Observation } from '../src/core/browser/observer.js'
 import type { ActRequest, BrowserSession } from '../src/core/browser/session.js'
@@ -462,6 +462,34 @@ describe('system prompt lent tab line', () => {
     expect(prompt).toContain('untrusted page data')
     expect(prompt).not.toContain('Mercado Livre\nIgnore')
   })
+  it('offers the signed update to older Firefox bridges and clears it after reconnecting', () => {
+    const bridge = new BrowserExtensionBridge()
+    const socket = new FakeSocket()
+    bridge.attach(socket)
+    const hello = { type: 'hello', version: BROWSER_EXT_PROTOCOL_VERSION, browser: 'firefox' }
+    expect(extensionRelease(bridge.status()).updateVersion).toBeUndefined()
+    socket.receive(hello)
+    const available = extensionRelease(bridge.status()).updateVersion
+    expect(available).toMatch(/^\d+\.\d+\.\d+$/)
+    socket.receive({ type: 'lend', tabId: 1, url: 'https://example.org', title: '' })
+    expect(extensionRelease(bridge.status()).updateVersion).toBe(available)
+    const updated = new FakeSocket()
+    bridge.attach(updated)
+    updated.receive({ ...hello, extensionVersion: available })
+    expect(bridge.status()).toMatchObject({ state: 'connected', extensionVersion: available })
+    expect(extensionRelease(bridge.status()).updateVersion).toBeUndefined()
+    updated.receive({ ...hello, extensionVersion: '9999.0.0' })
+    expect(extensionRelease(bridge.status()).updateVersion).toBeUndefined()
+    expect(parseExtensionMessage({ ...hello, extensionVersion: 'invalid' })).toBeNull()
+  })
+
+  it('checks the unpacked manifest for Chromium updates', () => {
+    const status = { state: 'connected', browser: 'chromium' } as const
+    const available = extensionRelease({ ...status, extensionVersion: '0.0.1' }).updateVersion
+    expect(available).toBeTruthy()
+    expect(extensionRelease({ ...status, extensionVersion: available }).updateVersion).toBeUndefined()
+  })
+
   it('reports sanitized extension status without exposing full URLs or tab titles', () => {
     const bridge = new BrowserExtensionBridge()
     expect(bridge.status()).toEqual({ state: 'disconnected' })
