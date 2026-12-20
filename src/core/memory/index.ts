@@ -58,8 +58,8 @@ export function createMemory(
 function sanitizedEmbedder(embedder: Embedder): Embedder {
   return {
     model: embedder.model,
-    embed(texts) {
-      return embedder.embed(texts.map((text) => redactSecrets(text).text))
+    embed(texts, options) {
+      return embedder.embed(texts.map((text) => redactSecrets(text).text), options)
     },
   }
 }
@@ -67,13 +67,13 @@ function sanitizedEmbedder(embedder: Embedder): Embedder {
 function tracedEmbedder(embedder: Embedder, provider: string, traces: TraceWriter): Embedder {
   return {
     model: embedder.model,
-    async embed(texts) {
-      if (!texts.length) return embedder.embed(texts)
+    async embed(texts, options) {
+      if (!texts.length) return embedder.embed(texts, options)
       const cleanTexts = texts.map((text) => redactSecrets(text).text)
       const started = Date.now()
       const context = currentTraceContext()
       try {
-        const output = await embedder.embed(cleanTexts)
+        const output = await embedder.embed(cleanTexts, options)
         traces.record({ at: new Date().toISOString(), startedAt: new Date(started).toISOString(), event: 'embedding.request', ok: true, ms: Date.now() - started, model: embedder.model, provider, purpose: 'memory', input: cleanTexts, output: output.map((vector) => Array.from(vector)), ...context })
         return output
       } catch (error) {

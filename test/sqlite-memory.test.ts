@@ -604,4 +604,29 @@ describe('the sweep', () => {
     expect(recalled[1]?.conflictsWith).toBe('a')
     memory.close()
   })
+
+  it('uses a short timeout for live recall and pauses semantic recall after repeated failures', async () => {
+    const dir = tempDir()
+    const seenTimeouts: (number | undefined)[] = []
+    let calls = 0
+    const embedder = {
+      model: 'stub',
+      async embed(_texts: string[], options?: { timeoutMs?: number }) {
+        calls += 1
+        seenTimeouts.push(options?.timeoutMs)
+        throw new Error('timeout')
+      },
+    }
+    const memory = new SqliteMemory({ dir, embedder })
+    try {
+      await memory.recall({ gateway: 'cli', chatId: 'cb' }, 'first missing query')
+      await memory.recall({ gateway: 'cli', chatId: 'cb' }, 'second missing query')
+      await memory.recall({ gateway: 'cli', chatId: 'cb' }, 'third missing query')
+
+      expect(calls).toBe(2)
+      expect(seenTimeouts).toEqual([2_500, 2_500])
+    } finally {
+      memory.close()
+    }
+  })
 })

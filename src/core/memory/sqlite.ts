@@ -31,6 +31,12 @@ const EMBEDDED_KEY = 'embed_model'
 
 /** How many notes are embedded in one request while filling the store in. */
 const EMBED_BATCH = 64
+/** Live recall ceiling; background backfill keeps the embedder's own longer timeout. */
+const RECALL_EMBED_TIMEOUT_MS = 2_500
+/** Consecutive query embedding failures before pausing semantic recall. */
+const EMBED_BREAKER_THRESHOLD = 2
+/** How long semantic recall stays paused after tripping the breaker. */
+const EMBED_BREAKER_COOLDOWN_MS = 2 * 60_000
 
 /**
  * What is sent to be embedded. A note is a sentence; a turn can be a pasted log,
@@ -217,6 +223,8 @@ export class SqliteMemory implements Memory {
   private closed = false
   /** One line per process is enough for an engine that is simply not up. */
   private warned = false
+  private embedFailures = 0
+  private embedRetryAt = 0
 
   constructor(options: SqliteMemoryOptions) {
     const { DatabaseSync } = loadSqlite()
@@ -462,9 +470,17 @@ export class SqliteMemory implements Memory {
   private async queryVector(query: string): Promise<Float32Array | null> {
     const embedder = this.embedder
     if (!embedder) return null
+    if (Date.now() < this.embedRetryAt) return null
     try {
-      return (await embedder.embed([truncate(query)]))[0] ?? null
+      const vector = (await embedder.embed([truncate(query)], { timeoutMs: RECALL_EMBED_TIMEOUT_MS }))[0] ?? null
+      this.embedFailures = 0
+      this.embedRetryAt = 0
+      return vector
     } catch (error) {
+      this.embedFailures += 1
+      if (this.embedFailures >= EMBED_BREAKER_THRESHOLD) {
+        this.embedRetryAt = Date.now() + EMBED_BREAKER_COOLDOWN_MS
+      }
       this.warnOnce(`could not embed a question: ${errorMessage(error)}`)
       return null
     }

@@ -152,6 +152,22 @@ describe('the hosted embedder', () => {
 
     await expect(embedder.embed(['um'])).rejects.toThrow(InputRefusedError)
   })
+
+  it('aborts a slow call when a shorter per-call timeout is passed', async () => {
+    const server = createServer((_request, response) => {
+      setTimeout(() => {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ data: [{ embedding: [1, 0] }] }))
+      }, 200)
+    })
+    open = server
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    const port = typeof address === 'object' && address ? address.port : 0
+    const embedder = createOpenAiEmbeddings({ url: `http://127.0.0.1:${port}`, model: 'm', apiKey: 'k', timeoutMs: 5_000 })
+
+    await expect(embedder.embed(['um'], { timeoutMs: 30 })).rejects.toThrow()
+  })
 })
 
 describe('the execution log for embeddings', () => {

@@ -30,10 +30,15 @@ export function refusedInput(status: number): boolean {
  * them, or it does not and recall carries on with keywords. Nothing here says
  * Ollama, so a second engine is this file and no caller changes.
  */
+export interface EmbedCallOptions {
+  /** Per-call ceiling, e.g. shorter for live recall than for background backfill. */
+  timeoutMs?: number
+}
+
 export interface Embedder {
   /** The model's own name, recorded beside every vector it produces. */
   readonly model: string
-  embed(texts: string[]): Promise<Float32Array[]>
+  embed(texts: string[], options?: EmbedCallOptions): Promise<Float32Array[]>
 }
 
 export interface OllamaOptions {
@@ -59,10 +64,10 @@ export function createOllama(options: OllamaOptions): Embedder {
 
   return {
     model: options.model,
-    async embed(texts: string[]): Promise<Float32Array[]> {
+    async embed(texts: string[], callOptions?: EmbedCallOptions): Promise<Float32Array[]> {
       if (texts.length === 0) return []
 
-      const timeout = AbortSignal.timeout(options.timeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS)
+      const timeout = AbortSignal.timeout(callOptions?.timeoutMs ?? options.timeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS)
       const signal = options.signal
         ? AbortSignal.any([options.signal, timeout])
         : timeout
@@ -108,10 +113,10 @@ export function createOpenAiEmbeddings(options: {
 
   return {
     model: options.model,
-    async embed(texts: string[]): Promise<Float32Array[]> {
+    async embed(texts: string[], callOptions?: EmbedCallOptions): Promise<Float32Array[]> {
       if (texts.length === 0) return []
 
-      const timeout = AbortSignal.timeout(options.timeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS)
+      const timeout = AbortSignal.timeout(callOptions?.timeoutMs ?? options.timeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS)
       const response = await fetch(`${base}/embeddings`, {
         method: 'POST',
         headers: {
