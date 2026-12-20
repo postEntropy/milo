@@ -492,7 +492,24 @@ describe('system prompt lent tab line', () => {
     const standalone = extensionGuide({ host: '::1', port: 8000 })
     expect(standalone.address).toBe('ws://[::1]:8000/browser-ext/ws')
     expect(standalone.status).toBeUndefined()
+    expect(standalone.firefoxInstallUrl).toBe('/browser-ext/firefox.xpi')
     expect(extensionStatusLabel(undefined)).toBeNull()
+  })
+
+  it('serves the signed Firefox .xpi from loopback with xpinstall content type', async () => {
+    const server = await startWebServer({
+      runtime,
+      cwd: process.cwd(),
+      host: '127.0.0.1',
+      port: 0,
+      token: 'ext-secret',
+    })
+    running.push(server)
+    const response = await fetch(`http://127.0.0.1:${portOf(server.url)}/browser-ext/firefox.xpi`)
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-type')).toBe('application/x-xpinstall')
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    expect(bytes.byteLength).toBeGreaterThan(1024)
   })
 })
 

@@ -1481,7 +1481,7 @@ private struct BrowserSettingsView: View {
                                 .foregroundStyle(MiloTheme.muted)
                                 .textSelection(.enabled)
 
-                            Text(folder)
+                            Text(extensionBrowser == "firefox" ? (guide.firefoxXpiPath ?? folder) : folder)
                                 .font(MiloTheme.Text.small)
                                 .monospaced()
                                 .textSelection(.enabled)

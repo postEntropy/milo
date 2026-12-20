@@ -35,7 +35,8 @@
     "eval:memory": "tsx scripts/eval-memory.ts",
     "eval:derive": "tsx scripts/eval-derive.ts",
     "eval:mem0": "tsx scripts/eval-mem0.ts",
-    "check:browser": "tsx scripts/check-browser.ts"
+    "check:browser": "tsx scripts/check-browser.ts",
+    "extension:package": "node scripts/package-extension.mjs"
   },
   "dependencies": {
     "@trycua/cua-driver": "^0.56.4",

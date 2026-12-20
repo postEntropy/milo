@@ -2109,7 +2109,11 @@ export function SettingsScreen({
               {guide.folder ? (
                 <>
                   <Text>{extensionBrowser === 'firefox' ? guide.firefox : guide.chromium}</Text>
-                  <Text color={theme.muted}>Folder: {guide.folder}</Text>
+                  {extensionBrowser === 'firefox' && guide.firefoxXpiPath ? (
+                    <Text color={theme.muted}>Install: firefox {guide.firefoxXpiPath}</Text>
+                  ) : (
+                    <Text color={theme.muted}>Folder: {guide.folder}</Text>
+                  )}
                   {extensionBrowser === 'firefox' && (
                     <Text color={theme.muted}>{guide.firefoxNote}</Text>
                   )}

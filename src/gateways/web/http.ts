@@ -10,6 +10,8 @@ import type { AgentRuntime } from '../../core/runtime.js'
 import type { WebhookResult } from '../../core/triggers/index.js'
 import { isAudio, isImage, isVideo, type OutgoingMessage } from '../../core/outgoing.js'
 import { EXTENSION_MAX_PAYLOAD_BYTES } from '../../core/browser/index.js'
+import { FIREFOX_INSTALL_PATH, FIREFOX_XPI_NAME } from '../../core/browser/extension-guide.js'
+import { findInstallRoot } from '../../core/version.js'
 import { MAX_INCOMING_BYTES } from '../../core/media.js'
 import { errorMessage } from '../../util/errors.js'
 import { logWarn } from '../../util/log.js'
@@ -658,6 +660,29 @@ async function handleHttp(
   // token to it — the shortcut has storage of its own, separate from Safari's.
   // Only a request that already holds the token is told it; anyone else gets the
   // manifest without one.
+  if (url.pathname === FIREFOX_INSTALL_PATH) {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return json(response, 405, { error: 'Use GET.' })
+    }
+    if (!isLoopbackAddress(request.socket.remoteAddress)) {
+      return json(response, 403, { error: 'Forbidden.' })
+    }
+    const xpiPath = path.join(findInstallRoot(), 'extension', FIREFOX_XPI_NAME)
+    const stats = statSync(xpiPath, { throwIfNoEntry: false })
+    if (!stats?.isFile()) return json(response, 404, { error: 'Signed Firefox extension not found.' })
+    response.writeHead(200, {
+      'Content-Type': 'application/x-xpinstall',
+      'Content-Disposition': `inline; filename="${FIREFOX_XPI_NAME}"`,
+      'Content-Length': stats.size,
+      'Cache-Control': 'no-store',
+    })
+    if (request.method === 'HEAD') {
+      response.end()
+      return
+    }
+    response.end(readFileSync(xpiPath))
+    return
+  }
   if (url.pathname === '/manifest.webmanifest') {
     const manifest = JSON.parse(readFileSync(path.join(root, 'manifest.webmanifest'), 'utf8')) as Record<string, unknown>
     const credential = suppliedToken(request, url.searchParams.get('t'))

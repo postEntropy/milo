@@ -1002,6 +1002,8 @@ struct SettingsOverview: Decodable {
         }
         let firefox: String
         let firefoxNote: String?
+        let firefoxXpiPath: String?
+        let firefoxInstallUrl: String?
         let chromium: String
         let steps: [Step]
         let address: String

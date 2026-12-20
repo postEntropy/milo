@@ -15,13 +15,17 @@ For a source checkout, use the [extension folder](../extension/). If your packag
 extract the repository ZIP from GitHub using **Code → Download ZIP** and use its `extension`
 folder. No build step is needed. Keep the folder in place while using it.
 
-## Load in Firefox 121 or later
+## Install in Firefox 121 or later
 
-1. Open `about:debugging` in Firefox.
-2. Select **This Firefox**.
-3. Click **Load Temporary Add-on…** and pick `extension/manifest.json`.
+Open **Tools → Browser → Lend a tab** in Milo Web and click **Install in Firefox**. Choose **Add** once in Firefox — the add-on is signed by Mozilla (unlisted) and stays installed across restarts.
 
-Firefox removes temporary add-ons when it restarts. Repeat these steps to load the extension again.
+From a terminal, you can also open the bundled package directly:
+
+```bash
+firefox extension/milo-browser-bridge.xpi
+```
+
+To load the unpacked source instead during development, open `about:debugging` → **This Firefox** → **Load Temporary Add-on…** and pick `extension/manifest.json`.
 
 ## Load in Chromium 121 or later
 

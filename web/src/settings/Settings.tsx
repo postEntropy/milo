@@ -1625,10 +1625,19 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                               <p className="settings-row-desc">
                                 {extensionBrowser ? guide[extensionBrowser] : 'Choose the desktop browser on the computer running Milo.'}
                               </p>
-                              <div className="settings-ext-copy-row">
-                                <span className="settings-ext-value mono">{extensionFolder}</span>
-                                <CopyPathButton path={extensionFolder} label="Copy path" className="button settings-btn-sm" />
-                              </div>
+                              {extensionBrowser === 'firefox' && guide.firefoxInstallUrl ? (
+                                <div className="settings-ext-copy-row">
+                                  <span className="settings-ext-value">Signed Firefox add-on</span>
+                                  <a className="button settings-btn-sm" href={guide.firefoxInstallUrl}>
+                                    Install in Firefox
+                                  </a>
+                                </div>
+                              ) : (
+                                <div className="settings-ext-copy-row">
+                                  <span className="settings-ext-value mono">{extensionFolder}</span>
+                                  <CopyPathButton path={extensionFolder} label="Copy path" className="button settings-btn-sm" />
+                                </div>
+                              )}
                               {extensionBrowser === 'firefox' && (
                                 <p className="settings-row-desc">{guide.firefoxNote}</p>
                               )}

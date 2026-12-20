@@ -1036,7 +1036,7 @@ describe('SettingsScreen', () => {
     }
     const firefoxFrame = flatFrame(app)
     expect(firefoxFrame).toContain('Enable Browser, save, then restart Milo to use a lent tab.')
-    expect(firefoxFrame).toContain('about:debugging')
+    expect(firefoxFrame).toContain('milo-browser-bridge.xpi')
     expect(firefoxFrame).toContain('ws://127.0.0.1:7717/browser-ext/ws')
     expect(firefoxFrame).toContain('Stop lending')
     await press(app, '\u001b[C')
