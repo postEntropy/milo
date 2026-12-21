@@ -25,7 +25,7 @@ import { isAudio, isVideo } from '../../../src/core/media-kinds.js'
 import { BotAvatar, botAvatarOf, botToneOf, type CrewAvatar } from '../crew/BotAvatar.js'
 import type { Suggestion } from './suggestions.js'
 import type { ChatMessage } from './message.js'
-import { LocalImage } from './LocalImage.js'
+import { LocalImages } from './LocalImage.js'
 
 function AttachmentMeta({ item }: { item: FrameAttachment }) {
   return (
@@ -54,12 +54,15 @@ function AttachmentMeta({ item }: { item: FrameAttachment }) {
  * back to the thread but the browser's own history.
  */
 function Attachments({ items }: { items: FrameAttachment[] }) {
-  const [open, setOpen] = useState<FrameAttachment | null>(null)
-  const close = useCallback((): void => setOpen(null), [])
+  const [openIndex, setOpenIndex] = useState<number | null>(null)
+  const close = useCallback((): void => setOpenIndex(null), [])
+  const imageItems = items.filter((item) => item.image)
+  const viewerItems = imageItems.map((item) => ({ src: attachmentUrl(item.id), name: item.name }))
   return <>
     <div className="attachments">{items.map((item) => {
       if (item.image) {
-        return <button className="attachment-image" key={item.id} type="button" title={`Open ${item.name}`} onClick={() => setOpen(item)}><img src={attachmentUrl(item.id)} alt={item.name} loading="lazy" /></button>
+        const imageIdx = imageItems.indexOf(item)
+        return <button className="attachment-image" key={item.id} type="button" title={`Open ${item.name}`} onClick={() => setOpenIndex(imageIdx)}><img src={attachmentUrl(item.id)} alt={item.name} loading="lazy" /></button>
       }
       if (isVideo(item.mimeType)) {
         return (
@@ -83,7 +86,7 @@ function Attachments({ items }: { items: FrameAttachment[] }) {
       }
       return <a className="attachment-file" key={item.id} href={attachmentUrl(item.id)} download={item.name}><Icon name="file" size={16} /><span className="attachment-name">{item.name}</span><small className="attachment-size">{humanSize(item.size)}</small></a>
     })}</div>
-    {open && <ImageViewer src={attachmentUrl(open.id)} name={open.name} onClose={close} />}
+    {openIndex !== null && <ImageViewer items={viewerItems} initialIndex={openIndex} onClose={close} />}
   </>
 }
 
@@ -429,9 +432,11 @@ function ToolPreview({ id, callId, sessionId, width, height }: { id: string; cal
  * while its tool row is expanded and zoomable in `ImageViewer`.
  */
 function ToolImages({ items }: { items: FrameAttachment[] }) {
-  const [open, setOpen] = useState<FrameAttachment | null>(null)
+  const [openIndex, setOpenIndex] = useState<number | null>(null)
   const [failed, setFailed] = useState<Record<string, boolean>>({})
-  const close = useCallback((): void => setOpen(null), [])
+  const close = useCallback((): void => setOpenIndex(null), [])
+  const visible = items.filter((item) => !failed[item.id])
+  const viewerItems = visible.map((item) => ({ src: attachmentUrl(item.id), name: item.name }))
 
   return (
     <div className="tool-result tool-preview tool-images">
@@ -440,6 +445,7 @@ function ToolImages({ items }: { items: FrameAttachment[] }) {
         if (failed[item.id]) {
           return <div key={item.id} className="tool-preview-note" role="status">Image unavailable.</div>
         }
+        const visibleIdx = visible.indexOf(item)
         return (
           <button
             key={item.id}
@@ -447,7 +453,7 @@ function ToolImages({ items }: { items: FrameAttachment[] }) {
             type="button"
             title={`Open ${item.name}`}
             aria-label={`Open ${item.name}`}
-            onClick={() => setOpen(item)}
+            onClick={() => setOpenIndex(visibleIdx)}
           >
             <img
               className="tool-preview-img"
@@ -459,7 +465,7 @@ function ToolImages({ items }: { items: FrameAttachment[] }) {
           </button>
         )
       })}
-      {open && <ImageViewer src={attachmentUrl(open.id)} name={open.name} onClose={close} />}
+      {openIndex !== null && <ImageViewer items={viewerItems} initialIndex={openIndex} onClose={close} />}
     </div>
   )
 }
@@ -931,7 +937,7 @@ const MessageRow = memo(function MessageRow({ message, thinking, sessionId, crew
       })
     )}
     {message.attachments && message.attachments.length > 0 && <Attachments items={message.attachments} />}
-    {Boolean(message.localImages?.length) && <div className="attachments">{message.localImages?.map((file) => <LocalImage key={`${file.name}-${file.size}-${file.lastModified}`} file={file} />)}</div>}
+    {Boolean(message.localImages?.length) && <LocalImages files={message.localImages ?? []} />}
     {message.error && <div className="message-bot-error" role="alert">{message.error}</div>}
   </>
   const imageOnly = message.role === 'user' && !message.parts.some((part) => part.kind === 'text' && part.text.trim()) && ((message.attachments?.length && message.attachments.every((item) => item.image)) || message.localImages?.length)

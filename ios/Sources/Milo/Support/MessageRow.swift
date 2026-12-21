@@ -803,6 +803,15 @@ struct Attachments: View {
     let items: [FrameAttachment]
     var alignment: HorizontalAlignment = .leading
     @Environment(AppModel.self) private var model
+    @Namespace private var zoom
+    @State private var presentation: ViewerPresentation?
+
+    private struct ViewerPresentation: Identifiable {
+        let id = UUID()
+        let items: [PictureItem]
+        let initialIndex: Int
+        var sourceId: String
+    }
 
     private var images: [FrameAttachment] { items.filter(\.image) }
     private var others: [FrameAttachment] { items.filter { !$0.image } }
@@ -810,6 +819,15 @@ struct Attachments: View {
         GridItem(.flexible(), spacing: MiloTheme.Space.two, alignment: .top),
         GridItem(.flexible(), spacing: MiloTheme.Space.two, alignment: .top),
     ]
+
+    private func openGallery(at tapped: FrameAttachment) {
+        let gallery = images.compactMap { entry -> PictureItem? in
+            guard let url = model.attachmentURL(entry.id) else { return nil }
+            return PictureItem(id: entry.id, url: url, alt: entry.name)
+        }
+        guard let idx = gallery.firstIndex(where: { $0.id == tapped.id }) else { return }
+        presentation = ViewerPresentation(items: gallery, initialIndex: idx, sourceId: tapped.id)
+    }
 
     var body: some View {
         VStack(alignment: alignment, spacing: MiloTheme.Space.two) {
@@ -819,13 +837,7 @@ struct Attachments: View {
                 HStack(alignment: .top, spacing: MiloTheme.Space.two) {
                     ForEach(images) { item in
                         if let url = model.attachmentURL(item.id) {
-                            Picture(
-                                url: url,
-                                alt: item.name,
-                                maxWidth: nil,
-                                maxHeight: Picture.chatMaxHeight,
-                                alignment: alignment == .trailing ? .trailing : .leading
-                            )
+                            thumbnail(item: item, url: url, maxWidth: nil)
                         }
                     }
                 }
@@ -833,13 +845,7 @@ struct Attachments: View {
                 LazyVGrid(columns: Self.gridColumns, alignment: alignment, spacing: MiloTheme.Space.two) {
                     ForEach(images) { item in
                         if let url = model.attachmentURL(item.id) {
-                            Picture(
-                                url: url,
-                                alt: item.name,
-                                maxWidth: .infinity,
-                                maxHeight: Picture.chatMaxHeight,
-                                alignment: alignment == .trailing ? .trailing : .leading
-                            )
+                            thumbnail(item: item, url: url, maxWidth: .infinity)
                         }
                     }
                 }
@@ -870,6 +876,48 @@ struct Attachments: View {
                 }
             }
         }
+        .fullScreenCover(item: $presentation) { active in
+            PictureViewer(
+                items: active.items,
+                initialIndex: active.initialIndex,
+                onIndexChange: { next in
+                    guard next < active.items.count else { return }
+                    presentation?.sourceId = active.items[next].id
+                }
+            )
+            .navigationTransition(.zoom(sourceID: active.sourceId, in: zoom))
+            .presentationBackground(.clear)
+        }
+    }
+
+    private func thumbnail(item: FrameAttachment, url: URL, maxWidth: CGFloat?) -> some View {
+        AsyncImage(url: url) { phase in
+            switch phase {
+            case .success(let image):
+                Button { openGallery(at: item) } label: {
+                    image
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                }
+                .buttonStyle(PressableStyle())
+                .matchedTransitionSource(id: item.id, in: zoom)
+                .accessibilityLabel(item.name.isEmpty ? "Picture" : item.name)
+                .accessibilityHint("Opens the picture to zoom")
+            case .empty:
+                RoundedRectangle(cornerRadius: MiloTheme.Radius.md)
+                    .fill(MiloTheme.surface)
+                    .frame(height: 160)
+                    .overlay { ProgressView().controlSize(.small) }
+            case .failure:
+                Text("That picture could not be shown.")
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.muted)
+            @unknown default:
+                EmptyView()
+            }
+        }
+        .frame(maxWidth: maxWidth, maxHeight: Picture.chatMaxHeight, alignment: alignment == .trailing ? .trailing : .leading)
     }
 
     /// A file's size, read the same way for the file the daemon delivered into the chat and

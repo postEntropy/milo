@@ -765,6 +765,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .image-viewer-img { position: relative; max-width: 100%; max-height: 100%; border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-menu); animation: image-in var(--motion-base) var(--ease-standard); }
 .image-viewer-x { position: fixed; top: calc(max(8px, env(safe-area-inset-top)) + var(--space-4)); right: var(--space-7); display: grid; width: var(--control-md); height: var(--control-md); place-items: center; border: 0; border-radius: var(--radius-sm); background: var(--surface-raised); color: var(--fg-2); box-shadow: var(--shadow-menu); transition: background var(--motion-fast), color var(--motion-fast); }
 .image-viewer-x:hover { background: var(--surface); color: var(--fg); }
+.image-viewer-counter { position: fixed; top: calc(max(8px, env(safe-area-inset-top)) + var(--space-4)); left: 50%; transform: translateX(-50%); display: inline-flex; height: var(--control-md); align-items: center; border: 0; border-radius: var(--radius-pill); background: var(--surface-raised); padding: 0 var(--space-5); color: var(--fg-2); font-size: var(--text-xs); font-weight: 500; font-variant-numeric: tabular-nums; box-shadow: var(--shadow-menu); pointer-events: none; }
+.image-viewer-nav { position: fixed; top: 50%; transform: translateY(-50%); display: grid; width: var(--control-md); height: var(--control-md); place-items: center; border: 0; border-radius: var(--radius-pill); background: var(--surface-raised); color: var(--fg-2); box-shadow: var(--shadow-menu); transition: background var(--motion-fast), color var(--motion-fast), opacity var(--motion-fast); }
+.image-viewer-nav.is-prev { left: var(--space-7); }
+.image-viewer-nav.is-prev svg { transform: rotate(180deg); }
+.image-viewer-nav.is-next { right: var(--space-7); }
+.image-viewer-nav:hover:not(:disabled) { background: var(--surface); color: var(--fg); }
+.image-viewer-nav:disabled { opacity: .35; cursor: default; }
 /* Leaving: the picture goes back the way it came, and the app it covers comes
    back into its place. The overlay is taken off the screen once this is over. */
 .image-viewer.closing { animation: image-viewer-out var(--motion-base) var(--ease-standard) forwards; }

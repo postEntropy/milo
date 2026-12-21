@@ -71,71 +71,115 @@ struct Picture: View {
     }
 }
 
-/**
- The picture on its own, over everything: the conversation stays behind it, dimmed, rather
- than being replaced by another page — so the drag that puts the picture away gives back
- what it was being looked at in.
+struct PictureItem: Identifiable, Hashable {
+    let id: String
+    let url: URL?
+    let image: UIImage?
+    let alt: String
 
- The bytes are read here rather than handed over, because the loader on the page holds a
- drawn `Image` and not the file. The request is the one the thumbnail already made, and the
- platform's cache is what answers it.
+    init(id: String? = nil, url: URL, alt: String = "") {
+        self.id = id ?? url.absoluteString
+        self.url = url
+        self.image = nil
+        self.alt = alt
+    }
+
+    init(id: String = UUID().uuidString, image: UIImage, alt: String = "") {
+        self.id = id
+        self.url = nil
+        self.image = image
+        self.alt = alt
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+
+    static func == (lhs: PictureItem, rhs: PictureItem) -> Bool {
+        lhs.id == rhs.id
+    }
+}
+
+/**
+ A picture on its own, over everything: the conversation stays behind it, dimmed, rather
+ than being replaced by another page. When multiple items are passed, horizontal paging
+ steps between them while keeping pinch/double-tap zoom per page.
  */
 struct PictureViewer: View {
-    let url: URL?
-    let initialImage: UIImage?
-    var alt: String = ""
+    let items: [PictureItem]
+    let onIndexChange: ((Int) -> Void)?
     @Environment(\.dismiss) private var dismiss
     @Environment(AppModel.self) private var model
-    @State private var read: Read = .waiting
+    @State private var index: Int
+    @State private var loaded: [String: LoadedPicture] = [:]
+    @State private var failedIds: Set<String> = []
     @State private var chromeVisible = true
     @State private var zoomScale: CGFloat = 1
     @State private var resetToken = 0
     @State private var sharing = false
     @State private var copied = false
     @State private var copyResetTask: Task<Void, Never>?
-    @State private var pullOffset: CGFloat = 0
-
-    private var pullProgress: CGFloat {
-        min(1, max(0, pullOffset / 240))
-    }
 
     init(url: URL, alt: String = "") {
-        self.url = url
-        self.initialImage = nil
-        self.alt = alt
+        self.items = [PictureItem(url: url, alt: alt)]
+        self._index = State(initialValue: 0)
+        self.onIndexChange = nil
     }
 
     init(image: UIImage, alt: String = "") {
-        self.url = nil
-        self.initialImage = image
-        self.alt = alt
+        self.items = [PictureItem(image: image, alt: alt)]
+        self._index = State(initialValue: 0)
+        self.onIndexChange = nil
     }
 
-    private enum Read {
-        case waiting
-        case picture(UIImage, data: Data?, mimeType: String?)
-        case failed
+    init(items: [PictureItem], initialIndex: Int = 0, onIndexChange: ((Int) -> Void)? = nil) {
+        self.items = items
+        let clamped = min(max(0, initialIndex), max(0, items.count - 1))
+        self._index = State(initialValue: clamped)
+        self.onIndexChange = onIndexChange
+    }
+
+    private struct LoadedPicture {
+        let image: UIImage
+        let data: Data?
+        let mimeType: String?
+    }
+
+    private var currentItem: PictureItem? {
+        guard !items.isEmpty else { return nil }
+        return items[min(max(0, index), items.count - 1)]
+    }
+
+    private var activeAlt: String {
+        currentItem?.alt ?? ""
+    }
+
+    private var activeLoaded: LoadedPicture? {
+        guard let item = currentItem else { return nil }
+        if let image = item.image {
+            return LoadedPicture(image: image, data: nil, mimeType: nil)
+        }
+        return loaded[item.id]
     }
 
     private var activePicture: UIImage? {
-        if let initialImage { return initialImage }
-        if case .picture(let picture, _, _) = read { return picture }
-        return nil
+        activeLoaded?.image
+    }
+
+    private var hasMultiple: Bool {
+        items.count > 1
     }
 
     var body: some View {
         ZStack {
             Color.black
-                .opacity(1 - pullProgress * 0.65)
                 .ignoresSafeArea()
             content
-                .offset(y: pullOffset)
-                .scaleEffect(1 - pullProgress * 0.08)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             topBar
-                .opacity(chromeVisible ? (1 - pullProgress * 1.4).clampedToOpacity : 0)
-                .allowsHitTesting(chromeVisible && pullOffset == 0)
+                .opacity(chromeVisible ? 1 : 0)
+                .allowsHitTesting(chromeVisible)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let picture = activePicture {
@@ -153,8 +197,8 @@ struct PictureViewer: View {
                     }
                     bottomBar(for: picture)
                 }
-                .opacity(chromeVisible ? (1 - pullProgress * 1.4).clampedToOpacity : 0)
-                .allowsHitTesting(chromeVisible && pullOffset == 0)
+                .opacity(chromeVisible ? 1 : 0)
+                .allowsHitTesting(chromeVisible)
             }
         }
         // The viewer is its own world: a picture is looked at, and what is drawn over it is
@@ -166,7 +210,10 @@ struct PictureViewer: View {
                 ActivitySheet(items: [picture])
             }
         }
-        .task(id: url) { await load() }
+        .onChange(of: index) { _, next in
+            zoomScale = 1
+            onIndexChange?(next)
+        }
     }
 
     @ViewBuilder
@@ -187,18 +234,28 @@ struct PictureViewer: View {
                 .buttonStyle(PressableStyle())
                 .accessibilityLabel("Reset zoom")
                 .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            } else if !alt.isEmpty {
-                Text(alt)
-                    .font(MiloTheme.Text.base)
-                    .fontWeight(.medium)
-                    .foregroundStyle(MiloTheme.foreground)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .padding(.horizontal, MiloTheme.Space.four)
-                    .frame(height: 44)
-                    .glassEffect(.regular, in: Capsule())
-                    .allowsHitTesting(false)
-                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            } else if hasMultiple || !activeAlt.isEmpty {
+                HStack(spacing: MiloTheme.Space.two) {
+                    if hasMultiple {
+                        Text("\(index + 1) / \(items.count)")
+                            .font(MiloTheme.Text.small.monospacedDigit())
+                            .fontWeight(.semibold)
+                            .foregroundStyle(MiloTheme.foreground.opacity(0.8))
+                    }
+                    if !activeAlt.isEmpty {
+                        Text(activeAlt)
+                            .font(MiloTheme.Text.base)
+                            .fontWeight(.medium)
+                            .foregroundStyle(MiloTheme.foreground)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .padding(.horizontal, MiloTheme.Space.four)
+                .frame(height: 44)
+                .glassEffect(.regular, in: Capsule())
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .scale(scale: 0.95)))
             }
 
             Spacer(minLength: 0)
@@ -274,41 +331,51 @@ struct PictureViewer: View {
 
     @ViewBuilder
     private var content: some View {
-        if let initialImage {
-            zoomView(for: initialImage)
-        } else {
-            switch read {
-            case .waiting:
-                ProgressView()
-                    .controlSize(.large)
-                    .tint(.white)
-            case .failed:
+        if hasMultiple {
+            TabView(selection: $index) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                    page(for: item, isActive: idx == index)
+                        .tag(idx)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .ignoresSafeArea()
+        } else if let item = currentItem {
+            page(for: item, isActive: true)
+        }
+    }
+
+    @ViewBuilder
+    private func page(for item: PictureItem, isActive: Bool) -> some View {
+        Group {
+            if let image = item.image {
+                zoomView(for: image, alt: item.alt, isActive: isActive)
+            } else if let entry = loaded[item.id] {
+                zoomView(for: entry.image, alt: item.alt, isActive: isActive)
+            } else if failedIds.contains(item.id) {
                 Text("That picture could not be opened.")
                     .font(MiloTheme.Text.base)
                     .foregroundStyle(.white.opacity(0.75))
                     .multilineTextAlignment(.center)
                     .padding(MiloTheme.margin)
-            case .picture(let picture, _, _):
-                zoomView(for: picture)
+            } else {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(.white)
             }
+        }
+        .task(id: item.id) {
+            await load(item)
         }
     }
 
-    private func zoomView(for picture: UIImage) -> some View {
+    private func zoomView(for picture: UIImage, alt: String, isActive: Bool) -> some View {
         ZoomingPicture(
             image: picture,
-            resetToken: resetToken,
+            resetToken: isActive ? resetToken : 0,
             onTap: { withAnimation(.easeInOut(duration: 0.2)) { chromeVisible.toggle() } },
-            onZoomChange: { zoomScale = $0 },
-            onPullChange: { pullOffset = $0 },
-            onPullEnd: { shouldDismiss in
-                if shouldDismiss {
-                    dismiss()
-                } else {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        pullOffset = 0
-                    }
-                }
+            onZoomChange: { scale in
+                if isActive { zoomScale = scale }
             }
         )
         .ignoresSafeArea()
@@ -316,10 +383,12 @@ struct PictureViewer: View {
     }
 
     private func addToPrompt(_ picture: UIImage) {
+        let alt = activeAlt
         let draft: AttachmentDraft?
-        if case .picture(_, let data?, let mimeType) = read,
+        if let entry = activeLoaded,
+           let data = entry.data,
            data.count <= AttachmentDraft.maxBytes,
-           let resolved = Self.resolvedImageFormat(data: data, mimeType: mimeType) {
+           let resolved = Self.resolvedImageFormat(data: data, mimeType: entry.mimeType) {
             let name = Self.attachmentName(from: alt, defaultExtension: resolved.ext)
             draft = AttachmentDraft(name: name, mimeType: resolved.mimeType, data: data)
         } else if let png = picture.pngData(), png.count <= AttachmentDraft.maxBytes {
@@ -381,13 +450,10 @@ struct PictureViewer: View {
         }
     }
 
-    private func load() async {
-        if let initialImage {
-            read = .picture(initialImage, data: nil, mimeType: nil)
-            return
-        }
-        guard let url else {
-            read = .failed
+    private func load(_ item: PictureItem) async {
+        if item.image != nil || loaded[item.id] != nil { return }
+        guard let url = item.url else {
+            failedIds.insert(item.id)
             return
         }
         do {
@@ -396,15 +462,14 @@ struct PictureViewer: View {
                   (200..<300).contains(status),
                   let picture = UIImage(data: data)
             else {
-                read = .failed
+                failedIds.insert(item.id)
                 return
             }
-            read = .picture(picture, data: data, mimeType: response.mimeType)
+            failedIds.remove(item.id)
+            loaded[item.id] = LoadedPicture(image: picture, data: data, mimeType: response.mimeType)
         } catch {
-            // A picture still loading is not a failure when the viewer is the thing going
-            // away: the task is cancelled as the cover closes.
             guard !Task.isCancelled else { return }
-            read = .failed
+            failedIds.insert(item.id)
         }
     }
 }
@@ -418,8 +483,6 @@ private struct ZoomingPicture: UIViewRepresentable {
     let resetToken: Int
     let onTap: () -> Void
     let onZoomChange: (CGFloat) -> Void
-    let onPullChange: (CGFloat) -> Void
-    let onPullEnd: (Bool) -> Void
 
     func makeUIView(context: Context) -> PictureZoom {
         let view = PictureZoom()
@@ -427,8 +490,6 @@ private struct ZoomingPicture: UIViewRepresentable {
         view.resetToken = resetToken
         view.onTap = onTap
         view.onZoomChange = onZoomChange
-        view.onPullChange = onPullChange
-        view.onPullEnd = onPullEnd
         return view
     }
 
@@ -440,15 +501,11 @@ private struct ZoomingPicture: UIViewRepresentable {
         }
         view.onTap = onTap
         view.onZoomChange = onZoomChange
-        view.onPullChange = onPullChange
-        view.onPullEnd = onPullEnd
     }
 }
 
-private final class PictureZoom: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+private final class PictureZoom: UIView, UIScrollViewDelegate {
     static let zoomedThreshold: CGFloat = 1.01
-    private static let dismissDistance: CGFloat = 90
-    private static let dismissVelocity: CGFloat = 500
 
     private let scroll = UIScrollView()
     private let photo = UIImageView()
@@ -459,8 +516,6 @@ private final class PictureZoom: UIView, UIScrollViewDelegate, UIGestureRecogniz
     var resetToken = 0
     var onTap: (() -> Void)?
     var onZoomChange: ((CGFloat) -> Void)?
-    var onPullChange: ((CGFloat) -> Void)?
-    var onPullEnd: ((Bool) -> Void)?
 
     init() {
         super.init(frame: .zero)
@@ -488,11 +543,6 @@ private final class PictureZoom: UIView, UIScrollViewDelegate, UIGestureRecogniz
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
         tap.require(toFail: doubleTap)
         addGestureRecognizer(tap)
-
-        // A generous full-screen downward drag closes the picture while unzoomed.
-        let dismissPan = UIPanGestureRecognizer(target: self, action: #selector(pulled(_:)))
-        dismissPan.delegate = self
-        addGestureRecognizer(dismissPan)
     }
 
     @available(*, unavailable)
@@ -577,39 +627,6 @@ private final class PictureZoom: UIView, UIScrollViewDelegate, UIGestureRecogniz
 
     @objc private func tapped() {
         onTap?()
-    }
-
-    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
-        guard scroll.zoomScale <= Self.zoomedThreshold else { return false }
-        let velocity = pan.velocity(in: self)
-        return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 0.8
-    }
-
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        false
-    }
-
-    @objc private func pulled(_ pan: UIPanGestureRecognizer) {
-        let translation = pan.translation(in: self).y
-        switch pan.state {
-        case .began, .changed:
-            onPullChange?(max(0, translation))
-        case .ended:
-            let velocity = pan.velocity(in: self).y
-            let shouldDismiss = translation > Self.dismissDistance || velocity > Self.dismissVelocity
-            onPullEnd?(shouldDismiss)
-        case .cancelled, .failed:
-            onPullEnd?(false)
-        default:
-            break
-        }
-    }
-}
-
-private extension CGFloat {
-    var clampedToOpacity: Double {
-        Double(Swift.min(1, Swift.max(0, self)))
     }
 }
 

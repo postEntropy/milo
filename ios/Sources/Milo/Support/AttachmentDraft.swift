@@ -192,6 +192,15 @@ struct DraftStrip: View {
 struct DraftAttachments: View {
     let items: [AttachmentDraft]
     var alignment: HorizontalAlignment = .leading
+    @Namespace private var zoom
+    @State private var presentation: DraftPresentation?
+
+    private struct DraftPresentation: Identifiable {
+        let id = UUID()
+        let items: [PictureItem]
+        let initialIndex: Int
+        var sourceId: String
+    }
 
     private var images: [AttachmentDraft] { items.filter(\.image) }
     private var others: [AttachmentDraft] { items.filter { !$0.image } }
@@ -199,6 +208,15 @@ struct DraftAttachments: View {
         GridItem(.flexible(), spacing: MiloTheme.Space.two, alignment: .top),
         GridItem(.flexible(), spacing: MiloTheme.Space.two, alignment: .top),
     ]
+
+    private func openGallery(at tapped: AttachmentDraft) {
+        let gallery = images.compactMap { entry -> PictureItem? in
+            guard let picture = UIImage(data: entry.data) else { return nil }
+            return PictureItem(id: entry.id.uuidString, image: picture, alt: entry.name)
+        }
+        guard let idx = gallery.firstIndex(where: { $0.id == tapped.id.uuidString }) else { return }
+        presentation = DraftPresentation(items: gallery, initialIndex: idx, sourceId: tapped.id.uuidString)
+    }
 
     var body: some View {
         VStack(alignment: alignment, spacing: MiloTheme.Space.two) {
@@ -212,12 +230,7 @@ struct DraftAttachments: View {
                 HStack(alignment: .top, spacing: MiloTheme.Space.two) {
                     ForEach(images) { item in
                         if let picture = UIImage(data: item.data) {
-                            DraftPicture(
-                                picture: picture,
-                                alt: item.name,
-                                maxWidth: nil,
-                                alignment: alignment == .trailing ? .trailing : .leading
-                            )
+                            thumbnail(item: item, picture: picture, maxWidth: nil)
                         }
                     }
                 }
@@ -225,12 +238,7 @@ struct DraftAttachments: View {
                 LazyVGrid(columns: Self.gridColumns, alignment: alignment, spacing: MiloTheme.Space.two) {
                     ForEach(images) { item in
                         if let picture = UIImage(data: item.data) {
-                            DraftPicture(
-                                picture: picture,
-                                alt: item.name,
-                                maxWidth: .infinity,
-                                alignment: alignment == .trailing ? .trailing : .leading
-                            )
+                            thumbnail(item: item, picture: picture, maxWidth: .infinity)
                         }
                     }
                 }
@@ -251,6 +259,32 @@ struct DraftAttachments: View {
                 .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
             }
         }
+        .fullScreenCover(item: $presentation) { active in
+            PictureViewer(
+                items: active.items,
+                initialIndex: active.initialIndex,
+                onIndexChange: { next in
+                    guard next < active.items.count else { return }
+                    presentation?.sourceId = active.items[next].id
+                }
+            )
+            .navigationTransition(.zoom(sourceID: active.sourceId, in: zoom))
+            .presentationBackground(.clear)
+        }
+    }
+
+    private func thumbnail(item: AttachmentDraft, picture: UIImage, maxWidth: CGFloat?) -> some View {
+        Button { openGallery(at: item) } label: {
+            Image(uiImage: picture)
+                .resizable()
+                .scaledToFit()
+                .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+        }
+        .buttonStyle(PressableStyle())
+        .matchedTransitionSource(id: item.id.uuidString, in: zoom)
+        .frame(maxWidth: maxWidth, maxHeight: Picture.chatMaxHeight, alignment: alignment == .trailing ? .trailing : .leading)
+        .accessibilityLabel(item.name.isEmpty ? "Picture" : item.name)
+        .accessibilityHint("Opens the picture to zoom")
     }
 }
 
