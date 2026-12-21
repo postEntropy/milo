@@ -3683,6 +3683,96 @@ describe('Computer Use capability', () => {
     expect(await runCase(clickCleanError)).toContain('[stopped_early (action refused or uncertain delivery)]')
   })
 
+  it('does not mark computer_run stopped_early on clean unverifiable global_input clicks with a refreshed capture', async () => {
+    const runGlobalInputCase = async (options: { error?: string; failRefresh?: boolean } = {}) => {
+      const baseAdapter = makeFakeAdapter({
+        clickElement: async () => ({
+          effect: 'unverifiable' as const,
+          completion: 'unknown' as const,
+          route: 'global_input',
+          summary: 'Clicked element [7].',
+          uncertain: true,
+          ...(options.error ? { error: options.error } : {}),
+        }),
+      })
+      let snapCount = 0
+      const adapter: ComputerDriverAdapter = options.failRefresh
+        ? {
+            ...baseAdapter,
+            getWindowState: async (window, opts, signal) => {
+              snapCount += 1
+              if (snapCount >= 2) throw new Error('refresh failed')
+              return baseAdapter.getWindowState(window, opts, signal)
+            },
+          }
+        : baseAdapter
+      const manager = new ComputerManager(adapter)
+      const registry = createToolRegistry({ computer: manager })
+      const ctx = {
+        cwd: process.cwd(),
+        turnId: `turn-global-input-${Math.random().toString(36).slice(2)}`,
+        computer: manager,
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      }
+      await registry.get('computer_open')!.execute({ windowId: '94321041156240' }, ctx)
+
+      let callIdx = 0
+      let outcome: { content: string; isError: boolean } | undefined
+      const provider: Provider = {
+        id: 'fake',
+        stream: async function* (): AsyncIterable<StreamEvent> {
+          callIdx += 1
+          if (callIdx === 1) {
+            yield { type: 'tool-call', id: 'tc-run', name: 'computer_run', args: { goal: 'Open Account', delivery_mode: 'foreground' } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 2) {
+            yield { type: 'tool-call', id: 'tc-click', name: 'computer_act', args: { action: 'click', ref: 'c3', delivery_mode: 'foreground' } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 3) {
+            yield { type: 'text', delta: 'Account page opened.' }
+            yield { type: 'done', finishReason: 'stop' }
+            return
+          }
+          yield { type: 'text', delta: 'Done.' }
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      }
+      for await (const ev of runAgent({
+        provider,
+        model: 'fake',
+        system: 'Outer',
+        tools: registry.specs(),
+        registry,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Open Account' }] }],
+        permission: { policy: new DefaultPermissionPolicy({ mode: 'yolo' }), ask: async () => ({ allowed: true }) },
+        context: ctx,
+      })) {
+        if (ev.type === 'tool-end' && ev.name === 'computer_run') {
+          outcome = { content: ev.result, isError: ev.isError }
+        }
+      }
+      return outcome!
+    }
+
+    const clean = await runGlobalInputCase()
+    expect(clean.content).toContain('[completed]')
+    expect(clean.isError).toBe(false)
+
+    const withError = await runGlobalInputCase({ error: 'global_input_failed' })
+    expect(withError.content).toContain('[stopped_early (action refused or uncertain delivery)]')
+    expect(withError.isError).toBe(true)
+
+    const withoutCapture = await runGlobalInputCase({ failRefresh: true })
+    expect(withoutCapture.content).toContain('[stopped_early (action refused or uncertain delivery)]')
+    expect(withoutCapture.isError).toBe(true)
+  })
+
   it('keeps stopped_early for interrupted batches and missing snapshots on unverifiable accessibility clicks', async () => {
     const runBatch = async (snapshotNull: boolean) => {
       const baseAdapter = makeFakeAdapter({
