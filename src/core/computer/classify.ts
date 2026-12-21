@@ -66,7 +66,7 @@ export function classifyComputerFailure(
   if (code === 'atspi_bridge_disabled' || /\batspi_bridge_disabled\b/i.test(text) || /\bNO_AT_BRIDGE=1\b/i.test(text)) {
     return {
       category: 'atspi_bridge_disabled',
-      hint: 'The target process runs with NO_AT_BRIDGE=1, which disables AT-SPI accessibility refs. Relaunch it without NO_AT_BRIDGE=1 (or via computer_open) or use a valid screenshot with coordinates.',
+      hint: 'The target process runs with NO_AT_BRIDGE=1, which disables AT-SPI accessibility refs. Relaunch the app without NO_AT_BRIDGE=1 (or via computer_open) or use a valid screenshot with coordinates.',
     }
   }
 

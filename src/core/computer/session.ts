@@ -774,6 +774,12 @@ export class ComputerManager {
         if (isSensitiveElement(el)) {
           return { ok: false, error: `Refused to interact with sensitive/password element ${args.ref}.` }
         }
+        if (!el.elementToken) {
+          const point = resolveElementClickPoint(el, snap.screenshot)
+          if (!point.ok) return point
+          const routeCheck = await this.validateBackgroundPointerRoute(deliveryMode, signal)
+          if (!routeCheck.ok) return routeCheck
+        }
         const desc = [el.role, el.label ? `"${el.label}"` : ''].filter(Boolean).join(' ')
         const clickKind = args.count && args.count > 1 ? `Double-click` : args.button === 'right' ? 'Right-click' : 'Click'
         return {
@@ -1681,7 +1687,7 @@ export class ComputerManager {
           { button: step.button, count: step.count, deliveryMode },
           signal,
         )
-      } else if (step.action === 'type' && this.adapter.setElementValue && step.text) {
+      } else if (step.action === 'type' && this.adapter.setElementValue && step.text !== undefined) {
         outcome = await this.adapter.setElementValue(window, token, step.text, signal, { deliveryMode })
       } else if (step.action === 'scroll' && step.direction) {
         outcome = await this.adapter.scroll(
@@ -1865,8 +1871,11 @@ export class ComputerManager {
               signal,
               { deliveryMode },
             )
-            // Only consider fallback when the SDK positively reports the action never started.
-            if (setRes.effect !== 'refused' || setRes.completion !== 'not_started') {
+            // Only consider fallback when the SDK positively reports the action never started
+            // for a non-stale reason (stale_token / stale_bare_row go straight to token recovery).
+            const isStaleTokenRefusal =
+              setRes.errorCode === 'stale_token' || setRes.errorCode === 'stale_bare_row'
+            if (setRes.effect !== 'refused' || setRes.completion !== 'not_started' || isStaleTokenRefusal) {
               outcome = setRes
             } else if (this.adapter.focusElement) {
               const focusOutcome = await this.adapter.focusElement(

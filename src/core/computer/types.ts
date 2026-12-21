@@ -180,11 +180,6 @@ export type ComputerFailureCategory =
   | 'popup_keyboard_grab'
   | 'background_unavailable'
 
-export interface ComputerActionNextCall {
-  tool: string
-  arguments: string
-}
-
 export interface ComputerActionOutcome {
   effect: ComputerActionEffect
   completion: ComputerActionCompletion
@@ -195,7 +190,6 @@ export interface ComputerActionOutcome {
   deliveredCount?: number
   evidence?: ComputerActionEvidence[]
   escalation?: ComputerActionEscalation
-  nextCall?: ComputerActionNextCall
   popupWindowId?: string
   failureCategory?: ComputerFailureCategory
   /** Structured refusal/error code preserved from Cua Driver. */
@@ -210,7 +204,7 @@ export interface ComputerVerifyPredicate {
   valueEquals?: string
   enabled?: boolean
   selected?: boolean
-  exists?: boolean
+  exists?: true
 }
 
 export interface ComputerVerifyResult {

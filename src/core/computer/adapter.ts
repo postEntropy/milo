@@ -17,7 +17,6 @@ import type {
   ComputerActionEffect,
   ComputerActionEscalation,
   ComputerActionEvidence,
-  ComputerActionNextCall,
   ComputerActionOutcome,
   ComputerCapabilityStatus,
   ComputerDriverAdapter,
@@ -448,19 +447,6 @@ function mapEscalation(raw: unknown): ComputerActionEscalation | undefined {
   return { target, reason }
 }
 
-function mapNextCall(raw: unknown): ComputerActionNextCall | undefined {
-  if (!raw || typeof raw !== 'object') return undefined
-  const rec = raw as { tool?: unknown; arguments?: unknown }
-  if (typeof rec.tool !== 'string' || !rec.tool.trim()) return undefined
-  const args =
-    typeof rec.arguments === 'string'
-      ? rec.arguments
-      : rec.arguments !== undefined
-        ? JSON.stringify(rec.arguments)
-        : '{}'
-  return { tool: rec.tool.trim(), arguments: args }
-}
-
 function extractPopupWindowId(
   parsed: Record<string, unknown> | null,
   summary: string | undefined,
@@ -502,7 +488,6 @@ export function toOutcome(result: ActionResult): ComputerActionOutcome {
       : undefined
   const evidence = mapEvidenceList(result.evidence)
   const escalation = mapEscalation(result.escalation)
-  const nextCall = mapNextCall(result.nextCall)
   const popupWindowId = extractPopupWindowId(null, summaryText)
   return {
     effect,
@@ -514,7 +499,6 @@ export function toOutcome(result: ActionResult): ComputerActionOutcome {
     ...(deliveredCount !== undefined ? { deliveredCount } : {}),
     ...(evidence ? { evidence } : {}),
     ...(escalation ? { escalation } : {}),
-    ...(nextCall ? { nextCall } : {}),
     ...(popupWindowId ? { popupWindowId } : {}),
     ...(errorCode ? { errorCode } : {}),
     ...(effect === 'refused' && reason ? { error: reason } : {}),
@@ -567,7 +551,6 @@ export function toolResultToOutcome(result: DriverToolResult): ComputerActionOut
             : undefined
         const evidence = mapEvidenceList(parsed.evidence)
         const escalation = mapEscalation(parsed.escalation)
-        const nextCall = mapNextCall(parsed.next_call ?? parsed.nextCall)
         const popupWindowId = extractPopupWindowId(parsed, summaryText)
         return {
           effect,
@@ -579,7 +562,6 @@ export function toolResultToOutcome(result: DriverToolResult): ComputerActionOut
           ...(deliveredCount !== undefined ? { deliveredCount } : {}),
           ...(evidence ? { evidence } : {}),
           ...(escalation ? { escalation } : {}),
-          ...(nextCall ? { nextCall } : {}),
           ...(popupWindowId ? { popupWindowId } : {}),
           ...(errorCode ? { errorCode } : {}),
           ...(effect === 'refused' && reason ? { error: reason } : {}),
@@ -592,13 +574,18 @@ export function toolResultToOutcome(result: DriverToolResult): ComputerActionOut
   }
   if (result.isError) {
     const errorCode = result.errorCode?.trim() || undefined
-    const reason = result.text?.trim() || (errorCode ? `Action refused (${errorCode}).` : 'Action refused by desktop driver.')
+    const preDispatch = isPreDispatchRefusalCode(errorCode)
+    const reason =
+      result.text?.trim() ||
+      (errorCode
+        ? `${preDispatch ? 'Action refused' : 'Action error'} (${errorCode}).`
+        : 'Desktop driver reported an error.')
     return {
-      effect: 'refused',
-      completion: 'not_started',
+      effect: preDispatch ? 'refused' : 'unverifiable',
+      completion: preDispatch ? 'not_started' : 'unknown',
       route: 'unknown',
       summary: reason,
-      uncertain: false,
+      uncertain: !preDispatch,
       ...(errorCode ? { errorCode } : {}),
       error: reason,
     }
@@ -1821,6 +1808,15 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     options?: { timeoutMs?: number; stableSamples?: number },
     signal?: AbortSignal,
   ): Promise<ComputerVerifyResult> {
+    if ((predicate as { exists?: boolean }).exists === false) {
+      return {
+        status: 'unknown',
+        stable: false,
+        elapsedMs: 0,
+        samples: 0,
+        details: ['exists: false is unsupported by the desktop driver; absence cannot be proven.'],
+      }
+    }
     const { sdk, driver } = await this.ensureDriver()
     const selector = sdk.ElementSelector.new({
       ...(predicate.role ? { role: predicate.role } : {}),

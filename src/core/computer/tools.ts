@@ -376,7 +376,10 @@ const verifySchema = z.object({
   value_equals: z.string().optional().describe('Expected element value after the action.'),
   enabled: z.boolean().optional().describe('Expected enabled state.'),
   selected: z.boolean().optional().describe('Expected selected state.'),
-  exists: z.boolean().optional().describe('Set true to verify at least one matching element exists.'),
+  exists: z
+    .literal(true)
+    .optional()
+    .describe('Set true to verify at least one matching element exists (absence checks with false are unsupported).'),
   timeout_ms: z.number().int().min(0).max(5000).optional().describe('Bounded wait in ms (default 800, max 5000).'),
   stable_samples: z.number().int().min(1).max(5).optional().describe('Consecutive satisfied samples required (default 1).'),
 })

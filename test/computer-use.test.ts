@@ -13,6 +13,7 @@ import {
   ComputerPreviewStore,
   computerSetupHelp,
   computerSetupUnavailableReply,
+  createComputerTools,
   CuaDriverAdapter,
   driverErrorInfo,
   hyprlandPluginLimitation,
@@ -4028,21 +4029,19 @@ describe('Computer Use capability', () => {
     expect(preDispatchTool.uncertain).toBe(false)
   })
 
-  it('preserves deliveredCount, evidence, escalation, nextCall, and popupWindowId from SDK results', () => {
+  it('preserves deliveredCount, evidence, escalation, and popupWindowId from SDK results', () => {
     const typed = toOutcome({
       effect: 0,
       route: 0,
       delivery: { mode: 0, deliveredCount: 1 },
       evidence: [{ kind: 0, detail: 'Expression=42' }],
       escalation: { target: 1, reason: 0 },
-      nextCall: { tool: 'get_window_state', arguments: '{"since":"latest"}' },
       summary: 'Clicked button (popup: window_id=88123)',
     })
     expect(typed.deliveryMode).toBe('background')
     expect(typed.deliveredCount).toBe(1)
     expect(typed.evidence).toEqual([{ kind: 'value_readback', detail: 'Expression=42' }])
     expect(typed.escalation).toEqual({ target: 'foreground', reason: 'route_unavailable' })
-    expect(typed.nextCall?.tool).toBe('get_window_state')
     expect(typed.popupWindowId).toBe('88123')
 
     const parsed = toolResultToOutcome({
@@ -5146,5 +5145,148 @@ describe('Computer Use capability', () => {
     })
     expect(badBatch.ok).toBe(false)
     if (!badBatch.ok) expect(badBatch.error).toContain('cannot target a different element')
+  })
+
+  it('keeps unknown toolResultToOutcome errors uncertain while classifying pre-dispatch codes as refused', () => {
+    const unknownErr = toolResultToOutcome({
+      text: 'driver timed out after dispatch',
+      images: [],
+      isError: true,
+      degraded: false,
+      rawJson: '{}',
+      errorCode: 'dispatch_timeout',
+    })
+    expect(unknownErr.effect).toBe('unverifiable')
+    expect(unknownErr.completion).toBe('unknown')
+    expect(unknownErr.uncertain).toBe(true)
+
+    const preDispatchErr = toolResultToOutcome({
+      text: 'target window is XWayland',
+      images: [],
+      isError: true,
+      degraded: false,
+      rawJson: '{}',
+      errorCode: 'client_xwayland',
+    })
+    expect(preDispatchErr.effect).toBe('refused')
+    expect(preDispatchErr.completion).toBe('not_started')
+    expect(preDispatchErr.uncertain).toBe(false)
+  })
+
+  it('rejects verify exists:false in tool schema and validates tokenless ref clicks during planAction', async () => {
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => ({
+        snapshotId: 'snap-notoken',
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        elements: [
+          { elementIndex: 0n, role: 'button', depth: 1, label: 'Run', enabled: true, frame: { x: 10, y: 10, width: 40, height: 20 } },
+        ],
+        degraded: false,
+        truncated: false,
+        screenshot: {
+          mimeType: 'image/png',
+          data: 'ZmFrZQ==',
+          width: 400,
+          height: 300,
+          frameValid: false,
+        },
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    const tools = createComputerTools(manager)
+    const actTool = tools.find((t) => t.name === 'computer_act')!
+    const parsedFalse = actTool.schema.safeParse({
+      action: 'click',
+      ref: 'c1',
+      verify: { role: 'dialog', exists: false },
+    })
+    expect(parsedFalse.success).toBe(false)
+
+    const opened = await manager.openWindow({
+      turnId: 't-tokenless-plan',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened.ok).toBe(true)
+    const planned = await manager.planAction('t-tokenless-plan', {
+      action: 'click',
+      ref: opened.ok ? opened.observation.snapshot.elementList[0]?.ref : undefined,
+    })
+    expect(planned.ok).toBe(false)
+    if (!planned.ok) expect(planned.error).toContain('no valid window screenshot')
+  })
+
+  it('short-circuits type stale_token straight to recovery without calling typeElement', async () => {
+    let setCalls = 0
+    const typeElement = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'accessibility',
+      summary: 'typed',
+      uncertain: false,
+    }))
+    let snapSeq = 0
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => {
+        snapSeq += 1
+        const id = `snap-type-${snapSeq}`
+        return {
+          snapshotId: id,
+          pid: win.pid,
+          windowId: win.windowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [
+            { elementIndex: 0n, role: 'text box', depth: 1, elementToken: `${id}:0`, label: 'Notes', enabled: true, actions: ['set_value'] },
+          ],
+          elementsComplete: true,
+          degraded: false,
+          truncated: false,
+        }
+      },
+      setElementValue: async (_win, token, value): Promise<ComputerActionOutcome> => {
+        setCalls += 1
+        if (setCalls === 1) {
+          return {
+            effect: 'refused',
+            completion: 'not_started',
+            route: 'accessibility',
+            errorCode: 'stale_token',
+            summary: `stale token ${token}`,
+            uncertain: false,
+          }
+        }
+        return {
+          effect: 'confirmed',
+          completion: 'completed',
+          route: 'accessibility',
+          summary: `set "${value}" on ${token}`,
+          uncertain: false,
+        }
+      },
+    })
+    adapter.typeElement = typeElement
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({
+      turnId: 't-type-stale',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+    const act = await manager.act({
+      turnId: 't-type-stale',
+      input: { action: 'type', ref: opened.ok ? opened.observation.snapshot.elementList[0]?.ref : undefined, text: 'hello' },
+      visionConfirmed: false,
+    })
+    expect(act.ok).toBe(true)
+    if (act.ok) {
+      expect(act.result.recoveredStaleRef).toBe(true)
+      expect(act.result.outcome.effect).toBe('confirmed')
+    }
+    expect(setCalls).toBe(2)
+    expect(typeElement).not.toHaveBeenCalled()
   })
 })

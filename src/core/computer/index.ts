@@ -86,7 +86,6 @@ export type {
   ComputerActionEffect,
   ComputerActionEscalation,
   ComputerActionEvidence,
-  ComputerActionNextCall,
   ComputerActionOutcome,
   ComputerCapabilityStatus,
   ComputerDriverAdapter,

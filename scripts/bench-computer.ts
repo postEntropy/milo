@@ -307,8 +307,13 @@ function spawnBenchWindow(
           'root.mainloop()',
         ].join('\n')
 
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  delete env.NO_AT_BRIDGE
+  delete env.GTK_A11Y
+  delete env.QT_ACCESSIBILITY
+  Object.assign(env, extraEnv)
   const child = spawn('python3', ['-c', script, title, counterPath], {
-    env: { ...process.env, ...extraEnv },
+    env,
     stdio: 'ignore',
   })
   return child
@@ -401,7 +406,7 @@ async function runLiveScenarios(rows: BenchRow[]): Promise<void> {
         })
         if (!opened.ok) return { passed: false, detail: opened.error }
         const shot = opened.observation.snapshot.screenshot
-        const frameOk = Boolean(shot && shot.frameValid && shot.width > 0 && shot.height > 0)
+        const frameOk = Boolean(shot?.frameValid && shot.width > 0 && shot.height > 0)
         const elements = opened.observation.snapshot.elementList
         initialElementCount = elements.length
         latestCaptureId = opened.observation.snapshot.captureId
@@ -492,7 +497,7 @@ async function runLiveScenarios(rows: BenchRow[]): Promise<void> {
           if (act.result.outcome.effect === 'refused') result.status = 'FAIL'
           return {
             ...result,
-            detail: `route=${act.result.outcome.route} effect=${act.result.outcome.effect} clicks=${clicks} focus=${focus}`,
+            detail: `route=${act.result.outcome.route} effect=${act.result.outcome.effect} clicks=${clicks} focus=${focus}${focus === 'changed' ? ` (${beforeFocus}->${afterFocus})` : ''}`,
           }
         }),
       )
