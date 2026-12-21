@@ -1,7 +1,8 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { errorMessage } from '../../util/errors.js'
-import { hyprlandPluginLimitation, hyprlandRefusalGuidance } from './adapter.js'
+import { hyprlandPluginLimitation, hyprlandRefusalGuidance, inspectProcessA11yEnv } from './adapter.js'
+import { classifyComputerFailure } from './classify.js'
 import {
   isHyprlandShortcutFallbackAvailable,
   sendHyprlandShortcut,
@@ -14,10 +15,15 @@ import type {
   ComputerFacts,
   ComputerInputDeliveryMode,
   ComputerScrollDirection,
+  ComputerVerifyPredicate,
+  ComputerVerifyResult,
+  ComputerZoomRegion,
+  ComputerZoomResult,
   DiscoveredApp,
   DiscoveredWindow,
   RawWindowState,
   WindowElementRef,
+  WindowPopupInfo,
   WindowScreenshot,
 } from './types.js'
 
@@ -29,10 +35,21 @@ export interface BoundSnapshot {
   elementList: WindowElementRef[]
   treeText: string
   observationsText?: string
+  totalElementCount?: number
+  returnedElementCount?: number
+  filteredElementCount?: number
+  elementsComplete?: boolean
   degraded: boolean
   degradedReason?: string
   truncated: boolean
   truncationReason?: string
+  truncationHint?: string
+  sinceStatus?: string
+  treeDiff?: string
+  popups?: WindowPopupInfo[]
+  dialogs?: WindowPopupInfo[]
+  query?: string
+  maxElements?: number
   screenshot?: WindowScreenshot
 }
 
@@ -44,6 +61,10 @@ interface TurnLease {
   snapshot: BoundSnapshot | null
   /** Monotonic ref counter so an earlier ref string can never match a later snapshot. */
   nextRef: number
+  /** Child popup/dialog windowIds explicitly reported by the driver for the bound window's pid. */
+  allowedChildWindowIds: Set<string>
+  lastZoomWindowId?: string
+  lastZoomRegion?: ComputerZoomRegion
   revoked: boolean
 }
 
@@ -83,13 +104,18 @@ export interface PlannedActionFailure {
 }
 
 export const MAX_ACT_BATCH_STEPS = 10
+export const DEFAULT_MAX_ELEMENTS = 250
+export const DEFAULT_MAX_DEPTH = 24
+export const MAX_MENU_PATH_DEPTH = 16
+const LAZY_ATSPI_RETRY_DELAY_MS = 300
 
 export interface ComputerActStepInput {
-  action: 'click' | 'type' | 'press' | 'scroll'
+  action: 'click' | 'type' | 'press' | 'scroll' | 'menu'
   ref?: string
   x?: number
   y?: number
   captureId?: string
+  fromZoom?: boolean
   button?: 'left' | 'right' | 'middle'
   count?: number
   text?: string
@@ -97,12 +123,20 @@ export interface ComputerActStepInput {
   modifiers?: string[]
   direction?: ComputerScrollDirection
   amount?: number
+  menuPath?: string[]
   deliveryMode?: ComputerInputDeliveryMode
+}
+
+export interface ComputerVerifyRequest extends ComputerVerifyPredicate {
+  timeoutMs?: number
+  stableSamples?: number
 }
 
 export interface ComputerActInput extends Partial<ComputerActStepInput> {
   steps?: ComputerActStepInput[]
   includeScreenshot?: boolean
+  verify?: ComputerVerifyRequest
+  windowId?: string
 }
 
 export interface ComputerObservationResult {
@@ -116,6 +150,7 @@ export interface ComputerActStepOutcome {
   step: number
   action: ComputerActStepInput['action']
   outcome: ComputerActionOutcome
+  recoveredStaleRef?: boolean
 }
 
 export interface ComputerActResult {
@@ -124,13 +159,94 @@ export interface ComputerActResult {
   stepOutcomes?: ComputerActStepOutcome[]
   stoppedEarly?: boolean
   usedPixelCoords?: boolean
+  recoveredStaleRef?: boolean
+  verification?: ComputerVerifyResult
   snapshot: BoundSnapshot | null
   refreshError?: string
   insufficientEvidence?: string
 }
 
 const PASSWORD_PATTERN = /\b(password|passcode|pin|secret|otp|one[- ]time|cvv|cvc|card number)\b/i
-const INPUT_ROUTE_REFUSAL_RE = /background|input[_ -]?route|hyprland|wayland|compositor|plugin|unsupported|no[_ -]?route|shortcut|synthetic/i
+const INPUT_ROUTE_REFUSAL_RE = /background|input[_ -]?route|hyprland|wayland|compositor|plugin|unsupported|no[_ -]?route|shortcut|synthetic|client_xwayland|client_not_bound|client_drops_background_keys|primary_target_busy|stale_target|popup_keyboard_grab|window_not_key/i
+
+/**
+ * Resolves a safe window-local screenshot pixel center for an element lacking
+ * an AT-SPI `elementToken`. Prefers `screenshotFrame` directly; falls back to
+ * converting desktop `frame` only when `windowBounds` and scale are valid and
+ * consistent and the resulting point lies inside the capture.
+ */
+export function resolveElementClickPoint(
+  element: Pick<WindowElementRef, 'ref' | 'frame' | 'screenshotFrame'>,
+  screenshot: WindowScreenshot | undefined,
+): { ok: true; x: number; y: number } | { ok: false; error: string } {
+  if (!screenshot?.frameValid || screenshot.width <= 0 || screenshot.height <= 0) {
+    return {
+      ok: false,
+      error: `Element ${element.ref} has no valid window screenshot to ground pixel coordinates.`,
+    }
+  }
+  if (element.screenshotFrame) {
+    const sf = element.screenshotFrame
+    if (sf.width <= 0 || sf.height <= 0) {
+      return { ok: false, error: `Element ${element.ref} has an empty screenshot frame.` }
+    }
+    const cx = Math.round(sf.x + sf.width / 2)
+    const cy = Math.round(sf.y + sf.height / 2)
+    if (!Number.isFinite(cx) || !Number.isFinite(cy) || cx < 0 || cy < 0 || cx >= screenshot.width || cy >= screenshot.height) {
+      return {
+        ok: false,
+        error: `Element ${element.ref} center (${cx}, ${cy}) falls outside the screenshot (${screenshot.width}x${screenshot.height}).`,
+      }
+    }
+    return { ok: true, x: cx, y: cy }
+  }
+
+  const f = element.frame
+  const wb = screenshot.windowBounds
+  if (!f || f.width <= 0 || f.height <= 0) {
+    return {
+      ok: false,
+      error: `Element ${element.ref} has no accessibility action token and no valid capture coordinates.`,
+    }
+  }
+  if (!wb || wb.width <= 0 || wb.height <= 0) {
+    return {
+      ok: false,
+      error: `Element ${element.ref} only provides desktop-space bounds without windowBounds metadata, so it cannot be safely mapped to window screenshot pixels.`,
+    }
+  }
+
+  const scaleX = screenshot.width / wb.width
+  const scaleY = screenshot.height / wb.height
+  if (!Number.isFinite(scaleX) || !Number.isFinite(scaleY) || scaleX <= 0 || scaleY <= 0) {
+    return { ok: false, error: `Window capture scale is invalid for element ${element.ref}.` }
+  }
+  const declaredScale = screenshot.scale && screenshot.scale > 0 ? screenshot.scale : undefined
+  if (Math.abs(scaleX - scaleY) / Math.max(scaleX, scaleY) > 0.05) {
+    return {
+      ok: false,
+      error: `Window capture aspect ratio disagrees with windowBounds (scaleX=${scaleX.toFixed(3)}, scaleY=${scaleY.toFixed(3)}); refusing coordinate click for ${element.ref}.`,
+    }
+  }
+  if (declaredScale !== undefined && Math.abs(scaleX - declaredScale) / Math.max(scaleX, declaredScale) > 0.05) {
+    return {
+      ok: false,
+      error: `Window capture scale (${declaredScale.toFixed(3)}) disagrees with bounds ratio (${scaleX.toFixed(3)}); refusing coordinate click for ${element.ref}.`,
+    }
+  }
+
+  const localX = (f.x + f.width / 2 - wb.x) * scaleX
+  const localY = (f.y + f.height / 2 - wb.y) * scaleY
+  const cx = Math.round(localX)
+  const cy = Math.round(localY)
+  if (!Number.isFinite(cx) || !Number.isFinite(cy) || cx < 0 || cy < 0 || cx >= screenshot.width || cy >= screenshot.height) {
+    return {
+      ok: false,
+      error: `Mapped center (${cx}, ${cy}) for ${element.ref} falls outside the screenshot (${screenshot.width}x${screenshot.height}).`,
+    }
+  }
+  return { ok: true, x: cx, y: cy }
+}
 
 function normalizeActSteps(
   input: ComputerActInput,
@@ -155,7 +271,7 @@ function normalizeActSteps(
 
 function isRelevantInputRefusal(outcome: ComputerActionOutcome, input: ComputerActStepInput): boolean {
   if (outcome.effect !== 'refused') return false
-  if (input.action === 'press' || input.action === 'scroll' || (input.action === 'click' && typeof input.x === 'number')) {
+  if (input.action === 'press' || input.action === 'scroll' || input.action === 'menu' || (input.action === 'click' && typeof input.x === 'number')) {
     return true
   }
   if (outcome.route !== 'accessibility') return true
@@ -382,6 +498,9 @@ export class ComputerManager {
     if (!lease) return
     lease.revoked = true
     lease.snapshot = null
+    lease.allowedChildWindowIds.clear()
+    lease.lastZoomWindowId = undefined
+    lease.lastZoomRegion = undefined
     this.leases.delete(turnId)
   }
 
@@ -519,11 +638,29 @@ export class ComputerManager {
     const steps = normalized.steps
 
     const win = lease.window
-    const targetName = windowLabel(win)
+    const requestedWinId = args.windowId?.trim()
+    let targetWindowId = win.windowId
+    if (requestedWinId && requestedWinId !== win.windowId) {
+      if (!lease.allowedChildWindowIds.has(requestedWinId)) {
+        return {
+          ok: false,
+          error: `Window ${requestedWinId} is not an authorized popup or dialog of the bound window (${win.windowId}). Call computer_open to switch windows.`,
+        }
+      }
+      targetWindowId = requestedWinId
+    }
+    const targetName =
+      targetWindowId === win.windowId
+        ? windowLabel(win)
+        : `popup/dialog ${targetWindowId} of ${windowLabel(win)}`
     const snap = lease.snapshot
+    const stepCtx = {
+      targetWindowId,
+      lastZoomWindowId: lease.lastZoomWindowId,
+    }
 
     if (steps.length === 1) {
-      const single = await this.planSingleStep(snap, steps[0]!, targetName, signal)
+      const single = await this.planSingleStep(snap, steps[0]!, targetName, stepCtx, signal)
       if (!single.ok) return single
       return {
         ok: true,
@@ -540,31 +677,32 @@ export class ComputerManager {
 
     const stepChecks: PlannedActionStepCheck[] = []
     const stepSummaries: string[] = []
-    let sawClick = false
+    let sawUiMutation = false
     let clickedRef: string | undefined
     for (let i = 0; i < steps.length; i += 1) {
       const step = steps[i]!
-      if (sawClick) {
+      if (sawUiMutation) {
         const targetsSameClickedRef =
           step.action === 'type' && Boolean(clickedRef) && step.ref === clickedRef
         const targetsNewUiLocation =
           step.action === 'click' ||
+          step.action === 'menu' ||
           (step.action === 'type' && !targetsSameClickedRef) ||
-          (step.action === 'scroll' && (typeof step.x === 'number' || typeof step.y === 'number'))
+          (step.action === 'scroll' && (Boolean(step.ref) || typeof step.x === 'number' || typeof step.y === 'number'))
         if (targetsNewUiLocation) {
           return {
             ok: false,
-            error: `Step ${i + 1}: cannot target a different element or pixel coordinate after a click in the same batch because the UI may have changed. Split into a separate computer_act call after inspecting the refreshed snapshot.`,
+            error: `Step ${i + 1}: cannot target a different element or pixel coordinate after a click or menu action in the same batch because the UI may have changed. Split into a separate computer_act call after inspecting the refreshed snapshot.`,
           }
         }
       }
-      const planned = await this.planSingleStep(snap, step, targetName, signal, true)
+      const planned = await this.planSingleStep(snap, step, targetName, stepCtx, signal, true)
       if (!planned.ok) {
         return { ok: false, error: `Step ${i + 1}: ${planned.error}` }
       }
-      if (step.action === 'click') {
-        sawClick = true
-        clickedRef = step.ref
+      if (step.action === 'click' || step.action === 'menu') {
+        sawUiMutation = true
+        clickedRef = step.action === 'click' ? step.ref : undefined
       }
       stepChecks.push(planned.check)
       stepSummaries.push(`${i + 1}. ${planned.shortSummary}`)
@@ -586,6 +724,7 @@ export class ComputerManager {
     snap: BoundSnapshot | null,
     args: ComputerActStepInput,
     targetName: string,
+    ctx: { targetWindowId: string; lastZoomWindowId?: string },
     signal?: AbortSignal,
     omitTargetInSummary = false,
   ): Promise<{ ok: true; check: PlannedActionStepCheck; shortSummary: string } | PlannedActionFailure> {
@@ -593,11 +732,23 @@ export class ComputerManager {
     const fgTag = deliveryMode === 'foreground' ? ' (foreground — brings window forward)' : ''
     const inTarget = omitTargetInSummary ? '' : ` in ${targetName}`
 
+    const checkSnapMatchesTarget = (currentSnap: BoundSnapshot): PlannedActionFailure | null => {
+      if (currentSnap.window.windowId !== ctx.targetWindowId) {
+        return {
+          ok: false,
+          error: `Current snapshot belongs to window ${currentSnap.window.windowId}, not target window ${ctx.targetWindowId}. Call computer_snapshot({ window_id: "${ctx.targetWindowId}" }) first.`,
+        }
+      }
+      return null
+    }
+
     if (args.action === 'click') {
       if (args.ref) {
         if (!snap) {
           return { ok: false, error: 'No current snapshot is available. Call computer_snapshot before acting on an element ref.' }
         }
+        const mismatch = checkSnapMatchesTarget(snap)
+        if (mismatch) return mismatch
         const el = snap.elements.get(args.ref)
         if (!el) {
           return {
@@ -623,6 +774,29 @@ export class ComputerManager {
         }
       }
       if (typeof args.x === 'number' && typeof args.y === 'number') {
+        if (args.fromZoom) {
+          if (ctx.lastZoomWindowId !== ctx.targetWindowId) {
+            return {
+              ok: false,
+              error: `from_zoom requires a current computer_snapshot({ zoom }) image for window ${ctx.targetWindowId}.`,
+            }
+          }
+          if (!Number.isFinite(args.x) || !Number.isFinite(args.y) || args.x < 0 || args.y < 0) {
+            return { ok: false, error: `Zoom coordinates (${args.x}, ${args.y}) must be finite non-negative numbers.` }
+          }
+          const routeCheck = await this.validateBackgroundPointerRoute(deliveryMode, signal)
+          if (!routeCheck.ok) return routeCheck
+          const clickKind = args.count && args.count > 1 ? `Double-click` : args.button === 'right' ? 'Right-click' : 'Click'
+          return {
+            ok: true,
+            check: { captureId: snap?.captureId ?? null },
+            shortSummary: `${clickKind} at zoomed (${Math.round(args.x)}, ${Math.round(args.y)})${inTarget}${fgTag}`,
+          }
+        }
+        if (snap) {
+          const mismatch = checkSnapMatchesTarget(snap)
+          if (mismatch) return mismatch
+        }
         const check = await this.validatePixelCoords(snap, args.x, args.y, args.captureId, deliveryMode, signal)
         if (!check.ok) return check
         const clickKind = args.count && args.count > 1 ? `Double-click` : args.button === 'right' ? 'Right-click' : 'Click'
@@ -647,6 +821,8 @@ export class ComputerManager {
       if (!snap) {
         return { ok: false, error: 'No current snapshot is available. Call computer_snapshot before acting on an element ref.' }
       }
+      const mismatch = checkSnapMatchesTarget(snap)
+      if (mismatch) return mismatch
       const el = snap.elements.get(ref)
       if (!el) {
         return {
@@ -688,14 +864,59 @@ export class ComputerManager {
       }
     }
 
+    if (args.action === 'menu') {
+      const pathSegments = (args.menuPath ?? []).map((s) => s.trim()).filter(Boolean)
+      if (pathSegments.length === 0) {
+        return { ok: false, error: 'menu requires menu_path with at least one menu label (for example ["File", "Save As..."]).' }
+      }
+      if (pathSegments.length > MAX_MENU_PATH_DEPTH) {
+        return { ok: false, error: `menu_path supports at most ${MAX_MENU_PATH_DEPTH} segments (received ${pathSegments.length}).` }
+      }
+      return {
+        ok: true,
+        check: { captureId: snap?.captureId ?? null },
+        shortSummary: `Invoke menu "${pathSegments.join(' > ')}"${inTarget}${fgTag}`,
+      }
+    }
+
     if (args.action === 'scroll') {
       if (!args.direction) return { ok: false, error: 'scroll requires a direction (up, down, left, or right).' }
+      if (args.ref?.trim()) {
+        if (!snap) {
+          return { ok: false, error: 'No current snapshot is available. Call computer_snapshot before scrolling an element ref.' }
+        }
+        const mismatch = checkSnapMatchesTarget(snap)
+        if (mismatch) return mismatch
+        const el = snap.elements.get(args.ref.trim())
+        if (!el) {
+          return {
+            ok: false,
+            error: `Reference "${args.ref}" is stale or unknown (references expire after every snapshot or action). Call computer_snapshot to get fresh refs.`,
+          }
+        }
+        const desc = [el.role, el.label ? `"${el.label}"` : ''].filter(Boolean).join(' ')
+        return {
+          ok: true,
+          check: {
+            captureId: snap.captureId,
+            elementRef: el.ref,
+            ...(el.elementToken ? { elementToken: el.elementToken } : {}),
+            elementRole: el.role,
+            ...(el.label ? { elementLabel: el.label } : {}),
+          },
+          shortSummary: `Scroll ${args.direction} (${args.amount ?? 3} lines) on ${desc || el.ref} (${el.ref})${inTarget}${fgTag}`,
+        }
+      }
       const hasX = typeof args.x === 'number'
       const hasY = typeof args.y === 'number'
       if (hasX !== hasY) {
         return { ok: false, error: 'scroll requires both x and y coordinates when specifying a scroll position.' }
       }
       if (hasX && hasY) {
+        if (snap) {
+          const mismatch = checkSnapMatchesTarget(snap)
+          if (mismatch) return mismatch
+        }
         const check = await this.validatePixelCoords(snap, args.x!, args.y!, args.captureId, deliveryMode, signal)
         if (!check.ok) return check
       }
@@ -707,6 +928,28 @@ export class ComputerManager {
     }
 
     return { ok: false, error: `Unknown computer action "${String((args as { action?: unknown }).action)}".` }
+  }
+
+  private async maybeFallbackUnicodeType(
+    window: DiscoveredWindow,
+    element: WindowElementRef,
+    text: string,
+    outcome: ComputerActionOutcome,
+    signal?: AbortSignal,
+  ): Promise<ComputerActionOutcome> {
+    if (
+      outcome.effect === 'refused' &&
+      outcome.completion === 'not_started' &&
+      Array.from(text).some((ch) => (ch.codePointAt(0) ?? 0) > 0x7f) &&
+      !isSensitiveElement(element) &&
+      /unsupported_layout|foreground_unsupported_layout|foreground_unavailable/i.test(
+        [outcome.errorCode, outcome.error, outcome.summary].join(' '),
+      )
+    ) {
+      const pasted = await this.tryTypeUnicodeViaClipboard(window, text, signal)
+      if (pasted) return pasted
+    }
+    return outcome
   }
 
   private async focusAndTypeForeground(
@@ -727,7 +970,45 @@ export class ComputerManager {
         summary: `Stopped before typing into ${element.ref}: foreground focus click was ${clickOutcome.effect} (${clickOutcome.completion}) — re-observe window state before retrying.`,
       }
     }
-    return this.adapter.typeText(window, text, signal, { deliveryMode: 'foreground' })
+    const typeOutcome = await this.adapter.typeText(window, text, signal, { deliveryMode: 'foreground' })
+    return this.maybeFallbackUnicodeType(window, element, text, typeOutcome, signal)
+  }
+
+  private async validateBackgroundPointerRoute(
+    deliveryMode: ComputerInputDeliveryMode,
+    signal?: AbortSignal,
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    if (
+      deliveryMode !== 'foreground' &&
+      this.cachedStatus &&
+      !this.cachedStatus.inputModes.windowScopedPointer &&
+      !this.cachedStatus.inputModes.xsendEvent &&
+      !this.cachedStatus.inputModes.hyprlandPlugin
+    ) {
+      // Refresh cached status before rejecting so a plugin activated since the last check is seen immediately.
+      let latest = this.cachedStatus
+      try {
+        latest = await this.probe(signal, { fresh: true })
+      } catch {
+        latest = this.cachedStatus
+      }
+      if (
+        !latest.inputModes.windowScopedPointer &&
+        !latest.inputModes.xsendEvent &&
+        !latest.inputModes.hyprlandPlugin
+      ) {
+        const hyprlandReason = latest.hyprlandPluginState
+          ? hyprlandPluginLimitation(latest.hyprlandPluginState)
+          : null
+        return {
+          ok: false,
+          error:
+            hyprlandReason ??
+            'The active compositor does not advertise a window-scoped pointer input route. Use accessibility element refs instead.',
+        }
+      }
+    }
+    return { ok: true }
   }
 
   private async validatePixelCoords(
@@ -765,37 +1046,7 @@ export class ComputerManager {
         error: `Coordinates (${x}, ${y}) are outside the current window capture (${snap.screenshot.width}x${snap.screenshot.height}).`,
       }
     }
-    if (
-      deliveryMode !== 'foreground' &&
-      this.cachedStatus &&
-      !this.cachedStatus.inputModes.windowScopedPointer &&
-      !this.cachedStatus.inputModes.xsendEvent &&
-      !this.cachedStatus.inputModes.hyprlandPlugin
-    ) {
-      // Refresh cached status before rejecting so a plugin activated since the last check is seen immediately.
-      let latest = this.cachedStatus
-      try {
-        latest = await this.probe(signal, { fresh: true })
-      } catch {
-        latest = this.cachedStatus
-      }
-      if (
-        !latest.inputModes.windowScopedPointer &&
-        !latest.inputModes.xsendEvent &&
-        !latest.inputModes.hyprlandPlugin
-      ) {
-        const hyprlandReason = latest.hyprlandPluginState
-          ? hyprlandPluginLimitation(latest.hyprlandPluginState)
-          : null
-        return {
-          ok: false,
-          error:
-            hyprlandReason ??
-            'The active compositor does not advertise a window-scoped pointer input route. Use accessibility element refs instead.',
-        }
-      }
-    }
-    return { ok: true }
+    return this.validateBackgroundPointerRoute(deliveryMode, signal)
   }
 
   /**
@@ -906,12 +1157,35 @@ export class ComputerManager {
         return { ok: false, error: 'No target window was resolved.' }
       }
 
+      if (options.launchApp && targetWindow) {
+        // Wait briefly for two matching bounds reads to reduce stale_target during compositor animations.
+        let prev = targetWindow.bounds
+        for (let checkIdx = 0; checkIdx < 3; checkIdx += 1) {
+          if (options.signal?.aborted) break
+          await delay(40, undefined, { signal: options.signal })
+          const checkList = await this.adapter.listWindows(options.signal)
+          const updated = checkList.find((w) => w.windowId === targetWindow!.windowId && w.pid === targetWindow!.pid)
+          if (!updated) break
+          targetWindow = updated
+          if (
+            updated.bounds.x === prev.x &&
+            updated.bounds.y === prev.y &&
+            updated.bounds.width === prev.width &&
+            updated.bounds.height === prev.height
+          ) {
+            break
+          }
+          prev = updated.bounds
+        }
+      }
+
       const lease: TurnLease = {
         turnId: options.turnId,
         sessionId: options.sessionId,
         window: targetWindow,
         snapshot: null,
         nextRef: 1,
+        allowedChildWindowIds: new Set<string>(),
         revoked: false,
       }
       this.leases.set(options.turnId, lease)
@@ -922,15 +1196,97 @@ export class ComputerManager {
   }
 
   async snapshot(
-    options: { turnId: string; includeScreenshot?: boolean; visionConfirmed: boolean; signal?: AbortSignal },
+    options: {
+      turnId: string
+      includeScreenshot?: boolean
+      visionConfirmed: boolean
+      query?: string
+      maxElements?: number
+      since?: boolean
+      windowId?: string
+      signal?: AbortSignal
+    },
   ): Promise<{ ok: true; observation: ComputerObservationResult } | { ok: false; error: string }> {
     return this.runExclusive(options.signal, async () => {
       const check = await this.verifyLeaseAndWindow(options.turnId, options.signal)
       if (!check.ok) return check
       const { lease, status } = check
+      let targetWindow = lease.window
+      const requestedWinId = options.windowId?.trim()
+      if (requestedWinId && requestedWinId !== lease.window.windowId) {
+        if (!lease.allowedChildWindowIds.has(requestedWinId)) {
+          return {
+            ok: false,
+            error: `Window ${requestedWinId} is not an authorized popup or dialog of the bound window (${lease.window.windowId}). Call computer_open to switch windows.`,
+          }
+        }
+        targetWindow = { ...lease.window, windowId: requestedWinId }
+      }
+      const prevSnap = lease.snapshot
+      const wantSince =
+        options.since === true &&
+        prevSnap &&
+        prevSnap.window.windowId === targetWindow.windowId &&
+        prevSnap.query === (options.query?.trim() || undefined) &&
+        prevSnap.maxElements === (options.maxElements ?? DEFAULT_MAX_ELEMENTS)
+          ? prevSnap.captureId
+          : undefined
       const wantShot = options.includeScreenshot !== false && options.visionConfirmed
-      const observation = await this.captureForLease(lease, status, wantShot, options.signal)
+      const observation = await this.captureForLease(lease, status, wantShot, options.signal, {
+        targetWindow,
+        ...(options.query?.trim() ? { query: options.query.trim() } : {}),
+        ...(options.maxElements !== undefined ? { maxElements: options.maxElements } : {}),
+        ...(wantSince && prevSnap ? { since: wantSince, diffAgainst: prevSnap } : {}),
+      })
       return { ok: true, observation }
+    })
+  }
+
+  async zoom(
+    options: {
+      turnId: string
+      region: ComputerZoomRegion
+      windowId?: string
+      signal?: AbortSignal
+    },
+  ): Promise<{ ok: true; zoom: ComputerZoomResult; window: DiscoveredWindow } | { ok: false; error: string }> {
+    return this.runExclusive(options.signal, async () => {
+      const check = await this.verifyLeaseAndWindow(options.turnId, options.signal)
+      if (!check.ok) return check
+      const { lease } = check
+      if (!this.adapter.zoomRegion) {
+        return { ok: false, error: 'Region zoom is not supported by the active desktop driver.' }
+      }
+      let targetWindow = lease.window
+      const requestedWinId = options.windowId?.trim()
+      if (requestedWinId && requestedWinId !== lease.window.windowId) {
+        if (!lease.allowedChildWindowIds.has(requestedWinId)) {
+          return {
+            ok: false,
+            error: `Window ${requestedWinId} is not an authorized popup or dialog of the bound window (${lease.window.windowId}).`,
+          }
+        }
+        targetWindow = { ...lease.window, windowId: requestedWinId }
+      }
+      if (!lease.snapshot?.screenshot?.frameValid) {
+        return { ok: false, error: 'Region zoom requires a valid current window screenshot. Call computer_snapshot first.' }
+      }
+      const { x1, y1, x2, y2 } = options.region
+      if (
+        !Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2) ||
+        x1 < 0 || y1 < 0 || x2 <= x1 || y2 <= y1 ||
+        x2 > lease.snapshot.screenshot.width || y2 > lease.snapshot.screenshot.height
+      ) {
+        return {
+          ok: false,
+          error: `Zoom region (${x1},${y1})-(${x2},${y2}) is invalid for screenshot ${lease.snapshot.screenshot.width}x${lease.snapshot.screenshot.height}.`,
+        }
+      }
+      const zoomRes = await this.adapter.zoomRegion(targetWindow, options.region, options.signal)
+      if (!zoomRes.ok) return zoomRes
+      lease.lastZoomWindowId = targetWindow.windowId
+      lease.lastZoomRegion = options.region
+      return { ok: true, zoom: zoomRes, window: targetWindow }
     })
   }
 
@@ -948,6 +1304,18 @@ export class ComputerManager {
       )
       if (!check.ok) return check
       const { lease, status, liveWindow } = check
+
+      let actionWindow = liveWindow
+      const requestedWinId = options.input.windowId?.trim()
+      if (requestedWinId && requestedWinId !== liveWindow.windowId) {
+        if (!lease.allowedChildWindowIds.has(requestedWinId)) {
+          return {
+            ok: false,
+            error: `Window ${requestedWinId} is not an authorized popup or dialog of the bound window (${liveWindow.windowId}). Call computer_open to switch windows.`,
+          }
+        }
+        actionWindow = { ...liveWindow, windowId: requestedWinId }
+      }
 
       const normalized = normalizeActSteps(options.input)
       if (!normalized.ok) return normalized
@@ -987,14 +1355,17 @@ export class ComputerManager {
 
       const prevSnapshot = lease.snapshot
 
-      // Expire all action references immediately before dispatching the action(s).
+      // Expire all action references and zoom coordinates immediately before dispatching.
       lease.snapshot = null
+      lease.lastZoomWindowId = undefined
+      lease.lastZoomRegion = undefined
 
       let effectiveStatus = status
-      let currentWindow = liveWindow
+      let currentWindow = actionWindow
       const stepOutcomes: ComputerActStepOutcome[] = []
       let stoppedEarly = false
       let usedPixelCoords = false
+      let anyRecoveredStaleRef = false
 
       for (let i = 0; i < steps.length; i += 1) {
         const step = steps[i]!
@@ -1020,7 +1391,9 @@ export class ComputerManager {
             })
             break
           }
-          currentWindow = betweenCheck.liveWindow
+          currentWindow = requestedWinId && requestedWinId !== betweenCheck.liveWindow.windowId
+            ? { ...betweenCheck.liveWindow, windowId: requestedWinId }
+            : betweenCheck.liveWindow
           effectiveStatus = betweenCheck.status
         }
 
@@ -1050,49 +1423,86 @@ export class ComputerManager {
 
         if (stepResult.usedPixelCoords) usedPixelCoords = true
         let outcome = stepResult.outcome
+        let recoveredStaleRef = false
         const deliveryMode: ComputerInputDeliveryMode =
           step.deliveryMode === 'foreground' ? 'foreground' : 'background'
 
-        // Refresh status after a relevant refusal so plugin activation takes effect without a restart,
-        // and attach accurate Hyprland guidance when applicable.
+        // Safe single-shot stale_token recovery: only when the SDK explicitly proved
+        // the action never started and exactly one non-sensitive element matches role + label.
+        if (
+          outcome.effect === 'refused' &&
+          outcome.completion === 'not_started' &&
+          (outcome.errorCode === 'stale_token' || outcome.errorCode === 'stale_bare_row') &&
+          step.ref?.trim() &&
+          prevSnapshot
+        ) {
+          const originalEl = prevSnapshot.elements.get(step.ref.trim())
+          if (originalEl?.label?.trim() && !isSensitiveElement(originalEl)) {
+            const recovered = await this.tryRecoverStaleToken(
+              currentWindow,
+              originalEl,
+              step,
+              deliveryMode,
+              options.signal,
+            )
+            if (recovered) {
+              outcome = recovered
+              recoveredStaleRef = true
+              anyRecoveredStaleRef = true
+            }
+          }
+        }
+
+        if (outcome.popupWindowId) {
+          lease.allowedChildWindowIds.add(outcome.popupWindowId)
+        }
+
+        // Refresh status after a relevant refusal so plugin activation takes effect without a restart.
         if (isRelevantInputRefusal(outcome, step)) {
           try {
             effectiveStatus = await this.probe(options.signal, { fresh: true })
           } catch {
             // Keep prior status when re-probe fails.
           }
-          const rawRefusal = [outcome.errorCode, outcome.error, outcome.summary].filter(Boolean).join(' ')
-          if (deliveryMode === 'foreground' && /unsupported_layout/i.test(rawRefusal)) {
-            const cleanedError = outcome.error
-              ?.replace(/\s*Next:\s*The window could not be brought forward[\s\S]*$/i, '')
-              .trim()
+        }
+
+        const classified = classifyComputerFailure(outcome, {
+          hyprlandPluginState: effectiveStatus.hyprlandPluginState,
+          appName: currentWindow.appName,
+          action: step.action,
+          deliveryMode,
+        })
+        if (classified) {
+          const cleanedError =
+            deliveryMode === 'foreground' && classified.category === 'unsupported_layout' && outcome.error
+              ? outcome.error.replace(/\s*Next:\s*The window could not be brought forward[\s\S]*$/i, '').trim()
+              : outcome.error
+          outcome = {
+            ...outcome,
+            ...(cleanedError !== undefined ? { error: cleanedError } : {}),
+            failureCategory: classified.category,
+            hint: classified.hint,
+          }
+        } else if (isRelevantInputRefusal(outcome, step) && deliveryMode !== 'foreground') {
+          const guidance = hyprlandRefusalGuidance(
+            effectiveStatus.hyprlandPluginState,
+            currentWindow.appName,
+            step.action,
+          )
+          if (guidance) {
             outcome = {
               ...outcome,
-              ...(cleanedError ? { error: cleanedError } : {}),
-              hint: 'Foreground keyboard input was refused because the active Hyprland keyboard layout or XKB options (e.g. non-US layout or modifier remaps like caps:super) are unsupported for synthetic key injection. Prefer clicking UI controls with delivery_mode:"foreground" or AT-SPI element refs.',
-            }
-          } else if (deliveryMode !== 'foreground') {
-            const guidance = hyprlandRefusalGuidance(
-              effectiveStatus.hyprlandPluginState,
-              currentWindow.appName,
-              step.action,
-            )
-            if (guidance) {
-              outcome = {
-                ...outcome,
-                hint: guidance,
-              }
+              hint: guidance,
             }
           }
         }
 
-        if (/\bstale_target\b/i.test([outcome.errorCode, outcome.error, outcome.summary].join(' '))) {
-          outcome = {
-            ...outcome,
-            hint: 'The desktop backend could not verify the target. Check the refreshed window before doing anything else. Do not repeat the input. Use an accessibility ref if available or ask before bringing the window forward.',
-          }
-        }
-        stepOutcomes.push({ step: i + 1, action: step.action, outcome })
+        stepOutcomes.push({
+          step: i + 1,
+          action: step.action,
+          outcome,
+          ...(recoveredStaleRef ? { recoveredStaleRef: true } : {}),
+        })
 
         if (outcome.effect === 'refused' || outcome.uncertain || outcome.completion !== 'completed') {
           if (i < steps.length - 1) stoppedEarly = true
@@ -1102,7 +1512,20 @@ export class ComputerManager {
 
       const finalOutcome = stepOutcomes[stepOutcomes.length - 1]!.outcome
 
-      // Inspect fresh state once after the action (or batch), especially when delivery is unknown/uncertain.
+      // Optional deterministic post-action verification before returning the refreshed snapshot.
+      let verification: ComputerVerifyResult | undefined
+      if (options.input.verify && this.adapter.verifyState && finalOutcome.effect !== 'refused') {
+        const { timeoutMs, stableSamples, ...predicate } = options.input.verify
+        verification = await this.adapter.verifyState(
+          currentWindow,
+          predicate,
+          { ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(stableSamples !== undefined ? { stableSamples } : {}) },
+          options.signal,
+        )
+      }
+
+      // Inspect fresh full state once after the action (or batch) and compute a Milo-ref diff
+      // against prevSnapshot so every element ref stays valid.
       let fresh: ComputerObservationResult | null = null
       let refreshError: string | undefined
       if (options.signal?.aborted || lease.revoked) {
@@ -1111,7 +1534,37 @@ export class ComputerManager {
         try {
           const stillThere = await this.verifyLeaseAndWindow(options.turnId, options.signal)
           if (stillThere.ok) {
-            fresh = await this.captureForLease(lease, effectiveStatus, options.visionConfirmed, options.signal)
+            const targetingPopup =
+              Boolean(requestedWinId) &&
+              requestedWinId !== stillThere.liveWindow.windowId &&
+              lease.allowedChildWindowIds.has(requestedWinId!)
+            const refreshTarget = targetingPopup
+              ? { ...stillThere.liveWindow, windowId: requestedWinId! }
+              : stillThere.liveWindow
+            const diffBase =
+              prevSnapshot &&
+              prevSnapshot.window.windowId === refreshTarget.windowId &&
+              !prevSnapshot.query
+                ? prevSnapshot
+                : undefined
+            try {
+              fresh = await this.captureForLease(lease, effectiveStatus, options.visionConfirmed, options.signal, {
+                targetWindow: refreshTarget,
+                ...(diffBase ? { diffAgainst: diffBase } : {}),
+                skipLazyRetry: true,
+              })
+            } catch (popupErr) {
+              if (targetingPopup && !options.signal?.aborted && !lease.revoked) {
+                // Action likely closed the popup menu/dialog; fall back cleanly to the main bound window.
+                lease.allowedChildWindowIds.delete(requestedWinId!)
+                fresh = await this.captureForLease(lease, effectiveStatus, options.visionConfirmed, options.signal, {
+                  targetWindow: stillThere.liveWindow,
+                  skipLazyRetry: true,
+                })
+              } else {
+                throw popupErr
+              }
+            }
           } else {
             refreshError = stillThere.error
           }
@@ -1123,16 +1576,134 @@ export class ComputerManager {
       return {
         ok: true,
         result: {
-          window: lease.window,
+          window: fresh?.window ?? lease.window,
           outcome: finalOutcome,
           ...(steps.length > 1 ? { stepOutcomes, stoppedEarly } : {}),
           ...(usedPixelCoords ? { usedPixelCoords: true } : {}),
+          ...(anyRecoveredStaleRef ? { recoveredStaleRef: true } : {}),
+          ...(verification ? { verification } : {}),
           snapshot: fresh?.snapshot ?? null,
           ...(refreshError ? { refreshError } : {}),
           ...(fresh?.insufficientEvidence ? { insufficientEvidence: fresh.insufficientEvidence } : {}),
         },
       }
     })
+  }
+
+  private async tryRecoverStaleToken(
+    window: DiscoveredWindow,
+    originalEl: WindowElementRef,
+    step: ComputerActStepInput,
+    deliveryMode: ComputerInputDeliveryMode,
+    signal?: AbortSignal,
+  ): Promise<ComputerActionOutcome | null> {
+    try {
+      const fresh = await this.adapter.getWindowState(
+        window,
+        {
+          includeScreenshot: false,
+          maxElements: DEFAULT_MAX_ELEMENTS,
+          maxDepth: DEFAULT_MAX_DEPTH,
+          timeoutMs: 2000,
+        },
+        signal,
+      )
+      if (fresh.pid !== window.pid || fresh.windowId !== window.windowId) {
+        return null
+      }
+      const normRole = originalEl.role.trim().toLowerCase()
+      const normLabel = (originalEl.label ?? '').trim().toLowerCase()
+      const matches = fresh.elements.filter(
+        (el) =>
+          Boolean(el.elementToken) &&
+          el.enabled !== false &&
+          !isSensitiveElement({ ...el, ref: '' }) &&
+          el.role.trim().toLowerCase() === normRole &&
+          (el.label ?? '').trim().toLowerCase() === normLabel,
+      )
+      if (matches.length !== 1) return null
+      const match = matches[0]!
+      const token = match.elementToken!
+      let outcome: ComputerActionOutcome
+      if (step.action === 'click') {
+        outcome = await this.adapter.clickElement(
+          window,
+          token,
+          { button: step.button, count: step.count, deliveryMode },
+          signal,
+        )
+      } else if (step.action === 'type' && this.adapter.setElementValue && step.text) {
+        outcome = await this.adapter.setElementValue(window, token, step.text, signal, { deliveryMode })
+      } else if (step.action === 'scroll' && step.direction) {
+        outcome = await this.adapter.scroll(
+          window,
+          0,
+          0,
+          step.direction,
+          step.amount ?? 3,
+          signal,
+          { deliveryMode, elementToken: token },
+        )
+      } else {
+        return null
+      }
+      return {
+        ...outcome,
+        summary: `${outcome.summary} (recovered stale ref ${originalEl.ref})`,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  private async tryTypeUnicodeViaClipboard(
+    window: DiscoveredWindow,
+    text: string,
+    signal?: AbortSignal,
+  ): Promise<ComputerActionOutcome | null> {
+    if (!this.adapter.clipboardWriteText) return null
+    let prevClipboard: string | null = null
+    if (this.adapter.clipboardReadText) {
+      const read = await this.adapter.clipboardReadText(signal)
+      if (read.ok) prevClipboard = read.text
+    }
+    const write = await this.adapter.clipboardWriteText(text, signal)
+    if (!write.ok) return null
+    let dispatchedPaste = false
+    try {
+      let pasteOutcome = await this.adapter.pressKey(window, 'v', ['ctrl'], signal, { deliveryMode: 'foreground' })
+      if (
+        pasteOutcome.effect === 'refused' &&
+        pasteOutcome.completion === 'not_started' &&
+        this.hyprlandFallbackAvailable() &&
+        /unsupported_layout/i.test([pasteOutcome.errorCode, pasteOutcome.error, pasteOutcome.summary].join(' '))
+      ) {
+        this.foregroundKeysUnsupportedLayout = true
+        const fallback = await this.hyprlandShortcut(window, 'v', ['ctrl'], signal)
+        if (fallback.ok) pasteOutcome = fallback.outcome
+      }
+      dispatchedPaste = pasteOutcome.effect !== 'refused'
+      return {
+        ...pasteOutcome,
+        summary: `${pasteOutcome.summary} (used clipboard paste fallback for non-ASCII text)`,
+      }
+    } finally {
+      if (prevClipboard !== null) {
+        if (dispatchedPaste && !signal?.aborted) {
+          // Give the target app time to read the clipboard after async Ctrl+V before restoring.
+          try {
+            await delay(100, undefined, { signal })
+          } catch {
+            // Aborted while waiting; skip restore delay.
+          }
+        }
+        try {
+          await this.adapter.clipboardWriteText(prevClipboard, signal)
+        } catch {
+          // Best-effort clipboard restore.
+        }
+      }
+    }
   }
 
   private async dispatchSingleStep(
@@ -1158,23 +1729,20 @@ export class ComputerManager {
               { button: step.button, count: step.count, deliveryMode },
               signal,
             )
-          } else if (resolvedElement.frame && prevSnapshot?.screenshot?.frameValid) {
+          } else {
+            const point = resolveElementClickPoint(resolvedElement, prevSnapshot?.screenshot)
+            if (!point.ok) {
+              return { ok: false, error: point.error }
+            }
             usedPixelCoords = true
-            const cx = Math.round(resolvedElement.frame.x + resolvedElement.frame.width / 2)
-            const cy = Math.round(resolvedElement.frame.y + resolvedElement.frame.height / 2)
             outcome = await this.adapter.clickCoordinates(
               liveWindow,
-              cx,
-              cy,
-              prevSnapshot.captureId,
+              point.x,
+              point.y,
+              prevSnapshot!.captureId,
               { button: step.button, count: step.count, deliveryMode },
               signal,
             )
-          } else {
-            return {
-              ok: false,
-              error: `Element ${resolvedElement.ref} has no accessibility action token and no valid capture coordinates.`,
-            }
           }
         } else {
           usedPixelCoords = true
@@ -1182,8 +1750,13 @@ export class ComputerManager {
             liveWindow,
             Math.round(step.x!),
             Math.round(step.y!),
-            step.captureId!,
-            { button: step.button, count: step.count, deliveryMode },
+            step.captureId ?? prevSnapshot?.captureId ?? '',
+            {
+              button: step.button,
+              count: step.count,
+              deliveryMode,
+              ...(step.fromZoom ? { fromZoom: true } : {}),
+            },
             signal,
           )
         }
@@ -1202,18 +1775,79 @@ export class ComputerManager {
             summary: `Refused to type into ${resolvedElement.ref}: element has no accessibility token for direct typing or non-activating focus.`,
             uncertain: false,
           }
-        } else if (this.adapter.setElementValue) {
-          // Route typing directly to the approved editable accessibility element first.
-          const setRes = await this.adapter.setElementValue(
-            liveWindow,
-            resolvedElement.elementToken,
-            step.text!,
-            signal,
-            { deliveryMode },
-          )
-          // Only consider fallback when the SDK positively reports the action never started.
-          if (setRes.effect !== 'refused' || setRes.completion !== 'not_started') {
-            outcome = setRes
+        } else {
+          if (this.adapter.setElementValue) {
+            // Route typing directly to the approved editable accessibility element first.
+            const setRes = await this.adapter.setElementValue(
+              liveWindow,
+              resolvedElement.elementToken,
+              step.text!,
+              signal,
+              { deliveryMode },
+            )
+            // Only consider fallback when the SDK positively reports the action never started.
+            if (setRes.effect !== 'refused' || setRes.completion !== 'not_started') {
+              outcome = setRes
+            } else if (this.adapter.focusElement) {
+              const focusOutcome = await this.adapter.focusElement(
+                liveWindow,
+                resolvedElement.elementToken,
+                signal,
+              )
+              if (focusOutcome.effect !== 'confirmed' || focusOutcome.completion !== 'completed' || focusOutcome.uncertain) {
+                outcome = {
+                  ...focusOutcome,
+                  summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
+                }
+              } else {
+                const typedOutcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
+                outcome =
+                  deliveryMode === 'foreground'
+                    ? await this.maybeFallbackUnicodeType(liveWindow, resolvedElement, step.text!, typedOutcome, signal)
+                    : typedOutcome
+              }
+            } else if (deliveryMode === 'background') {
+              if (this.adapter.typeElement) {
+                const directType = await this.adapter.typeElement(
+                  liveWindow,
+                  resolvedElement.elementToken,
+                  step.text!,
+                  signal,
+                  { deliveryMode },
+                )
+                if (directType.effect === 'refused' && directType.completion === 'not_started') {
+                  outcome = {
+                    effect: 'refused',
+                    completion: 'not_started',
+                    route: directType.route || 'accessibility',
+                    summary: `Refused to type into ${resolvedElement.ref}: direct set_value (${setRes.summary}) and element_token typing (${directType.summary}) were both refused in background.`,
+                    uncertain: false,
+                    ...(directType.errorCode || setRes.errorCode
+                      ? { errorCode: directType.errorCode ?? setRes.errorCode }
+                      : {}),
+                  }
+                } else {
+                  outcome = directType
+                }
+              } else {
+                // Never click an element or send unfocused keys to simulate typing in background.
+                outcome = {
+                  effect: 'refused',
+                  completion: 'not_started',
+                  route: 'accessibility',
+                  summary: `Refused to type into ${resolvedElement.ref}: direct set_value is unsupported (${setRes.summary}) and this backend cannot focus or target the field without activating it.`,
+                  uncertain: false,
+                  ...(setRes.errorCode ? { errorCode: setRes.errorCode } : {}),
+                }
+              }
+            } else {
+              outcome = await this.focusAndTypeForeground(
+                liveWindow,
+                resolvedElement,
+                step.text!,
+                signal,
+              )
+            }
           } else if (this.adapter.focusElement) {
             const focusOutcome = await this.adapter.focusElement(
               liveWindow,
@@ -1226,7 +1860,11 @@ export class ComputerManager {
                 summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
               }
             } else {
-              outcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
+              const typedOutcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
+              outcome =
+                deliveryMode === 'foreground'
+                  ? await this.maybeFallbackUnicodeType(liveWindow, resolvedElement, step.text!, typedOutcome, signal)
+                  : typedOutcome
             }
           } else if (deliveryMode === 'foreground') {
             outcome = await this.focusAndTypeForeground(
@@ -1235,46 +1873,36 @@ export class ComputerManager {
               step.text!,
               signal,
             )
+          } else if (this.adapter.typeElement) {
+            outcome = await this.adapter.typeElement(
+              liveWindow,
+              resolvedElement.elementToken,
+              step.text!,
+              signal,
+              { deliveryMode },
+            )
           } else {
-            // Never click an element to simulate typing in background; clicking can activate controls.
             outcome = {
               effect: 'refused',
               completion: 'not_started',
               route: 'accessibility',
-              summary: `Refused to type into ${resolvedElement.ref}: direct set_value is unsupported (${setRes.summary}) and this backend cannot focus the field without activating it.`,
+              summary: `Refused to type into ${resolvedElement.ref}: direct set_value is unavailable and this backend cannot focus or target the field without activating it.`,
               uncertain: false,
-              ...(setRes.errorCode ? { errorCode: setRes.errorCode } : {}),
             }
           }
-        } else if (this.adapter.focusElement) {
-          const focusOutcome = await this.adapter.focusElement(
-            liveWindow,
-            resolvedElement.elementToken,
-            signal,
-          )
-          if (focusOutcome.effect !== 'confirmed' || focusOutcome.completion !== 'completed' || focusOutcome.uncertain) {
-            outcome = {
-              ...focusOutcome,
-              summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
-            }
-          } else {
-            outcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
-          }
-        } else if (deliveryMode === 'foreground') {
-          outcome = await this.focusAndTypeForeground(
-            liveWindow,
-            resolvedElement,
-            step.text!,
-            signal,
-          )
-        } else {
+        }
+      } else if (step.action === 'menu') {
+        if (!this.adapter.invokeMenu) {
           outcome = {
             effect: 'refused',
             completion: 'not_started',
             route: 'accessibility',
-            summary: `Refused to type into ${resolvedElement.ref}: direct set_value is unavailable and this backend cannot focus the field without activating it.`,
+            summary: 'Native menu invocation is not supported by the active desktop driver.',
             uncertain: false,
           }
+        } else {
+          const pathSegments = (step.menuPath ?? []).map((s) => s.trim()).filter(Boolean)
+          outcome = await this.adapter.invokeMenu(liveWindow, pathSegments, { deliveryMode }, signal)
         }
       } else if (step.action === 'press') {
         const canUseHyprlandFallback = deliveryMode === 'foreground' && this.hyprlandFallbackAvailable()
@@ -1305,18 +1933,38 @@ export class ComputerManager {
           }
         }
       } else {
-        if (typeof step.x === 'number' && typeof step.y === 'number') usedPixelCoords = true
-        const sx = typeof step.x === 'number' ? Math.round(step.x) : Math.round(liveWindow.bounds.width / 2)
-        const sy = typeof step.y === 'number' ? Math.round(step.y) : Math.round(liveWindow.bounds.height / 2)
-        outcome = await this.adapter.scroll(
-          liveWindow,
-          sx,
-          sy,
-          step.direction!,
-          step.amount ?? 3,
-          signal,
-          { deliveryMode },
-        )
+        if (resolvedElement?.elementToken) {
+          outcome = await this.adapter.scroll(
+            liveWindow,
+            0,
+            0,
+            step.direction!,
+            step.amount ?? 3,
+            signal,
+            { deliveryMode, elementToken: resolvedElement.elementToken },
+          )
+        } else {
+          if (typeof step.x === 'number' && typeof step.y === 'number') usedPixelCoords = true
+          const defaultX =
+            prevSnapshot?.screenshot?.frameValid && prevSnapshot.screenshot.width > 0
+              ? Math.round(prevSnapshot.screenshot.width / 2)
+              : Math.round((liveWindow.bounds.width * (prevSnapshot?.screenshot?.scale ?? 1)) / 2)
+          const defaultY =
+            prevSnapshot?.screenshot?.frameValid && prevSnapshot.screenshot.height > 0
+              ? Math.round(prevSnapshot.screenshot.height / 2)
+              : Math.round((liveWindow.bounds.height * (prevSnapshot?.screenshot?.scale ?? 1)) / 2)
+          const sx = typeof step.x === 'number' ? Math.round(step.x) : defaultX
+          const sy = typeof step.y === 'number' ? Math.round(step.y) : defaultY
+          outcome = await this.adapter.scroll(
+            liveWindow,
+            sx,
+            sy,
+            step.direction!,
+            step.amount ?? 3,
+            signal,
+            { deliveryMode },
+          )
+        }
       }
     } catch (error) {
       return { ok: false, error: `Desktop action failed: ${errorMessage(error)}` }
@@ -1381,18 +2029,91 @@ export class ComputerManager {
     status: ComputerCapabilityStatus,
     wantScreenshot: boolean,
     signal?: AbortSignal,
+    options?: {
+      targetWindow?: DiscoveredWindow
+      query?: string
+      maxElements?: number
+      since?: string
+      diffAgainst?: BoundSnapshot
+      skipLazyRetry?: boolean
+    },
   ): Promise<ComputerObservationResult> {
+    const targetWindow = options?.targetWindow ?? lease.window
+    const maxElements = options?.maxElements ?? DEFAULT_MAX_ELEMENTS
+    const query = options?.query?.trim() || undefined
+    const since = options?.since?.trim() || undefined
+    const diffAgainst = options?.diffAgainst
     const includeScreenshot = wantScreenshot && status.screenCaptureAvailable
-    const raw: RawWindowState = await this.adapter.getWindowState(
-      lease.window,
-      { includeScreenshot, maxElements: 120, maxDepth: 12, timeoutMs: 2000 },
-      signal,
-    )
+
+    const fetchState = (useSince?: string) =>
+      this.adapter.getWindowState(
+        targetWindow,
+        {
+          includeScreenshot,
+          maxElements,
+          maxDepth: DEFAULT_MAX_DEPTH,
+          timeoutMs: 2000,
+          ...(query ? { query } : {}),
+          ...(useSince ? { since: useSince } : {}),
+        },
+        signal,
+      )
+
+    let raw: RawWindowState = await fetchState(since)
 
     if (lease.revoked || signal?.aborted) throw new Error('Desktop access ended during capture.')
-    if (raw.pid !== lease.window.pid || raw.windowId !== lease.window.windowId) {
+    if (raw.pid !== targetWindow.pid || raw.windowId !== targetWindow.windowId) {
       this.releaseTurn(lease.turnId)
       throw new Error('The driver captured a different window. Access revoked. Call computer_open again.')
+    }
+
+    // When the SDK answers a `since` read with empty `elements`, preserve refs so
+    // the window never collapses into a false degraded/empty snapshot.
+    if (since && raw.elements.length === 0) {
+      if (raw.sinceStatus === 'no_change' && diffAgainst && diffAgainst.elementList.length > 0) {
+        raw = {
+          ...raw,
+          elements: rebindSnapshotElements(diffAgainst, raw.snapshotId),
+          ...(diffAgainst.totalElementCount !== undefined && raw.totalElementCount === undefined
+            ? { totalElementCount: diffAgainst.totalElementCount }
+            : {}),
+          ...(diffAgainst.elementsComplete !== undefined && raw.elementsComplete === undefined
+            ? { elementsComplete: diffAgainst.elementsComplete }
+            : {}),
+        }
+      } else if (raw.sinceStatus === 'diff' && !query && !signal?.aborted) {
+        const full = await fetchState(undefined)
+        if (lease.revoked || signal?.aborted) throw new Error('Desktop access ended during capture.')
+        if (full.pid === targetWindow.pid && full.windowId === targetWindow.windowId) {
+          raw = full
+        }
+      }
+    }
+
+    const isSparse = (state: RawWindowState): boolean =>
+      !state.elements.some((e) => e.actions?.length || (e.elementToken && e.role !== 'window'))
+
+    // GTK4, Qt6, and Electron often populate AT-SPI lazily after the first read.
+    if (
+      !options?.skipLazyRetry &&
+      !since &&
+      !query &&
+      status.atspiAvailable &&
+      (raw.degraded || isSparse(raw)) &&
+      !signal?.aborted
+    ) {
+      await delay(LAZY_ATSPI_RETRY_DELAY_MS, undefined, { signal })
+      if (lease.revoked || signal?.aborted) throw new Error('Desktop access ended during capture.')
+      const retried = await fetchState(undefined)
+      if (retried.pid === targetWindow.pid && retried.windowId === targetWindow.windowId) {
+        if (!isSparse(retried) || !retried.degraded || retried.elements.length > raw.elements.length) {
+          raw = retried
+        }
+      }
+    }
+
+    for (const child of [...(raw.popups ?? []), ...(raw.dialogs ?? [])]) {
+      lease.allowedChildWindowIds.add(child.windowId)
     }
 
     const elements = new Map<string, WindowElementRef>()
@@ -1404,28 +2125,68 @@ export class ComputerManager {
       elementList.push(entry)
     }
 
+    let sinceStatus = raw.sinceStatus
+    let treeDiff = raw.treeDiff
+    if (diffAgainst && !query) {
+      if (raw.sinceStatus === 'no_change') {
+        sinceStatus = 'no_change'
+        treeDiff = undefined
+      } else {
+        const computed = computeSnapshotDiff(diffAgainst.elementList, elementList)
+        sinceStatus = computed.status
+        treeDiff = computed.text
+      }
+    }
+
+    const sparse = isSparse(raw)
+    let degradedReason = raw.degradedReason || (sparse ? 'Too few interactive controls' : undefined)
+    if (
+      (raw.degraded || sparse) &&
+      status.atspiAvailable &&
+      !query &&
+      !/atspi_bridge_disabled|NO_AT_BRIDGE=1/i.test(degradedReason ?? '')
+    ) {
+      const envIssues = await inspectProcessA11yEnv(targetWindow.pid)
+      if (envIssues.length > 0) {
+        const envNote = `atspi_bridge_disabled: target pid ${targetWindow.pid} runs with ${envIssues.join(', ')}, disabling AT-SPI accessibility refs. Relaunch without those variables for semantic control access.`
+        degradedReason = degradedReason ? `${degradedReason} — ${envNote}` : envNote
+      }
+    }
+
     const treeText = formatElementsTree(elementList, raw)
-    const sparse = !elementList.some(e => e.actions?.length || (e.elementToken && e.role !== 'window'))
     const snapshot: BoundSnapshot = {
       captureId: raw.snapshotId,
       capturedAt: Date.now(),
       window: {
-        ...lease.window,
-        appName: raw.appName || lease.window.appName,
-        title: raw.windowTitle || lease.window.title,
+        ...targetWindow,
+        appName: raw.appName || targetWindow.appName,
+        title: raw.windowTitle || targetWindow.title,
       },
       elements,
       elementList,
       treeText,
       ...(raw.observationsText ? { observationsText: raw.observationsText } : {}),
+      ...(raw.totalElementCount !== undefined ? { totalElementCount: raw.totalElementCount } : {}),
+      ...(raw.returnedElementCount !== undefined ? { returnedElementCount: raw.returnedElementCount } : {}),
+      ...(raw.filteredElementCount !== undefined ? { filteredElementCount: raw.filteredElementCount } : {}),
+      ...(raw.elementsComplete !== undefined ? { elementsComplete: raw.elementsComplete } : {}),
       degraded: raw.degraded || sparse,
-      ...(raw.degradedReason || sparse ? { degradedReason: raw.degradedReason || 'Too few interactive controls' } : {}),
+      ...(degradedReason ? { degradedReason } : {}),
       truncated: raw.truncated,
       ...(raw.truncationReason ? { truncationReason: raw.truncationReason } : {}),
+      ...(raw.truncationHint ? { truncationHint: raw.truncationHint } : {}),
+      ...(sinceStatus ? { sinceStatus } : {}),
+      ...(treeDiff ? { treeDiff } : {}),
+      ...(raw.popups ? { popups: raw.popups } : {}),
+      ...(raw.dialogs ? { dialogs: raw.dialogs } : {}),
+      ...(query ? { query } : {}),
+      maxElements,
       ...(raw.screenshot ? { screenshot: raw.screenshot } : {}),
     }
 
     lease.snapshot = snapshot
+    lease.lastZoomWindowId = undefined
+    lease.lastZoomRegion = undefined
 
     let insufficientEvidence: string | undefined
     if (snapshot.degraded && !snapshot.screenshot?.frameValid) {
@@ -1477,6 +2238,88 @@ export class ComputerManager {
     }
     await this.adapter.close()
   }
+}
+
+function rebindSnapshotElements(prev: BoundSnapshot, newSnapshotId: string): RawWindowState['elements'] {
+  const oldPrefix = `${prev.captureId}:`
+  return prev.elementList.map(({ ref: _ref, ...el }) => {
+    const token = el.elementToken
+    const reboundToken =
+      token?.startsWith(oldPrefix) ? `${newSnapshotId}:${token.slice(oldPrefix.length)}` : token
+    return {
+      ...el,
+      ...(reboundToken ? { elementToken: reboundToken } : {}),
+    }
+  })
+}
+
+function formatDiffElement(el: WindowElementRef, includeRef: boolean): string {
+  const parts = includeRef ? [el.ref, el.role] : [el.role]
+  if (el.label) parts.push(`"${el.label.replace(/\s+/g, ' ').slice(0, 80)}"`)
+  if (isSensitiveElement(el)) {
+    if (el.value !== undefined && el.value !== '') parts.push('[filled]')
+  } else if (el.value !== undefined && el.value !== '') {
+    parts.push(`value="${el.value.replace(/\s+/g, ' ').slice(0, 80)}"`)
+  }
+  if (el.enabled === false) parts.push('[disabled]')
+  if (el.selected === true) parts.push('[selected]')
+  return parts.join(' ')
+}
+
+function elementDiffKey(el: WindowElementRef, counts: Map<string, number>): string {
+  const base = `${el.role.trim().toLowerCase()}|${(el.label ?? '').trim().toLowerCase()}|${el.depth}`
+  const n = counts.get(base) ?? 0
+  counts.set(base, n + 1)
+  return `${base}#${n}`
+}
+
+function elementDiffState(el: WindowElementRef): string {
+  const val = isSensitiveElement(el)
+    ? el.value
+      ? '[filled]'
+      : ''
+    : (el.value ?? '')
+  return `${val}|${el.enabled !== false}|${el.selected === true}`
+}
+
+function computeSnapshotDiff(
+  prevElements: WindowElementRef[],
+  nextElements: WindowElementRef[],
+): { status: 'diff' | 'no_change'; text?: string } {
+  const prevCounts = new Map<string, number>()
+  const prevMap = new Map<string, { el: WindowElementRef; state: string }>()
+  for (const el of prevElements) {
+    prevMap.set(elementDiffKey(el, prevCounts), { el, state: elementDiffState(el) })
+  }
+
+  const nextCounts = new Map<string, number>()
+  const lines: string[] = []
+  const seen = new Set<string>()
+  for (const el of nextElements) {
+    const key = elementDiffKey(el, nextCounts)
+    seen.add(key)
+    const prev = prevMap.get(key)
+    if (!prev) {
+      lines.push(`+ ${formatDiffElement(el, true)}`)
+    } else if (prev.state !== elementDiffState(el)) {
+      lines.push(`~ ${formatDiffElement(el, true)}`)
+    }
+  }
+  for (const [key, entry] of prevMap) {
+    if (!seen.has(key)) {
+      lines.push(`- ${formatDiffElement(entry.el, false)}`)
+    }
+  }
+
+  if (lines.length === 0) return { status: 'no_change' }
+  const MAX_DIFF_LINES = 30
+  if (lines.length > MAX_DIFF_LINES) {
+    return {
+      status: 'diff',
+      text: `${lines.slice(0, MAX_DIFF_LINES).join('\n')}\n... (+${lines.length - MAX_DIFF_LINES} more changes)`,
+    }
+  }
+  return { status: 'diff', text: lines.join('\n') }
 }
 
 function formatElementsTree(elements: WindowElementRef[], raw: RawWindowState): string {

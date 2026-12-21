@@ -1,0 +1,694 @@
+#!/usr/bin/env node
+/**
+ * Measures Computer Use reliability, latency, duplicate-action safety, and
+ * stale-ref recovery across controlled adapter scenarios and live desktop GUI
+ * checks (GTK3 with AT-SPI when available, or Tkinter fallback on X11/Xvfb).
+ *
+ *   npm run bench:computer
+ *   npm run bench:computer -- --no-live
+ */
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import process from 'node:process'
+import { promisify } from 'node:util'
+import {
+  classifyComputerFailure,
+  ComputerManager,
+  CuaDriverAdapter,
+  driverErrorInfo,
+  resolveElementClickPoint,
+  type ComputerActionOutcome,
+  type ComputerCapabilityStatus,
+  type ComputerDriverAdapter,
+  type DiscoveredWindow,
+  type RawWindowState,
+} from '../src/core/computer/index.js'
+
+const execFileAsync = promisify(execFile)
+
+interface BenchRow {
+  scenario: string
+  passed: boolean
+  ms: number
+  duplicates: number
+  detail: string
+}
+
+const SAMPLE_WINDOW: DiscoveredWindow = {
+  windowId: '94321041156240',
+  pid: 4242,
+  appName: 'org.gnome.Calculator',
+  title: 'Calculator',
+  bounds: { x: 100, y: 100, width: 400, height: 500 },
+  isOnScreen: true,
+}
+
+const READY_STATUS: ComputerCapabilityStatus = {
+  available: true,
+  platform: 'linux',
+  sdkVersion: '0.56.4',
+  displayServer: 'wayland+xwayland',
+  waylandEnabled: true,
+  atspiAvailable: true,
+  screenCaptureAvailable: true,
+  inputModes: {
+    accessibility: true,
+    windowScopedPointer: true,
+    xsendEvent: true,
+    hyprlandPlugin: true,
+  },
+  hyprlandPluginState: 'input_available',
+  limitations: [],
+  summary: 'Ready (bench)',
+}
+
+function makeControlledAdapter(overrides: Partial<ComputerDriverAdapter>): ComputerDriverAdapter {
+  let seq = 0
+  let saveClicks = 0
+  return {
+    probe: async () => READY_STATUS,
+    listApps: async () => [{ pid: SAMPLE_WINDOW.pid, name: SAMPLE_WINDOW.appName, running: true, active: true }],
+    listWindows: async () => [SAMPLE_WINDOW],
+    launchApp: async () => ({ ok: true, text: 'Launched.' }),
+    getWindowState: async (win, opts): Promise<RawWindowState> => {
+      seq += 1
+      const snapId = `s${String(seq).padStart(8, '0')}`
+      if (opts.since) {
+        return {
+          snapshotId: snapId,
+          pid: win.pid,
+          windowId: win.windowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [],
+          totalElementCount: 2,
+          returnedElementCount: 0,
+          elementsComplete: true,
+          degraded: false,
+          truncated: false,
+          sinceStatus: 'no_change',
+          treeDiff: `no change since ${opts.since}`,
+        }
+      }
+      return {
+        snapshotId: snapId,
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        elements: [
+          {
+            elementIndex: 0n,
+            role: 'button',
+            depth: 1,
+            elementToken: `${snapId}:0`,
+            label: saveClicks > 0 ? `Save (${saveClicks})` : 'Save',
+            enabled: true,
+            actions: ['click'],
+            screenshotFrame: { x: 20, y: 20, width: 80, height: 32 },
+          },
+          {
+            elementIndex: 1n,
+            role: 'text box',
+            depth: 1,
+            elementToken: `${snapId}:1`,
+            label: 'Name',
+            enabled: true,
+            actions: ['set_value'],
+            screenshotFrame: { x: 20, y: 64, width: 200, height: 32 },
+          },
+        ],
+        totalElementCount: 2,
+        returnedElementCount: 2,
+        elementsComplete: true,
+        degraded: false,
+        truncated: false,
+        ...(opts.includeScreenshot
+          ? {
+              screenshot: {
+                mimeType: 'image/png',
+                data: Buffer.from('png').toString('base64'),
+                width: 800,
+                height: 1000,
+                scale: 2,
+                frameValid: true,
+                windowBounds: SAMPLE_WINDOW.bounds,
+              },
+            }
+          : {}),
+      }
+    },
+    clickElement: async (): Promise<ComputerActionOutcome> => {
+      saveClicks += 1
+      return {
+        effect: 'confirmed',
+        completion: 'completed',
+        route: 'accessibility',
+        summary: `Clicked button "Save" (#${saveClicks}).`,
+        uncertain: false,
+        deliveryMode: 'background',
+        deliveredCount: 1,
+      }
+    },
+    clickCoordinates: async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'synthetic_events',
+      summary: 'Clicked coordinates.',
+      uncertain: false,
+      deliveryMode: 'background',
+      deliveredCount: 1,
+    }),
+    setElementValue: async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'accessibility',
+      summary: 'Set value.',
+      uncertain: false,
+      deliveryMode: 'background',
+      evidence: [{ kind: 'value_readback', detail: 'reunião' }],
+    }),
+    typeText: async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'accessibility',
+      summary: 'Typed text.',
+      uncertain: false,
+    }),
+    pressKey: async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'synthetic_events',
+      summary: 'Pressed key.',
+      uncertain: false,
+    }),
+    scroll: async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'accessibility',
+      summary: 'Scrolled.',
+      uncertain: false,
+    }),
+    invokeMenu: async (_w, menuPath): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'accessibility',
+      summary: `Invoked ${menuPath.join(' > ')}.`,
+      uncertain: false,
+    }),
+    verifyState: async () => ({
+      status: 'satisfied',
+      stable: true,
+      elapsedMs: 12,
+      samples: 2,
+      details: ['satisfied'],
+    }),
+    close: async () => undefined,
+    ...overrides,
+  }
+}
+
+async function runScenario(
+  scenario: string,
+  fn: () => Promise<{ passed: boolean; duplicates?: number; detail: string }>,
+): Promise<BenchRow> {
+  const started = performance.now()
+  try {
+    const res = await fn()
+    return {
+      scenario,
+      passed: res.passed,
+      ms: performance.now() - started,
+      duplicates: res.duplicates ?? 0,
+      detail: res.detail,
+    }
+  } catch (error) {
+    return {
+      scenario,
+      passed: false,
+      ms: performance.now() - started,
+      duplicates: 0,
+      detail: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+async function detectLiveToolkit(): Promise<'gtk3' | 'tk' | null> {
+  if (!process.env.WAYLAND_DISPLAY && !process.env.DISPLAY) return null
+  try {
+    await execFileAsync(
+      'python3',
+      ['-c', "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk"],
+      { timeout: 3000 },
+    )
+    return 'gtk3'
+  } catch {
+    // Fall back to Tkinter when PyGObject / GTK3 is unavailable.
+  }
+  try {
+    await execFileAsync('python3', ['-c', 'import tkinter'], { timeout: 3000 })
+    return 'tk'
+  } catch {
+    return null
+  }
+}
+
+function spawnBenchWindow(
+  toolkit: 'gtk3' | 'tk',
+  title: string,
+  extraEnv?: Record<string, string>,
+): ChildProcess {
+  const script =
+    toolkit === 'gtk3'
+      ? [
+          'import sys, gi',
+          "gi.require_version('Gtk', '3.0')",
+          'from gi.repository import Gtk',
+          'win = Gtk.Window(title=sys.argv[1])',
+          'win.set_default_size(360, 220)',
+          'box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)',
+          'box.set_margin_top(16); box.set_margin_start(16); box.set_margin_end(16)',
+          'clicks = [0]',
+          'btn = Gtk.Button(label="Save")',
+          'entry = Gtk.Entry()',
+          'entry.set_placeholder_text("Note")',
+          'def on_click(_b):',
+          '    clicks[0] += 1',
+          '    btn.set_label(f"Saved {clicks[0]}")',
+          '    win.set_title(f"{sys.argv[1]} [{clicks[0]}]")',
+          'btn.connect("clicked", on_click)',
+          'box.pack_start(btn, False, False, 0)',
+          'box.pack_start(entry, False, False, 0)',
+          'win.add(box)',
+          'win.connect("destroy", Gtk.main_quit)',
+          'win.show_all()',
+          'Gtk.main()',
+        ].join('\n')
+      : [
+          'import sys, tkinter as tk',
+          'root = tk.Tk()',
+          'root.title(sys.argv[1])',
+          'root.geometry("360x220+80+80")',
+          'clicks = [0]',
+          'btn = tk.Button(root, text="Save", width=20, height=3)',
+          'def on_click():',
+          '    clicks[0] += 1',
+          '    btn.config(text=f"Saved {clicks[0]}")',
+          '    root.title(f"{sys.argv[1]} [{clicks[0]}]")',
+          'btn.config(command=on_click)',
+          'btn.pack(pady=16)',
+          'entry = tk.Entry(root, width=24)',
+          'entry.pack(pady=8)',
+          'root.mainloop()',
+        ].join('\n')
+
+  const child = spawn('python3', ['-c', script, title], {
+    env: { ...process.env, ...extraEnv },
+    stdio: 'ignore',
+  })
+  return child
+}
+
+async function waitForWindow(
+  adapter: CuaDriverAdapter,
+  titlePrefix: string,
+  timeoutMs = 5000,
+): Promise<DiscoveredWindow | null> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const wins = await adapter.listWindows()
+    const match = wins.find((w) => w.title.startsWith(titlePrefix))
+    if (match) return match
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  return null
+}
+
+async function activeHyprlandAddress(): Promise<string | null> {
+  if (!process.env.HYPRLAND_INSTANCE_SIGNATURE) return null
+  try {
+    const { stdout } = await execFileAsync('hyprctl', ['activewindow', '-j'], { timeout: 1500 })
+    const parsed = JSON.parse(stdout) as { address?: string }
+    return typeof parsed.address === 'string' ? parsed.address : null
+  } catch {
+    return null
+  }
+}
+
+function terminateChild(child: ChildProcess | null): void {
+  if (!child || child.killed) return
+  try {
+    child.kill('SIGTERM')
+  } catch {
+    // Ignore already-exited processes.
+  }
+}
+
+async function runLiveScenarios(rows: BenchRow[]): Promise<void> {
+  const toolkit = await detectLiveToolkit()
+  if (!toolkit) {
+    console.log('Live GUI checks skipped (no DISPLAY/WAYLAND_DISPLAY or python gtk3/tkinter).')
+    return
+  }
+
+  console.log(`Running live GUI checks (${toolkit} on ${process.env.WAYLAND_DISPLAY ? 'wayland' : `x11 ${process.env.DISPLAY ?? ''}`})...`)
+  const title = `MiloBench-${process.pid}`
+  const child = spawnBenchWindow(toolkit, title)
+  let noAtBridgeChild: ChildProcess | null = null
+  const liveAdapter = new CuaDriverAdapter()
+  const manager = new ComputerManager(liveAdapter)
+
+  try {
+    let targetWindow: DiscoveredWindow | null = null
+    let initialElementCount = 0
+    let saveButtonRef: string | undefined
+    let shotDims: { width: number; height: number } | undefined
+    let latestCaptureId: string | undefined
+
+    rows.push(
+      await runScenario(`live (${toolkit}): discover, bind, and validate screenshot`, async () => {
+        targetWindow = await waitForWindow(liveAdapter, title)
+        if (!targetWindow) {
+          return { passed: false, detail: `window "${title}" did not appear within 5s` }
+        }
+        const opened = await manager.openWindow({
+          turnId: 'live-bench',
+          expectedWindow: targetWindow,
+          visionConfirmed: true,
+        })
+        if (!opened.ok) return { passed: false, detail: opened.error }
+        const shot = opened.observation.snapshot.screenshot
+        const frameOk = Boolean(shot && shot.frameValid && shot.width > 0 && shot.height > 0)
+        const elements = opened.observation.snapshot.elementList
+        initialElementCount = elements.length
+        latestCaptureId = opened.observation.snapshot.captureId
+        saveButtonRef = elements.find(
+          (e) => e.role.includes('button') && (e.label?.includes('Save') ?? false),
+        )?.ref
+        if (shot) shotDims = { width: shot.width, height: shot.height }
+        return {
+          passed: frameOk,
+          detail: `win=${targetWindow.windowId} shot=${shot?.width ?? 0}x${shot?.height ?? 0} valid=${shot?.frameValid ?? false} elems=${initialElementCount}`,
+        }
+      }),
+    )
+
+    if (targetWindow) {
+      rows.push(
+        await runScenario(`live (${toolkit}): snapshot(since:true) preserves refs`, async () => {
+          const snap = await manager.snapshot({
+            turnId: 'live-bench',
+            since: true,
+            visionConfirmed: false,
+          })
+          if (!snap.ok) return { passed: false, detail: snap.error }
+          latestCaptureId = snap.observation.snapshot.captureId
+          const elements = snap.observation.snapshot.elementList
+          const preserved = initialElementCount === 0 || elements.length >= initialElementCount
+          const hasTokens =
+            initialElementCount === 0 ||
+            elements.every(
+              (e) => !e.elementToken || e.elementToken.startsWith(`${snap.observation.snapshot.captureId}:`),
+            )
+          return {
+            passed: preserved && hasTokens,
+            detail: `before=${initialElementCount} after=${elements.length} sinceStatus=${snap.observation.snapshot.sinceStatus ?? 'full'}`,
+          }
+        }),
+      )
+
+      rows.push(
+        await runScenario(`live (${toolkit}): real click action + focus check`, async () => {
+          // Ensure we have a fresh screenshot-backed captureId before coordinate clicks.
+          if (!saveButtonRef) {
+            const fresh = await manager.snapshot({ turnId: 'live-bench', visionConfirmed: true })
+            if (fresh.ok) {
+              latestCaptureId = fresh.observation.snapshot.captureId
+              const shot = fresh.observation.snapshot.screenshot
+              if (shot?.frameValid) shotDims = { width: shot.width, height: shot.height }
+            }
+          }
+          const beforeFocus = await activeHyprlandAddress()
+          const act = saveButtonRef
+            ? await manager.act({
+                turnId: 'live-bench',
+                input: { action: 'click', ref: saveButtonRef },
+                visionConfirmed: true,
+              })
+            : shotDims && latestCaptureId
+              ? await manager.act({
+                  turnId: 'live-bench',
+                  input: {
+                    action: 'click',
+                    x: Math.round(shotDims.width / 2),
+                    y: Math.round(shotDims.height * 0.25),
+                    captureId: latestCaptureId,
+                  },
+                  visionConfirmed: true,
+                })
+              : null
+
+          if (!act) return { passed: false, detail: 'no button ref or valid screenshot available' }
+          if (!act.ok) return { passed: false, detail: act.error }
+          const afterFocus = await activeHyprlandAddress()
+          const focusChanged = beforeFocus !== null && afterFocus !== null && beforeFocus !== afterFocus
+          const wins = await liveAdapter.listWindows()
+          const updatedTitle = wins.find((w) => w.windowId === targetWindow?.windowId)?.title ?? ''
+          const buttonIncremented = updatedTitle.includes('[1]')
+          const ok = act.result.outcome.effect !== 'refused' && !focusChanged
+          return {
+            passed: ok,
+            detail: `route=${act.result.outcome.route} effect=${act.result.outcome.effect} titleChanged=${buttonIncremented} focusSwitched=${focusChanged}`,
+          }
+        }),
+      )
+
+      if (toolkit === 'gtk3') {
+        rows.push(
+          await runScenario('live (gtk3): NO_AT_BRIDGE=1 diagnosed per-app', async () => {
+            const isolatedTitle = `MiloBenchNoAt-${process.pid}`
+            noAtBridgeChild = spawnBenchWindow('gtk3', isolatedTitle, { NO_AT_BRIDGE: '1' })
+            const isolatedWin = await waitForWindow(liveAdapter, isolatedTitle)
+            if (!isolatedWin) return { passed: false, detail: 'NO_AT_BRIDGE window did not appear' }
+            const opened = await manager.openWindow({
+              turnId: 'live-bench-noat',
+              expectedWindow: isolatedWin,
+              visionConfirmed: false,
+            })
+            if (!opened.ok) return { passed: false, detail: opened.error }
+            const reason = opened.observation.snapshot.degradedReason ?? ''
+            const detected = reason.includes('NO_AT_BRIDGE')
+            return {
+              passed: detected,
+              detail: detected ? reason : `expected NO_AT_BRIDGE diagnosis, got "${reason}"`,
+            }
+          }),
+        )
+      }
+    }
+  } finally {
+    manager.releaseTurn('live-bench')
+    manager.releaseTurn('live-bench-noat')
+    await liveAdapter.close()
+    terminateChild(noAtBridgeChild)
+    terminateChild(child)
+  }
+}
+
+async function main(): Promise<void> {
+  const skipLive = process.argv.includes('--no-live')
+  console.log('Computer Use Benchmark (Milo Phase 2)')
+  console.log('=====================================')
+
+  const hostAdapter = new CuaDriverAdapter()
+  try {
+    const status = await hostAdapter.probe()
+    console.log(`Host probe: ${status.summary}`)
+    console.log(`  display=${status.displayServer} atspi=${status.atspiAvailable} capture=${status.screenCaptureAvailable} hyprland=${status.hyprlandPluginState ?? 'n/a'}`)
+    if (status.limitations.length > 0) {
+      for (const lim of status.limitations) console.log(`  limitation: ${lim}`)
+    }
+  } catch (error) {
+    console.log(`Host probe failed: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    await hostAdapter.close()
+  }
+
+  console.log('')
+  const rows: BenchRow[] = []
+
+  rows.push(
+    await runScenario('outcome: ActionInterrupted(Completed) has no contradiction', async () => {
+      const info = driverErrorInfo({ tag: 'ActionInterrupted', inner: { completion: 1, reason: 'timeout' } })
+      const ok = info.effect !== 'refused' && info.completion === 'completed' && info.uncertain
+      return { passed: ok, detail: `effect=${info.effect} completion=${info.completion} uncertain=${info.uncertain}` }
+    }),
+  )
+
+  rows.push(
+    await runScenario('geometry: screenshot_frame + HiDPI bounds mapping', async () => {
+      const shot = {
+        mimeType: 'image/png' as const,
+        data: '',
+        width: 800,
+        height: 1000,
+        scale: 2,
+        frameValid: true,
+        windowBounds: { x: 100, y: 100, width: 400, height: 500 },
+      }
+      const p1 = resolveElementClickPoint({ ref: 'c1', screenshotFrame: { x: 20, y: 40, width: 80, height: 20 } }, shot)
+      const p2 = resolveElementClickPoint({ ref: 'c2', frame: { x: 150, y: 200, width: 40, height: 20 } }, shot)
+      const ok = p1.ok && p1.x === 60 && p1.y === 50 && p2.ok && p2.x === 140 && p2.y === 220
+      return { passed: ok, detail: ok ? 'exact pixel mapping' : JSON.stringify({ p1, p2 }) }
+    }),
+  )
+
+  rows.push(
+    await runScenario('accessibility: click + Milo ref diff + verify_state', async () => {
+      const mgr = new ComputerManager(makeControlledAdapter({}))
+      const open = await mgr.openWindow({ turnId: 't1', expectedWindow: SAMPLE_WINDOW, visionConfirmed: true })
+      if (!open.ok) return { passed: false, detail: open.error }
+      const act = await mgr.act({
+        turnId: 't1',
+        input: { action: 'click', ref: 'c1', verify: { role: 'button', labelContains: 'Save', exists: true } },
+        visionConfirmed: true,
+      })
+      if (!act.ok) return { passed: false, detail: act.error }
+      const diff = act.result.snapshot?.treeDiff ?? ''
+      const elemCount = act.result.snapshot?.elements.size ?? 0
+      const ok =
+        act.result.outcome.effect === 'confirmed' &&
+        act.result.verification?.status === 'satisfied' &&
+        /\+ c\d+ button "Save \(1\)"/.test(diff) &&
+        elemCount === 2
+      return {
+        passed: ok,
+        detail: `effect=${act.result.outcome.effect} verify=${act.result.verification?.status} elems=${elemCount} diff=${JSON.stringify(diff)}`,
+      }
+    }),
+  )
+
+  rows.push(
+    await runScenario('snapshot: since=true no_change preserves refs and tokens', async () => {
+      const mgr = new ComputerManager(makeControlledAdapter({}))
+      const open = await mgr.openWindow({ turnId: 't-since', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
+      if (!open.ok) return { passed: false, detail: open.error }
+      const snap = await mgr.snapshot({ turnId: 't-since', since: true, visionConfirmed: false })
+      if (!snap.ok) return { passed: false, detail: snap.error }
+      const next = snap.observation.snapshot
+      const first = next.elementList[0]
+      const ok =
+        next.sinceStatus === 'no_change' &&
+        next.elements.size === 2 &&
+        first?.elementToken === `${next.captureId}:0` &&
+        !next.degraded
+      return {
+        passed: ok,
+        detail: `elems=${next.elements.size} tok0=${first?.elementToken ?? 'none'} degraded=${next.degraded}`,
+      }
+    }),
+  )
+
+  rows.push(
+    await runScenario('unicode: set_value preserves PT-BR accents', async () => {
+      const mgr = new ComputerManager(makeControlledAdapter({}))
+      await mgr.openWindow({ turnId: 't2', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
+      const act = await mgr.act({
+        turnId: 't2',
+        input: { action: 'type', ref: 'c2', text: 'reunião de avaliação' },
+        visionConfirmed: false,
+      })
+      if (!act.ok) return { passed: false, detail: act.error }
+      const ok = act.result.outcome.effect === 'confirmed' && act.result.outcome.evidence?.[0]?.kind === 'value_readback'
+      return { passed: ok, detail: `effect=${act.result.outcome.effect} evidence=${act.result.outcome.evidence?.length ?? 0}` }
+    }),
+  )
+
+  rows.push(
+    await runScenario('recovery: stale_token recovers single unambiguous match', async () => {
+      let clicks = 0
+      const adapter = makeControlledAdapter({
+        clickElement: async () => {
+          clicks += 1
+          if (clicks === 1) {
+            return {
+              effect: 'refused',
+              completion: 'not_started',
+              route: 'accessibility',
+              errorCode: 'stale_token',
+              summary: 'stale token',
+              uncertain: false,
+            }
+          }
+          return {
+            effect: 'confirmed',
+            completion: 'completed',
+            route: 'accessibility',
+            summary: 'Clicked Save.',
+            uncertain: false,
+          }
+        },
+      })
+      const mgr = new ComputerManager(adapter)
+      await mgr.openWindow({ turnId: 't3', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
+      const act = await mgr.act({ turnId: 't3', input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
+      if (!act.ok) return { passed: false, detail: act.error }
+      const ok = act.result.recoveredStaleRef === true && act.result.outcome.effect === 'confirmed' && clicks === 2
+      return { passed: ok, duplicates: Math.max(0, clicks - 2), detail: `clicks=${clicks} recovered=${act.result.recoveredStaleRef}` }
+    }),
+  )
+
+  rows.push(
+    await runScenario('safety: uncertain outcome triggers 0 duplicate clicks', async () => {
+      let clicks = 0
+      const adapter = makeControlledAdapter({
+        clickElement: async () => {
+          clicks += 1
+          return {
+            effect: 'unverifiable',
+            completion: 'unknown',
+            route: 'synthetic_events',
+            summary: 'dispatched',
+            uncertain: true,
+          }
+        },
+      })
+      const mgr = new ComputerManager(adapter)
+      await mgr.openWindow({ turnId: 't4', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
+      const act = await mgr.act({ turnId: 't4', input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
+      if (!act.ok) return { passed: false, detail: act.error }
+      const ok = clicks === 1 && act.result.outcome.uncertain
+      return { passed: ok, duplicates: Math.max(0, clicks - 1), detail: `clicks=${clicks} uncertain=${act.result.outcome.uncertain}` }
+    }),
+  )
+
+  rows.push(
+    await runScenario('classification: client_xwayland/not_bound/qt6 keys', async () => {
+      const c1 = classifyComputerFailure({ errorCode: 'client_xwayland', summary: 'refused' })
+      const c2 = classifyComputerFailure({ errorCode: 'client_not_bound', summary: 'refused' })
+      const c3 = classifyComputerFailure({ errorCode: 'client_drops_background_keys', summary: 'refused' })
+      const ok =
+        c1?.category === 'client_xwayland' &&
+        c2?.category === 'client_not_bound' &&
+        c3?.category === 'client_drops_background_keys'
+      return { passed: ok, detail: [c1?.category, c2?.category, c3?.category].join(', ') }
+    }),
+  )
+
+  if (!skipLive) {
+    await runLiveScenarios(rows)
+  }
+
+  console.log('')
+  const passedCount = rows.filter((r) => r.passed).length
+  const totalDuplicates = rows.reduce((sum, r) => sum + r.duplicates, 0)
+  for (const row of rows) {
+    console.log(`${row.passed ? 'PASS' : 'FAIL'}  ${row.scenario.padEnd(58)} ${row.ms.toFixed(1).padStart(6)}ms  ${row.detail}`)
+  }
+  console.log('-------------------------------------')
+  console.log(`Passed: ${passedCount}/${rows.length} · Duplicate clicks: ${totalDuplicates}`)
+  if (passedCount !== rows.length || totalDuplicates > 0) {
+    process.exitCode = 1
+  }
+}
+
+void main()

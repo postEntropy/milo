@@ -35,7 +35,7 @@ export function sanitizeToolArgsForPersistence(name: string, args: unknown): unk
       })
       continue
     }
-    if (name === 'computer_list' && key === 'query' && typeof value === 'string') {
+    if ((name === 'computer_list' || name === 'computer_snapshot') && key === 'query' && typeof value === 'string') {
       out.query = '[redacted]'
       continue
     }

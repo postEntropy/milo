@@ -138,11 +138,12 @@ export const sendHyprlandShortcut: HyprlandShortcutSender = async (window, key, 
     return {
       ok: true,
       outcome: {
-        effect: 'confirmed',
-        completion: 'completed',
+        effect: 'unverifiable',
+        completion: 'unknown',
         route: 'hyprland_send_shortcut',
-        summary: `Sent ${formatted.label} to "${window.title || window.appName}" via Hyprland send_shortcut.`,
-        uncertain: false,
+        summary: `Dispatched ${formatted.label} to "${window.title || window.appName}" via Hyprland send_shortcut.`,
+        uncertain: true,
+        hint: 'Hyprland accepted the shortcut dispatch, but app delivery was not confirmed. Inspect the refreshed window state before repeating.',
       },
     }
   } catch (error) {

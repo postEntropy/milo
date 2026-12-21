@@ -888,6 +888,8 @@ export function buildSystemPromptParts(input: SystemPromptInput): SystemPromptPa
         'You can observe and drive native desktop applications through `computer_list`, `computer_open`, `computer_snapshot`, `computer_act`, and `computer_run`.',
         '- Keep the Chromium `browser_*` tools as your first choice for webpages; use Computer Use for native desktop apps.',
         '- Discover windows with `computer_list`, then bind one exact window for this turn with `computer_open`. If launching an app opens several candidate windows, resolve the ambiguity by selecting one exact `windowId` before sending input.',
+        '- On large apps (Electron, editors), use `computer_snapshot({ query: "Save|Search" })` to filter matching controls with ancestors, `since: true` to diff, `zoom` to inspect tiny icons before clicking with `from_zoom: true`, and `window_id` to inspect reported popup menus or child dialogs.',
+        '- For native GTK/Qt menu commands, use `computer_act({ action: "menu", menu_path: ["File", "Save As..."] })`. Pass `verify` on `computer_act` when you want deterministic postcondition verification.',
         '- For short predictable sequences (e.g. type text into an editable ref, then press Return), batch up to 10 steps in `computer_act.steps` to act in one round-trip with a single fresh snapshot at the end.',
         '- To enter or replace text in an editable accessibility `ref`, call `type` directly on that `ref` without clicking it first.',
         '- For multi-step fixed desktop tasks, prefer `computer_run` with a clear `goal`, `max_steps`, and either `app`/`windowId` directly (saves extra round-trips) or the already-bound window so the user approves once upfront and the task executes in a fast lean-context loop.',

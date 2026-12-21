@@ -93,12 +93,21 @@ export interface RawWindowElement {
   selected?: boolean
   isPassword?: boolean
   actions?: string[]
+  /** Screen coordinates from AT-SPI (desktop space). Never pass directly to window-local click(x, y). */
   frame?: ElementFrame
+  /** Window-local screenshot pixel coordinates returned by `get_window_state`. */
+  screenshotFrame?: ElementFrame
 }
 
 export interface WindowElementRef extends RawWindowElement {
   /** Monotonic Milo-owned reference valid only for the current snapshot (e.g. `c1`). */
   ref: string
+}
+
+export interface WindowPopupInfo {
+  windowId: string
+  bounds?: WindowBounds
+  title?: string
 }
 
 export interface WindowScreenshot {
@@ -107,6 +116,12 @@ export interface WindowScreenshot {
   width: number
   height: number
   frameValid: boolean
+  /** Ratio of screenshot pixels to logical window points (`screenshot_scale` / `frame_scale`). */
+  scale?: number
+  /** Window bounds captured alongside the screenshot in logical desktop coordinates. */
+  windowBounds?: WindowBounds
+  screenshotErrorCode?: string
+  screenshotError?: string
 }
 
 export interface RawWindowState {
@@ -118,10 +133,19 @@ export interface RawWindowState {
   treeMarkdown?: string
   elements: RawWindowElement[]
   observationsText?: string
+  totalElementCount?: number
+  returnedElementCount?: number
+  filteredElementCount?: number
+  elementsComplete?: boolean
   degraded: boolean
   degradedReason?: string
   truncated: boolean
   truncationReason?: string
+  truncationHint?: string
+  sinceStatus?: string
+  treeDiff?: string
+  popups?: WindowPopupInfo[]
+  dialogs?: WindowPopupInfo[]
   screenshot?: WindowScreenshot
 }
 
@@ -130,16 +154,87 @@ export type ComputerActionEffect = 'confirmed' | 'partial' | 'unverifiable' | 's
 /** Preserves the SDK's distinction between actions that never started, completed, or have unknown delivery. */
 export type ComputerActionCompletion = 'not_started' | 'completed' | 'unknown'
 
+export type ComputerActionDeliveryModeMeta = 'background' | 'foreground' | 'not_applicable' | 'unknown'
+
+export interface ComputerActionEvidence {
+  kind: 'value_readback' | 'window_change'
+  detail?: string
+}
+
+export interface ComputerActionEscalation {
+  target: 'pixel' | 'foreground' | 'page' | 'session'
+  reason: 'route_unavailable' | 'delivery_failed' | 'effect_unconfirmed' | 'suspected_noop' | 'permission_required'
+}
+
+export type ComputerFailureCategory =
+  | 'stale_target'
+  | 'stale_token'
+  | 'target_busy'
+  | 'client_xwayland'
+  | 'client_not_bound'
+  | 'client_drops_background_keys'
+  | 'unsupported_layout'
+  | 'caps_lock'
+  | 'invalid_capture'
+  | 'atspi_bridge_disabled'
+  | 'popup_keyboard_grab'
+  | 'background_unavailable'
+
+export interface ComputerActionNextCall {
+  tool: string
+  arguments: string
+}
+
 export interface ComputerActionOutcome {
   effect: ComputerActionEffect
   completion: ComputerActionCompletion
   route: string
   summary: string
   uncertain: boolean
+  deliveryMode?: ComputerActionDeliveryModeMeta
+  deliveredCount?: number
+  evidence?: ComputerActionEvidence[]
+  escalation?: ComputerActionEscalation
+  nextCall?: ComputerActionNextCall
+  popupWindowId?: string
+  failureCategory?: ComputerFailureCategory
   /** Structured refusal/error code preserved from Cua Driver. */
   errorCode?: string
   error?: string
   hint?: string
+}
+
+export interface ComputerVerifyPredicate {
+  role?: string
+  labelContains?: string
+  valueEquals?: string
+  enabled?: boolean
+  selected?: boolean
+  exists?: boolean
+}
+
+export interface ComputerVerifyResult {
+  status: 'satisfied' | 'unsatisfied' | 'unknown'
+  stable: boolean
+  elapsedMs: number
+  samples: number
+  details: string[]
+}
+
+export interface ComputerZoomRegion {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+}
+
+export interface ComputerZoomResult {
+  ok: true
+  mimeType: ImageMime
+  data: string
+  width?: number
+  height?: number
+  region: ComputerZoomRegion
 }
 
 export interface ComputerToolPreview {
@@ -163,7 +258,14 @@ export interface ComputerDriverAdapter {
   ): Promise<{ ok: true; text: string; pid?: number } | { ok: false; error: string }>
   getWindowState(
     window: DiscoveredWindow,
-    options: { includeScreenshot: boolean; maxElements?: number; maxDepth?: number; timeoutMs?: number },
+    options: {
+      includeScreenshot: boolean
+      maxElements?: number
+      maxDepth?: number
+      timeoutMs?: number
+      query?: string
+      since?: string
+    },
     signal?: AbortSignal,
   ): Promise<RawWindowState>
   clickElement(
@@ -177,7 +279,12 @@ export interface ComputerDriverAdapter {
     x: number,
     y: number,
     captureId: string,
-    options?: { button?: 'left' | 'right' | 'middle'; count?: number; deliveryMode?: ComputerInputDeliveryMode },
+    options?: {
+      button?: 'left' | 'right' | 'middle'
+      count?: number
+      deliveryMode?: ComputerInputDeliveryMode
+      fromZoom?: boolean
+    },
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome>
   setElementValue?(
@@ -196,18 +303,29 @@ export interface ComputerDriverAdapter {
     elementToken: string,
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome>
+  /**
+   * Optional element-token-bound typing primitive (`type_text` with `element_token`).
+   * Only implemented by backends that target the exact editable element without clicking.
+   */
+  typeElement?(
+    window: DiscoveredWindow,
+    elementToken: string,
+    text: string,
+    signal?: AbortSignal,
+    options?: { deliveryMode?: ComputerInputDeliveryMode },
+  ): Promise<ComputerActionOutcome>
   typeText(
     window: DiscoveredWindow,
     text: string,
     signal?: AbortSignal,
-    options?: { deliveryMode?: ComputerInputDeliveryMode },
+    options?: { deliveryMode?: ComputerInputDeliveryMode; elementToken?: string },
   ): Promise<ComputerActionOutcome>
   pressKey(
     window: DiscoveredWindow,
     key: string,
     modifiers?: string[],
     signal?: AbortSignal,
-    options?: { deliveryMode?: ComputerInputDeliveryMode },
+    options?: { deliveryMode?: ComputerInputDeliveryMode; elementToken?: string },
   ): Promise<ComputerActionOutcome>
   scroll(
     window: DiscoveredWindow,
@@ -216,7 +334,26 @@ export interface ComputerDriverAdapter {
     direction: ComputerScrollDirection,
     amount: number,
     signal?: AbortSignal,
-    options?: { deliveryMode?: ComputerInputDeliveryMode },
+    options?: { deliveryMode?: ComputerInputDeliveryMode; elementToken?: string },
   ): Promise<ComputerActionOutcome>
+  invokeMenu?(
+    window: DiscoveredWindow,
+    menuPath: string[],
+    options?: { deliveryMode?: ComputerInputDeliveryMode },
+    signal?: AbortSignal,
+  ): Promise<ComputerActionOutcome>
+  verifyState?(
+    window: DiscoveredWindow,
+    predicate: ComputerVerifyPredicate,
+    options?: { timeoutMs?: number; stableSamples?: number },
+    signal?: AbortSignal,
+  ): Promise<ComputerVerifyResult>
+  zoomRegion?(
+    window: DiscoveredWindow,
+    region: ComputerZoomRegion,
+    signal?: AbortSignal,
+  ): Promise<ComputerZoomResult | { ok: false; error: string }>
+  clipboardReadText?(signal?: AbortSignal): Promise<{ ok: true; text: string } | { ok: false; error: string }>
+  clipboardWriteText?(text: string, signal?: AbortSignal): Promise<{ ok: true } | { ok: false; error: string }>
   close(): Promise<void>
 }

@@ -7,20 +7,26 @@ import { runAgent } from '../src/core/agent/loop.js'
 import { runSubagent } from '../src/core/agent/subagent.js'
 import { buildSystemPrompt } from '../src/core/agent/system.js'
 import {
+  classifyComputerFailure,
   COMPUTER_SETUP_HELP_LABEL,
   ComputerManager,
   ComputerPreviewStore,
   computerSetupHelp,
   computerSetupUnavailableReply,
   CuaDriverAdapter,
+  driverErrorInfo,
   hyprlandPluginLimitation,
   hyprlandPluginSummaryTag,
   OMARCHY_ACTIVATION_GUIDE,
+  parseWindowStatePayload,
   PREVIEW_MAX_BYTES,
   PREVIEW_MAX_LONG_EDGE,
   probeHyprlandPluginStatus,
+  resolveElementClickPoint,
   sanitizeToolArgsForPersistence,
   isComputerToolName,
+  toOutcome,
+  toolResultToOutcome,
   withComputerSetupHelp,
   type ComputerActionOutcome,
   type ComputerCapabilityStatus,
@@ -3979,5 +3985,917 @@ describe('Computer Use capability', () => {
     expect(res.content).not.toContain('000123')
     expect(res.content).toContain('[filled]')
     expect(res.content).toContain('value="hello world"')
+  })
+
+  it('avoids contradictory refused+completed outcomes and preserves DriverError.Tool errorCode', () => {
+    const interruptedCompleted = driverErrorInfo({
+      tag: 'ActionInterrupted',
+      inner: { completion: 1, reason: 'timed out after dispatch' },
+    })
+    expect(interruptedCompleted.effect).toBe('unverifiable')
+    expect(interruptedCompleted.completion).toBe('completed')
+    expect(interruptedCompleted.uncertain).toBe(true)
+
+    const interruptedNotStarted = driverErrorInfo({
+      tag: 'ActionInterrupted',
+      inner: { completion: 0, reason: 'cancelled before dispatch' },
+    })
+    expect(interruptedNotStarted.effect).toBe('refused')
+    expect(interruptedNotStarted.completion).toBe('not_started')
+    expect(interruptedNotStarted.uncertain).toBe(false)
+
+    const preDispatchTool = driverErrorInfo({
+      tag: 'Tool',
+      inner: { tool: 'click', errorCode: 'client_xwayland', message: 'XWayland window refused' },
+    })
+    expect(preDispatchTool.code).toBe('client_xwayland')
+    expect(preDispatchTool.effect).toBe('refused')
+    expect(preDispatchTool.completion).toBe('not_started')
+    expect(preDispatchTool.uncertain).toBe(false)
+  })
+
+  it('preserves deliveredCount, evidence, escalation, nextCall, and popupWindowId from SDK results', () => {
+    const typed = toOutcome({
+      effect: 0,
+      route: 0,
+      delivery: { mode: 0, deliveredCount: 1 },
+      evidence: [{ kind: 0, detail: 'Expression=42' }],
+      escalation: { target: 1, reason: 0 },
+      nextCall: { tool: 'get_window_state', arguments: '{"since":"latest"}' },
+      summary: 'Clicked button (popup: window_id=88123)',
+    })
+    expect(typed.deliveryMode).toBe('background')
+    expect(typed.deliveredCount).toBe(1)
+    expect(typed.evidence).toEqual([{ kind: 'value_readback', detail: 'Expression=42' }])
+    expect(typed.escalation).toEqual({ target: 'foreground', reason: 'route_unavailable' })
+    expect(typed.nextCall?.tool).toBe('get_window_state')
+    expect(typed.popupWindowId).toBe('88123')
+
+    const parsed = toolResultToOutcome({
+      text: 'ok',
+      images: [],
+      isError: false,
+      degraded: false,
+      rawJson: '{}',
+      structuredJson: JSON.stringify({
+        effect: 'unverifiable',
+        route: 'synthetic_events',
+        delivery: { mode: 'background', delivered_count: 0 },
+        evidence: [{ kind: 'window_change', detail: 'popup opened' }],
+        escalation: { target: 'foreground', reason: 'effect_unconfirmed' },
+        popup: { window_id: 99456 },
+        summary: 'Dispatched click.',
+      }),
+    })
+    expect(parsed.deliveredCount).toBe(0)
+    expect(parsed.deliveryMode).toBe('background')
+    expect(parsed.evidence).toEqual([{ kind: 'window_change', detail: 'popup opened' }])
+    expect(parsed.escalation).toEqual({ target: 'foreground', reason: 'effect_unconfirmed' })
+    expect(parsed.popupWindowId).toBe('99456')
+  })
+
+  it('prefers screenshotFrame, maps HiDPI desktop frames using windowBounds, and rejects invalid captures', () => {
+    const shot = {
+      mimeType: 'image/png' as const,
+      data: FAKE_PNG_B64,
+      width: 800,
+      height: 1000,
+      scale: 2,
+      frameValid: true,
+      windowBounds: { x: 100, y: 100, width: 400, height: 500 },
+    }
+    const fromScreenshotFrame = resolveElementClickPoint(
+      { ref: 'c1', screenshotFrame: { x: 20, y: 40, width: 80, height: 20 }, frame: { x: 999, y: 999, width: 10, height: 10 } },
+      shot,
+    )
+    expect(fromScreenshotFrame).toEqual({ ok: true, x: 60, y: 50 })
+
+    const fromDesktopFrame = resolveElementClickPoint(
+      { ref: 'c2', frame: { x: 150, y: 200, width: 40, height: 20 } },
+      shot,
+    )
+    expect(fromDesktopFrame).toEqual({ ok: true, x: 140, y: 220 })
+
+    const missingBounds = resolveElementClickPoint(
+      { ref: 'c3', frame: { x: 150, y: 200, width: 40, height: 20 } },
+      { ...shot, windowBounds: undefined },
+    )
+    expect(missingBounds.ok).toBe(false)
+
+    const invalidFrame = resolveElementClickPoint(
+      { ref: 'c4', screenshotFrame: { x: 20, y: 40, width: 80, height: 20 } },
+      { ...shot, frameValid: false },
+    )
+    expect(invalidFrame.ok).toBe(false)
+  })
+
+  it('classifies toolkit and compositor refusal codes consistently', () => {
+    expect(classifyComputerFailure({ errorCode: 'client_xwayland', summary: '' })?.category).toBe('client_xwayland')
+    expect(classifyComputerFailure({ errorCode: 'client_not_bound', summary: '' })?.category).toBe('client_not_bound')
+    expect(classifyComputerFailure({ errorCode: 'client_drops_background_keys', summary: '' })?.category).toBe('client_drops_background_keys')
+    expect(classifyComputerFailure({ errorCode: 'primary_target_busy', summary: '' })?.category).toBe('target_busy')
+    expect(classifyComputerFailure({ errorCode: 'stale_target', summary: '' })?.category).toBe('stale_target')
+    expect(classifyComputerFailure({ errorCode: 'atspi_bridge_disabled', summary: '' })?.category).toBe('atspi_bridge_disabled')
+    expect(classifyComputerFailure({ errorCode: 'foreground_keyboard_caps_lock', summary: '' })?.category).toBe('caps_lock')
+  })
+
+  it('allows inspecting reported popup windows of the same pid and blocks unrelated windowIds', async () => {
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win) => ({
+        snapshotId: `snap-${win.windowId}`,
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        degraded: false,
+        truncated: false,
+        popups: win.windowId === '94321041156240' ? [{ windowId: '94321041159999', title: 'Context Menu' }] : undefined,
+        elements: [
+          { elementIndex: 0n, role: 'menu item', depth: 1, elementToken: 'tok-item', label: 'Copy', enabled: true, actions: ['click'] },
+        ],
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    await manager.openWindow({ turnId: 't-popup', expectedWindow: sampleWindow(), visionConfirmed: false })
+
+    const okPopup = await manager.snapshot({ turnId: 't-popup', windowId: '94321041159999', visionConfirmed: false })
+    expect(okPopup.ok).toBe(true)
+
+    const blockedPopup = await manager.snapshot({ turnId: 't-popup', windowId: '777777777', visionConfirmed: false })
+    expect(blockedPopup.ok).toBe(false)
+  })
+
+  it('recovers stale_token once when strictly one non-sensitive element matches and refuses ambiguous matches', async () => {
+    let clicks = 0
+    const uniqueAdapter = makeFakeAdapter({
+      clickElement: async () => {
+        clicks += 1
+        if (clicks === 1) {
+          return {
+            effect: 'refused',
+            completion: 'not_started',
+            route: 'accessibility',
+            errorCode: 'stale_token',
+            summary: 'stale token',
+            uncertain: false,
+          }
+        }
+        return {
+          effect: 'confirmed',
+          completion: 'completed',
+          route: 'accessibility',
+          summary: 'Clicked Seven.',
+          uncertain: false,
+        }
+      },
+    })
+    const uniqueManager = new ComputerManager(uniqueAdapter)
+    await uniqueManager.openWindow({ turnId: 't-stale-ok', expectedWindow: sampleWindow(), visionConfirmed: false })
+    const resOk = await uniqueManager.act({
+      turnId: 't-stale-ok',
+      input: { action: 'click', ref: 'c1' },
+      visionConfirmed: false,
+    })
+    expect(resOk.ok).toBe(true)
+    if (resOk.ok) {
+      expect(resOk.result.recoveredStaleRef).toBe(true)
+      expect(resOk.result.outcome.effect).toBe('confirmed')
+    }
+    expect(clicks).toBe(2)
+
+    let ambigClicks = 0
+    const ambigAdapter = makeFakeAdapter({
+      getWindowState: async (win) => ({
+        snapshotId: 'snap-ambig',
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        degraded: false,
+        truncated: false,
+        elements: [
+          { elementIndex: 0n, role: 'button', depth: 1, elementToken: 'tok-a', label: 'Seven', enabled: true, actions: ['click'] },
+          { elementIndex: 1n, role: 'button', depth: 1, elementToken: 'tok-b', label: 'Seven', enabled: true, actions: ['click'] },
+        ],
+      }),
+      clickElement: async () => {
+        ambigClicks += 1
+        return {
+          effect: 'refused',
+          completion: 'not_started',
+          route: 'accessibility',
+          errorCode: 'stale_token',
+          summary: 'stale token',
+          uncertain: false,
+        }
+      },
+    })
+    const ambigManager = new ComputerManager(ambigAdapter)
+    await ambigManager.openWindow({ turnId: 't-stale-ambig', expectedWindow: sampleWindow(), visionConfirmed: false })
+    const resAmbig = await ambigManager.act({
+      turnId: 't-stale-ambig',
+      input: { action: 'click', ref: 'c1' },
+      visionConfirmed: false,
+    })
+    expect(resAmbig.ok).toBe(true)
+    if (resAmbig.ok) {
+      expect(resAmbig.result.recoveredStaleRef).toBeUndefined()
+      expect(resAmbig.result.outcome.effect).toBe('refused')
+    }
+    expect(ambigClicks).toBe(1)
+  })
+
+  it('supports menu invocation, scroll by ref, verifyState postcondition, and query redaction', async () => {
+    const invokeMenu = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'accessibility',
+      summary: 'Invoked File > Save.',
+      uncertain: false,
+    }))
+    const scroll = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'accessibility',
+      summary: 'Scrolled.',
+      uncertain: false,
+    }))
+    const verifyState = vi.fn(async () => ({
+      status: 'satisfied' as const,
+      stable: true,
+      elapsedMs: 15,
+      samples: 2,
+      details: ['satisfied'],
+    }))
+    const adapter = makeFakeAdapter({ scroll })
+    adapter.invokeMenu = invokeMenu
+    adapter.verifyState = verifyState
+
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+    const ctx = {
+      cwd: process.cwd(),
+      turnId: 't-menu-verify',
+      computerAllowed: true,
+      visionConfirmed: false,
+      signal: new AbortController().signal,
+    }
+    await manager.openWindow({ turnId: ctx.turnId, expectedWindow: sampleWindow(), visionConfirmed: false })
+    const actTool = registry.get('computer_act')!
+
+    const menuRes = await actTool.execute(
+      {
+        action: 'menu',
+        menu_path: ['File', 'Save'],
+        verify: { role: 'button', label_contains: 'Seven', exists: true },
+      },
+      ctx,
+    )
+    expect(menuRes.isError).toBe(false)
+    expect(invokeMenu).toHaveBeenCalledWith(expect.anything(), ['File', 'Save'], { deliveryMode: 'background' }, expect.anything())
+    expect(verifyState).toHaveBeenCalledTimes(1)
+    expect(menuRes.content).toContain('Verification: satisfied (stable)')
+
+    const scrollRes = await actTool.execute({ action: 'scroll', ref: 'c4', direction: 'down', amount: 4 }, ctx)
+    expect(scrollRes.isError).toBe(false)
+    expect(scroll).toHaveBeenCalledWith(
+      expect.anything(),
+      0,
+      0,
+      'down',
+      4,
+      expect.anything(),
+      expect.objectContaining({ elementToken: 'tok-btn-2' }),
+    )
+
+    expect(sanitizeToolArgsForPersistence('computer_snapshot', { query: 'private search', since: true })).toEqual({
+      query: '[redacted]',
+      since: true,
+    })
+  })
+
+  it('requires explicit screenshot_frame_valid=true and preserves BigInt windowId, geometry, and popups in parseWindowStatePayload', () => {
+    const win = sampleWindow({ windowId: '18446744073709551615' })
+
+    // Missing screenshot_frame_valid must never be assumed valid.
+    const missingFlag = parseWindowStatePayload(
+      {
+        snapshot_id: 's1',
+        screenshot_width: 800,
+        screenshot_height: 600,
+        elements: [],
+      },
+      [{ mimeType: 'image/png', dataBase64: FAKE_PNG_B64 }],
+      win,
+      true,
+    )
+    expect(missingFlag.screenshot?.frameValid).toBe(false)
+
+    // Explicit screenshot_frame_valid=true preserves scale, windowBounds, screenshotFrame, popups, and 64-bit windowId.
+    const valid = parseWindowStatePayload(
+      {
+        snapshot_id: 's2',
+        window_id: 18446744073709551615n,
+        screenshot_width: 800,
+        screenshot_height: 1000,
+        frame_scale: 2,
+        screenshot_frame_valid: true,
+        window_bounds: { x: 100, y: 120, width: 400, height: 500 },
+        total_element_count: 10,
+        returned_element_count: 1,
+        elements_complete: false,
+        popups: [{ window_id: 998877n, title: 'Dropdown', bounds: { x: 110, y: 150, width: 200, height: 180 } }],
+        elements: [
+          {
+            element_index: 0n,
+            role: 'button',
+            depth: 1,
+            element_token: 's2:0',
+            label: 'Confirm',
+            screenshot_frame: { x: 20, y: 30, w: 80, h: 24 },
+          },
+        ],
+      },
+      [{ mimeType: 'image/png', dataBase64: FAKE_PNG_B64 }],
+      win,
+      true,
+    )
+    expect(valid.windowId).toBe('18446744073709551615')
+    expect(valid.screenshot?.frameValid).toBe(true)
+    expect(valid.screenshot?.scale).toBe(2)
+    expect(valid.screenshot?.windowBounds).toEqual({ x: 100, y: 120, width: 400, height: 500 })
+    expect(valid.totalElementCount).toBe(10)
+    expect(valid.returnedElementCount).toBe(1)
+    expect(valid.elementsComplete).toBe(false)
+    expect(valid.popups).toEqual([
+      { windowId: '998877', title: 'Dropdown', bounds: { x: 110, y: 150, width: 200, height: 180 } },
+    ])
+    expect(valid.elements[0]?.screenshotFrame).toEqual({ x: 20, y: 30, width: 80, height: 24 })
+  })
+
+  it('rebinds existing elements on since=true no_change and falls back to a full read on empty diff payloads', async () => {
+    let calls = 0
+    let mode: 'no_change' | 'empty_diff' = 'no_change'
+    const stateSpy = vi.fn(async (win: DiscoveredWindow, opts?: { since?: string }): Promise<RawWindowState> => {
+      calls += 1
+      const snapId = `snap${calls}`
+      if (opts?.since) {
+        return {
+          snapshotId: snapId,
+          pid: win.pid,
+          windowId: win.windowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [],
+          totalElementCount: 2,
+          returnedElementCount: 0,
+          elementsComplete: true,
+          degraded: false,
+          truncated: false,
+          sinceStatus: mode === 'no_change' ? 'no_change' : 'diff',
+          treeDiff: mode === 'no_change' ? `no change since ${opts.since}` : '~ [0] button',
+        }
+      }
+      return {
+        snapshotId: snapId,
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        elements: [
+          { elementIndex: 0n, role: 'button', depth: 1, elementToken: `${snapId}:0`, label: 'Save', enabled: true, actions: ['click'] },
+          { elementIndex: 1n, role: 'text box', depth: 1, elementToken: `${snapId}:1`, label: 'Note', enabled: true, actions: ['set_value'] },
+        ],
+        totalElementCount: 2,
+        returnedElementCount: 2,
+        elementsComplete: true,
+        degraded: false,
+        truncated: false,
+      }
+    })
+
+    const manager = new ComputerManager(makeFakeAdapter({ getWindowState: stateSpy }))
+    const opened = await manager.openWindow({ turnId: 't-since-rebind', expectedWindow: sampleWindow(), visionConfirmed: false })
+    expect(opened.ok).toBe(true)
+
+    // 1. no_change with empty elements[] preserves refs, rebinds tokens to the new snapshotId, and stays non-degraded.
+    const unchanged = await manager.snapshot({ turnId: 't-since-rebind', since: true, visionConfirmed: false })
+    expect(unchanged.ok).toBe(true)
+    if (unchanged.ok) {
+      expect(unchanged.observation.snapshot.sinceStatus).toBe('no_change')
+      expect(unchanged.observation.snapshot.degraded).toBe(false)
+      expect(unchanged.observation.snapshot.elementList).toHaveLength(2)
+      expect(unchanged.observation.snapshot.elementList[0]?.elementToken).toBe(
+        `${unchanged.observation.snapshot.captureId}:0`,
+      )
+      expect(unchanged.observation.snapshot.elementList[1]?.elementToken).toBe(
+        `${unchanged.observation.snapshot.captureId}:1`,
+      )
+    }
+
+    // 2. diff with empty elements[] falls back to a full read so refs are never lost.
+    mode = 'empty_diff'
+    const callsBeforeDiff = stateSpy.mock.calls.length
+    const diffed = await manager.snapshot({ turnId: 't-since-rebind', since: true, visionConfirmed: false })
+    expect(diffed.ok).toBe(true)
+    expect(stateSpy.mock.calls.length).toBe(callsBeforeDiff + 2)
+    if (diffed.ok) {
+      expect(diffed.observation.snapshot.elementList).toHaveLength(2)
+      expect(diffed.observation.snapshot.degraded).toBe(false)
+    }
+  })
+
+  it('computes Milo-ref post-action diffs without passing since to the driver and redacts sensitive values', async () => {
+    let clicked = false
+    const seenSince: Array<string | undefined> = []
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win, opts): Promise<RawWindowState> => {
+        seenSince.push(opts?.since)
+        return {
+          snapshotId: clicked ? 'snap-after' : 'snap-before',
+          pid: win.pid,
+          windowId: win.windowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          degraded: false,
+          truncated: false,
+          elements: [
+            {
+              elementIndex: 0n,
+              role: 'button',
+              depth: 1,
+              elementToken: clicked ? 'snap-after:0' : 'snap-before:0',
+              label: clicked ? 'Saved' : 'Save',
+              enabled: true,
+              actions: ['click'],
+            },
+            {
+              elementIndex: 1n,
+              role: 'text',
+              depth: 1,
+              elementToken: clicked ? 'snap-after:1' : 'snap-before:1',
+              label: 'One-time code',
+              value: clicked ? '654321' : '123456',
+              enabled: true,
+            },
+          ],
+        }
+      },
+      clickElement: async () => {
+        clicked = true
+        return {
+          effect: 'confirmed',
+          completion: 'completed',
+          route: 'accessibility',
+          summary: 'Clicked Save.',
+          uncertain: false,
+        }
+      },
+    })
+
+    const manager = new ComputerManager(adapter)
+    await manager.openWindow({ turnId: 't-diff-act', expectedWindow: sampleWindow(), visionConfirmed: false })
+    const act = await manager.act({
+      turnId: 't-diff-act',
+      input: { action: 'click', ref: 'c1' },
+      visionConfirmed: false,
+    })
+    expect(act.ok).toBe(true)
+    expect(seenSince.every((s) => s === undefined)).toBe(true)
+    if (act.ok) {
+      expect(act.result.snapshot?.elementList).toHaveLength(2)
+      expect(act.result.snapshot?.treeDiff).toContain('button "Saved"')
+      expect(act.result.snapshot?.treeDiff).toContain('- button "Save"')
+      expect(act.result.snapshot?.treeDiff).not.toContain('654321')
+      expect(act.result.snapshot?.treeDiff).not.toContain('123456')
+    }
+  })
+
+  it('enforces zoom and from_zoom lifecycle, invalidates zoom on fresh snapshots/actions, and validates pointer routes before prompting', async () => {
+    const clickCoordsSpy = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'synthetic_events',
+      summary: 'Clicked zoomed coordinates.',
+      uncertain: false,
+    }))
+    const zoomSpy = vi.fn(async () => ({
+      ok: true as const,
+      mimeType: 'image/png' as const,
+      data: FAKE_PNG_B64,
+      width: 200,
+      height: 200,
+      region: { x1: 100, y1: 100, x2: 200, y2: 200 },
+    }))
+    const adapter = makeFakeAdapter({
+      probe: async () =>
+        readyStatus({
+          inputModes: {
+            accessibility: true,
+            windowScopedPointer: true,
+            xsendEvent: false,
+            hyprlandPlugin: true,
+          },
+          hyprlandPluginState: 'input_available',
+        }),
+      clickCoordinates: clickCoordsSpy,
+    })
+    adapter.zoomRegion = zoomSpy
+
+    const manager = new ComputerManager(adapter)
+    await manager.openWindow({ turnId: 't-zoom', expectedWindow: sampleWindow(), visionConfirmed: true })
+
+    // 1. from_zoom without prior zoom fails before approval.
+    const noZoomPlan = await manager.planAction('t-zoom', { action: 'click', x: 50, y: 50, fromZoom: true })
+    expect(noZoomPlan.ok).toBe(false)
+    if (!noZoomPlan.ok) expect(noZoomPlan.error).toContain('computer_snapshot({ zoom })')
+
+    // 2. After zoom, from_zoom succeeds when pointer route is available.
+    const zoomed = await manager.zoom({
+      turnId: 't-zoom',
+      region: { x1: 100, y1: 100, x2: 200, y2: 200 },
+    })
+    expect(zoomed.ok).toBe(true)
+
+    const validPlan = await manager.planAction('t-zoom', { action: 'click', x: 50, y: 50, fromZoom: true })
+    expect(validPlan.ok).toBe(true)
+
+    // 3. When background pointer route is unavailable, from_zoom is rejected before prompting.
+    const blockedAdapter = makeFakeAdapter({
+      probe: async () =>
+        readyStatus({
+          inputModes: {
+            accessibility: true,
+            windowScopedPointer: false,
+            xsendEvent: false,
+            hyprlandPlugin: false,
+          },
+          hyprlandPluginState: 'loaded_disabled',
+        }),
+    })
+    blockedAdapter.zoomRegion = zoomSpy
+    const blockedManager = new ComputerManager(blockedAdapter)
+    await blockedManager.openWindow({ turnId: 't-zoom-blocked', expectedWindow: sampleWindow(), visionConfirmed: true })
+    await blockedManager.zoom({ turnId: 't-zoom-blocked', region: { x1: 100, y1: 100, x2: 200, y2: 200 } })
+    const blockedPlan = await blockedManager.planAction('t-zoom-blocked', { action: 'click', x: 50, y: 50, fromZoom: true })
+    expect(blockedPlan.ok).toBe(false)
+
+    // 4. Executing a from_zoom click passes fromZoom:true and invalidates the zoom context afterward.
+    const clicked = await manager.act({
+      turnId: 't-zoom',
+      input: { action: 'click', x: 50, y: 50, fromZoom: true },
+      visionConfirmed: true,
+    })
+    expect(clicked.ok).toBe(true)
+    expect(clickCoordsSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      50,
+      50,
+      's1',
+      expect.objectContaining({ fromZoom: true }),
+      undefined,
+    )
+
+    const staleAfterAct = await manager.planAction('t-zoom', { action: 'click', x: 50, y: 50, fromZoom: true })
+    expect(staleAfterAct.ok).toBe(false)
+
+    // 5. Taking a new snapshot also invalidates the zoom context.
+    await manager.zoom({
+      turnId: 't-zoom',
+      region: { x1: 100, y1: 100, x2: 200, y2: 200 },
+    })
+    await manager.snapshot({ turnId: 't-zoom', visionConfirmed: true })
+    const staleAfterSnap = await manager.planAction('t-zoom', { action: 'click', x: 50, y: 50, fromZoom: true })
+    expect(staleAfterSnap.ok).toBe(false)
+  })
+
+  it('validates popup window_id before prompting and falls back to refreshing the main window when a popup closes', async () => {
+    const mainWin = sampleWindow()
+    const popupId = '94321041159999'
+    let popupOpen = true
+
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => {
+        if (win.windowId === popupId) {
+          if (!popupOpen) throw new Error('popup window closed')
+          return {
+            snapshotId: 'snap-popup',
+            pid: win.pid,
+            windowId: popupId,
+            appName: win.appName,
+            windowTitle: 'Context Menu',
+            degraded: false,
+            truncated: false,
+            elements: [
+              { elementIndex: 0n, role: 'menu item', depth: 1, elementToken: 'snap-popup:0', label: 'Duplicate', enabled: true, actions: ['click'] },
+            ],
+          }
+        }
+        return {
+          snapshotId: 'snap-main',
+          pid: win.pid,
+          windowId: mainWin.windowId,
+          appName: win.appName,
+          windowTitle: mainWin.title,
+          degraded: false,
+          truncated: false,
+          popups: popupOpen ? [{ windowId: popupId, title: 'Context Menu' }] : undefined,
+          elements: [
+            { elementIndex: 0n, role: 'button', depth: 1, elementToken: 'snap-main:0', label: 'Menu', enabled: true, actions: ['click'] },
+          ],
+        }
+      },
+      clickElement: async (win): Promise<ComputerActionOutcome> => {
+        if (win.windowId === popupId) popupOpen = false
+        return {
+          effect: 'confirmed',
+          completion: 'completed',
+          route: 'accessibility',
+          summary: 'Clicked Duplicate.',
+          uncertain: false,
+        }
+      },
+    })
+
+    const manager = new ComputerManager(adapter)
+    await manager.openWindow({ turnId: 't-popup-close', expectedWindow: mainWin, visionConfirmed: false })
+
+    // 1. Unauthorized window_id is rejected before approval.
+    const badWinPlan = await manager.planAction('t-popup-close', {
+      action: 'click',
+      ref: 'c1',
+      windowId: '777777777',
+    })
+    expect(badWinPlan.ok).toBe(false)
+
+    // 2. Using a main-window snapshot ref while targeting the popup windowId is rejected before approval.
+    const mismatchPlan = await manager.planAction('t-popup-close', {
+      action: 'click',
+      ref: 'c1',
+      windowId: popupId,
+    })
+    expect(mismatchPlan.ok).toBe(false)
+    if (!mismatchPlan.ok) expect(mismatchPlan.error).toContain('belongs to window')
+
+    // 3. Snapshot the popup, then click its item which closes the popup -> refresh falls back cleanly to main window.
+    const popupSnap = await manager.snapshot({ turnId: 't-popup-close', windowId: popupId, visionConfirmed: false })
+    expect(popupSnap.ok).toBe(true)
+    const popupRef = popupSnap.ok ? popupSnap.observation.snapshot.elementList[0]?.ref : undefined
+    expect(popupRef).toBeTruthy()
+
+    const acted = await manager.act({
+      turnId: 't-popup-close',
+      input: { action: 'click', ref: popupRef, windowId: popupId },
+      visionConfirmed: false,
+    })
+    expect(acted.ok).toBe(true)
+    if (acted.ok) {
+      expect(acted.result.outcome.effect).toBe('confirmed')
+      expect(acted.result.refreshError).toBeUndefined()
+      expect(acted.result.snapshot?.window.windowId).toBe(mainWin.windowId)
+    }
+
+    // Closed popup is no longer authorized.
+    const afterClosePlan = await manager.snapshot({ turnId: 't-popup-close', windowId: popupId, visionConfirmed: false })
+    expect(afterClosePlan.ok).toBe(false)
+  })
+
+  it('uses clipboard paste for accented foreground typing only after confirmed focus and restores the previous clipboard', async () => {
+    let focusSucceeds = true
+    let clipboard = 'keep-my-clipboard'
+    const pressSpy = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'synthetic_events',
+      summary: 'Pressed ctrl+v.',
+      uncertain: false,
+    }))
+    const writeClipSpy = vi.fn(async (text: string) => {
+      clipboard = text
+      return { ok: true as const }
+    })
+    const adapter = makeFakeAdapter({
+      setElementValue: async () => ({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'accessibility',
+        summary: 'EditableText unavailable.',
+        uncertain: false,
+      }),
+      clickElement: async () =>
+        focusSucceeds
+          ? {
+              effect: 'confirmed',
+              completion: 'completed',
+              route: 'accessibility',
+              summary: 'Focused field.',
+              uncertain: false,
+            }
+          : {
+              effect: 'refused',
+              completion: 'not_started',
+              route: 'accessibility',
+              summary: 'Could not focus field.',
+              uncertain: false,
+            },
+      typeText: async () => ({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'synthetic_events',
+        errorCode: 'unsupported_layout',
+        summary: 'Cannot type non-ASCII character ã.',
+        uncertain: false,
+      }),
+      pressKey: pressSpy,
+    })
+    adapter.clipboardReadText = async () => ({ ok: true as const, text: clipboard })
+    adapter.clipboardWriteText = writeClipSpy
+
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({ turnId: 't-clip-ok', expectedWindow: sampleWindow(), visionConfirmed: false })
+    expect(opened.ok).toBe(true)
+    const inputRef = opened.ok
+      ? opened.observation.snapshot.elementList.find((e) => e.label === 'Expression')?.ref
+      : undefined
+    expect(inputRef).toBeTruthy()
+
+    // 1. Focus succeeds -> writes accented text, sends Ctrl+V, and restores previous clipboard.
+    const typedOk = await manager.act({
+      turnId: 't-clip-ok',
+      input: { action: 'type', ref: inputRef, text: 'reunião de ação', deliveryMode: 'foreground' },
+      visionConfirmed: false,
+    })
+    expect(typedOk.ok).toBe(true)
+    if (typedOk.ok) {
+      expect(typedOk.result.outcome.effect).toBe('confirmed')
+      expect(typedOk.result.outcome.summary).toContain('clipboard paste fallback for non-ASCII text')
+    }
+    expect(pressSpy).toHaveBeenCalledWith(expect.anything(), 'v', ['ctrl'], undefined, { deliveryMode: 'foreground' })
+    expect(writeClipSpy).toHaveBeenNthCalledWith(1, 'reunião de ação', undefined)
+    expect(writeClipSpy).toHaveBeenNthCalledWith(2, 'keep-my-clipboard', undefined)
+    expect(clipboard).toBe('keep-my-clipboard')
+
+    // 2. Focus click fails -> never touches clipboard or sends Ctrl+V.
+    pressSpy.mockClear()
+    writeClipSpy.mockClear()
+    focusSucceeds = false
+    const nextRef = typedOk.ok
+      ? typedOk.result.snapshot?.elementList.find((e) => e.label === 'Expression')?.ref
+      : undefined
+    expect(nextRef).toBeTruthy()
+    const typedBlocked = await manager.act({
+      turnId: 't-clip-ok',
+      input: { action: 'type', ref: nextRef, text: 'reunião', deliveryMode: 'foreground' },
+      visionConfirmed: false,
+    })
+    expect(typedBlocked.ok).toBe(true)
+    if (typedBlocked.ok) {
+      expect(typedBlocked.result.outcome.effect).toBe('refused')
+    }
+    expect(writeClipSpy).not.toHaveBeenCalled()
+    expect(pressSpy).not.toHaveBeenCalled()
+  })
+
+  it('refuses stale_token recovery when the refreshed candidate is sensitive or belongs to a mismatched pid', async () => {
+    let freshPid = 4242
+    let freshIsPassword = false
+    let clicks = 0
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => ({
+        snapshotId: `snap-${clicks}`,
+        pid: clicks === 0 ? win.pid : freshPid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        degraded: false,
+        truncated: false,
+        elements: [
+          {
+            elementIndex: 0n,
+            role: 'button',
+            depth: 1,
+            elementToken: `snap-${clicks}:0`,
+            label: 'Confirm',
+            enabled: true,
+            actions: ['click'],
+            ...(clicks > 0 && freshIsPassword ? { isPassword: true } : {}),
+          },
+        ],
+      }),
+      clickElement: async () => {
+        clicks += 1
+        return {
+          effect: 'refused',
+          completion: 'not_started',
+          route: 'accessibility',
+          errorCode: 'stale_token',
+          summary: 'stale token',
+          uncertain: false,
+        }
+      },
+    })
+
+    const manager = new ComputerManager(adapter)
+
+    // 1. Fresh candidate becomes sensitive (isPassword=true) -> refuses auto-recovery.
+    freshIsPassword = true
+    const openedSens = await manager.openWindow({
+      turnId: 't-stale-sens',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    expect(openedSens.ok).toBe(true)
+    const sensAct = await manager.act({
+      turnId: 't-stale-sens',
+      input: { action: 'click', ref: openedSens.ok ? openedSens.observation.snapshot.elementList[0]?.ref : undefined },
+      visionConfirmed: false,
+    })
+    expect(sensAct.ok).toBe(true)
+    if (sensAct.ok) expect(sensAct.result.recoveredStaleRef).toBeUndefined()
+    expect(clicks).toBe(1)
+
+    // 2. Mismatched pid on the fresh snapshot -> refuses auto-recovery.
+    clicks = 0
+    freshIsPassword = false
+    freshPid = 9999
+    const openedPid = await manager.openWindow({
+      turnId: 't-stale-pid',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    expect(openedPid.ok).toBe(true)
+    const pidAct = await manager.act({
+      turnId: 't-stale-pid',
+      input: { action: 'click', ref: openedPid.ok ? openedPid.observation.snapshot.elementList[0]?.ref : undefined },
+      visionConfirmed: false,
+    })
+    expect(pidAct.ok).toBe(true)
+    if (pidAct.ok) expect(pidAct.result.recoveredStaleRef).toBeUndefined()
+    expect(clicks).toBe(1)
+  })
+
+  it('retries once on initial degraded/sparse AT-SPI capture and rejects post-menu targets in a single batch', async () => {
+    let calls = 0
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => {
+        calls += 1
+        if (calls === 1) {
+          return {
+            snapshotId: 'snap-sparse',
+            pid: win.pid,
+            windowId: win.windowId,
+            appName: win.appName,
+            windowTitle: win.title,
+            elements: [],
+            degraded: true,
+            degradedReason: 'AT-SPI tree still initializing',
+            truncated: false,
+          }
+        }
+        return {
+          snapshotId: 'snap-populated',
+          pid: win.pid,
+          windowId: win.windowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [
+            { elementIndex: 0n, role: 'button', depth: 1, elementToken: 'snap-populated:0', label: 'Open', enabled: true, actions: ['click'] },
+            { elementIndex: 1n, role: 'button', depth: 1, elementToken: 'snap-populated:1', label: 'Close', enabled: true, actions: ['click'] },
+          ],
+          degraded: false,
+          truncated: false,
+        }
+      },
+    })
+    adapter.invokeMenu = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'accessibility',
+      summary: 'Invoked File > Open.',
+      uncertain: false,
+    }))
+
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({
+      turnId: 't-lazy-retry',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+    expect(calls).toBe(2)
+    if (opened.ok) {
+      expect(opened.observation.snapshot.degraded).toBe(false)
+      expect(opened.observation.snapshot.elementList).toHaveLength(2)
+    }
+
+    // Batch targeting another element after action:'menu' must be rejected before prompting.
+    const badBatch = await manager.planAction('t-lazy-retry', {
+      steps: [
+        { action: 'menu', menuPath: ['File', 'Open'] },
+        { action: 'click', ref: 'c1' },
+      ],
+    })
+    expect(badBatch.ok).toBe(false)
+    if (!badBatch.ok) expect(badBatch.error).toContain('cannot target a different element')
   })
 })

@@ -25,6 +25,7 @@
     "bench:jev": "tsx scripts/bench-jev.ts",
     "bench:genui": "tsx scripts/bench-genui.ts",
     "bench:browser": "tsx scripts/bench-browser.ts",
+    "bench:computer": "tsx scripts/bench-computer.ts",
     "bench:memory": "tsx scripts/bench-memory.ts",
     "bench:runtime": "tsx scripts/bench-runtime.ts",
     "bench:compaction": "tsx scripts/bench-compaction.ts",

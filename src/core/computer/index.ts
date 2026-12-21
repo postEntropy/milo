@@ -1,13 +1,24 @@
 export {
   CuaDriverAdapter,
+  driverErrorInfo,
   hyprlandPluginLimitation,
   hyprlandPluginSummaryTag,
   hyprlandRefusalGuidance,
+  inspectProcessA11yEnv,
   OMARCHY_ACTIVATION_GUIDE,
+  parseWindowStatePayload,
   probeComputerStatus,
   probeHyprlandPluginStatus,
+  toOutcome,
+  toolResultToOutcome,
 } from './adapter.js'
 export type { CommandProbeFn, HyprlandProbeDeps } from './adapter.js'
+export {
+  classifyComputerFailure,
+  isPreDispatchRefusalCode,
+  PRE_DISPATCH_REFUSAL_CODES,
+} from './classify.js'
+export type { FailureClassification } from './classify.js'
 export {
   COMPUTER_SETUP_HELP_LABEL,
   computerSetupHelp,
@@ -32,7 +43,13 @@ export {
 export type { PreviewEntry, PreviewLookupResult, PreviewPutInput } from './preview-store.js'
 export { sanitizeMessagesForPersistence, sanitizeToolArgsForPersistence } from './sanitize.js'
 export type { ExecuteComputerRunOptions } from './runner.js'
-export { ComputerManager, MAX_ACT_BATCH_STEPS } from './session.js'
+export {
+  ComputerManager,
+  DEFAULT_MAX_DEPTH,
+  DEFAULT_MAX_ELEMENTS,
+  MAX_ACT_BATCH_STEPS,
+  resolveElementClickPoint,
+} from './session.js'
 export type {
   BoundSnapshot,
   ComputerActInput,
@@ -40,6 +57,7 @@ export type {
   ComputerActStepInput,
   ComputerActStepOutcome,
   ComputerObservationResult,
+  ComputerVerifyRequest,
   OpenTargetResolution,
   PendingOpenTarget,
   PlannedActionCheck,
@@ -64,13 +82,22 @@ export type {
 } from './tools.js'
 export type {
   ComputerActionCompletion,
+  ComputerActionDeliveryModeMeta,
   ComputerActionEffect,
+  ComputerActionEscalation,
+  ComputerActionEvidence,
+  ComputerActionNextCall,
   ComputerActionOutcome,
   ComputerCapabilityStatus,
   ComputerDriverAdapter,
   ComputerFacts,
+  ComputerFailureCategory,
   ComputerScrollDirection,
   ComputerToolPreview,
+  ComputerVerifyPredicate,
+  ComputerVerifyResult,
+  ComputerZoomRegion,
+  ComputerZoomResult,
   DiscoveredApp,
   DiscoveredWindow,
   ElementFrame,
@@ -79,5 +106,6 @@ export type {
   RawWindowState,
   WindowBounds,
   WindowElementRef,
+  WindowPopupInfo,
   WindowScreenshot,
 } from './types.js'
