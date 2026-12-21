@@ -37,7 +37,10 @@ import {
   type HyprlandPluginState,
   type RawWindowState,
 } from '../src/core/computer/index.js'
-import { formatHyprlandShortcutArgs } from '../src/core/computer/hyprland-shortcut.js'
+import {
+  formatHyprlandFocusArgs,
+  formatHyprlandShortcutArgs,
+} from '../src/core/computer/hyprland-shortcut.js'
 import { DEFAULT_COMPUTER } from '../src/core/config/schema.js'
 import { renderExportMarkdown } from '../src/core/export.js'
 import type { HistoryEntry } from '../src/core/history.js'
@@ -5649,5 +5652,367 @@ describe('Computer Use capability', () => {
     const snapRes = await registry.get('computer_snapshot')!.execute({ query: '[redacted]' }, ctx)
     expect(snapRes.isError).toBe(true)
     expect(snapRes.content).toContain('persistence placeholder')
+  })
+
+  it('formats Hyprland focus arguments for Lua and classic fallback and rejects invalid window ids', () => {
+    const valid = formatHyprlandFocusArgs('94643913108144')
+    expect(valid.ok).toBe(true)
+    if (valid.ok) {
+      expect(valid.hexAddress).toBe('0x561400d22ab0')
+      expect(valid.luaArg).toBe('hl.dsp.focus({ window = "address:0x561400d22ab0" })')
+      expect(valid.classicArgs).toEqual(['focuswindow', 'address:0x561400d22ab0'])
+    }
+
+    const invalid = formatHyprlandFocusArgs('0x561400d22ab0')
+    expect(invalid.ok).toBe(false)
+    if (!invalid.ok) {
+      expect(invalid.error).toContain('Cannot map windowId')
+    }
+  })
+
+  it('focuses Hyprland windows before foreground clicks and never focuses in background mode', async () => {
+    const callOrder: string[] = []
+    const adapter = makeFakeAdapter({
+      clickCoordinates: async (_win, _x, _y, _cap, opts): Promise<ComputerActionOutcome> => {
+        callOrder.push(`click:${opts?.deliveryMode}`)
+        return {
+          effect: 'confirmed',
+          completion: 'completed',
+          route: 'synthetic_events',
+          summary: 'Clicked coordinates.',
+          uncertain: false,
+        }
+      },
+    })
+    const focuser = vi.fn(async () => {
+      callOrder.push('focus')
+      return { ok: true as const }
+    })
+    const manager = new ComputerManager(adapter, { hyprlandWindowFocuser: focuser })
+
+    const opened = await manager.openWindow({
+      turnId: 'turn-fg-focus',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const bgRes = await manager.act({
+      turnId: 'turn-fg-focus',
+      input: {
+        action: 'click',
+        x: 50,
+        y: 60,
+        captureId: opened.observation.snapshot.captureId,
+        deliveryMode: 'background',
+      },
+      visionConfirmed: true,
+    })
+    expect(bgRes.ok).toBe(true)
+    expect(focuser).not.toHaveBeenCalled()
+    expect(callOrder).toEqual(['click:background'])
+
+    if (!bgRes.ok || !bgRes.result.snapshot) return
+    const fgRes = await manager.act({
+      turnId: 'turn-fg-focus',
+      input: {
+        action: 'click',
+        x: 50,
+        y: 60,
+        captureId: bgRes.result.snapshot.captureId,
+        deliveryMode: 'foreground',
+      },
+      visionConfirmed: true,
+    })
+    expect(fgRes.ok).toBe(true)
+    expect(focuser).toHaveBeenCalledTimes(1)
+    expect(callOrder).toEqual(['click:background', 'focus', 'click:foreground'])
+  })
+
+  it('reports cross-workspace Hyprland refusals instead of claiming the target is busy', async () => {
+    const inspectCrossWorkspace = vi.fn(async () => ({
+      activeWorkspaceId: 2,
+      windowWorkspaceId: 1,
+      focused: false,
+      differentWorkspace: true,
+    }))
+    const failFocus = vi.fn(async () => ({
+      ok: false as const,
+      error: 'Hyprland did not focus the target window.',
+    }))
+
+    const adapter = makeFakeAdapter({
+      clickCoordinates: async (_win, _x, _y, _cap, opts): Promise<ComputerActionOutcome> => {
+        if (opts?.deliveryMode === 'foreground') {
+          return {
+            effect: 'refused',
+            completion: 'not_started',
+            route: 'synthetic_events',
+            summary: 'Foreground click refused.',
+            errorCode: 'foreground_unavailable',
+            error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding',
+            uncertain: false,
+          }
+        }
+        return {
+          effect: 'refused',
+          completion: 'not_started',
+          route: 'synthetic_events',
+          summary: 'Background click refused.',
+          errorCode: 'primary_target_busy',
+          error: 'primary_target_busy',
+          uncertain: false,
+        }
+      },
+    })
+
+    const manager = new ComputerManager(adapter, {
+      hyprlandWindowFocuser: failFocus,
+      hyprlandWorkspaceInspector: inspectCrossWorkspace,
+    })
+
+    const opened = await manager.openWindow({
+      turnId: 'turn-cross-ws',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const bgRes = await manager.act({
+      turnId: 'turn-cross-ws',
+      input: {
+        action: 'click',
+        x: 50,
+        y: 60,
+        captureId: opened.observation.snapshot.captureId,
+        deliveryMode: 'background',
+      },
+      visionConfirmed: true,
+    })
+    expect(bgRes.ok).toBe(true)
+    if (!bgRes.ok) return
+    expect(bgRes.result.outcome.hint).toContain(
+      'Hyprland workspace 1 while workspace 2 is active (which commonly triggers primary_target_busy)',
+    )
+    expect(bgRes.result.outcome.hint).toContain('delivery_mode: "foreground"')
+    expect(bgRes.result.outcome.hint).not.toContain('The target or input lane is busy')
+    expect(bgRes.result.outcome.failureCategory).toBe('target_busy')
+
+    if (!bgRes.result.snapshot) return
+    const fgRes = await manager.act({
+      turnId: 'turn-cross-ws',
+      input: {
+        action: 'click',
+        x: 50,
+        y: 60,
+        captureId: bgRes.result.snapshot.captureId,
+        deliveryMode: 'foreground',
+      },
+      visionConfirmed: true,
+    })
+    expect(fgRes.ok).toBe(true)
+    if (!fgRes.ok) return
+    expect(failFocus).toHaveBeenCalledTimes(1)
+    expect(fgRes.result.outcome.hint).toContain(
+      'Hyprland workspace 1 while workspace 2 is active, and Hyprland could not bring it forward',
+    )
+    expect(fgRes.result.outcome.hint).not.toContain('The target or input lane is busy')
+    expect(fgRes.result.outcome.failureCategory).toBe('target_busy')
+  })
+
+  it('aborts before clicking when signal aborts or lease is revoked during hyprlandWindowFocuser', async () => {
+    const clickCoordinates = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'synthetic_events',
+      summary: 'Clicked coordinates.',
+      uncertain: false,
+    }))
+    const controller = new AbortController()
+    let revokeAction: (() => void) | null = null
+    const abortingFocuser = vi.fn(async () => {
+      controller.abort()
+      return { ok: true as const }
+    })
+    const adapter = makeFakeAdapter({ clickCoordinates })
+    const manager = new ComputerManager(adapter, { hyprlandWindowFocuser: abortingFocuser })
+
+    const opened = await manager.openWindow({
+      turnId: 'turn-abort-focus',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const abortedRes = await manager.act({
+      turnId: 'turn-abort-focus',
+      input: {
+        action: 'click',
+        x: 50,
+        y: 60,
+        captureId: opened.observation.snapshot.captureId,
+        deliveryMode: 'foreground',
+      },
+      signal: controller.signal,
+      visionConfirmed: true,
+    })
+    expect(abortedRes.ok).toBe(false)
+    if (!abortedRes.ok) expect(abortedRes.error).toContain('cancelled')
+    expect(abortingFocuser).toHaveBeenCalledTimes(1)
+    expect(clickCoordinates).not.toHaveBeenCalled()
+
+    const revokingFocuser = vi.fn(async () => {
+      revokeAction?.()
+      return { ok: true as const }
+    })
+    const manager2 = new ComputerManager(adapter, { hyprlandWindowFocuser: revokingFocuser })
+    const opened2 = await manager2.openWindow({
+      turnId: 'turn-revoke-focus',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened2.ok).toBe(true)
+    if (!opened2.ok) return
+    revokeAction = () => manager2.releaseTurn('turn-revoke-focus')
+
+    const revokedRes = await manager2.act({
+      turnId: 'turn-revoke-focus',
+      input: {
+        action: 'click',
+        x: 50,
+        y: 60,
+        captureId: opened2.observation.snapshot.captureId,
+        deliveryMode: 'foreground',
+      },
+      visionConfirmed: true,
+    })
+    expect(revokedRes.ok).toBe(false)
+    if (!revokedRes.ok) expect(revokedRes.error).toContain('cancelled')
+    expect(revokingFocuser).toHaveBeenCalledTimes(1)
+    expect(clickCoordinates).not.toHaveBeenCalled()
+  })
+
+  it('does not falsely upgrade suspected_noop when occurrence was pre-existing or window changed', async () => {
+    let snapSeq = 0
+    let currentValue = 'already hello'
+    let returnedWindowId = sampleWindow().windowId
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => {
+        snapSeq += 1
+        const id = `snap-noop-guard-${snapSeq}`
+        return {
+          snapshotId: id,
+          pid: win.pid,
+          windowId: returnedWindowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [
+            {
+              elementIndex: 0n,
+              role: 'text box',
+              depth: 1,
+              elementToken: `${id}:0`,
+              label: 'Editor',
+              value: currentValue,
+              enabled: true,
+              actions: ['set_value'],
+            },
+          ],
+          elementsComplete: true,
+          degraded: false,
+          truncated: false,
+        }
+      },
+      setElementValue: async (): Promise<ComputerActionOutcome> => {
+        currentValue = 'already hello!'
+        return {
+          effect: 'suspected_noop',
+          completion: 'unknown',
+          route: 'accessibility',
+          summary: 'Set value returned suspected_noop.',
+          uncertain: true,
+        }
+      },
+    })
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({
+      turnId: 't-noop-guard-1',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+    const ref = opened.ok ? opened.observation.snapshot.elementList[0]!.ref : ''
+    const act = await manager.act({
+      turnId: 't-noop-guard-1',
+      input: { action: 'type', ref, text: 'hello' },
+      visionConfirmed: false,
+    })
+    expect(act.ok).toBe(true)
+    if (act.ok) {
+      expect(act.result.outcome.effect).toBe('suspected_noop')
+    }
+
+    // Even when text matches cleanly, a different window id must not confirm.
+    currentValue = ''
+    returnedWindowId = sampleWindow().windowId
+    const adapter2 = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => {
+        snapSeq += 1
+        const id = `snap-noop-guard-w-${snapSeq}`
+        return {
+          snapshotId: id,
+          pid: win.pid,
+          windowId: returnedWindowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [
+            {
+              elementIndex: 0n,
+              role: 'text box',
+              depth: 1,
+              elementToken: `${id}:0`,
+              label: 'Editor',
+              value: currentValue,
+              enabled: true,
+              actions: ['set_value'],
+            },
+          ],
+          elementsComplete: true,
+          degraded: false,
+          truncated: false,
+        }
+      },
+      setElementValue: async (): Promise<ComputerActionOutcome> => {
+        currentValue = 'fresh text'
+        returnedWindowId = '999999'
+        return {
+          effect: 'suspected_noop',
+          completion: 'unknown',
+          route: 'accessibility',
+          summary: 'Set value returned suspected_noop.',
+          uncertain: true,
+        }
+      },
+    })
+    const manager2 = new ComputerManager(adapter2)
+    const opened2 = await manager2.openWindow({
+      turnId: 't-noop-guard-2',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    expect(opened2.ok).toBe(true)
+    const ref2 = opened2.ok ? opened2.observation.snapshot.elementList[0]!.ref : ''
+    const act2 = await manager2.act({
+      turnId: 't-noop-guard-2',
+      input: { action: 'type', ref: ref2, text: 'fresh text' },
+      visionConfirmed: false,
+    })
+    expect(act2.ok).toBe(true)
+    if (act2.ok) {
+      expect(act2.result.outcome.effect).toBe('suspected_noop')
+    }
   })
 })

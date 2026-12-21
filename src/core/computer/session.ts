@@ -5,9 +5,13 @@ import { errorMessage } from '../../util/errors.js'
 import { driverErrorInfo, hyprlandPluginLimitation, hyprlandRefusalGuidance, inspectProcessA11yEnv } from './adapter.js'
 import { classifyComputerFailure } from './classify.js'
 import {
+  focusHyprlandWindow,
+  inspectHyprlandWindowWorkspace,
   isHyprlandShortcutFallbackAvailable,
   sendHyprlandShortcut,
   type HyprlandShortcutSender,
+  type HyprlandWindowFocuser,
+  type HyprlandWorkspaceInspector,
 } from './hyprland-shortcut.js'
 import type {
   ComputerActionOutcome,
@@ -176,6 +180,7 @@ export interface ComputerActResult {
 
 const PASSWORD_PATTERN = /\b(password|passcode|pin|secret|otp|one[- ]time|cvv|cvc|card number)\b/i
 const INPUT_ROUTE_REFUSAL_RE = /background|input[_ -]?route|hyprland|wayland|compositor|plugin|unsupported|no[_ -]?route|shortcut|synthetic|client_xwayland|client_not_bound|client_drops_background_keys|primary_target_busy|stale_target|popup_keyboard_grab|window_not_key/i
+const WORKSPACE_REFUSAL_RE = /primary_target_busy|foreground_unavailable|background_unavailable|foreground_primary_binding/i
 
 function isMissingChildWindowError(error: unknown): boolean {
   const info = driverErrorInfo(error)
@@ -353,6 +358,17 @@ function normalizeToken(value: string): string {
   return value.trim().toLowerCase().replace(/\.desktop$/i, '')
 }
 
+function countOccurrences(haystack: string, needle: string): number {
+  if (!needle) return 0
+  let count = 0
+  let index = haystack.indexOf(needle)
+  while (index !== -1) {
+    count += 1
+    index = haystack.indexOf(needle, index + needle.length)
+  }
+  return count
+}
+
 function executableBasename(launchPath: string | undefined): string | null {
   if (!launchPath?.trim()) return null
   const first = launchPath.trim().split(/\s+/)[0] ?? ''
@@ -403,17 +419,23 @@ export class ComputerManager {
   private foregroundKeysUnsupportedLayout = false
   private readonly hyprlandShortcut: HyprlandShortcutSender
   private readonly hyprlandFallbackAvailable: () => boolean
+  private readonly hyprlandWindowFocuser: HyprlandWindowFocuser
+  private readonly hyprlandWorkspaceInspector: HyprlandWorkspaceInspector
 
   constructor(
     adapter: ComputerDriverAdapter,
     options?: {
       sendHyprlandShortcut?: HyprlandShortcutSender
       hyprlandFallbackAvailable?: () => boolean
+      hyprlandWindowFocuser?: HyprlandWindowFocuser
+      hyprlandWorkspaceInspector?: HyprlandWorkspaceInspector
     },
   ) {
     this.adapter = adapter
     this.hyprlandShortcut = options?.sendHyprlandShortcut ?? sendHyprlandShortcut
     this.hyprlandFallbackAvailable = options?.hyprlandFallbackAvailable ?? isHyprlandShortcutFallbackAvailable
+    this.hyprlandWindowFocuser = options?.hyprlandWindowFocuser ?? focusHyprlandWindow
+    this.hyprlandWorkspaceInspector = options?.hyprlandWorkspaceInspector ?? inspectHyprlandWindowWorkspace
   }
 
   /** Serializes every desktop operation across all Sessions in FIFO order. */
@@ -1411,9 +1433,12 @@ export class ComputerManager {
       let stoppedEarly = false
       let usedPixelCoords = false
       let anyRecoveredStaleRef = false
+      let focusedInBatch = false
 
       for (let i = 0; i < steps.length; i += 1) {
         const step = steps[i]!
+        const deliveryMode: ComputerInputDeliveryMode =
+          step.deliveryMode === 'foreground' ? 'foreground' : 'background'
         if (i > 0) {
           if (options.signal?.aborted || lease.revoked) {
             stoppedEarly = true
@@ -1440,6 +1465,20 @@ export class ComputerManager {
             ? { ...betweenCheck.liveWindow, windowId: requestedWinId }
             : betweenCheck.liveWindow
           effectiveStatus = betweenCheck.status
+        }
+
+        if (deliveryMode === 'foreground' && !focusedInBatch) {
+          const focusRes = await this.hyprlandWindowFocuser(currentWindow, options.signal)
+          if (options.signal?.aborted || lease.revoked) {
+            if (stepOutcomes.length === 0) {
+              return { ok: false, error: 'The desktop action was cancelled.' }
+            }
+            stoppedEarly = true
+            break
+          }
+          if (focusRes.ok) {
+            focusedInBatch = true
+          }
         }
 
         const stepResult = await this.dispatchSingleStep(
@@ -1469,8 +1508,6 @@ export class ComputerManager {
         if (stepResult.usedPixelCoords) usedPixelCoords = true
         let outcome = stepResult.outcome
         let recoveredStaleRef = false
-        const deliveryMode: ComputerInputDeliveryMode =
-          step.deliveryMode === 'foreground' ? 'foreground' : 'background'
 
         // Safe single-shot stale_token recovery: only when the SDK explicitly proved
         // the action never started and exactly one non-sensitive element matches role + label.
@@ -1540,6 +1577,21 @@ export class ComputerManager {
             outcome = {
               ...outcome,
               hint: guidance,
+            }
+          }
+        }
+
+        const refusalText = [outcome.errorCode, outcome.error].filter(Boolean).join(' ')
+        if (outcome.effect === 'refused' && WORKSPACE_REFUSAL_RE.test(refusalText)) {
+          const wsInfo = await this.hyprlandWorkspaceInspector(currentWindow, options.signal)
+          if (wsInfo?.differentWorkspace) {
+            const workspaceHint =
+              deliveryMode !== 'foreground'
+                ? `The window is on Hyprland workspace ${wsInfo.windowWorkspaceId} while workspace ${wsInfo.activeWorkspaceId} is active (which commonly triggers primary_target_busy). Prefer an AT-SPI element ref, or ask permission to use delivery_mode: "foreground" to switch to its workspace.`
+                : `The window is on Hyprland workspace ${wsInfo.windowWorkspaceId} while workspace ${wsInfo.activeWorkspaceId} is active, and Hyprland could not bring it forward. Switch to workspace ${wsInfo.windowWorkspaceId} manually or prefer an AT-SPI element ref.`
+            outcome = {
+              ...outcome,
+              hint: workspaceHint,
             }
           }
         }
@@ -1633,6 +1685,7 @@ export class ComputerManager {
         !finalOutcome.error &&
         !finalOutcome.errorCode &&
         fresh?.snapshot &&
+        fresh.window.windowId === currentWindow.windowId &&
         prevSnapshot
       ) {
         const targetRef = steps[0]!.ref?.trim()
@@ -1656,11 +1709,13 @@ export class ComputerManager {
             if (byIdentity.length > 0) candidates = byIdentity
           }
           const refreshedValue = candidates.length === 1 ? candidates[0]!.value : undefined
-          if (
+          const originalValue = originalEl.value ?? ''
+          const typedAdded =
             typeof refreshedValue === 'string' &&
-            refreshedValue.includes(typedText) &&
-            refreshedValue !== originalEl.value
-          ) {
+            refreshedValue !== originalEl.value &&
+            ((refreshedValue === typedText && originalValue !== typedText) ||
+              countOccurrences(refreshedValue, typedText) > countOccurrences(originalValue, typedText))
+          if (typedAdded) {
             finalOutcome = {
               ...finalOutcome,
               effect: 'confirmed',

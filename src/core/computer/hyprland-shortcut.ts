@@ -1,12 +1,35 @@
 import { execFile } from 'node:child_process'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { errorMessage } from '../../util/errors.js'
+import { logDebug } from '../../util/log.js'
 import type { ComputerActionOutcome, DiscoveredWindow } from './types.js'
 
 const execFileAsync = promisify(execFile)
 
 const DISPATCH_TIMEOUT_MS = 2000
 const DISPATCH_MAX_BUFFER = 64 * 1024
+const QUERY_MAX_BUFFER = 1024 * 1024
+const FOCUS_POLL_TIMEOUT_MS = 400
+const FOCUS_POLL_INTERVAL_MS = 50
+const FOCUS_SETTLE_DELAY_MS = 50
+
+export type HyprlandWorkspaceInfo = {
+  activeWorkspaceId: number | null
+  windowWorkspaceId: number | null
+  focused: boolean
+  differentWorkspace: boolean
+}
+
+export type HyprlandWorkspaceInspector = (
+  window: DiscoveredWindow,
+  signal?: AbortSignal,
+) => Promise<HyprlandWorkspaceInfo | null>
+
+export type HyprlandWindowFocuser = (
+  window: DiscoveredWindow,
+  signal?: AbortSignal,
+) => Promise<{ ok: true; alreadyFocused?: boolean } | { ok: false; error: string }>
 
 export type HyprlandShortcutSender = (
   window: DiscoveredWindow,
@@ -81,6 +104,34 @@ function normalizeHyprlandKey(raw: string): { ok: true; key: string } | { ok: fa
 }
 
 /**
+ * Validates and converts a decimal windowId into a Hyprland hexadecimal address.
+ */
+export function formatHyprlandWindowAddress(
+  windowId: string,
+): { ok: true; hexAddress: string } | { ok: false; error: string } {
+  if (!/^\d+$/.test(windowId)) {
+    return { ok: false, error: `Cannot map windowId "${windowId}" to a Hyprland address.` }
+  }
+  return { ok: true, hexAddress: `0x${BigInt(windowId).toString(16)}` }
+}
+
+/**
+ * Validates and builds Hyprland focus dispatch arguments (Lua syntax for 0.57+ and classic fallback).
+ */
+export function formatHyprlandFocusArgs(
+  windowId: string,
+): { ok: true; hexAddress: string; luaArg: string; classicArgs: [string, string] } | { ok: false; error: string } {
+  const addr = formatHyprlandWindowAddress(windowId)
+  if (!addr.ok) return addr
+  return {
+    ok: true,
+    hexAddress: addr.hexAddress,
+    luaArg: `hl.dsp.focus({ window = "address:${addr.hexAddress}" })`,
+    classicArgs: ['focuswindow', `address:${addr.hexAddress}`],
+  }
+}
+
+/**
  * Validates and builds the Lua `hl.dsp.send_shortcut(...)` argument string for a bound Hyprland window.
  */
 export function formatHyprlandShortcutArgs(
@@ -88,9 +139,8 @@ export function formatHyprlandShortcutArgs(
   key: string,
   modifiers?: string[],
 ): { ok: true; luaArg: string; label: string } | { ok: false; error: string } {
-  if (!/^\d+$/.test(windowId)) {
-    return { ok: false, error: `Cannot map windowId "${windowId}" to a Hyprland address.` }
-  }
+  const addr = formatHyprlandWindowAddress(windowId)
+  if (!addr.ok) return addr
   const keyRes = normalizeHyprlandKey(key)
   if (!keyRes.ok) return keyRes
 
@@ -103,15 +153,173 @@ export function formatHyprlandShortcutArgs(
     if (!mods.includes(mapped)) mods.push(mapped)
   }
 
-  const hexAddr = `0x${BigInt(windowId).toString(16)}`
   const modsStr = mods.join(' ')
-  const luaArg = `hl.dsp.send_shortcut({ mods = "${modsStr}", key = "${keyRes.key}", window = "address:${hexAddr}" })`
+  const luaArg = `hl.dsp.send_shortcut({ mods = "${modsStr}", key = "${keyRes.key}", window = "address:${addr.hexAddress}" })`
   const label = [...mods, keyRes.key].join('+')
   return { ok: true, luaArg, label }
 }
 
 export function isHyprlandShortcutFallbackAvailable(): boolean {
   return process.platform === 'linux' && Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE)
+}
+
+function parseNumericId(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+async function queryHyprlandJson(args: string[], signal?: AbortSignal): Promise<unknown> {
+  const { stdout } = await execFileAsync('hyprctl', args, {
+    timeout: DISPATCH_TIMEOUT_MS,
+    maxBuffer: QUERY_MAX_BUFFER,
+    signal,
+  })
+  return JSON.parse(stdout)
+}
+
+function isHyprctlOk(stdout: string, stderr: string): boolean {
+  const combined = `${stdout}\n${stderr}`.trim()
+  return stdout.trim().startsWith('ok') && !/^(error|warning):/im.test(combined)
+}
+
+/**
+ * Inspects the active Hyprland workspace, focused window, and the target window's workspace.
+ * Returns `null` when Hyprland IPC is unavailable or any query/parse fails.
+ */
+export const inspectHyprlandWindowWorkspace: HyprlandWorkspaceInspector = async (window, signal) => {
+  if (!isHyprlandShortcutFallbackAvailable()) return null
+  const addr = formatHyprlandWindowAddress(window.windowId)
+  if (!addr.ok) return null
+  const targetAddr = addr.hexAddress.toLowerCase()
+
+  try {
+    const [activeWorkspaceRaw, activeWindowRaw, clientsRaw] = await Promise.all([
+      queryHyprlandJson(['activeworkspace', '-j'], signal),
+      queryHyprlandJson(['activewindow', '-j'], signal),
+      queryHyprlandJson(['clients', '-j'], signal),
+    ])
+    const activeWorkspace =
+      activeWorkspaceRaw && typeof activeWorkspaceRaw === 'object'
+        ? (activeWorkspaceRaw as { id?: unknown })
+        : null
+    const activeWindow =
+      activeWindowRaw && typeof activeWindowRaw === 'object'
+        ? (activeWindowRaw as { address?: unknown })
+        : null
+    const clients = Array.isArray(clientsRaw) ? clientsRaw : []
+    const matchedClient = clients.find(
+      (entry): entry is { address?: unknown; workspace?: { id?: unknown } } =>
+        Boolean(entry && typeof entry === 'object' && typeof (entry as { address?: unknown }).address === 'string') &&
+        (entry as { address: string }).address.toLowerCase() === targetAddr,
+    )
+
+    const activeWorkspaceId = parseNumericId(activeWorkspace?.id)
+    const windowWorkspaceId = parseNumericId(matchedClient?.workspace?.id)
+    const focused =
+      typeof activeWindow?.address === 'string' && activeWindow.address.toLowerCase() === targetAddr
+    const differentWorkspace =
+      activeWorkspaceId !== null && windowWorkspaceId !== null && activeWorkspaceId !== windowWorkspaceId
+
+    return {
+      activeWorkspaceId,
+      windowWorkspaceId,
+      focused,
+      differentWorkspace,
+    }
+  } catch (error) {
+    logDebug(`computer: hyprland workspace inspection failed: ${errorMessage(error)}`)
+    return null
+  }
+}
+
+/**
+ * Focuses the authorized Hyprland window (switching workspaces if needed) before foreground input.
+ */
+export const focusHyprlandWindow: HyprlandWindowFocuser = async (window, signal) => {
+  if (!isHyprlandShortcutFallbackAvailable()) {
+    return { ok: false, error: 'Hyprland IPC is not available in this session.' }
+  }
+  const formatted = formatHyprlandFocusArgs(window.windowId)
+  if (!formatted.ok) return formatted
+  const targetAddr = formatted.hexAddress.toLowerCase()
+
+  try {
+    const activeWindowRaw = await queryHyprlandJson(['activewindow', '-j'], signal)
+    const activeAddress =
+      activeWindowRaw && typeof activeWindowRaw === 'object'
+        ? (activeWindowRaw as { address?: unknown }).address
+        : undefined
+    if (typeof activeAddress === 'string' && activeAddress.toLowerCase() === targetAddr) {
+      return { ok: true, alreadyFocused: true }
+    }
+  } catch {
+    // Continue to dispatch when pre-check fails.
+  }
+
+  let dispatched = false
+  let lastError = 'hyprctl focus dispatch failed.'
+  try {
+    const { stdout, stderr } = await execFileAsync('hyprctl', ['dispatch', formatted.luaArg], {
+      timeout: DISPATCH_TIMEOUT_MS,
+      maxBuffer: DISPATCH_MAX_BUFFER,
+      signal,
+    })
+    if (isHyprctlOk(stdout, stderr)) {
+      dispatched = true
+    } else {
+      lastError = `hyprctl lua focus failed: ${`${stdout}\n${stderr}`.trim() || 'unexpected output'}`
+    }
+  } catch (error) {
+    lastError = `hyprctl lua focus failed: ${errorMessage(error)}`
+  }
+
+  if (!dispatched) {
+    try {
+      const { stdout, stderr } = await execFileAsync('hyprctl', ['dispatch', ...formatted.classicArgs], {
+        timeout: DISPATCH_TIMEOUT_MS,
+        maxBuffer: DISPATCH_MAX_BUFFER,
+        signal,
+      })
+      if (isHyprctlOk(stdout, stderr)) {
+        dispatched = true
+      } else {
+        return {
+          ok: false,
+          error: `hyprctl focuswindow failed: ${`${stdout}\n${stderr}`.trim() || 'unexpected output'}`,
+        }
+      }
+    } catch (error) {
+      return { ok: false, error: `${lastError}; fallback failed: ${errorMessage(error)}` }
+    }
+  }
+
+  const deadline = Date.now() + FOCUS_POLL_TIMEOUT_MS
+  while (Date.now() <= deadline) {
+    if (signal?.aborted) {
+      return { ok: false, error: 'Hyprland focus check was aborted.' }
+    }
+    try {
+      const activeWindowRaw = await queryHyprlandJson(['activewindow', '-j'], signal)
+      const activeAddress =
+        activeWindowRaw && typeof activeWindowRaw === 'object'
+          ? (activeWindowRaw as { address?: unknown }).address
+          : undefined
+      if (typeof activeAddress === 'string' && activeAddress.toLowerCase() === targetAddr) {
+        await delay(FOCUS_SETTLE_DELAY_MS, undefined, { signal })
+        return { ok: true }
+      }
+    } catch {
+      // Keep polling until deadline.
+    }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    try {
+      await delay(Math.min(FOCUS_POLL_INTERVAL_MS, remaining), undefined, { signal })
+    } catch {
+      return { ok: false, error: 'Hyprland focus check was aborted.' }
+    }
+  }
+
+  return { ok: false, error: 'Hyprland did not focus the target window.' }
 }
 
 /**
@@ -132,7 +340,7 @@ export const sendHyprlandShortcut: HyprlandShortcutSender = async (window, key, 
       signal,
     })
     const combined = `${stdout}\n${stderr}`.trim()
-    if (!stdout.trim().startsWith('ok') || /^(error|warning):/im.test(combined)) {
+    if (!isHyprctlOk(stdout, stderr)) {
       return { ok: false, error: `hyprctl send_shortcut failed: ${combined || 'unexpected output'}` }
     }
     return {
