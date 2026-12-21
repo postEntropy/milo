@@ -256,7 +256,9 @@ function errorOutcome(route: string, label: string, error: unknown): ComputerAct
     uncertain: info.completion === 'unknown',
     ...(info.code ? { errorCode: info.code } : {}),
     error: info.message,
-    ...(info.hint ? { hint: info.hint } : {}),
+    ...(/background_unavailable.*primary_target_busy/i.test(info.message)
+      ? { hint: 'The target is busy. Check its current state before retrying. Prefer an accessibility ref or ask to bring the window forward.' }
+      : info.hint ? { hint: info.hint } : {}),
   }
 }
 
@@ -460,9 +462,13 @@ function parseCuaStatusJson(
   // Announced capabilities decide whether the loaded module actually supports background input or only discovery.
   // Keep top-level `protocol.major` (wire status version) distinct from `input.protocol`.
   const announcesSupportedCapabilities = supportedCapabilities !== null
-  const inputSupportedByCapabilities = hasInputCapability(supportedCapabilities)
+  // Omarchy's v3 candidate lists only discovery on the v2 status channel.
+  // Classify disabled/ABI/protocol issues before treating it as discovery-only.
+  const isV3Candidate = state === 'input_v3_candidate' && input !== null
+  const v3MutationAllowed = capabilities?.mutation === 'trusted_local_per_action'
+  const inputSupportedByCapabilities = isV3Candidate || hasInputCapability(supportedCapabilities)
   const inputEnabledByCapabilities =
-    enabledCapabilities === null ? true : hasInputCapability(enabledCapabilities)
+    isV3Candidate || enabledCapabilities === null || hasInputCapability(enabledCapabilities)
 
   if (announcesSupportedCapabilities && !inputSupportedByCapabilities) {
     return 'loaded_discovery_only'
@@ -519,9 +525,14 @@ function parseCuaStatusJson(
     protocolSupported &&
     input.transport_ready === true &&
     !explicitlyDisabled &&
-    !inputTransportStopped
+    !inputTransportStopped &&
+    (!isV3Candidate || v3MutationAllowed || hasInputCapability(supportedCapabilities))
   ) {
     return 'input_available'
+  }
+
+  if (isV3Candidate && !v3MutationAllowed && !hasInputCapability(supportedCapabilities)) {
+    return 'loaded_discovery_only'
   }
 
   return 'unverified'
@@ -718,23 +729,27 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     }
 
     const asyncOpts = signal ? { signal } : undefined
-    let sdkVersion: string | null = null
-    try {
-      const meta = await driver.metadata(asyncOpts)
-      sdkVersion = meta.driverVersion || null
-    } catch {
-      sdkVersion = null
-    }
-
+    const [metadata, permissions, report, plugin] = await Promise.allSettled([
+      driver.metadata(asyncOpts),
+      driver.callTool('check_permissions', '{}', asyncOpts),
+      driver.callTool('health_report', '{}', asyncOpts),
+      probeHyprlandPluginStatus(this.probeDeps, signal),
+    ])
+    signal?.throwIfAborted()
+    if (plugin.status === 'rejected') throw plugin.reason
+    const hyprlandPluginState = plugin.value
+    const sdkVersion = metadata.status === 'fulfilled' ? metadata.value.driverVersion || null : null
+    const limitations: string[] = []
+    if (metadata.status === 'rejected') limitations.push(`Driver metadata unavailable: ${errorMessage(metadata.reason)}`)
     let atspiAvailable = false
     let waylandEnabled = false
     let xsendEvent = false
     let screenCaptureAvailable = false
     let windowScopedPointer = false
-    const limitations: string[] = []
 
     try {
-      const perms = await driver.callTool('check_permissions', '{}', asyncOpts)
+      if (permissions.status === 'rejected') throw permissions.reason
+      const perms = permissions.value
       if (perms.structuredJson) {
         const parsed = JSON.parse(perms.structuredJson) as Record<string, unknown>
         atspiAvailable = parsed.atspi === true
@@ -746,7 +761,8 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     }
 
     try {
-      const health = await driver.callTool('health_report', '{}', asyncOpts)
+      if (report.status === 'rejected') throw report.reason
+      const health = report.value
       if (health.structuredJson) {
         const parsed = JSON.parse(health.structuredJson) as {
           checks?: Array<{ name?: string; status?: string; message?: string }>
@@ -769,7 +785,6 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
       limitations.push(`Health probe failed: ${errorMessage(error)}`)
     }
 
-    const hyprlandPluginState = await probeHyprlandPluginStatus(this.probeDeps, signal)
     const hyprlandPlugin = hyprlandPluginState === 'input_available'
     const hyprlandLimitation = hyprlandPluginLimitation(hyprlandPluginState)
     if (hyprlandLimitation) {
@@ -913,6 +928,7 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
           }
         : undefined
 
+    const sensitiveObsPattern = /\b(password|passcode|pin|secret|otp|one[- ]time|cvv|cvc|card number)\b/i
     const observationsText =
       state.observations && state.observations.length > 0
         ? state.observations
@@ -920,7 +936,11 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
             .map((obs) => {
               const bits = [obs.role]
               if (obs.label) bits.push(`"${obs.label}"`)
-              if (obs.value) bits.push(`=${obs.value}`)
+              if (obs.value) {
+                const isSensitive =
+                  obs.role.toLowerCase().includes('password') || sensitiveObsPattern.test(obs.label ?? '')
+                bits.push(isSensitive ? '[filled]' : `=${obs.value}`)
+              }
               return bits.join(' ')
             })
             .join('\n')
@@ -939,7 +959,7 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
         depth: el.depth,
         ...(el.elementToken ? { elementToken: el.elementToken } : {}),
         ...(el.label !== undefined ? { label: el.label } : {}),
-        ...(el.value !== undefined ? { value: el.value } : {}),
+        ...(el.value !== undefined && !el.isPassword ? { value: el.value } : {}),
         ...(el.enabled !== undefined ? { enabled: el.enabled } : {}),
         ...(el.selected !== undefined ? { selected: el.selected } : {}),
         ...(el.isPassword !== undefined ? { isPassword: el.isPassword } : {}),

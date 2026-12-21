@@ -57,6 +57,9 @@ export function formatObservation(obs: ComputerObservationResult, includeModelIm
   if (inputLimitations && inputLimitations.length > 0) {
     header.push(`Input limitations: ${inputLimitations.join(' ')}`)
   }
+  if (snapshot.screenshot && !snapshot.screenshot.frameValid) {
+    header.push('The screenshot was invalid. Use accessibility refs or take a fresh snapshot.')
+  }
   if (snapshot.degraded) {
     header.push(`Warning: degraded accessibility tree${snapshot.degradedReason ? ` — ${snapshot.degradedReason}` : ''}`)
   }
@@ -80,14 +83,14 @@ export function formatObservation(obs: ComputerObservationResult, includeModelIm
   const persistedContent = [
     `Observed "${win.title || '(untitled)'}" (${win.appName}, windowId ${win.windowId})`,
     `capture ${snapshot.captureId}, ${snapshot.elementList.length} elements`,
-    snapshot.screenshot && includeModelImage ? 'screenshot sent in-turn' : 'accessibility tree only',
+    snapshot.screenshot?.frameValid && includeModelImage ? 'screenshot sent in-turn' : 'accessibility tree only',
     snapshot.degraded ? 'degraded' : null,
   ]
     .filter(Boolean)
     .join(' · ')
 
   const images =
-    includeModelImage && snapshot.screenshot
+    includeModelImage && snapshot.screenshot?.frameValid
       ? [{ mimeType: snapshot.screenshot.mimeType, data: snapshot.screenshot.data }]
       : undefined
 
@@ -423,7 +426,7 @@ function computerActTool(manager: ComputerManager): Tool<ComputerActArgs> {
           statusLines.push(`Action: ${outcome.effect}${codeTag} (completion: ${outcome.completion}) via ${outcome.route} — ${outcome.summary}`)
         }
 
-        if (outcome.uncertain || outcome.completion === 'unknown') {
+        if (snapshot && (outcome.uncertain || outcome.completion === 'unknown')) {
           statusLines.push('Delivery is unknown/uncertain: inspect the refreshed window state below before considering any retry or next action.')
         }
         if (outcome.effect !== 'refused' && outcome.error) statusLines.push(`Error: ${outcome.error}`)
@@ -437,7 +440,7 @@ function computerActTool(manager: ComputerManager): Tool<ComputerActArgs> {
         const persistedSummary = [
           `computer_act (${actionLabel}) on "${win.title || '(untitled)'}" (${win.appName}): ${outcome.effect}${codeTag} (${outcome.completion}) via ${outcome.route}`,
           stoppedEarly ? '(stopped early)' : null,
-          outcome.uncertain || outcome.completion === 'unknown' ? '(unknown delivery, state re-inspected)' : null,
+          outcome.uncertain || outcome.completion === 'unknown' ? (snapshot ? '(unknown delivery, state re-inspected)' : '(unknown delivery)') : null,
           outcome.error ? `— ${outcome.error}` : null,
           outcome.effect === 'refused' && outcome.hint && outcome.hint !== refusalReason ? `Guidance: ${outcome.hint}` : null,
         ]
@@ -445,10 +448,12 @@ function computerActTool(manager: ComputerManager): Tool<ComputerActArgs> {
           .join(' ')
 
         if (!snapshot) {
+          const reason = res.result.refreshError ?? 'No window state was returned.'
+          statusLines.push(`Window refresh failed: ${reason} Check the window before repeating any action.`)
           return {
             content: statusLines.join('\n'),
-            persistedContent: persistedSummary,
-            isError: outcome.effect === 'refused',
+            persistedContent: `${persistedSummary} (window refresh failed)`,
+            isError: true,
           }
         }
 

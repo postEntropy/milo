@@ -745,6 +745,51 @@ describe('Computer Use capability', () => {
     if (!afterRelease.ok) expect(afterRelease.error).toContain('computer_open')
   })
 
+  it('reports failed refreshes without repeating the click or claiming the state was inspected', async () => {
+    const adapter = makeFakeAdapter()
+    const manager = new ComputerManager(adapter)
+    const ctx = {
+      cwd: process.cwd(), turnId: 'refresh', computer: manager, computerAllowed: true,
+      visionConfirmed: true, signal: new AbortController().signal,
+    }
+    await manager.openWindow({ turnId: ctx.turnId, expectedWindow: sampleWindow(), visionConfirmed: true })
+    vi.mocked(adapter.getWindowState).mockRejectedValueOnce(new Error('Capture timed out'))
+    const act = createToolRegistry({ computer: manager }).get('computer_act')!
+    const result = await act.execute({ action: 'click', ref: 'c1' }, ctx)
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain('Capture timed out')
+    expect(result.persistedContent).toContain('window refresh failed')
+    expect(adapter.clickElement).toHaveBeenCalledTimes(1)
+    expect(manager.currentSnapshot(ctx.turnId)).toBeNull()
+  })
+
+  it('stops and inspects a stale desktop target without replaying input or changing focus', async () => {
+    const adapter = makeFakeAdapter({
+      clickElement: async () => ({
+        effect: 'unverifiable', completion: 'unknown', route: 'synthetic_events',
+        summary: 'Coordinate click outcome unknown', error: 'background_unavailable (stale_target)', uncertain: true,
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    const turnId = 'stale'
+    await manager.openWindow({ turnId, expectedWindow: sampleWindow(), visionConfirmed: false })
+    const result = await manager.act({ turnId, input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
+    expect(result.ok && result.result.outcome.hint).toContain('Do not repeat')
+    expect(adapter.clickElement).toHaveBeenCalledTimes(1)
+    expect(adapter.getWindowState).toHaveBeenCalledTimes(2)
+  })
+
+  it('discards a capture from another window and revokes access', async () => {
+    const adapter = makeFakeAdapter()
+    const manager = new ComputerManager(adapter)
+    const wrong = await adapter.getWindowState(sampleWindow({ pid: 123 }), { includeScreenshot: true })
+    vi.mocked(adapter.getWindowState).mockResolvedValueOnce(wrong)
+    await expect(manager.openWindow({
+      turnId: 'wrong', expectedWindow: sampleWindow(), visionConfirmed: true,
+    })).rejects.toThrow(/different window/)
+    expect(manager.boundWindow('wrong')).toBeNull()
+  })
+
   it('re-inspects state when delivery is uncertain and reports unavailable backends', async () => {
     const adapter = makeFakeAdapter({
       clickElement: async () => ({
@@ -1987,6 +2032,22 @@ describe('Computer Use capability', () => {
     expect(hyprlandPluginLimitation(inputAvailable)).toBeNull()
     expect(OMARCHY_ACTIVATION_GUIDE).toBe('https://github.com/omacom/omarchy-pkgs/blob/master/pkgbuilds/cua-hyprland-plugin/README.md')
 
+    const candidate = {
+      ...readyPayload,
+      state: 'input_v3_candidate',
+      capabilities: { supported: ['discovery'], enabled: ['discovery'], mutation: 'trusted_local_per_action' },
+    }
+    for (const [payload, expected] of [
+      [candidate, 'input_available'],
+      [{ ...candidate, abi: { match: false } }, 'loaded_abi_mismatch'],
+      [{ ...candidate, input: { ...candidate.input, protocol: 2 } }, 'loaded_unsupported_protocol'],
+      [{ ...candidate, input: { ...candidate.input, transport_ready: false } }, 'loaded_transport_stopped'],
+      [{ ...candidate, input: { ...candidate.input, test_only: true } }, 'unverified'],
+      [{ ...candidate, configured: false }, 'loaded_disabled'],
+    ] as const) {
+      expect(await probeWith(async () => ({ stdout: JSON.stringify(payload), stderr: '' }))).toBe(expected)
+    }
+
     // 5. Failed probe (socket error / timeout / invalid JSON): status could not be verified.
     const socketFailed = await probeWith(async () => {
       throw new Error("Couldn't connect to Hyprland socket")
@@ -2813,7 +2874,7 @@ describe('Computer Use capability', () => {
       ctx,
     )
 
-    expect(res.isError).toBe(false)
+    expect(res.isError).toBeFalsy()
     expect(adapter.clickElement).toHaveBeenCalledTimes(1)
     expect(adapter.setElementValue).toHaveBeenCalledTimes(1)
     expect(adapter.pressKey).toHaveBeenCalledTimes(1)
@@ -3239,7 +3300,7 @@ describe('Computer Use capability', () => {
       },
       ctx,
     )
-    expect(res.isError).toBe(false)
+    expect(res.isError).toBeFalsy()
     expect(adapter.pressKey).toHaveBeenCalledWith(
       expect.anything(),
       'Tab',
@@ -3881,5 +3942,42 @@ describe('Computer Use capability', () => {
     expect(denyAsk).toHaveBeenCalledTimes(1)
     expect(denyManager.boundWindow('turn-run-deny')).toBeNull()
     expect(denyManager.takePendingOpen('turn-run-deny')).toBeUndefined()
+  })
+
+  it('redacts values of sensitive desktop fields in formatted observations', async () => {
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win) => ({
+        snapshotId: 'snap-sensitive',
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        degraded: false,
+        truncated: false,
+        elements: [
+          { elementIndex: 0n, role: 'password text', depth: 0, label: 'Password', value: 'fict-pass-9999', isPassword: true },
+          { elementIndex: 1n, role: 'text', depth: 0, label: 'One-time code', value: '000123' },
+          { elementIndex: 2n, role: 'text', depth: 0, label: 'Search', value: 'hello world' },
+        ],
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+    const openTool = registry.get('computer_open')!
+    const res = await openTool.execute(
+      { windowId: '94321041156240' },
+      {
+        cwd: process.cwd(),
+        turnId: 'turn-sens',
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      },
+    )
+    expect(res.isError).toBeFalsy()
+    expect(res.content).not.toContain('fict-pass-9999')
+    expect(res.content).not.toContain('000123')
+    expect(res.content).toContain('[filled]')
+    expect(res.content).toContain('value="hello world"')
   })
 })

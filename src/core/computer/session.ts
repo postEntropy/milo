@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { errorMessage } from '../../util/errors.js'
 import { hyprlandPluginLimitation, hyprlandRefusalGuidance } from './adapter.js'
@@ -124,6 +125,7 @@ export interface ComputerActResult {
   stoppedEarly?: boolean
   usedPixelCoords?: boolean
   snapshot: BoundSnapshot | null
+  refreshError?: string
   insufficientEvidence?: string
 }
 
@@ -843,11 +845,11 @@ export class ComputerManager {
         // Wait briefly for windows that can be confidently associated with the approved app.
         let associated: DiscoveredWindow[] = []
         let unassociated: DiscoveredWindow[] = []
-        for (let attempt = 0; attempt < 15; attempt += 1) {
+        for (let attempt = 0; attempt <= 15; attempt += 1) {
           if (options.signal?.aborted) {
             return { ok: false, error: 'The turn was stopped while waiting for the application window.' }
           }
-          await new Promise((resolve) => setTimeout(resolve, 200))
+          if (attempt > 0) await delay(200, undefined, { signal: options.signal })
           const now = await this.adapter.listWindows(options.signal)
           const fresh = now.filter((w) => !beforeIds.has(w.windowId))
           if (fresh.length === 0) continue
@@ -1084,6 +1086,12 @@ export class ComputerManager {
           }
         }
 
+        if (/\bstale_target\b/i.test([outcome.errorCode, outcome.error, outcome.summary].join(' '))) {
+          outcome = {
+            ...outcome,
+            hint: 'The desktop backend could not verify the target. Check the refreshed window before doing anything else. Do not repeat the input. Use an accessibility ref if available or ask before bringing the window forward.',
+          }
+        }
         stepOutcomes.push({ step: i + 1, action: step.action, outcome })
 
         if (outcome.effect === 'refused' || outcome.uncertain || outcome.completion !== 'completed') {
@@ -1096,14 +1104,19 @@ export class ComputerManager {
 
       // Inspect fresh state once after the action (or batch), especially when delivery is unknown/uncertain.
       let fresh: ComputerObservationResult | null = null
-      if (!options.signal?.aborted && !lease.revoked) {
+      let refreshError: string | undefined
+      if (options.signal?.aborted || lease.revoked) {
+        refreshError = 'Desktop access ended before the window could be checked.'
+      } else {
         try {
           const stillThere = await this.verifyLeaseAndWindow(options.turnId, options.signal)
           if (stillThere.ok) {
             fresh = await this.captureForLease(lease, effectiveStatus, options.visionConfirmed, options.signal)
+          } else {
+            refreshError = stillThere.error
           }
-        } catch {
-          fresh = null
+        } catch (error) {
+          refreshError = errorMessage(error)
         }
       }
 
@@ -1115,6 +1128,7 @@ export class ComputerManager {
           ...(steps.length > 1 ? { stepOutcomes, stoppedEarly } : {}),
           ...(usedPixelCoords ? { usedPixelCoords: true } : {}),
           snapshot: fresh?.snapshot ?? null,
+          ...(refreshError ? { refreshError } : {}),
           ...(fresh?.insufficientEvidence ? { insufficientEvidence: fresh.insufficientEvidence } : {}),
         },
       }
@@ -1330,6 +1344,7 @@ export class ComputerManager {
       return { ok: false, error: status.reason ?? `Computer Use is unavailable: ${status.summary}` }
     }
     const windows = await this.adapter.listWindows(signal)
+    if (lease.revoked || signal?.aborted) return { ok: false, error: 'Desktop access ended during the window check.' }
     const liveWindow = windows.find((w) => w.windowId === lease.window.windowId && w.pid === lease.window.pid)
     if (!liveWindow) {
       this.releaseTurn(turnId)
@@ -1374,6 +1389,12 @@ export class ComputerManager {
       signal,
     )
 
+    if (lease.revoked || signal?.aborted) throw new Error('Desktop access ended during capture.')
+    if (raw.pid !== lease.window.pid || raw.windowId !== lease.window.windowId) {
+      this.releaseTurn(lease.turnId)
+      throw new Error('The driver captured a different window. Access revoked. Call computer_open again.')
+    }
+
     const elements = new Map<string, WindowElementRef>()
     const elementList: WindowElementRef[] = []
     for (const el of raw.elements) {
@@ -1384,6 +1405,7 @@ export class ComputerManager {
     }
 
     const treeText = formatElementsTree(elementList, raw)
+    const sparse = !elementList.some(e => e.actions?.length || (e.elementToken && e.role !== 'window'))
     const snapshot: BoundSnapshot = {
       captureId: raw.snapshotId,
       capturedAt: Date.now(),
@@ -1396,8 +1418,8 @@ export class ComputerManager {
       elementList,
       treeText,
       ...(raw.observationsText ? { observationsText: raw.observationsText } : {}),
-      degraded: raw.degraded,
-      ...(raw.degradedReason ? { degradedReason: raw.degradedReason } : {}),
+      degraded: raw.degraded || sparse,
+      ...(raw.degradedReason || sparse ? { degradedReason: raw.degradedReason || 'Too few interactive controls' } : {}),
       truncated: raw.truncated,
       ...(raw.truncationReason ? { truncationReason: raw.truncationReason } : {}),
       ...(raw.screenshot ? { screenshot: raw.screenshot } : {}),
@@ -1406,12 +1428,10 @@ export class ComputerManager {
     lease.snapshot = snapshot
 
     let insufficientEvidence: string | undefined
-    if (!wantScreenshot) {
-      const actionableCount = elementList.filter((e) => e.elementToken || (e.actions && e.actions.length > 0)).length
-      if (snapshot.degraded || elementList.length <= 1 || actionableCount === 0) {
-        insufficientEvidence =
-          'The active model does not have confirmed vision support, and the accessibility tree for this window is degraded or exposes insufficient interactive controls to verify or drive it reliably.'
-      }
+    if (snapshot.degraded && !snapshot.screenshot?.frameValid) {
+      insufficientEvidence = wantScreenshot
+        ? 'No valid screenshot was returned and the accessibility tree may be incomplete. Take a fresh snapshot before acting.'
+        : 'The accessibility tree exposes insufficient interactive controls. A valid screenshot and a model with confirmed vision support may be needed.'
     }
 
     const inputLimitations: string[] = []
@@ -1465,8 +1485,14 @@ function formatElementsTree(elements: WindowElementRef[], raw: RawWindowState): 
     const indent = '  '.repeat(Math.min(el.depth, 8))
     const parts = [`${indent}${el.ref}`, el.role]
     if (el.label) parts.push(`"${el.label.replace(/\s+/g, ' ').slice(0, 120)}"`)
-    if (el.isPassword) parts.push('<password field — Milo will not fill this>')
-    else if (el.value !== undefined && el.value !== '') {
+    if (isSensitiveElement(el)) {
+      if (el.value !== undefined && el.value !== '') parts.push('[filled]')
+      parts.push(
+        el.isPassword || el.role.toLowerCase().includes('password')
+          ? '<password field — Milo will not fill this>'
+          : '<sensitive field — Milo will not fill this>',
+      )
+    } else if (el.value !== undefined && el.value !== '') {
       parts.push(`value="${el.value.replace(/\s+/g, ' ').slice(0, 80)}"`)
     }
     if (el.enabled === false) parts.push('[disabled]')
