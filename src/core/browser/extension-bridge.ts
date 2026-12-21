@@ -106,11 +106,13 @@ export class BrowserExtensionBridge {
   private readonly pending = new Map<string, PendingRpc>()
   private readonly stateFile?: string
   private lastSeenState: ExtensionLastSeen | null = null
+  private persistedLastSeen: ExtensionLastSeen | null = null
 
   constructor(options?: { stateFile?: string }) {
     this.stateFile = options?.stateFile
     if (this.stateFile) {
       this.lastSeenState = readExtensionLastSeen(this.stateFile)
+      this.persistedLastSeen = this.lastSeenState
     }
   }
 
@@ -391,14 +393,19 @@ export class BrowserExtensionBridge {
         this.browser = message.browser
         this.autoAttach = message.autoAttach === true
         this.welcomed = true
-        this.lastSeenState = {
+        const nextLastSeen: ExtensionLastSeen = {
           browser: message.browser,
           ...(message.extensionVersion ? { extensionVersion: message.extensionVersion } : {}),
         }
-        if (this.stateFile) {
+        this.lastSeenState = nextLastSeen
+        const needsPersist =
+          this.persistedLastSeen?.browser !== nextLastSeen.browser ||
+          this.persistedLastSeen?.extensionVersion !== nextLastSeen.extensionVersion
+        if (this.stateFile && needsPersist) {
           try {
             mkdirSync(path.dirname(this.stateFile), { recursive: true })
-            writeFileAtomicSync(this.stateFile, `${JSON.stringify(this.lastSeenState, null, 2)}\n`, 0o600)
+            writeFileAtomicSync(this.stateFile, `${JSON.stringify(nextLastSeen, null, 2)}\n`, 0o600)
+            this.persistedLastSeen = nextLastSeen
           } catch (error) {
             logDebug(`browser-ext: failed to persist extension state: ${errorMessage(error)}`)
           }

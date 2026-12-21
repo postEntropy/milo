@@ -389,4 +389,139 @@ describe('BrowserSession lifecycle and request interception', () => {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()))
     }
   })
+
+  it('never collides refs across frames when query filters listener-discovered elements', async () => {
+    const { createServer } = await import('node:http')
+    const { WebSocketServer } = await import('ws')
+
+    const wss = new WebSocketServer({ noServer: true })
+    const httpServer = createServer((req, res) => {
+      if (req.url === '/json/version') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/browser` }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    httpServer.on('upgrade', (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req))
+    })
+
+    let describeCall = 0
+    let evalCall = 0
+    let wsClient: import('ws').WebSocket | null = null
+    wss.on('connection', (socket) => {
+      wsClient = socket
+      socket.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as {
+          id: number
+          method: string
+          params?: Record<string, unknown>
+        }
+        let result: Record<string, unknown> = {}
+        if (msg.method === 'Target.createTarget') result = { targetId: 't1' }
+        else if (msg.method === 'Target.attachToTarget') {
+          result = { sessionId: 's1' }
+        } else if (msg.method === 'Runtime.enable') {
+          wsClient?.send(JSON.stringify({
+            method: 'Runtime.executionContextCreated',
+            sessionId: 's1',
+            params: {
+              context: { id: 1, name: '', auxData: { isDefault: true, frameId: 'f1' } },
+            },
+          }))
+          wsClient?.send(JSON.stringify({
+            method: 'Runtime.executionContextCreated',
+            sessionId: 's1',
+            params: {
+              context: { id: 2, name: '', auxData: { isDefault: true, frameId: 'f2' } },
+            },
+          }))
+        } else if (msg.method === 'Page.getFrameTree') {
+          result = { frameTree: { frame: { id: 'f1', url: 'https://example.com/' } } }
+        } else if (msg.method === 'Browser.getVersion') {
+          result = { product: 'Chrome/test' }
+        } else if (msg.method === 'Runtime.evaluate') {
+          const expr = String(msg.params?.expression ?? '')
+          if (expr === 'document.body') {
+            result = { result: { objectId: 'body-obj' } }
+          } else {
+            evalCall += 1
+            const frame = evalCall === 1 ? 'main' : 'iframe'
+            result = {
+              result: {
+                value: {
+                  url: 'https://example.com/',
+                  title: 'Test',
+                  heading: '',
+                  text: '',
+                  textTruncated: false,
+                  frame,
+                  elements: [],
+                  more: false,
+                },
+              },
+            }
+          }
+        } else if (msg.method === 'DOM.getDocument') {
+          result = { root: { nodeId: 1 } }
+        } else if (msg.method === 'DOMDebugger.getEventListeners') {
+          result = {
+            listeners: [{ type: 'click', backendNodeId: 10 }, { type: 'click', backendNodeId: 11 }],
+          }
+        } else if (msg.method === 'DOM.resolveNode') {
+          result = { object: { objectId: `node-${String(msg.params?.backendNodeId)}` } }
+        } else if (msg.method === 'Runtime.callFunctionOn') {
+          describeCall += 1
+          const args = (msg.params?.arguments as Array<{ value?: number }>) ?? []
+          const baseArg = args[1]?.value ?? 0
+          if (describeCall === 1) {
+            // Frame 1 allocates r1 (filtered out) and r2 (matches "target").
+            result = {
+              result: {
+                value: [
+                  { ref: `r${baseArg + 1}`, role: 'button', name: 'Other', state: 'clickable', sensitive: null },
+                  { ref: `r${baseArg + 2}`, role: 'button', name: 'Target One', state: 'clickable', sensitive: null },
+                ],
+              },
+            }
+          } else {
+            // Frame 2 must start after r2 (baseArg >= 2), allocating r3 and r4.
+            result = {
+              result: {
+                value: [
+                  { ref: `r${baseArg + 1}`, role: 'button', name: 'Target Two', state: 'clickable', sensitive: null },
+                  { ref: `r${baseArg + 2}`, role: 'button', name: 'Other Two', state: 'clickable', sensitive: null },
+                ],
+              },
+            }
+          }
+        }
+        socket.send(JSON.stringify({ id: msg.id, result }))
+      })
+    })
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
+    const addr = httpServer.address()
+    const port = typeof addr === 'object' && addr ? addr.port : 0
+    const session = new BrowserSession({
+      cdpUrl: `http://127.0.0.1:${port}`,
+      profileDir: '/tmp/milo-test-profile-multiframe',
+    })
+
+    try {
+      await session.start()
+      const observation = await session.observe(new AbortController().signal, { query: 'target' })
+      expect(observation.elements.map((e) => [e.ref, e.name])).toEqual([
+        ['r2', 'Target One'],
+        ['r3', 'Target Two'],
+      ])
+      expect(session.elementFor('r2')?.name).toBe('Target One')
+      expect(session.elementFor('r3')?.name).toBe('Target Two')
+    } finally {
+      await session.close()
+      wss.close()
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()))
+    }
+  })
 })

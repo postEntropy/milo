@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -700,13 +700,67 @@ describe('system prompt lent tab line', () => {
         extensionVersion: '0.1.3',
       })
       expect(first.lastSeen()).toEqual({ browser: 'firefox', extensionVersion: '0.1.3' })
+      const firstIno = statSync(stateFile).ino
+
+      // Repeating an identical hello (e.g., 20s heartbeat) must not rewrite the state file.
+      socket.receive({
+        type: 'hello',
+        version: BROWSER_EXT_PROTOCOL_VERSION,
+        browser: 'firefox',
+        extensionVersion: '0.1.3',
+      })
+      expect(statSync(stateFile).ino).toBe(firstIno)
+
+      // A version change must persist the updated state.
+      socket.receive({
+        type: 'hello',
+        version: BROWSER_EXT_PROTOCOL_VERSION,
+        browser: 'firefox',
+        extensionVersion: '0.1.4',
+      })
+      expect(first.lastSeen()).toEqual({ browser: 'firefox', extensionVersion: '0.1.4' })
 
       const restarted = new BrowserExtensionBridge({ stateFile })
       expect(restarted.status()).toEqual({ state: 'disconnected' })
-      expect(restarted.lastSeen()).toEqual({ browser: 'firefox', extensionVersion: '0.1.3' })
+      expect(restarted.lastSeen()).toEqual({ browser: 'firefox', extensionVersion: '0.1.4' })
 
       writeFileSync(stateFile, '{not-json', 'utf8')
       expect(readExtensionLastSeen(stateFile)).toBeNull()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('retries persisting last seen extension on identical heartbeat after a transient write failure', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'milo-ext-retry-'))
+    const blocker = path.join(dir, 'browser')
+    const stateFile = path.join(blocker, 'extension-state.json')
+    try {
+      // Block directory creation so the initial persist fails transiently.
+      writeFileSync(blocker, 'block', 'utf8')
+      const bridge = new BrowserExtensionBridge({ stateFile })
+      const socket = new FakeSocket()
+      bridge.attach(socket)
+
+      const hello = {
+        type: 'hello' as const,
+        version: BROWSER_EXT_PROTOCOL_VERSION,
+        browser: 'firefox' as const,
+        extensionVersion: '0.1.4',
+      }
+      socket.receive(hello)
+      expect(bridge.lastSeen()).toEqual({ browser: 'firefox', extensionVersion: '0.1.4' })
+      expect(readExtensionLastSeen(stateFile)).toBeNull()
+
+      // Clear the blocker and send an identical heartbeat; persistence must retry and succeed.
+      rmSync(blocker, { force: true })
+      socket.receive(hello)
+      expect(readExtensionLastSeen(stateFile)).toEqual({ browser: 'firefox', extensionVersion: '0.1.4' })
+      const savedIno = statSync(stateFile).ino
+
+      // Once persisted, another identical heartbeat does not rewrite.
+      socket.receive(hello)
+      expect(statSync(stateFile).ino).toBe(savedIno)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

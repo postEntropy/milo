@@ -355,17 +355,19 @@ export class BrowserSession {
 
         // Then what the markup does not name but a press does reach.
         const remaining = MAX_ELEMENTS - (base - this.refCounter)
-        const unnamed = remaining > 0
-          ? (await this.pressableWithoutMarkup(realm, base, remaining, signal)).filter((el) =>
-              matchesElementQuery(el, options?.query),
-            )
+        const rawUnnamed = remaining > 0
+          ? await this.pressableWithoutMarkup(realm, base, remaining, signal)
           : []
+        const unnamed = options?.query
+          ? rawUnnamed.filter((el) => matchesElementQuery(el, options.query))
+          : rawUnnamed
         for (const element of unnamed) {
           value.elements.push(element)
           this.refs.set(element.ref, { nonce: this.nonce, sessionId: realm.sessionId, contextId: realm.contextId })
           this.elements.set(element.ref, element)
         }
-        base += unnamed.length
+        // Advance by every ref allocated in the realm, not just those matching query.
+        base += rawUnnamed.length
         frames.push(value)
       } catch (error) {
         unread.push(`${label}: ${errorMessage(error)}`)
