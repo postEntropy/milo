@@ -154,6 +154,12 @@ function computerListTool(manager: ComputerManager): Tool<ComputerListArgs> {
     async execute(args, ctx) {
       const ineligible = checkEligibility(ctx)
       if (ineligible) return { content: ineligible, isError: true }
+      if (args.query?.trim().toLowerCase() === '[redacted]') {
+        return {
+          content: 'Do not pass the persistence placeholder "[redacted]" as query; pass a real app or window filter or omit query.',
+          isError: true,
+        }
+      }
 
       try {
         const res = await manager.list(args.query, ctx.signal)
@@ -316,6 +322,12 @@ function computerSnapshotTool(manager: ComputerManager): Tool<ComputerSnapshotAr
     async execute(args, ctx) {
       const ineligible = checkEligibility(ctx)
       if (ineligible) return { content: ineligible, isError: true }
+      if (args.query?.trim().toLowerCase() === '[redacted]') {
+        return {
+          content: 'Do not pass the persistence placeholder "[redacted]" as query; pass a real element filter or omit query.',
+          isError: true,
+        }
+      }
 
       try {
         if (args.zoom) {

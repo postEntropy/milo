@@ -5625,4 +5625,29 @@ describe('Computer Use capability', () => {
     expect(sanitized.app).toBe('Notes')
     expect(sanitized.delivery_mode).toBe('background')
   })
+
+  it('keeps normal computer_list queries while redacting secrets and rejects literal [redacted] queries', async () => {
+    const fakeKey = `sk-${'ant-api03-abcdefghijklmnopqrstuvwxyz0123456789'}`
+    expect(sanitizeToolArgsForPersistence('computer_list', { query: 'firefox' })).toEqual({ query: 'firefox' })
+    const secretQuery = sanitizeToolArgsForPersistence('computer_list', { query: fakeKey }) as Record<string, unknown>
+    expect(secretQuery.query).not.toContain(fakeKey)
+
+    const manager = new ComputerManager(makeFakeAdapter())
+    const registry = createToolRegistry({ computer: manager })
+    const ctx = {
+      cwd: process.cwd(),
+      turnId: 'turn-redacted-query',
+      computer: manager,
+      computerAllowed: true,
+      visionConfirmed: false,
+      signal: new AbortController().signal,
+    }
+    const listRes = await registry.get('computer_list')!.execute({ query: '[redacted]' }, ctx)
+    expect(listRes.isError).toBe(true)
+    expect(listRes.content).toContain('persistence placeholder')
+
+    const snapRes = await registry.get('computer_snapshot')!.execute({ query: '[redacted]' }, ctx)
+    expect(snapRes.isError).toBe(true)
+    expect(snapRes.content).toContain('persistence placeholder')
+  })
 })
