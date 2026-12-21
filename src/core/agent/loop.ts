@@ -87,7 +87,7 @@ export interface RunAgentOptions {
   provider: Provider
   model: string
   system?: string
-  systemDynamic?: string
+  systemDynamic?: string | (() => string | undefined)
   cacheKey?: string
   tools: ToolSpec[]
   registry: ToolRegistry
@@ -259,6 +259,8 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
       }
     : undefined
 
+  const resolveDynamic = (): string | undefined =>
+    typeof options.systemDynamic === 'function' ? options.systemDynamic() : options.systemDynamic
   if (trackTurnJobs) jobs!.beginTurn(turnId!, toolContext.sessionId)
   try {
   for (let step = 0; step < maxSteps; step += 1) {
@@ -287,7 +289,8 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
       }
     }
 
-    const systemDynamic = guidance ? [options.systemDynamic, guidance].filter(Boolean).join('\n\n') : options.systemDynamic
+    const baseDynamic = resolveDynamic()
+    const systemDynamic = guidance ? [baseDynamic, guidance].filter(Boolean).join('\n\n') : baseDynamic
     guidance = undefined
     const parts: ContentPart[] = []
     const toolCalls: { id: string; name: string; args: unknown }[] = []
@@ -651,7 +654,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
   // out: a written-out tool call arrives over several deltas, and a piece of one
   // is not something a surface can read.
   const reason = stalled ? 'Repeated actions produced no progress.' : 'You have run out of steps for this turn.'
-  const closingDynamic = [options.systemDynamic, reason, CLOSING_REQUEST].filter(Boolean).join('\n\n')
+  const closingDynamic = [resolveDynamic(), reason, CLOSING_REQUEST].filter(Boolean).join('\n\n')
   let rawClosing = ''
   const closingFence = options.genui ? new GenUiFence({ drafts: true }) : null
   const closingThoughts: ReasoningPart[] = []

@@ -3,7 +3,7 @@
   "name": "Milo Browser Bridge",
   "version": "0.1.4",
   "description": "Lend a single signed-in browser tab to Milo over an authenticated local WebSocket on loopback.",
-  "permissions": ["activeTab", "tabs", "scripting", "storage"],
+  "permissions": ["activeTab", "tabs", "scripting", "storage", "alarms"],
   "host_permissions": ["<all_urls>"],
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; connect-src ws: wss:"

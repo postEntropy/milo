@@ -186,7 +186,7 @@ const ELEMENT_HELPERS = String.raw`
  * object to hang the element registry on.
  */
 const OBSERVER = String.raw`
-function (frame, base, nonce) {
+function (frame, base, nonce, query) {
   var seen = 0
   var found = []
   var registry = {}
@@ -194,7 +194,19 @@ function (frame, base, nonce) {
   var MAX_ELEMENTS = __MAX_ELEMENTS__
   var MAX_VISITED = 8000
   var NAME_LIMIT = __NAME_LIMIT__
+  var terms = typeof query === 'string' && query.trim()
+    ? query.split('|').map(function (t) { return t.trim().toLowerCase() }).filter(Boolean)
+    : []
 __ELEMENT_HELPERS__
+
+  function matchesQuery(role, name, state) {
+    if (terms.length === 0) return true
+    var haystack = (name + ' ' + role + ' ' + state).toLowerCase()
+    for (var i = 0; i < terms.length; i++) {
+      if (haystack.indexOf(terms[i]) !== -1) return true
+    }
+    return false
+  }
 
   function walk(root, label) {
     var all
@@ -209,7 +221,11 @@ __ELEMENT_HELPERS__
         var role = roleOf(el)
         if (role !== 'hidden') {
           var sensitive = sensitiveOf(el)
-          found.push({ el: el, role: role, state: stateOf(el, role, sensitive), sensitive: sensitive })
+          var state = stateOf(el, role, sensitive)
+          var name = labelOf(el, role, sensitive)
+          if (matchesQuery(role, name, state)) {
+            found.push({ el: el, role: role, name: name, state: state, sensitive: sensitive })
+          }
         }
       }
       if (el.shadowRoot) walk(el.shadowRoot, label)
@@ -224,7 +240,7 @@ __ELEMENT_HELPERS__
     // Keyed by the observation it belongs to: a ref from an earlier look must not
     // resolve to whatever element happens to sit at that number now.
     registry[nonce + ':' + ref] = found[i].el
-    elements.push({ ref: ref, role: found[i].role, name: labelOf(found[i].el, found[i].role, found[i].sensitive), state: found[i].state, sensitive: found[i].sensitive })
+    elements.push({ ref: ref, role: found[i].role, name: found[i].name, state: found[i].state, sensitive: found[i].sensitive })
   }
   globalThis.__miloRefs = registry
 
@@ -335,9 +351,27 @@ export const DESCRIBE_SOURCE = baked(DESCRIBE)
  */
 export const PRESS_LISTENERS = ['click', 'mousedown', 'mouseup', 'pointerdown', 'pointerup'] as const
 
+/** Matches an element's name, role, or state against a case-insensitive substring or `|`-separated alternation. */
+export function matchesElementQuery(
+  element: Pick<RawElement, 'name' | 'role' | 'state'>,
+  query?: string,
+): boolean {
+  const trimmed = query?.trim()
+  if (!trimmed) return true
+  const terms = trimmed
+    .split('|')
+    .map((term) => term.trim().toLowerCase())
+    .filter(Boolean)
+  if (terms.length === 0) return true
+  const haystack = `${element.name} ${element.role} ${element.state}`.toLowerCase()
+  return terms.some((term) => haystack.includes(term))
+}
+
 /** The expression to evaluate in one frame's realm. */
-export function observeExpression(frame: string, base: number, nonce: string): string {
-  return `(${OBSERVER_SOURCE})(${JSON.stringify(frame)}, ${base}, ${JSON.stringify(nonce)})`
+export function observeExpression(frame: string, base: number, nonce: string, query?: string): string {
+  const args = [JSON.stringify(frame), String(base), JSON.stringify(nonce)]
+  if (query?.trim()) args.push(JSON.stringify(query.trim()))
+  return `(${OBSERVER_SOURCE})(${args.join(', ')})`
 }
 
 /** How the element behind a ref is looked up again, in the realm that minted it. */
@@ -462,7 +496,7 @@ export function formatElement(element: RawElement): string {
   const rawState = element.sensitive ? safeSensitiveState(element.state) : element.state
   const state = rawState ? `  [${rawState}]` : ''
   const sensitive = element.sensitive ? `  <${element.sensitive} field — Milo does not fill this>` : ''
-  return `${element.ref.padEnd(5, ' ')}${role}${name}${state}${sensitive}`
+  return `${element.ref.padEnd(4, ' ')} ${role}${name}${state}${sensitive}`
 }
 
 /*

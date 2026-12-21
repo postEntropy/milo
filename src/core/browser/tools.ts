@@ -27,8 +27,8 @@ const MAX_CHARS = 40_000
 export interface BrowserDriver {
   elementFor(ref: string): RawElement | undefined
   navigate(url: string, wait: Wait, signal: AbortSignal): Promise<Observation>
-  observe(signal: AbortSignal): Promise<Observation>
-  readText(signal: AbortSignal): Promise<PageText>
+  observe(signal: AbortSignal, options?: { query?: string }): Promise<Observation>
+  readText(signal: AbortSignal, options?: { offset?: number; limit?: number }): Promise<PageText>
   screenshot(signal: AbortSignal): Promise<string>
   act(
     request: ActRequest,
@@ -37,16 +37,49 @@ export interface BrowserDriver {
   ): Promise<BrowserActionResult>
 }
 
+const MAX_TURN_DRIVERS = 64
+
+type DriverSelection =
+  | { ok: true; kind: 'extension' | 'session'; driver: BrowserDriver }
+  | { ok: false; error: string }
+
+function recordTurnDriver(
+  turnDrivers: Map<string, 'extension' | 'session'>,
+  turnId: string | undefined,
+  kind: 'extension' | 'session',
+): void {
+  if (!turnId) return
+  if (!turnDrivers.has(turnId) && turnDrivers.size >= MAX_TURN_DRIVERS) {
+    const oldest = turnDrivers.keys().next().value
+    if (oldest !== undefined) turnDrivers.delete(oldest)
+  }
+  turnDrivers.set(turnId, kind)
+}
+
 function activeDriver(
   session: BrowserDriver,
   extension: BrowserExtensionBridge | null | undefined,
   ctx: ToolContext,
-): { kind: 'extension' | 'session'; driver: BrowserDriver } {
-  if (ctx.browserExtensionAllowed !== false) {
+  turnDrivers: Map<string, 'extension' | 'session'>,
+): DriverSelection {
+  const allowed = ctx.browserExtensionAllowed !== false
+  const previous = ctx.turnId ? turnDrivers.get(ctx.turnId) : undefined
+  if (allowed) {
     const bridge = ctx.browserExtension ?? extension
-    if (bridge?.isAvailable()) return { kind: 'extension', driver: bridge }
+    if (bridge?.isAvailable()) {
+      recordTurnDriver(turnDrivers, ctx.turnId, 'extension')
+      return { ok: true, kind: 'extension', driver: bridge }
+    }
+    if (previous === 'extension') {
+      return {
+        ok: false,
+        error:
+          "The browser extension disconnected mid-turn, so Milo did not silently switch to its isolated browser to avoid losing your signed-in tab. Reconnect the Milo Browser Bridge extension and retry, or pause Browser Bridge to use Milo's isolated browser.",
+      }
+    }
   }
-  return { kind: 'session', driver: session }
+  recordTurnDriver(turnDrivers, ctx.turnId, 'session')
+  return { ok: true, kind: 'session', driver: session }
 }
 
 /** Detect PNG vs JPEG from base64 magic bytes so both extension PNGs and CDP JPEGs carry the right MIME type. */
@@ -58,11 +91,12 @@ export function createBrowserTools(
   session: BrowserSession,
   extension?: BrowserExtensionBridge | null,
 ): Tool<unknown>[] {
+  const turnDrivers = new Map<string, 'extension' | 'session'>()
   return [
-    browserOpenTool(session, extension),
-    browserSnapshotTool(session, extension),
-    browserScreenshotTool(session, extension),
-    browserActTool(session, extension),
+    browserOpenTool(session, extension, turnDrivers),
+    browserSnapshotTool(session, extension, turnDrivers),
+    browserScreenshotTool(session, extension, turnDrivers),
+    browserActTool(session, extension, turnDrivers),
   ]
 }
 
@@ -88,7 +122,8 @@ export type BrowserScreenshotArgs = z.infer<typeof screenshotSchema>
  */
 function browserScreenshotTool(
   session: BrowserSession,
-  extension?: BrowserExtensionBridge | null,
+  extension: BrowserExtensionBridge | null | undefined,
+  turnDrivers: Map<string, 'extension' | 'session'>,
 ): Tool<BrowserScreenshotArgs> {
   return {
     name: 'browser_screenshot',
@@ -100,7 +135,9 @@ function browserScreenshotTool(
     schema: screenshotSchema,
     async execute(args, ctx) {
       const started = Date.now()
-      const { driver } = activeDriver(session, extension, ctx)
+      const selected = activeDriver(session, extension, ctx, turnDrivers)
+      if (!selected.ok) return { content: selected.error, isError: true }
+      const { driver } = selected
       try {
         const data = await driver.screenshot(ctx.signal)
         const target = resolveToolPath(ctx.cwd, args.path)
@@ -130,7 +167,8 @@ export type BrowserOpenArgs = z.infer<typeof openSchema>
 
 function browserOpenTool(
   session: BrowserSession,
-  extension?: BrowserExtensionBridge | null,
+  extension: BrowserExtensionBridge | null | undefined,
+  turnDrivers: Map<string, 'extension' | 'session'>,
 ): Tool<BrowserOpenArgs> {
   return {
     name: 'browser_open',
@@ -157,7 +195,9 @@ function browserOpenTool(
       }
 
       const started = Date.now()
-      const { driver } = activeDriver(session, extension, ctx)
+      const selected = activeDriver(session, extension, ctx, turnDrivers)
+      if (!selected.ok) return { content: selected.error, isError: true }
+      const { driver } = selected
       try {
         const observation = await driver.navigate(url.href, (args.wait ?? 'load') as Wait, ctx.signal)
         logDebug(`browser_open ${url.href} in ${Date.now() - started}ms`)
@@ -176,6 +216,12 @@ const snapshotSchema = z.object({
     .describe(
       "'elements' (default) — the numbered interactive elements. 'text' — the page's own words, in full. 'shot' — a picture of the viewport, for a page whose content is only pixels.",
     ),
+  query: z
+    .string()
+    .optional()
+    .describe(
+      "For mode 'elements': filter interactive elements by case-insensitive substring or '|'-separated terms matching name, role, or state (applied before the 120-element cap).",
+    ),
   offset: z.number().int().nonnegative().optional().describe("For mode 'text': characters to skip (default 0)."),
   limit: z.number().int().positive().optional().describe("For mode 'text': how many characters to return (default 40000)."),
 })
@@ -184,7 +230,8 @@ export type BrowserSnapshotArgs = z.infer<typeof snapshotSchema>
 
 function browserSnapshotTool(
   session: BrowserSession,
-  extension?: BrowserExtensionBridge | null,
+  extension: BrowserExtensionBridge | null | undefined,
+  turnDrivers: Map<string, 'extension' | 'session'>,
 ): Tool<BrowserSnapshotArgs> {
   return {
     name: 'browser_snapshot',
@@ -202,15 +249,19 @@ function browserSnapshotTool(
     async execute(args, ctx) {
       const mode = args.mode ?? 'elements'
       const started = Date.now()
-      const { driver } = activeDriver(session, extension, ctx)
+      const selected = activeDriver(session, extension, ctx, turnDrivers)
+      if (!selected.ok) return { content: selected.error, isError: true }
+      const { driver } = selected
       try {
         if (mode === 'text') {
-          const page = await driver.readText(ctx.signal)
+          const offset = args.offset ?? 0
+          const limit = Math.min(args.limit ?? MAX_CHARS, MAX_CHARS)
+          const page = await driver.readText(ctx.signal, { offset, limit })
           logDebug(`browser_snapshot text in ${Date.now() - started}ms`)
           // Named, so a page read after a navigation is not mistaken for the one
           // the earlier snapshot described.
           const where = [page.url, page.title ? `"${page.title}"` : ''].filter(Boolean).join(' — ')
-          const body = cutText(page.text, page.url, args.offset ?? 0, Math.min(args.limit ?? MAX_CHARS, MAX_CHARS))
+          const body = cutText(page, offset, limit)
           return { ...body, content: where ? `${where}\n\n${body.content}` : body.content }
         }
         if (mode === 'shot') {
@@ -218,7 +269,8 @@ function browserSnapshotTool(
           logDebug(`browser_snapshot shot in ${Date.now() - started}ms`)
           return { content: 'The viewport as it is now.', images: [{ mimeType: screenshotMimeType(data), data }] }
         }
-        const observation = await driver.observe(ctx.signal)
+        const query = args.query?.trim()
+        const observation = await driver.observe(ctx.signal, query ? { query } : undefined)
         logDebug(`browser_snapshot elements in ${Date.now() - started}ms`)
         return { content: formatSnapshot(observation) }
       } catch (error) {
@@ -287,7 +339,8 @@ export type BrowserActArgs = z.infer<typeof actSchema>
 
 function browserActTool(
   session: BrowserSession,
-  extension?: BrowserExtensionBridge | null,
+  extension: BrowserExtensionBridge | null | undefined,
+  turnDrivers: Map<string, 'extension' | 'session'>,
 ): Tool<BrowserActArgs> {
   return {
     name: 'browser_act',
@@ -302,7 +355,9 @@ function browserActTool(
       const request = requestFor(args)
       if (typeof request === 'string') return { content: request, isError: true }
 
-      const { kind, driver } = activeDriver(session, extension, ctx)
+      const selected = activeDriver(session, extension, ctx, turnDrivers)
+      if (!selected.ok) return { content: selected.error, isError: true }
+      const { kind, driver } = selected
 
       if (kind === 'extension' && request.action === 'upload') {
         return {
@@ -399,15 +454,18 @@ function requestFor(args: BrowserActArgs): ActRequest | string {
 }
 
 /** The requested window of a page's text, with what is needed to continue. */
-function cutText(text: string, url: string, offset: number, limit: number): ToolResult {
-  if (offset >= text.length) {
+function cutText(page: PageText, offset: number, limit: number): ToolResult {
+  const total = page.total ?? page.text.length
+  const pageOffset = page.offset ?? 0
+  if (offset >= total) {
     return {
-      content: `The text of ${url} has ${text.length} character(s); offset ${offset} is past the end.`,
+      content: `The text of ${page.url} has ${total} character(s); offset ${offset} is past the end.`,
       isError: true,
     }
   }
-  const slice = text.slice(offset, offset + limit)
-  const end = offset + slice.length
-  const more = end < text.length ? `\n… ${text.length - end} more character(s); continue with offset=${end}` : ''
+  const relativeOffset = offset >= pageOffset ? offset - pageOffset : 0
+  const slice = page.text.slice(relativeOffset, relativeOffset + limit)
+  const end = pageOffset + relativeOffset + slice.length
+  const more = end < total ? `\n… ${total - end} more character(s); continue with offset=${end}` : ''
   return { content: `${slice}${more}` }
 }

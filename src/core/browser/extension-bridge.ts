@@ -13,7 +13,7 @@ import {
   type ServerToExtensionMessage,
 } from './extension-protocol.js'
 import { resolvesToMetadataHost } from './metadata.js'
-import { MAX_ELEMENTS, refFromEarlierLook, type Observation, type RawElement } from './observer.js'
+import { MAX_ELEMENTS, matchesElementQuery, refFromEarlierLook, type Observation, type RawElement } from './observer.js'
 import {
   ACT_TIMEOUT_MS,
   OPEN_TIMEOUT_MS,
@@ -220,13 +220,14 @@ export class BrowserExtensionBridge {
     return this.observe(signal)
   }
 
-  async observe(signal: AbortSignal): Promise<Observation> {
+  async observe(signal: AbortSignal, options?: { query?: string }): Promise<Observation> {
     const lease = this.requireTarget(true)
     const nonce = randomUUID()
     const base = this.refCounter
+    const query = options?.query?.trim() || undefined
     const raw = await this.rpc(
       'snapshot',
-      { ...(lease ? { tabId: lease.tabId } : {}), base, nonce },
+      { ...(lease ? { tabId: lease.tabId } : {}), base, nonce, ...(query ? { query } : {}) },
       SNAPSHOT_TIMEOUT_MS,
       signal,
     )
@@ -234,18 +235,21 @@ export class BrowserExtensionBridge {
       throw new Error('The attached tab changed. Check the current tab before continuing.')
     }
 
-    const observation = normalizeObservation(raw)
-    if (observation.url && !isAllowedExtensionUrl(observation.url)) {
+    const normalized = normalizeObservation(raw)
+    if (normalized.url && !isAllowedExtensionUrl(normalized.url)) {
       this.revoke('the lent tab navigated away from http(s)')
       throw new Error('the lent tab navigated away from http(s), so the lease was revoked')
     }
+    const observation: Observation = query
+      ? { ...normalized, elements: normalized.elements.filter((el) => matchesElementQuery(el, query)) }
+      : normalized
 
     this.nonce = nonce
     this.elements.clear()
     for (const element of observation.elements) {
       this.elements.set(element.ref, element)
     }
-    this.refCounter = base + observation.elements.length
+    this.refCounter = base + normalized.elements.length
 
     if (lease && this.lease?.tabId === lease.tabId) {
       if (observation.url) this.lease.url = observation.url
@@ -255,9 +259,16 @@ export class BrowserExtensionBridge {
     return observation
   }
 
-  async readText(signal: AbortSignal): Promise<PageText> {
+  async readText(signal: AbortSignal, options?: { offset?: number; limit?: number }): Promise<PageText> {
     const lease = this.requireTarget(true)
-    const raw = await this.rpc('text', lease ? { tabId: lease.tabId } : {}, SNAPSHOT_TIMEOUT_MS, signal)
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0))
+    const limit = Math.min(Math.max(1, Math.floor(options?.limit ?? TEXT_LIMIT)), TEXT_LIMIT)
+    const raw = await this.rpc(
+      'text',
+      { ...(lease ? { tabId: lease.tabId } : {}), offset, limit },
+      SNAPSHOT_TIMEOUT_MS,
+      signal,
+    )
     const record = asRecord(raw)
     if (!record || typeof record.text !== 'string') {
       throw new Error('the lent tab returned no readable text')
@@ -268,13 +279,19 @@ export class BrowserExtensionBridge {
       throw new Error('the lent tab navigated away from http(s), so the lease was revoked')
     }
     const title = typeof record.title === 'string' ? record.title : (lease?.title ?? '')
-    const truncated = Boolean(record.truncated) || record.text.length > TEXT_LIMIT
-    return {
-      url,
-      title,
-      text: record.text.slice(0, TEXT_LIMIT),
-      truncated,
+    if (typeof record.total === 'number' && Number.isFinite(record.total)) {
+      const responseOffset = typeof record.offset === 'number' && Number.isFinite(record.offset)
+        ? Math.max(0, Math.floor(record.offset))
+        : offset
+      const text = record.text.slice(0, limit)
+      const truncated = Boolean(record.truncated) || responseOffset + text.length < record.total
+      return { url, title, text, truncated, total: record.total, offset: responseOffset }
     }
+    // Backwards compatibility for older content scripts that ignore offset/limit and omit total.
+    const total = record.text.length
+    const text = record.text.slice(offset, offset + limit)
+    const truncated = Boolean(record.truncated) || offset + text.length < total
+    return { url, title, text, truncated, total, offset }
   }
 
   async screenshot(signal: AbortSignal): Promise<string> {

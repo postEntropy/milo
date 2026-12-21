@@ -16,6 +16,9 @@ export async function waitForPage(signal: AbortSignal, busy?: () => boolean): Pr
   } while (busy?.() && Date.now() < deadline)
 }
 
+const TRANSIENT_NAV_ERROR_RE =
+  /Cannot find context with specified id|Execution context was destroyed|Receiving end does not exist|message port closed/i
+
 export async function refreshAfterAction(
   note: string,
   signal: AbortSignal,
@@ -27,6 +30,16 @@ export async function refreshAfterAction(
     return { note, observation: await observe() }
   } catch (error) {
     if (signal.aborted) throw error
+    if (TRANSIENT_NAV_ERROR_RE.test(errorMessage(error))) {
+      await delay(250, undefined, { signal })
+      await waitForPage(signal, busy)
+      try {
+        return { note, observation: await observe() }
+      } catch (retryError) {
+        if (signal.aborted) throw retryError
+        return { note, refreshError: errorMessage(retryError) }
+      }
+    }
     return { note, refreshError: errorMessage(error) }
   }
 }

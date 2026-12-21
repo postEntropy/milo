@@ -5,6 +5,7 @@ import {
   formatElement,
   formatSnapshot,
   isPageGoneError,
+  matchesElementQuery,
   mergeObservations,
   observeExpression,
   pageReplaced,
@@ -135,6 +136,72 @@ describe('formatElement', () => {
       formatElement(element('r2', 'checkbox', 'B')),
     ]
     expect(lines[0]!.indexOf('"A"')).toBe(lines[1]!.indexOf('"B"'))
+  })
+
+  it('always keeps at least one space between a long ref and the role', () => {
+    expect(formatElement(element('r1002', 'link', 'Product'))).toBe('r1002 link      "Product"')
+  })
+})
+
+describe('matchesElementQuery and observer filtering', () => {
+  it('matches case-insensitive substrings and pipe-separated alternation across name, role, and state', () => {
+    const el = element('r1', 'link', 'Wireless Mouse', 'expanded')
+    expect(matchesElementQuery(el)).toBe(true)
+    expect(matchesElementQuery(el, 'mouse')).toBe(true)
+    expect(matchesElementQuery(el, 'button|EXPANDED')).toBe(true)
+    expect(matchesElementQuery(el, 'keyboard|checkbox')).toBe(false)
+  })
+
+  it('filters elements in OBSERVER_SOURCE before applying the 120-element cap', () => {
+    const makeLink = (label: string) => ({
+      nodeType: 1,
+      tagName: 'A',
+      hidden: false,
+      disabled: false,
+      readOnly: false,
+      required: false,
+      checked: false,
+      multiple: false,
+      innerText: label,
+      textContent: label,
+      labels: [],
+      shadowRoot: null,
+      getAttribute: (k: string) => (k === 'href' ? '/x' : null),
+      getClientRects: () => [{ width: 80, height: 20 }],
+      matches: () => true,
+      querySelectorAll: () => [],
+    })
+    const nodes = [
+      ...Array.from({ length: 130 }, (_, i) => makeLink(`Filter ${i}`)),
+      makeLink('Target Product'),
+    ]
+
+    const origDocument = (globalThis as { document?: unknown }).document
+    const origGetComputedStyle = (globalThis as { getComputedStyle?: unknown }).getComputedStyle
+    const origLocation = (globalThis as { location?: unknown }).location
+    try {
+      ;(globalThis as { document?: unknown }).document = {
+        title: 'Store',
+        body: { innerText: 'Store', querySelectorAll: () => nodes },
+        querySelector: () => null,
+        getElementById: () => null,
+      }
+      ;(globalThis as { getComputedStyle?: unknown }).getComputedStyle = () => ({
+        visibility: 'visible',
+        display: 'block',
+        opacity: '1',
+      })
+      ;(globalThis as { location?: unknown }).location = { href: 'https://store.example/' }
+
+      const expression = observeExpression('main', 0, 'n1', 'target product')
+      const obs = new Function(`return ${expression}`)() as FrameObservation
+      expect(obs.elements.map((e) => e.name)).toEqual(['Target Product'])
+      expect(obs.more).toBe(false)
+    } finally {
+      ;(globalThis as { document?: unknown }).document = origDocument
+      ;(globalThis as { getComputedStyle?: unknown }).getComputedStyle = origGetComputedStyle
+      ;(globalThis as { location?: unknown }).location = origLocation
+    }
   })
 })
 

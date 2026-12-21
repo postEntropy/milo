@@ -54,7 +54,7 @@ import {
 } from './crew-mentions.js'
 import type { BackgroundTaskStore } from './background-tasks.js'
 import type { NewTriggerSource, SensorOutcome, TriggerSource, TriggerStore } from './triggers/index.js'
-import { buildSystemPrompt, buildSystemPromptParts, type PanelFacts, type SurfaceKind, type SystemPromptInput } from './agent/system.js'
+import { buildSystemPrompt, buildSystemPromptParts, liveStateSection, type PanelFacts, type SurfaceKind, type SystemPromptInput } from './agent/system.js'
 import type { Project, ProjectPlacement } from './projects.js'
 import { verificationText, type VerificationResult } from './verification.js'
 import { readProjectInstructions, type ProjectInstructions } from './agent/instructions.js'
@@ -1382,7 +1382,7 @@ export class Session {
       // caller's event loop.
       await this.persist()
       const baseMessages = targetBots.length > 0 ? [...this.messages] : undefined
-      const runAgentWith = (runProvider: Provider, runSystem: { stable: string; dynamic?: string }, runMessages: Message[]) => runAgent({
+      const runAgentWith = (runProvider: Provider, runSystem: { stable: string; dynamic?: string | (() => string | undefined) }, runMessages: Message[]) => runAgent({
         provider: runProvider,
         model,
         system: runSystem.stable,
@@ -1725,10 +1725,17 @@ export class Session {
               credentials: this.options.credentials ?? null,
             })
           : promptParts
-        const botDynamic = targetBot
-          ? ([botParts.dynamic, instruction].filter(Boolean).join('\n\n') || undefined)
-          : turnDynamic
-        const runSystem = { stable: botParts.stable, ...(botDynamic ? { dynamic: botDynamic } : {}) }
+        const botDynamicTail = [botParts.dynamicTail, instruction].filter(Boolean).join('\n\n') || undefined
+        const botDynamic = () => {
+          const live = liveStateSection({
+            browser: this.browserFacts(browserExtensionAllowed),
+            computer: computerAllowed ? this.computerFacts(turnId) : null,
+            panel: prompt.panel,
+            jobs: prompt.jobs,
+          })
+          return [live, botDynamicTail].filter(Boolean).join('\n\n') || undefined
+        }
+        const runSystem = { stable: botParts.stable, dynamic: botDynamic }
         const runMessages = targetBot ? [...baseMessages!] : this.messages
         const runStartIndex = targetBot ? runMessages.length : firstNew
         let runAnswer = ''

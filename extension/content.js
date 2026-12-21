@@ -139,10 +139,23 @@
     return name.length > NAME_LIMIT ? `${name.slice(0, NAME_LIMIT - 1)}…` : name
   }
 
-  function takeSnapshot(base = 0, nonce = String(Date.now())) {
+  function takeSnapshot(base = 0, nonce = String(Date.now()), query = '') {
     let seen = 0
     const found = []
     const nextRegistry = new Map()
+    const terms =
+      typeof query === 'string' && query.trim()
+        ? query
+            .split('|')
+            .map((t) => t.trim().toLowerCase())
+            .filter(Boolean)
+        : []
+
+    function matchesQuery(role, name, state) {
+      if (terms.length === 0) return true
+      const haystack = `${name} ${role} ${state}`.toLowerCase()
+      return terms.some((term) => haystack.includes(term))
+    }
 
     function walk(root) {
       let all
@@ -165,7 +178,11 @@
           const role = roleOf(el)
           if (role !== 'hidden') {
             const sensitive = sensitiveOf(el)
-            found.push({ el, role, state: stateOf(el, role, sensitive), sensitive })
+            const state = stateOf(el, role, sensitive)
+            const name = labelOf(el, role, sensitive)
+            if (matchesQuery(role, name, state)) {
+              found.push({ el, role, name, state, sensitive })
+            }
           }
         }
         if (el.shadowRoot) walk(el.shadowRoot)
@@ -181,7 +198,7 @@
       elements.push({
         ref,
         role: found[i].role,
-        name: labelOf(found[i].el, found[i].role, found[i].sensitive),
+        name: found[i].name,
         state: found[i].state,
         sensitive: found[i].sensitive,
       })
@@ -208,14 +225,19 @@
     }
   }
 
-  function readPageText() {
+  function readPageText(offset = 0, limit = FULL_TEXT_LIMIT) {
     const body = document.body ? document.body.innerText || '' : ''
     const text = body.replace(/\n{3,}/g, '\n\n').trim()
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0))
+    const safeLimit = Math.min(Math.max(1, Math.floor(Number(limit) || FULL_TEXT_LIMIT)), FULL_TEXT_LIMIT)
+    const slice = text.slice(safeOffset, safeOffset + safeLimit)
     return {
       url: location.href,
       title: document.title,
-      text: text.slice(0, FULL_TEXT_LIMIT),
-      truncated: text.length > FULL_TEXT_LIMIT,
+      text: slice,
+      total: text.length,
+      offset: safeOffset,
+      truncated: safeOffset + slice.length < text.length,
     }
   }
 
@@ -425,9 +447,9 @@
     if (message?.source !== 'milo-bg') return false
     try {
       if (message.method === 'snapshot') {
-        sendResponse({ ok: true, result: takeSnapshot(message.base ?? 0, message.nonce) })
+        sendResponse({ ok: true, result: takeSnapshot(message.base ?? 0, message.nonce, message.query ?? '') })
       } else if (message.method === 'text') {
-        sendResponse({ ok: true, result: readPageText() })
+        sendResponse({ ok: true, result: readPageText(message.offset, message.limit) })
       } else if (message.method === 'act') {
         sendResponse({ ok: true, result: performAction(message.nonce, message.request) })
       } else {

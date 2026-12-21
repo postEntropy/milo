@@ -10,6 +10,7 @@ import {
 } from '../src/core/browser/index.js'
 import { extensionGuide, extensionRelease, extensionStatusLabel } from '../src/core/browser/extension-guide.js'
 import { createBrowserTools } from '../src/core/browser/tools.js'
+import { refreshAfterAction } from '../src/core/browser/refresh.js'
 import { mergeObservations, type Observation } from '../src/core/browser/observer.js'
 import type { ActRequest, BrowserSession } from '../src/core/browser/session.js'
 import { buildSystemPrompt } from '../src/core/agent/system.js'
@@ -693,6 +694,170 @@ describe('system prompt lent tab line', () => {
     expect(response.headers.get('content-type')).toBe('application/x-xpinstall')
     const bytes = new Uint8Array(await response.arrayBuffer())
     expect(bytes.byteLength).toBeGreaterThan(1024)
+  })
+})
+
+describe('Track A regression guards', () => {
+  it('refuses silent fallback to isolated Chromium when the extension disconnects mid-turn', async () => {
+    const bridge = new BrowserExtensionBridge()
+    const socket = connectAndHandShake(bridge)
+    const { session, calls } = stubSession()
+    const tools = createBrowserTools(session, bridge)
+    const snap = tools.find((tool) => tool.name === 'browser_snapshot') as Tool<unknown>
+
+    const first = snap.execute({ mode: 'elements' }, { cwd: '/work', signal: new AbortController().signal, turnId: 'turn-1', browserExtensionAllowed: true })
+    const req = await waitForSent(socket, (msg) => msg.method === 'snapshot')
+    socket.receive({
+      type: 'response',
+      id: req.id,
+      ok: true,
+      result: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        heading: 'Shop',
+        text: 'Welcome',
+        textTruncated: false,
+        elements: [{ ref: 'r1', role: 'button', name: 'Buy', state: '', sensitive: null }],
+        more: false,
+        unread: [],
+        read: true,
+      },
+    })
+    expect((await first).content).toContain('Buy')
+
+    socket.close()
+    const afterDisconnect = await snap.execute(
+      { mode: 'elements' },
+      { cwd: '/work', signal: new AbortController().signal, turnId: 'turn-1', browserExtensionAllowed: true },
+    )
+    expect(afterDisconnect.isError).toBe(true)
+    expect(afterDisconnect.content).toContain('disconnected mid-turn')
+    expect(calls).toEqual([])
+  })
+
+  it('allows upgrading a turn from isolated Chromium to the extension when it reconnects', async () => {
+    const bridge = new BrowserExtensionBridge()
+    const { session, calls } = stubSession()
+    const tools = createBrowserTools(session, bridge)
+    const snap = tools.find((tool) => tool.name === 'browser_snapshot') as Tool<unknown>
+
+    const first = await snap.execute(
+      { mode: 'elements' },
+      { cwd: '/work', signal: new AbortController().signal, turnId: 'turn-2', browserExtensionAllowed: true },
+    )
+    expect(first.content).toContain('Isolated Go')
+    expect(calls).toEqual(['observe'])
+
+    const socket = connectAndHandShake(bridge)
+    const second = snap.execute(
+      { mode: 'elements' },
+      { cwd: '/work', signal: new AbortController().signal, turnId: 'turn-2', browserExtensionAllowed: true },
+    )
+    const req = await waitForSent(socket, (msg) => msg.method === 'snapshot')
+    socket.receive({
+      type: 'response',
+      id: req.id,
+      ok: true,
+      result: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        heading: 'Shop',
+        text: 'Welcome',
+        textTruncated: false,
+        elements: [{ ref: 'r1', role: 'button', name: 'Signed-in Buy', state: '', sensitive: null }],
+        more: false,
+        unread: [],
+        read: true,
+      },
+    })
+    expect((await second).content).toContain('Signed-in Buy')
+    expect(calls).toEqual(['observe'])
+  })
+
+  it('forwards offset/limit for readText and stays compatible with legacy content scripts omitting total', async () => {
+    const bridge = new BrowserExtensionBridge()
+    const socket = connectAndHandShake(bridge)
+
+    const pagedPromise = bridge.readText(new AbortController().signal, { offset: 40_000, limit: 10 })
+    const pagedReq = await waitForSent(socket, (msg) => msg.method === 'text')
+    expect(pagedReq.params).toMatchObject({ tabId: 42, offset: 40_000, limit: 10 })
+    socket.receive({
+      type: 'response',
+      id: pagedReq.id,
+      ok: true,
+      result: { url: 'https://shop.example/doc', title: 'Doc', text: '0123456789', total: 50_000, offset: 40_000, truncated: true },
+    })
+    expect(await pagedPromise).toEqual({
+      url: 'https://shop.example/doc',
+      title: 'Doc',
+      text: '0123456789',
+      total: 50_000,
+      offset: 40_000,
+      truncated: true,
+    })
+
+    socket.sent.length = 0
+    const legacyPromise = bridge.readText(new AbortController().signal, { offset: 5, limit: 4 })
+    const legacyReq = await waitForSent(socket, (msg) => msg.method === 'text')
+    socket.receive({
+      type: 'response',
+      id: legacyReq.id,
+      ok: true,
+      result: { url: 'https://shop.example/old', title: 'Old', text: 'abcdefghijkl', truncated: false },
+    })
+    expect(await legacyPromise).toEqual({
+      url: 'https://shop.example/old',
+      title: 'Old',
+      text: 'fghi',
+      total: 12,
+      offset: 5,
+      truncated: true,
+    })
+  })
+
+  it('forwards query for observe and filters elements client-side for legacy content scripts', async () => {
+    const bridge = new BrowserExtensionBridge()
+    const socket = connectAndHandShake(bridge)
+    const promise = bridge.observe(new AbortController().signal, { query: 'product' })
+    const req = await waitForSent(socket, (msg) => msg.method === 'snapshot')
+    expect(req.params).toMatchObject({ tabId: 42, query: 'product' })
+    socket.receive({
+      type: 'response',
+      id: req.id,
+      ok: true,
+      result: {
+        url: 'https://shop.example/',
+        title: 'Shop',
+        heading: 'Shop',
+        text: 'Welcome',
+        textTruncated: false,
+        elements: [
+          { ref: 'r1', role: 'link', name: 'Header Nav', state: '', sensitive: null },
+          { ref: 'r2', role: 'link', name: 'Cool Product', state: '', sensitive: null },
+        ],
+        more: false,
+        unread: [],
+        read: true,
+      },
+    })
+    const obs = await promise
+    expect(obs.elements.map((el) => el.name)).toEqual(['Cool Product'])
+  })
+
+  it('retries observe once in refreshAfterAction on a transient navigation context error', async () => {
+    let attempts = 0
+    const result = await refreshAfterAction(
+      'clicked r1',
+      new AbortController().signal,
+      async () => {
+        attempts += 1
+        if (attempts === 1) throw new Error('Cannot find context with specified id')
+        return isolatedPage
+      },
+    )
+    expect(attempts).toBe(2)
+    expect(result.observation).toBe(isolatedPage)
+    expect(result.refreshError).toBeUndefined()
   })
 })
 

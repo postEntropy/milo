@@ -2,6 +2,7 @@ const api = globalThis.browser ?? globalThis.chrome
 const PROTOCOL_VERSION = 1
 const DEFAULT_SERVER_URL = 'ws://127.0.0.1:7717/browser-ext/ws'
 const RECONNECT_DELAY_MS = 3000
+const WATCHDOG_ALARM_NAME = 'milo-reconnect-watchdog'
 // Leave time to inject and reply before the server closes the request.
 const NAV_TIMEOUT_MS = 18000
 
@@ -397,6 +398,9 @@ async function handleRequest(message) {
         method,
         base: params.base,
         nonce: params.nonce,
+        query: params.query,
+        offset: params.offset,
+        limit: params.limit,
         request: params.request,
       })
       if (!reply) {
@@ -528,18 +532,16 @@ function connect() {
   }
 
   socket = nextSocket
-  // Chromium suspends idle MV3 workers after 30 seconds. Refresh the
-  // handshake while connected so an idle tab stays available.
+  // Both Chromium and Firefox MV3 can suspend idle event pages / service workers.
+  // Refresh the handshake while connected so an idle tab stays available.
   let heartbeat
   nextSocket.addEventListener('open', () => {
     if (socket !== nextSocket) return
     lastError = ''
     sendHello()
-    if (BROWSER_KIND === 'chromium') {
-      heartbeat = setInterval(() => {
-        if (socket === nextSocket) sendHello()
-      }, 20000)
-    }
+    heartbeat = setInterval(() => {
+      if (socket === nextSocket) sendHello()
+    }, 20000)
   })
 
   nextSocket.addEventListener('message', (event) => {
@@ -686,6 +688,11 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return false
 })
 
+function setupWatchdog() {
+  if (!api.alarms?.create) return
+  void api.alarms.create(WATCHDOG_ALARM_NAME, { periodInMinutes: 1 })
+}
+
 async function boot() {
   const stored = await api.storage.local.get(['serverUrl', 'token', 'paused'])
   config = {
@@ -695,7 +702,17 @@ async function boot() {
   paused = stored.paused === true
   await checkHostPermissions()
   setBadge(false)
+  setupWatchdog()
   if (config.token) connect()
 }
 
-void boot()
+const bootReady = boot()
+
+if (api.alarms?.onAlarm?.addListener) {
+  api.alarms.onAlarm.addListener((alarm) => {
+    if (alarm?.name !== WATCHDOG_ALARM_NAME) return
+    void bootReady.then(() => {
+      if (config.token && !connected && !socket) connect()
+    })
+  })
+}

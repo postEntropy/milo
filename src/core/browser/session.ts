@@ -13,6 +13,7 @@ import {
   MAX_ELEMENTS,
   PRESS_LISTENERS,
   isPageGoneError,
+  matchesElementQuery,
   mergeObservations,
   observeExpression,
   pageReplaced,
@@ -136,6 +137,10 @@ export interface PageText {
   title: string
   text: string
   truncated: boolean
+  /** Total character length of the full page text before slicing. */
+  total?: number
+  /** Character offset where `text` begins within the full page text. */
+  offset?: number
 }
 
 const TEXT_LIMIT = 40_000
@@ -302,7 +307,7 @@ export class BrowserSession {
   }
 
   /** What is on the page now. */
-  async observe(signal: AbortSignal): Promise<Observation> {
+  async observe(signal: AbortSignal, options?: { query?: string }): Promise<Observation> {
     await this.start()
     const target = await this.drivePage(signal)
     this.nonce = randomUUID()
@@ -324,7 +329,7 @@ export class BrowserSession {
         }>(
           'Runtime.evaluate',
           {
-            expression: observeExpression(label, base, this.nonce),
+            expression: observeExpression(label, base, this.nonce, options?.query),
             contextId: realm.contextId,
             returnByValue: true,
             awaitPromise: false,
@@ -351,7 +356,9 @@ export class BrowserSession {
         // Then what the markup does not name but a press does reach.
         const remaining = MAX_ELEMENTS - (base - this.refCounter)
         const unnamed = remaining > 0
-          ? await this.pressableWithoutMarkup(realm, base, remaining, signal)
+          ? (await this.pressableWithoutMarkup(realm, base, remaining, signal)).filter((el) =>
+              matchesElementQuery(el, options?.query),
+            )
           : []
         for (const element of unnamed) {
           value.elements.push(element)
@@ -471,19 +478,23 @@ export class BrowserSession {
   }
 
   /** The page's own words, in full, for reading rather than driving. */
-  async readText(signal: AbortSignal): Promise<PageText> {
+  async readText(signal: AbortSignal, options?: { offset?: number; limit?: number }): Promise<PageText> {
     await this.start()
     const target = await this.drivePage(signal)
     const contextId = this.mainContext(target)
     if (contextId === null) throw new Error('the page has no readable frame')
 
+    const offset = Math.max(0, Math.floor(options?.offset ?? 0))
+    const limit = Math.min(Math.max(1, Math.floor(options?.limit ?? TEXT_LIMIT)), TEXT_LIMIT)
+
     const expression = `(() => {
       const body = document.body ? (document.body.innerText || '') : ''
       const text = body.replace(/\\n{3,}/g, '\\n\\n').trim()
-      return { url: location.href, title: document.title, text: text.slice(0, ${TEXT_LIMIT + 1}), total: text.length }
+      const slice = text.slice(${offset}, ${offset + limit})
+      return { url: location.href, title: document.title, text: slice, total: text.length, offset: ${offset}, truncated: ${offset} + slice.length < text.length }
     })()`
 
-    const result = await this.send<{ result?: { value?: PageText & { total: number } } }>(
+    const result = await this.send<{ result?: { value?: PageText & { total: number; offset: number } } }>(
       'Runtime.evaluate',
       { expression, contextId, returnByValue: true },
       target.sessionId!,
@@ -495,8 +506,10 @@ export class BrowserSession {
     return {
       url: value.url,
       title: value.title,
-      text: value.text.slice(0, TEXT_LIMIT),
-      truncated: value.total > TEXT_LIMIT,
+      text: value.text,
+      truncated: Boolean(value.truncated),
+      total: value.total,
+      offset: value.offset,
     }
   }
 

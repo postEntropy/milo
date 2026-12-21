@@ -133,6 +133,51 @@ describe('browser_snapshot', () => {
     expect(result.content).toContain(`${'a'.repeat(100)}\n… 49900 more character(s); continue with offset=100`)
   })
 
+  it('paginates page text past 40,000 characters using driver offset and total', async () => {
+    const seen: Array<{ offset?: number; limit?: number }> = []
+    const session = {
+      elementFor: () => undefined,
+      navigate: async () => page,
+      observe: async (_signal: AbortSignal, _opts?: { query?: string }) => page,
+      readText: async (_signal: AbortSignal, opts?: { offset?: number; limit?: number }) => {
+        seen.push(opts ?? {})
+        return {
+          url: 'https://example.com/long',
+          title: 'Long',
+          text: 'z'.repeat(1000),
+          total: 45_000,
+          offset: opts?.offset ?? 0,
+          truncated: (opts?.offset ?? 0) + 1000 < 45_000,
+        }
+      },
+      screenshot: async () => 'ZmFrZQ==',
+      act: async () => ({ note: 'ok', observation: page }),
+    }
+    const snap = createBrowserTools(session as unknown as BrowserSession).find((t) => t.name === 'browser_snapshot')!
+    const result = await run(snap, { mode: 'text', offset: 40_000, limit: 1000 })
+    expect(result.isError).toBeUndefined()
+    expect(seen).toEqual([{ offset: 40_000, limit: 1000 }])
+    expect(result.content).toContain('4000 more character(s); continue with offset=41000')
+  })
+
+  it('passes query filter to driver.observe in elements mode', async () => {
+    const queries: Array<string | undefined> = []
+    const session = {
+      elementFor: () => undefined,
+      navigate: async () => page,
+      observe: async (_signal: AbortSignal, opts?: { query?: string }) => {
+        queries.push(opts?.query)
+        return page
+      },
+      readText: async () => ({ url: 'https://example.com/', title: 'Example', text: 'hi', truncated: false }),
+      screenshot: async () => 'ZmFrZQ==',
+      act: async () => ({ note: 'ok', observation: page }),
+    }
+    const snap = createBrowserTools(session as unknown as BrowserSession).find((t) => t.name === 'browser_snapshot')!
+    await run(snap, { mode: 'elements', query: 'product|buy' })
+    expect(queries).toEqual(['product|buy'])
+  })
+
   it('hands a picture back as an image the loop can keep', async () => {
     const { byName } = stub()
     const result = await run(byName.get('browser_snapshot')!, { mode: 'shot' })
