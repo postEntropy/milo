@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { groupComputerRuns } from '../src/gateways/tool-line.js'
+import { executeComputerAct } from '../src/core/computer/tools.js'
+import { executeComputerRun } from '../src/core/computer/runner.js'
 import { runAgent } from '../src/core/agent/loop.js'
 import { runSubagent } from '../src/core/agent/subagent.js'
 import { buildSystemPrompt } from '../src/core/agent/system.js'
@@ -6780,5 +6782,339 @@ describe('Computer Use capability', () => {
     expect(res.result.outcome.failureCategory).toBeUndefined()
     expect(res.result.outcome.hint).toBeUndefined()
     expect(res.result.outcome.summary).toContain('fell back to Hyprland shortcut after foreground seat guard refusal')
+  })
+
+  it('completes computer_run on suspected_noop accessibility outcome with foreground escalation category and refreshed state', async () => {
+    const win = sampleWindow({ appName: 'omawrite', title: 'Untitled' })
+    const adapter = makeFakeAdapter({
+      listWindows: async () => [win],
+      clickElement: async (): Promise<ComputerActionOutcome> => ({
+        effect: 'suspected_noop',
+        completion: 'unknown',
+        route: 'accessibility',
+        summary: 'AT-SPI activation returned suspected_noop.',
+        uncertain: true,
+        escalation: { target: 'foreground', reason: 'suspected_noop' },
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({
+      turnId: 't-omawrite-noop',
+      expectedWindow: win,
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const provider = scriptedProvider([
+      () => [
+        { type: 'tool-call', id: 'c1', name: 'computer_act', args: { action: 'click', ref: 'c1' } },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'text', delta: 'STATUS: COMPLETED\nVerified the change in the refreshed snapshot.' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ])
+
+    const result = await executeComputerRun({
+      manager,
+      provider,
+      model: 'fake',
+      visionConfirmed: false,
+      cwd: process.cwd(),
+      turnId: 't-omawrite-noop',
+      goal: 'Toggle option',
+      maxSteps: 4,
+      deliveryMode: 'background',
+    })
+    expect(result.isError).toBe(false)
+    expect(result.persistedContent).toContain('[completed]')
+    expect(result.persistedContent).not.toContain('[stopped_early')
+  })
+
+  it('guides away from multi-key batches when stopped early on hyprland_send_shortcut', async () => {
+    const shortcut = vi.fn(async () => ({
+      ok: true as const,
+      outcome: {
+        effect: 'unverifiable' as const,
+        completion: 'unknown' as const,
+        route: 'hyprland_send_shortcut',
+        summary: 'Sent key via Hyprland shortcut.',
+        uncertain: true,
+      },
+    }))
+    const adapter = makeFakeAdapter({
+      pressKey: async (): Promise<ComputerActionOutcome> => ({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'synthetic_events',
+        summary: 'Press refused.',
+        errorCode: 'foreground_unavailable',
+        error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding',
+        uncertain: false,
+      }),
+    })
+    const manager = new ComputerManager(adapter, {
+      hyprlandWindowFocuser: async () => ({ ok: true as const }),
+      hyprlandFallbackAvailable: () => true,
+      sendHyprlandShortcut: shortcut,
+    })
+    const opened = await manager.openWindow({
+      turnId: 't-hypr-batch',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const res = await manager.act({
+      turnId: 't-hypr-batch',
+      input: {
+        steps: [
+          { action: 'press', key: '7', deliveryMode: 'foreground' },
+          { action: 'press', key: '8', deliveryMode: 'foreground' },
+        ],
+      },
+      visionConfirmed: false,
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.result.stoppedEarly).toBe(true)
+    expect(res.result.outcome.route).toBe('hyprland_send_shortcut')
+    expect(res.result.outcome.hint).toContain('Multi-key batches stop after the first key on this window')
+    expect(res.result.outcome.hint).toContain('individual AT-SPI button clicks (ref) or single key presses')
+  })
+
+  it('includes privacy-safe diagnostic tags in persisted computer_act and computer_run summaries', async () => {
+    const secretWin = sampleWindow({ title: 'Secret Note' })
+    const adapter = makeFakeAdapter({
+      listWindows: async () => [secretWin],
+      pressKey: async (): Promise<ComputerActionOutcome> => ({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'synthetic_events',
+        summary: 'Press refused.',
+        errorCode: 'background_unavailable',
+        failureCategory: 'background_unavailable',
+        uncertain: false,
+      }),
+      typeText: async (_win, _el, _text): Promise<ComputerActionOutcome> => ({
+        effect: 'suspected_noop',
+        completion: 'unknown',
+        route: 'accessibility',
+        summary: 'Typed text',
+        uncertain: true,
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({
+      turnId: 't-diag',
+      expectedWindow: secretWin,
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const tools = new Map(createComputerTools(manager).map((t) => [t.name, t]))
+    const actTool = tools.get('computer_act')!
+
+    const batchRes = await actTool.execute(
+      {
+        steps: [
+          { action: 'press', key: 'a' },
+          { action: 'press', key: 'b' },
+          { action: 'press', key: 'c' },
+        ],
+      },
+      { cwd: process.cwd(), signal: new AbortController().signal, turnId: 't-diag', computerAllowed: true },
+    )
+    expect(batchRes.persistedContent).toContain('steps=1/3')
+    expect(batchRes.persistedContent).not.toContain('Secret Note')
+
+    let noteValue = ''
+    const readbackManager = new ComputerManager(
+      makeFakeAdapter({
+        getWindowState: async (win): Promise<RawWindowState> => ({
+          snapshotId: noteValue ? 's2' : 's1',
+          pid: win.pid,
+          windowId: win.windowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [
+            {
+              elementIndex: 0n,
+              role: 'text box',
+              depth: 1,
+              elementToken: 'tok-note',
+              label: 'Note',
+              value: noteValue,
+              enabled: true,
+              actions: ['click'],
+              frame: { x: 10, y: 10, width: 120, height: 30 },
+            },
+          ],
+          degraded: false,
+          truncated: false,
+        }),
+        setElementValue: async (): Promise<ComputerActionOutcome> => {
+          noteValue = 'super-secret-typed-value'
+          return {
+            effect: 'suspected_noop',
+            completion: 'unknown',
+            route: 'accessibility',
+            summary: 'Typed text',
+            uncertain: true,
+            escalation: { target: 'foreground', reason: 'suspected_noop' },
+          }
+        },
+      }),
+    )
+    const diagOpen = await readbackManager.openWindow({
+      turnId: 't-diag-cat',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    expect(diagOpen.ok).toBe(true)
+    const catRes = await executeComputerAct(
+      readbackManager,
+      { action: 'type', ref: 'c1', text: 'super-secret-typed-value' },
+      { cwd: process.cwd(), signal: new AbortController().signal, turnId: 't-diag-cat', computerAllowed: true },
+    )
+    expect(catRes.toolResult.persistedContent).toContain('(background_unavailable)')
+    expect(catRes.toolResult.persistedContent).toContain('readback=confirmed')
+    expect(catRes.toolResult.persistedContent).not.toContain('super-secret-typed-value')
+
+    const overrideAdapter = makeFakeAdapter({
+      clickElement: async (): Promise<ComputerActionOutcome> => ({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'accessibility',
+        summary: 'Refused',
+        errorCode: 'background_unavailable',
+        error: 'background_unavailable',
+        uncertain: false,
+      }),
+    })
+    const overrideManager = new ComputerManager(overrideAdapter)
+    await overrideManager.openWindow({
+      turnId: 't-diag-override',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    const provider = scriptedProvider([
+      () => [
+        { type: 'tool-call', id: 'o1', name: 'computer_act', args: { action: 'click', ref: 'c1' } },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'text', delta: 'STATUS: COMPLETED\nDone.' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ])
+    const runRes = await executeComputerRun({
+      manager: overrideManager,
+      provider,
+      model: 'fake',
+      visionConfirmed: false,
+      cwd: process.cwd(),
+      turnId: 't-diag-override',
+      goal: 'Click button',
+      maxSteps: 4,
+      deliveryMode: 'background',
+    })
+    expect(runRes.persistedContent).toContain('[stopped_early (action refused or uncertain delivery)]')
+    expect(runRes.persistedContent).toContain('model_reported=completed')
+
+    // Failed computer_act paths (!res.ok and thrown exception) persist privacy-safe summaries without raw errors
+    const notOkRes = await executeComputerAct(
+      manager,
+      { action: 'click', ref: 'c999' },
+      { cwd: process.cwd(), signal: new AbortController().signal, turnId: 't-diag', computerAllowed: true },
+    )
+    expect(notOkRes.toolResult.isError).toBe(true)
+    expect(notOkRes.toolResult.persistedContent).toBe('computer_act (click) failed')
+
+    const throwingManager = {
+      act: async () => {
+        throw new Error('sensitive-window-error: Secret Note')
+      },
+    } as unknown as ComputerManager
+    const thrownRes = await executeComputerAct(
+      throwingManager,
+      { action: 'click', ref: 'c1' },
+      { cwd: process.cwd(), signal: new AbortController().signal, turnId: 't-diag', computerAllowed: true },
+    )
+    expect(thrownRes.toolResult.isError).toBe(true)
+    expect(thrownRes.toolResult.persistedContent).toBe('computer_act (click) failed')
+    expect(thrownRes.toolResult.persistedContent).not.toContain('Secret Note')
+  })
+
+  it('keeps computer_run stopped_early on unverifiable with errorCode, partial outcomes, or unexpected suspected_noop failure categories', async () => {
+    const runOutcomeCase = async (outcome: ComputerActionOutcome) => {
+      const manager = new ComputerManager(
+        makeFakeAdapter({
+          clickElement: async (): Promise<ComputerActionOutcome> => outcome,
+        }),
+      )
+      await manager.openWindow({
+        turnId: 't-strict-runner',
+        expectedWindow: sampleWindow(),
+        visionConfirmed: false,
+      })
+      const provider = scriptedProvider([
+        () => [
+          { type: 'tool-call', id: 's1', name: 'computer_act', args: { action: 'click', ref: 'c1' } },
+          { type: 'done', finishReason: 'tool_calls' },
+        ],
+        () => [
+          { type: 'text', delta: 'STATUS: COMPLETED\nDone.' },
+          { type: 'done', finishReason: 'stop' },
+        ],
+      ])
+      return executeComputerRun({
+        manager,
+        provider,
+        model: 'fake',
+        visionConfirmed: false,
+        cwd: process.cwd(),
+        turnId: 't-strict-runner',
+        goal: 'Click button',
+        maxSteps: 4,
+        deliveryMode: 'background',
+      })
+    }
+
+    const withErrorCode = await runOutcomeCase({
+      effect: 'unverifiable',
+      completion: 'unknown',
+      route: 'accessibility',
+      summary: 'Click unknown.',
+      errorCode: 'ax_timeout',
+      uncertain: true,
+    })
+    expect(withErrorCode.isError).toBe(true)
+    expect(withErrorCode.content).toContain('Status: stopped_early')
+
+    const partialOutcome = await runOutcomeCase({
+      effect: 'partial',
+      completion: 'completed',
+      route: 'accessibility',
+      summary: 'Partial click.',
+      uncertain: false,
+    })
+    expect(partialOutcome.isError).toBe(true)
+    expect(partialOutcome.content).toContain('Status: stopped_early')
+
+    const unexpectedNoopCategory = await runOutcomeCase({
+      effect: 'suspected_noop',
+      completion: 'unknown',
+      route: 'accessibility',
+      summary: 'Stale target.',
+      failureCategory: 'stale_target',
+      uncertain: true,
+    })
+    expect(unexpectedNoopCategory.isError).toBe(true)
+    expect(unexpectedNoopCategory.content).toContain('Status: stopped_early')
   })
 })

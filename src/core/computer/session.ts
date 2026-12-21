@@ -1805,7 +1805,19 @@ export class ComputerManager {
         })
 
         if (outcome.effect === 'refused' || outcome.uncertain || outcome.completion !== 'completed') {
-          if (i < steps.length - 1) stoppedEarly = true
+          if (i < steps.length - 1) {
+            stoppedEarly = true
+            const pressStepCount = steps.filter((s) => s.action === 'press').length
+            if (pressStepCount > 1 && outcome.route === 'hyprland_send_shortcut') {
+              const batchGuidance =
+                'Multi-key batches stop after the first key on this window because Hyprland shortcut dispatch cannot confirm delivery. Use individual AT-SPI button clicks (ref) or single key presses instead of multi-key batches.'
+              outcome = {
+                ...outcome,
+                hint: outcome.hint ? `${outcome.hint} ${batchGuidance}` : batchGuidance,
+              }
+              stepOutcomes[stepOutcomes.length - 1]!.outcome = outcome
+            }
+          }
           break
         }
       }

@@ -5,7 +5,7 @@ import { DefaultPermissionPolicy } from '../tools/permission.js'
 import { ToolRegistry } from '../tools/registry.js'
 import type { Tool, ToolContext, ToolPreviewImage, ToolResult } from '../tools/types.js'
 import type { ComputerManager } from './session.js'
-import { createComputerTools, formatObservation, type ComputerActArgs } from './tools.js'
+import { createComputerTools, executeComputerAct, formatObservation, type ComputerActArgs } from './tools.js'
 import type { ComputerInputDeliveryMode } from './types.js'
 
 export interface ExecuteComputerRunOptions {
@@ -86,22 +86,49 @@ function parseReportedStatus(rawText: string): { reportedStatus: ReportedRunStat
   return { reportedStatus, summary: lines.join('\n').trim() }
 }
 
-function isInspectableUnverifiableAction(result: ToolResult): boolean {
-  if (result.isError === true) return false
-  const [header = '', ...rest] = result.content.split('\n\n')
-  const headerLines = header.split('\n')
-  const firstLine = headerLines[0] ?? ''
-  // Restrict to single actions (never interrupted batches) with no error/errorCode in the status header.
-  const isCleanUnverifiable =
-    /^Action:\s+unverifiable\s+\(completion:\s*unknown\)\s+via\s+(?:accessibility|synthetic_events|trusted_input|hyprland_send_shortcut|global_input)\b/.test(firstLine)
-  const isCleanSuspectedNoop =
-    /^Action:\s+suspected_noop\s+\(completion:\s*unknown\)\s+via\s+accessibility\b/.test(firstLine)
-  if (!isCleanUnverifiable && !isCleanSuspectedNoop) {
+const UNVERIFIABLE_INSPECTABLE_ROUTES = new Set([
+  'accessibility',
+  'synthetic_events',
+  'trusted_input',
+  'hyprland_send_shortcut',
+  'global_input',
+])
+
+function isActionRefusedOrUncertain(exec: Awaited<ReturnType<typeof executeComputerAct>>): boolean {
+  const { toolResult, outcome, refreshed, isBatch, stoppedEarly, hasBenignAtspiAdvisory } = exec
+  if (toolResult.isError === true || !outcome) return true
+  if (
+    outcome.effect === 'confirmed' &&
+    outcome.completion === 'completed' &&
+    !outcome.uncertain &&
+    !stoppedEarly &&
+    !outcome.error &&
+    !outcome.errorCode
+  ) {
     return false
   }
-  if (headerLines.some((line) => line.startsWith('Error:'))) return false
-  // Require a refreshed observation block after the status header so failed refreshes stay uncertain.
-  return rest.join('\n\n').includes('Capture:')
+  if (!isBatch && !stoppedEarly && refreshed) {
+    if (
+      outcome.effect === 'unverifiable' &&
+      outcome.completion === 'unknown' &&
+      UNVERIFIABLE_INSPECTABLE_ROUTES.has(outcome.route) &&
+      !outcome.errorCode &&
+      (!outcome.error || hasBenignAtspiAdvisory)
+    ) {
+      return false
+    }
+    if (
+      outcome.effect === 'suspected_noop' &&
+      outcome.completion === 'unknown' &&
+      outcome.route === 'accessibility' &&
+      !outcome.errorCode &&
+      !outcome.error &&
+      (!outcome.failureCategory || outcome.failureCategory === 'background_unavailable')
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 function requestsForeground(args: ComputerActArgs): boolean {
@@ -190,11 +217,9 @@ export async function executeComputerRun(options: ExecuteComputerRunOptions): Pr
               isError: true,
             }
           }
-          const result = await actTool.execute(withDefaultDeliveryMode(args, deliveryMode), ctx)
-          lastActionRefusedOrUncertain =
-            result.isError === true ||
-            (result.content.includes('Delivery is unknown/uncertain:') && !isInspectableUnverifiableAction(result))
-          return result
+          const exec = await executeComputerAct(manager, withDefaultDeliveryMode(args, deliveryMode), ctx)
+          lastActionRefusedOrUncertain = isActionRefusedOrUncertain(exec)
+          return exec.toolResult
         },
       } as Tool<unknown>)
     }
@@ -311,7 +336,7 @@ export async function executeComputerRun(options: ExecuteComputerRunOptions): Pr
   if (runError) {
     return {
       content: `computer_run failed after ${actionCalls} action call(s) and ${snapshotCalls} snapshot(s): ${runError}`,
-      persistedContent: `computer_run failed (${actionCalls} actions, ${snapshotCalls} snapshots): ${runError}`,
+      persistedContent: `computer_run [failed] on ${bound.appName} (${actionCalls} act, ${snapshotCalls} snap)`,
       isError: true,
       ...(latestPreview ? { previewImage: latestPreview } : {}),
     }
@@ -351,9 +376,12 @@ export async function executeComputerRun(options: ExecuteComputerRunOptions): Pr
     lastActionRefusedOrUncertain ||
     reportedStatus === 'blocked'
 
+  const modelReportedOverride =
+    status.startsWith('stopped_early') && reportedStatus ? ` model_reported=${reportedStatus}` : ''
+
   return {
     content: lines.join('\n'),
-    persistedContent: `computer_run [${status}] on ${bound.appName} (${actionCalls} act, ${snapshotCalls} snap)`,
+    persistedContent: `computer_run [${status}]${modelReportedOverride} on ${bound.appName} (${actionCalls} act, ${snapshotCalls} snap)`,
     isError,
     ...(latestPreview ? { previewImage: latestPreview } : {}),
   }
