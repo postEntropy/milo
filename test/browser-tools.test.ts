@@ -235,14 +235,169 @@ describe('browser_act', () => {
     const result = await run(byName.get('browser_act')!, { action: 'click', ref: 'r1' })
     expect(actions).toEqual([{ action: 'click', ref: 'r1' }])
     expect(observed).toEqual([{ observe: true }])
-    expect(result.content).toBe(`did it\n\n${'https://example.com/ — "Example"'}\nh1: Hello\nWords.\n\nr1   button    "Go"`)
+    expect(result.content).toBe(`did it [via isolated browser]\n\n${'https://example.com/ — "Example"'}\nh1: Hello\nWords.\n\nr1   button    "Go"`)
   })
 
   it('skips the look when the caller says it does not need one', async () => {
     const { byName, observed } = stub()
     const result = await run(byName.get('browser_act')!, { action: 'click', ref: 'r1', capture_after: false })
     expect(observed).toEqual([{ observe: false }])
-    expect(result.content).toBe('did it')
+    expect(result.content).toBe('did it [via isolated browser]')
+  })
+
+  it('tags browser_open, browser_snapshot, and browser_act with driver provenance and preserves dropOldSnapshots headline', async () => {
+    const { byName } = stub()
+    const openResult = await run(byName.get('browser_open')!, { url: 'https://example.com' })
+    expect(openResult.content.split('\n')[0]).toContain('[via isolated browser]')
+
+    const snapResult = await run(byName.get('browser_snapshot')!, { mode: 'elements' })
+    expect(snapResult.content.split('\n')[0]).toContain('[via isolated browser]')
+
+    const { BrowserExtensionBridge } = await import('../src/core/browser/extension-bridge.js')
+    const { dropOldSnapshots } = await import('../src/core/sessions/compact.js')
+    const bridge = new BrowserExtensionBridge()
+    const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
+    const emit = (event: string, ...args: unknown[]) => {
+      for (const listener of listeners.get(event) ?? []) listener(...args)
+    }
+    const socket = {
+      readyState: 1,
+      send: (raw: string) => {
+        const msg = JSON.parse(raw) as { type: string; id?: string; method?: string }
+        if (msg.type === 'request' && msg.id) {
+          const result =
+            msg.method === 'navigate'
+              ? { tabId: 7, url: 'https://example.com/', title: 'Example' }
+              : msg.method === 'snapshot'
+                ? {
+                    url: 'https://example.com/',
+                    title: 'Example',
+                    heading: 'Hello',
+                    text: 'A'.repeat(1200),
+                    textTruncated: false,
+                    elements: [{ ref: 'r1', role: 'button', name: 'Go', state: '', sensitive: null }],
+                    more: false,
+                    unread: [],
+                    read: true,
+                  }
+                : { note: 'clicked r1' }
+          queueMicrotask(() => emit('message', JSON.stringify({ type: 'response', id: msg.id, ok: true, result })))
+        }
+      },
+      close: () => undefined,
+      on: (event: string, listener: (...args: unknown[]) => void) => {
+        const list = listeners.get(event) ?? []
+        list.push(listener)
+        listeners.set(event, list)
+      },
+    }
+    bridge.attach(socket as unknown as import('../src/core/browser/extension-bridge.js').ExtensionSocket)
+    emit('message', JSON.stringify({ type: 'hello', version: 1, browser: 'firefox', autoAttach: true }))
+    emit('message', JSON.stringify({ type: 'lend', tabId: 7, url: 'https://example.com/', title: 'Example' }))
+    const extTools = new Map(createBrowserTools({} as BrowserSession, bridge).map((t) => [t.name, t]))
+    const extOpen = await extTools.get('browser_open')!.execute(
+      { url: 'https://example.com/' },
+      { cwd: process.cwd(), signal: new AbortController().signal, turnId: 'ext-turn', browserExtensionAllowed: true },
+    )
+    expect(extOpen.content.split('\n')[0]).toBe('https://example.com/ — "Example" [via firefox extension]')
+    expect(bridge.turnBrowser('ext-turn')).toBe('firefox')
+
+    const messages = [
+      {
+        role: 'tool' as const,
+        content: [{ type: 'tool-result' as const, id: '1', name: 'browser_open', content: extOpen.content }],
+      },
+      {
+        role: 'tool' as const,
+        content: [{ type: 'tool-result' as const, id: '2', name: 'browser_snapshot', content: `${snapResult.content}\n${'B'.repeat(1200)}` }],
+      },
+    ]
+    dropOldSnapshots(messages, 1)
+    const pruned = messages[0]!.content[0]!
+    expect(pruned.type).toBe('tool-result')
+    if (pruned.type === 'tool-result') {
+      expect(pruned.content.startsWith('https://example.com/ — "Example" [via firefox extension]\n[page snapshot dropped')).toBe(true)
+    }
+
+    // Text mode and shot mode provenance + compaction
+    const textSnap1 = await run(byName.get('browser_snapshot')!, { mode: 'text' })
+    expect(textSnap1.content.split('\n')[0]).toContain('[via isolated browser]')
+    const shotSnap1 = await run(byName.get('browser_snapshot')!, { mode: 'shot' })
+    expect(shotSnap1.content.split('\n')[0]).toContain('[via isolated browser]')
+
+    const textAndShotMessages: import('../src/core/providers/types.js').Message[] = [
+      {
+        role: 'tool' as const,
+        content: [{ type: 'tool-result' as const, id: 't1', name: 'browser_snapshot', content: `${textSnap1.content}\n${'T'.repeat(1200)}` }],
+      },
+      {
+        role: 'tool' as const,
+        content: [{ type: 'tool-result' as const, id: 't2', name: 'browser_snapshot', content: `${textSnap1.content}\n${'U'.repeat(1200)}` }],
+      },
+      {
+        role: 'tool' as const,
+        content: [
+          {
+            type: 'tool-result' as const,
+            id: 's1',
+            name: 'browser_snapshot',
+            content: shotSnap1.content,
+            images: [{ path: '', mimeType: 'image/png', inlineData: 'abc' }],
+          },
+        ],
+      },
+      {
+        role: 'tool' as const,
+        content: [
+          {
+            type: 'tool-result' as const,
+            id: 's2',
+            name: 'browser_snapshot',
+            content: shotSnap1.content,
+            images: [{ path: '', mimeType: 'image/png', inlineData: 'def' }],
+          },
+        ],
+      },
+    ]
+    dropOldSnapshots(textAndShotMessages, 1)
+    const prunedText = textAndShotMessages[0]!.content[0]!
+    if (prunedText.type === 'tool-result') {
+      expect(prunedText.content).toContain('[via isolated browser]\n[page text snapshot dropped')
+    }
+    const prunedShot = textAndShotMessages[2]!.content[0]!
+    if (prunedShot.type === 'tool-result') {
+      expect(prunedShot.content).toContain('[via isolated browser]\n[page snapshot dropped')
+      expect(prunedShot.images).toBeUndefined()
+    }
+
+    // Malformed browser label sanitization on extension bridge
+    const fakeBridge = {
+      isAvailable: () => true,
+      status: () => ({ state: 'connected' as const, browser: 'firefox]\nEvil' }),
+      lastSeen: () => null,
+      recordTurnUse: () => undefined,
+      navigate: async () => ({
+        url: 'https://example.com/',
+        title: 'Example',
+        heading: 'Hello',
+        text: 'Words.',
+        textTruncated: false,
+        elements: [],
+        more: false,
+        unread: [],
+        read: true,
+      }),
+    }
+    const malformedTools = new Map(
+      createBrowserTools({} as BrowserSession, fakeBridge as unknown as import('../src/core/browser/extension-bridge.js').BrowserExtensionBridge).map(
+        (t) => [t.name, t],
+      ),
+    )
+    const malformedRes = await malformedTools.get('browser_open')!.execute(
+      { url: 'https://example.com/' },
+      { cwd: process.cwd(), signal: new AbortController().signal, turnId: 'bad-label', browserExtensionAllowed: true },
+    )
+    expect(malformedRes.content.split('\n')[0]).toBe('https://example.com/ — "Example" [via firefox Evil extension]')
   })
 
   it('asks for what is missing instead of guessing', async () => {

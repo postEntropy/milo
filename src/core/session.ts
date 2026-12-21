@@ -718,21 +718,24 @@ export class Session {
    * the budget that measures it. Two different answers there would mean a budget
    * saying a request fits while the request is bigger.
    */
-  private browserFacts(allowExtension = false): BrowserFacts | null {
+  private browserFacts(allowExtension = false, turnId?: string): BrowserFacts | null {
     const facts = this.browserProfile !== undefined
       ? this.options.browserProfiles?.get(this.browserProfile).facts() ?? null
       : this.options.browser?.() ?? null
     if (!facts) return null
     if (!allowExtension) return facts
     const ext = this.options.browserExtension
-    if (!ext?.isAvailable()) return facts
+    const turnUsedExtensionBrowser = ext?.turnBrowser(turnId) ?? undefined
+    const withTurnUse = (base: BrowserFacts): BrowserFacts =>
+      turnUsedExtensionBrowser ? { ...base, turnUsedExtensionBrowser } : base
+    if (!ext?.isAvailable()) return withTurnUse(facts)
     const lent = ext.isLent() ? ext.lentTab() : null
     if (!lent) {
       const status = ext.status()
       if (status.state === 'connected') {
-        return { ...facts, extensionBrowser: status.browser }
+        return withTurnUse({ ...facts, extensionBrowser: status.browser })
       }
-      return facts
+      return withTurnUse(facts)
     }
     let domain = ''
     try {
@@ -740,10 +743,10 @@ export class Session {
     } catch {
       domain = ''
     }
-    return {
+    return withTurnUse({
       ...facts,
       lentTab: { title: lent.title, domain, browser: lent.browser },
-    }
+    })
   }
 
   private computerFacts(turnId?: string): ComputerFacts | null {
@@ -1219,7 +1222,7 @@ export class Session {
     const promptParts = buildSystemPromptParts({
       ...prompt,
       summary: this.summary,
-      browser: this.browserFacts(browserExtensionAllowed),
+      browser: this.browserFacts(browserExtensionAllowed, turnId),
       computer: computerAllowed ? this.computerFacts(turnId) : null,
       mcp: this.mcpFacts(),
       search: this.options.search ?? null,
@@ -1718,7 +1721,7 @@ export class Session {
                 instructions: targetBot.instructions,
               },
               summary: this.summary,
-              browser: this.browserFacts(browserExtensionAllowed),
+              browser: this.browserFacts(browserExtensionAllowed, turnId),
               mcp: this.mcpFacts(),
               search: this.options.search ?? null,
               google: this.options.google ?? null,
@@ -1728,7 +1731,7 @@ export class Session {
         const botDynamicTail = [botParts.dynamicTail, instruction].filter(Boolean).join('\n\n') || undefined
         const botDynamic = () => {
           const live = liveStateSection({
-            browser: this.browserFacts(browserExtensionAllowed),
+            browser: this.browserFacts(browserExtensionAllowed, turnId),
             computer: computerAllowed ? this.computerFacts(turnId) : null,
             panel: prompt.panel,
             jobs: prompt.jobs,

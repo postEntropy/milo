@@ -110,6 +110,8 @@ export interface BrowserFacts {
   lentTab?: { title: string; domain: string; browser: string } | null
   /** Present only for private interactive turns when the extension is connected and ready without a pre-lent tab. */
   extensionBrowser?: string | null
+  /** Set when an earlier browser call in this turn ran via the named user browser extension (even if it disconnected later). */
+  turnUsedExtensionBrowser?: string
 }
 
 /** Which realm minted a ref, so the element can be found again to act on it. */

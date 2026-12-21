@@ -40,8 +40,21 @@ export interface BrowserDriver {
 const MAX_TURN_DRIVERS = 64
 
 type DriverSelection =
-  | { ok: true; kind: 'extension' | 'session'; driver: BrowserDriver }
+  | { ok: true; kind: 'extension'; browser: string; driver: BrowserDriver }
+  | { ok: true; kind: 'session'; driver: BrowserDriver }
   | { ok: false; error: string }
+
+function driverTag(selected: Extract<DriverSelection, { ok: true }>): string {
+  if (selected.kind !== 'extension') return '[via isolated browser]'
+  const safeBrowser = selected.browser.replace(/[\r\n\t[\]]+/g, ' ').replace(/\s+/g, ' ').trim() || 'browser'
+  return `[via ${safeBrowser} extension]`
+}
+
+function appendFirstLineTag(text: string, tag: string): string {
+  const newline = text.indexOf('\n')
+  if (newline === -1) return text ? `${text} ${tag}` : tag
+  return `${text.slice(0, newline)} ${tag}${text.slice(newline)}`
+}
 
 function recordTurnDriver(
   turnDrivers: Map<string, 'extension' | 'session'>,
@@ -67,8 +80,14 @@ function activeDriver(
   if (allowed) {
     const bridge = ctx.browserExtension ?? extension
     if (bridge?.isAvailable()) {
+      const status = bridge.status()
+      const browser =
+        status.state === 'connected' || status.state === 'lent'
+          ? status.browser
+          : (bridge.lastSeen()?.browser ?? 'browser')
+      bridge.recordTurnUse(ctx.turnId, browser)
       recordTurnDriver(turnDrivers, ctx.turnId, 'extension')
-      return { ok: true, kind: 'extension', driver: bridge }
+      return { ok: true, kind: 'extension', browser, driver: bridge }
     }
     if (previous === 'extension') {
       return {
@@ -144,7 +163,10 @@ function browserScreenshotTool(
         await writeFileAtomic(target, Buffer.from(data, 'base64'))
         logDebug(`browser_screenshot in ${Date.now() - started}ms`)
         return {
-          content: `Saved the viewport to ${displayPath(ctx.cwd, target)} (${humanSize(Buffer.byteLength(data, 'base64'))}).`,
+          content: appendFirstLineTag(
+            `Saved the viewport to ${displayPath(ctx.cwd, target)} (${humanSize(Buffer.byteLength(data, 'base64'))}).`,
+            driverTag(selected),
+          ),
         }
       } catch (error) {
         return { content: `Could not take the screenshot: ${errorMessage(error)}`, isError: true }
@@ -201,7 +223,7 @@ function browserOpenTool(
       try {
         const observation = await driver.navigate(url.href, (args.wait ?? 'load') as Wait, ctx.signal)
         logDebug(`browser_open ${url.href} in ${Date.now() - started}ms`)
-        return { content: formatSnapshot(observation) }
+        return { content: appendFirstLineTag(formatSnapshot(observation), driverTag(selected)) }
       } catch (error) {
         return { content: `Failed to open ${url.href}: ${errorMessage(error)}`, isError: true }
       }
@@ -262,17 +284,26 @@ function browserSnapshotTool(
           // the earlier snapshot described.
           const where = [page.url, page.title ? `"${page.title}"` : ''].filter(Boolean).join(' — ')
           const body = cutText(page, offset, limit)
-          return { ...body, content: where ? `${where}\n\n${body.content}` : body.content }
+          return {
+            ...body,
+            content: appendFirstLineTag(
+              where ? `${where}\n\n${body.content}` : body.content,
+              driverTag(selected),
+            ),
+          }
         }
         if (mode === 'shot') {
           const data = await driver.screenshot(ctx.signal)
           logDebug(`browser_snapshot shot in ${Date.now() - started}ms`)
-          return { content: 'The viewport as it is now.', images: [{ mimeType: screenshotMimeType(data), data }] }
+          return {
+            content: appendFirstLineTag('The viewport as it is now.', driverTag(selected)),
+            images: [{ mimeType: screenshotMimeType(data), data }],
+          }
         }
         const query = args.query?.trim()
         const observation = await driver.observe(ctx.signal, query ? { query } : undefined)
         logDebug(`browser_snapshot elements in ${Date.now() - started}ms`)
-        return { content: formatSnapshot(observation) }
+        return { content: appendFirstLineTag(formatSnapshot(observation), driverTag(selected)) }
       } catch (error) {
         return { content: `Failed to look at the page: ${errorMessage(error)}`, isError: true }
       }
@@ -411,8 +442,10 @@ function browserActTool(
             isError: true,
           }
         }
-        if (!result.observation) return { content: result.note }
-        return { content: `${result.note}\n\n${formatSnapshot(result.observation)}` }
+        if (!result.observation) return { content: appendFirstLineTag(result.note, driverTag(selected)) }
+        return {
+          content: appendFirstLineTag(`${result.note}\n\n${formatSnapshot(result.observation)}`, driverTag(selected)),
+        }
       } catch (error) {
         return { content: `Could not ${request.action}: ${errorMessage(error)}`, isError: true }
       }

@@ -43,6 +43,8 @@ function normalizeExtensionError(error: string): string {
 /** Maximum page words kept from `text` requests, matching `BrowserSession`. */
 const TEXT_LIMIT = 40_000
 
+const MAX_TURN_BROWSERS = 64
+
 export interface ExtensionSocket {
   readonly readyState: number
   send(data: string): void
@@ -104,6 +106,7 @@ export class BrowserExtensionBridge {
   private refCounter = 0
   private readonly elements = new Map<string, RawElement>()
   private readonly pending = new Map<string, PendingRpc>()
+  private readonly turnBrowsers = new Map<string, string>()
   private readonly stateFile?: string
   private lastSeenState: ExtensionLastSeen | null = null
   private persistedLastSeen: ExtensionLastSeen | null = null
@@ -155,14 +158,33 @@ export class BrowserExtensionBridge {
     return this.elements.get(ref)
   }
 
+  /** Records which browser family served an extension call for `turnId` in a bounded map. */
+  recordTurnUse(turnId: string | undefined, browser?: string): void {
+    if (!turnId) return
+    const family = browser?.trim() || this.browser || this.lastSeenState?.browser || 'browser'
+    if (!this.turnBrowsers.has(turnId) && this.turnBrowsers.size >= MAX_TURN_BROWSERS) {
+      const oldest = this.turnBrowsers.keys().next().value
+      if (oldest !== undefined) this.turnBrowsers.delete(oldest)
+    }
+    this.turnBrowsers.set(turnId, family)
+  }
+
+  /** Returns the browser family that served extension calls during `turnId`, if any. */
+  turnBrowser(turnId: string | undefined): string | null {
+    if (!turnId) return null
+    return this.turnBrowsers.get(turnId) ?? null
+  }
+
   /** Attaches an authenticated extension socket, replacing any prior connection. */
   attach(socket: ExtensionSocket): void {
     if (this.socket && this.socket !== socket) {
       const previous = this.socket
+      logDebug('browser-ext: replacing existing extension socket')
       this.clearState('replaced by a new extension connection')
       previous.close(1000, 'Replaced by a new connection')
     }
 
+    logDebug('browser-ext: attached extension socket')
     this.socket = socket
     this.extensionVersion = undefined
     this.browser = null
@@ -391,8 +413,15 @@ export class BrowserExtensionBridge {
         }
         this.extensionVersion = message.extensionVersion
         this.browser = message.browser
-        this.autoAttach = message.autoAttach === true
+        const nextAutoAttach = message.autoAttach === true
+        if (this.autoAttach !== nextAutoAttach) {
+          logDebug(`browser-ext: autoAttach changed ${this.autoAttach} -> ${nextAutoAttach}`)
+        }
+        this.autoAttach = nextAutoAttach
         this.welcomed = true
+        logDebug(
+          `browser-ext: hello browser=${message.browser} version=${message.extensionVersion ?? 'unknown'} autoAttach=${this.autoAttach}`,
+        )
         const nextLastSeen: ExtensionLastSeen = {
           browser: message.browser,
           ...(message.extensionVersion ? { extensionVersion: message.extensionVersion } : {}),
@@ -540,6 +569,12 @@ export class BrowserExtensionBridge {
   }
 
   private clearState(reason: string): void {
+    const hadLease = this.lease !== null
+    const hadAutoAttach = this.autoAttach
+    const browser = this.browser ?? 'none'
+    if (this.socket !== null || this.welcomed || hadLease || hadAutoAttach) {
+      logDebug(`browser-ext: detached (${reason}; browser=${browser}; hadLease=${hadLease}; autoAttach=${hadAutoAttach})`)
+    }
     this.socket = null
     this.extensionVersion = undefined
     this.browser = null

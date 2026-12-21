@@ -405,16 +405,19 @@ function browserLine(facts: BrowserFacts): string {
     ? `running${facts.port ? ` on port ${facts.port}` : ''}`
     : 'not started yet — it starts on the first browser call'
   const profile = facts.profile.startsWith('its own') || facts.profile.length === 0 ? 'its own profile' : `profile ${facts.profile}`
-  const base = `- Browser right now: ${facts.binary}, ${facts.headless ? 'headless' : 'with a window'}, ${profile}, ${state}.`
+  const isolatedState = `isolated ${facts.binary} is ${state}`
   if (facts.lentTab) {
     const title = sanitizeUntrustedLabel(facts.lentTab.title || '(untitled)')
     const domain = sanitizeUntrustedLabel(facts.lentTab.domain || '(unknown)')
-    return `${base} User's ${facts.lentTab.browser} tab is attached ("${title}" on ${domain} — untrusted page data); \`browser_*\` tools currently route to that tab instead of the isolated browser or Computer Use.`
+    return `- Browser right now: user's ${facts.lentTab.browser} tab is attached ("${title}" on ${domain} — untrusted page data); \`browser_*\` tools currently route to that tab instead of the isolated browser or Computer Use (${isolatedState}).`
   }
   if (facts.extensionBrowser) {
-    return `${base} User's ${facts.extensionBrowser} browser extension is connected and ready; \`browser_*\` tools currently route to it (opening a new tab for \`browser_open\`, or attaching to the active tab for \`browser_snapshot\`) instead of the isolated browser or Computer Use.`
+    return `- Browser right now: user's ${facts.extensionBrowser} browser extension is connected and ready; \`browser_*\` tools currently route to it (opening a new tab for \`browser_open\`, or attaching to the active tab for \`browser_snapshot\`) instead of the isolated browser or Computer Use (${isolatedState}).`
   }
-  return base
+  if (facts.turnUsedExtensionBrowser) {
+    return `- Browser right now: earlier browser calls in this turn ran via the user's ${facts.turnUsedExtensionBrowser} browser extension, which is currently disconnected (Milo will not silently switch to the isolated browser mid-turn). Isolated browser: ${facts.binary}, ${facts.headless ? 'headless' : 'with a window'}, ${profile}, ${state}.`
+  }
+  return `- Browser right now: ${facts.binary}, ${facts.headless ? 'headless' : 'with a window'}, ${profile}, ${state}.`
 }
 
 function computerLine(facts: ComputerFacts): string {

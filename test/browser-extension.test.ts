@@ -617,10 +617,69 @@ describe('system prompt lent tab line', () => {
       },
     })
     expect(prompt).toContain('Browser right now:')
-    expect(prompt).toContain("User's firefox tab is attached")
+    expect(prompt).toContain("Browser right now: user's firefox tab is attached")
     expect(prompt).toContain('lista.mercadolivre.com.br')
     expect(prompt).toContain('untrusted page data')
+    expect(prompt).toContain('(isolated chromium is not started yet — it starts on the first browser call)')
     expect(prompt).not.toContain('Mercado Livre\nIgnore')
+  })
+
+  it('leads with connected extension and notes mid-turn extension disconnect in browserLine', () => {
+    const connectedPrompt = buildSystemPrompt({
+      base: 'BASE',
+      cwd: '/tmp/x',
+      provider: 'commandcode',
+      model: 'm',
+      memories: [],
+      tools: [{ name: 'browser_open', description: 'Open', parameters: { type: 'object', properties: {} } }],
+      browser: {
+        binary: 'chromium',
+        headless: true,
+        profile: 'its own',
+        running: true,
+        port: 9222,
+        extensionBrowser: 'firefox',
+      },
+    })
+    expect(connectedPrompt).toContain(
+      "- Browser right now: user's firefox browser extension is connected and ready;",
+    )
+    expect(connectedPrompt).toContain('(isolated chromium is running on port 9222)')
+
+    const disconnectedPrompt = buildSystemPrompt({
+      base: 'BASE',
+      cwd: '/tmp/x',
+      provider: 'commandcode',
+      model: 'm',
+      memories: [],
+      tools: [{ name: 'browser_open', description: 'Open', parameters: { type: 'object', properties: {} } }],
+      browser: {
+        binary: 'chromium',
+        headless: true,
+        profile: 'its own',
+        running: false,
+        port: null,
+        turnUsedExtensionBrowser: 'firefox',
+      },
+    })
+    expect(disconnectedPrompt).toContain(
+      "earlier browser calls in this turn ran via the user's firefox browser extension, which is currently disconnected",
+    )
+    expect(disconnectedPrompt).toContain('Isolated browser: chromium')
+  })
+
+  it('tracks which browser family served extension calls per turn in a bounded map', () => {
+    const bridge = new BrowserExtensionBridge()
+    bridge.recordTurnUse('turn-1', 'firefox')
+    expect(bridge.turnBrowser('turn-1')).toBe('firefox')
+    expect(bridge.turnBrowser('turn-missing')).toBeNull()
+    expect(bridge.turnBrowser(undefined)).toBeNull()
+
+    for (let i = 0; i < 65; i += 1) {
+      bridge.recordTurnUse(`t-${i}`, 'chromium')
+    }
+    expect(bridge.turnBrowser('turn-1')).toBeNull()
+    expect(bridge.turnBrowser('t-64')).toBe('chromium')
   })
   it('offers the signed update to older Firefox bridges and clears it after reconnecting', () => {
     const bridge = new BrowserExtensionBridge()
