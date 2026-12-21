@@ -20,6 +20,7 @@ export const PRE_DISPATCH_REFUSAL_CODES = new Set([
   'client_not_bound',
   'client_drops_background_keys',
   'primary_target_busy',
+  'foreground_primary_binding',
   'lane_busy',
   'input_busy',
   'popup_keyboard_grab',
@@ -102,6 +103,13 @@ export function classifyComputerFailure(
     return {
       category: 'stale_target',
       hint: 'The desktop backend could not verify the target window or geometry. Inspect the refreshed window before doing anything else. Do not repeat the input blindly. Use an accessibility ref if available or ask before bringing the window forward.',
+    }
+  }
+
+  if (code === 'foreground_primary_binding' || /\bforeground_primary_binding\b/i.test(text)) {
+    return {
+      category: 'foreground_primary_binding',
+      hint: `Hyprland's foreground seat guard refused "${app}" due to its Wayland seat binding (common for GTK3/Firefox; the window is not busy and the user is not blocking it). Use an AT-SPI element ref or delivery_mode: "background".`,
     }
   }
 

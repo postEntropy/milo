@@ -178,6 +178,7 @@ export type ComputerFailureCategory =
   | 'invalid_capture'
   | 'atspi_bridge_disabled'
   | 'popup_keyboard_grab'
+  | 'foreground_primary_binding'
   | 'background_unavailable'
 
 export interface ComputerActionOutcome {

@@ -181,6 +181,7 @@ export interface ComputerActResult {
 const PASSWORD_PATTERN = /\b(password|passcode|pin|secret|otp|one[- ]time|cvv|cvc|card number)\b/i
 const INPUT_ROUTE_REFUSAL_RE = /background|input[_ -]?route|hyprland|wayland|compositor|plugin|unsupported|no[_ -]?route|shortcut|synthetic|client_xwayland|client_not_bound|client_drops_background_keys|primary_target_busy|stale_target|popup_keyboard_grab|window_not_key/i
 const WORKSPACE_REFUSAL_RE = /primary_target_busy|foreground_unavailable|background_unavailable|foreground_primary_binding/i
+const FOREGROUND_PRIMARY_BINDING_RE = /\bforeground_primary_binding\b/i
 
 function isMissingChildWindowError(error: unknown): boolean {
   const info = driverErrorInfo(error)
@@ -1508,6 +1509,73 @@ export class ComputerManager {
         if (stepResult.usedPixelCoords) usedPixelCoords = true
         let outcome = stepResult.outcome
         let recoveredStaleRef = false
+
+        // Single-shot fallback for Hyprland's foreground seat guard (`foreground_primary_binding`):
+        // GTK3/Firefox windows fail this check permanently even when focused and idle, while
+        // `background` (strictly less intrusive than the already-granted `foreground`) works.
+        if (
+          deliveryMode === 'foreground' &&
+          outcome.effect === 'refused' &&
+          outcome.completion === 'not_started' &&
+          FOREGROUND_PRIMARY_BINDING_RE.test([outcome.errorCode, outcome.error, outcome.summary].filter(Boolean).join(' ')) &&
+          !options.signal?.aborted &&
+          !lease.revoked
+        ) {
+          const fallbackRes = await this.dispatchSingleStep(
+            currentWindow,
+            prevSnapshot,
+            { ...step, deliveryMode: 'background' },
+            options.signal,
+          )
+          if (options.signal?.aborted || lease.revoked) {
+            if (stepOutcomes.length === 0) {
+              return { ok: false, error: 'The desktop action was cancelled.' }
+            }
+            stoppedEarly = true
+            break
+          }
+          if (fallbackRes.ok && fallbackRes.outcome.effect !== 'refused') {
+            usedPixelCoords = usedPixelCoords || Boolean(fallbackRes.usedPixelCoords)
+            outcome = {
+              ...fallbackRes.outcome,
+              summary: `${fallbackRes.outcome.summary} (fell back to background after foreground seat guard refusal)`,
+            }
+          } else if (
+            step.action === 'press' &&
+            this.hyprlandFallbackAvailable() &&
+            fallbackRes.ok &&
+            fallbackRes.outcome.effect === 'refused' &&
+            fallbackRes.outcome.completion === 'not_started'
+          ) {
+            const shortcutRes = await this.hyprlandShortcut(currentWindow, step.key!, step.modifiers, options.signal)
+            if (options.signal?.aborted || lease.revoked) {
+              if (stepOutcomes.length === 0) {
+                return { ok: false, error: 'The desktop action was cancelled.' }
+              }
+              stoppedEarly = true
+              break
+            }
+            if (shortcutRes.ok) {
+              outcome = {
+                ...shortcutRes.outcome,
+                summary: `${shortcutRes.outcome.summary} (fell back to Hyprland shortcut after foreground seat guard refusal)`,
+              }
+            } else {
+              outcome = {
+                ...outcome,
+                summary: `${outcome.summary} (background fallback refused: ${fallbackRes.outcome.error ?? fallbackRes.outcome.summary}; Hyprland shortcut fallback failed: ${shortcutRes.error})`,
+              }
+            }
+          } else {
+            const fallbackDetail = fallbackRes.ok
+              ? fallbackRes.outcome.error ?? fallbackRes.outcome.summary
+              : fallbackRes.error
+            outcome = {
+              ...outcome,
+              summary: `${outcome.summary} (background fallback failed: ${fallbackDetail})`,
+            }
+          }
+        }
 
         // Safe single-shot stale_token recovery: only when the SDK explicitly proved
         // the action never started and exactly one non-sensitive element matches role + label.

@@ -5819,7 +5819,7 @@ describe('Computer Use capability', () => {
       'Hyprland workspace 1 while workspace 2 is active, and Hyprland could not bring it forward',
     )
     expect(fgRes.result.outcome.hint).not.toContain('The target or input lane is busy')
-    expect(fgRes.result.outcome.failureCategory).toBe('target_busy')
+    expect(fgRes.result.outcome.failureCategory).toBe('foreground_primary_binding')
   })
 
   it('aborts before clicking when signal aborts or lease is revoked during hyprlandWindowFocuser', async () => {
@@ -6014,5 +6014,290 @@ describe('Computer Use capability', () => {
     if (act2.ok) {
       expect(act2.result.outcome.effect).toBe('suspected_noop')
     }
+  })
+
+  it('classifies foreground_primary_binding separately from target_busy with honest Wayland seat guidance', () => {
+    const classified = classifyComputerFailure(
+      {
+        errorCode: 'foreground_unavailable',
+        error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding',
+        summary: 'Foreground click refused.',
+      },
+      { appName: 'firefox', action: 'click', deliveryMode: 'foreground' },
+    )
+    expect(classified?.category).toBe('foreground_primary_binding')
+    expect(classified?.hint).toContain('Wayland seat binding')
+    expect(classified?.hint).toContain('delivery_mode: "background"')
+    expect(classified?.hint).not.toContain('The target or input lane is busy')
+    expect(classified?.hint).not.toContain('wait until the user finishes interacting')
+  })
+
+  it('falls back once from foreground to background on not_started foreground_primary_binding click refusal', async () => {
+    const modes: Array<string | undefined> = []
+    const adapter = makeFakeAdapter({
+      clickCoordinates: async (_win, _x, _y, _cap, opts): Promise<ComputerActionOutcome> => {
+        modes.push(opts?.deliveryMode)
+        if (opts?.deliveryMode === 'foreground') {
+          return {
+            effect: 'refused',
+            completion: 'not_started',
+            route: 'synthetic_events',
+            summary: 'Foreground click refused.',
+            errorCode: 'foreground_unavailable',
+            error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding',
+            uncertain: false,
+          }
+        }
+        return {
+          effect: 'confirmed',
+          completion: 'completed',
+          route: 'synthetic_events',
+          summary: 'Background click succeeded.',
+          uncertain: false,
+        }
+      },
+    })
+    const manager = new ComputerManager(adapter, {
+      hyprlandWindowFocuser: async () => ({ ok: true as const }),
+    })
+    const opened = await manager.openWindow({
+      turnId: 't-fg-primary-fallback',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const res = await manager.act({
+      turnId: 't-fg-primary-fallback',
+      input: {
+        action: 'click',
+        x: 50,
+        y: 60,
+        captureId: opened.observation.snapshot.captureId,
+        deliveryMode: 'foreground',
+      },
+      visionConfirmed: true,
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(modes).toEqual(['foreground', 'background'])
+    expect(res.result.outcome.effect).toBe('confirmed')
+    expect(res.result.outcome.failureCategory).toBeUndefined()
+    expect(res.result.outcome.hint).toBeUndefined()
+    expect(res.result.outcome.summary).toContain('fell back to background after foreground seat guard refusal')
+  })
+
+  it('does not fall back from foreground_primary_binding when completion is not not_started or the action is aborted', async () => {
+    const unknownModes: Array<string | undefined> = []
+    const unknownAdapter = makeFakeAdapter({
+      clickCoordinates: async (_win, _x, _y, _cap, opts): Promise<ComputerActionOutcome> => {
+        unknownModes.push(opts?.deliveryMode)
+        return {
+          effect: 'refused',
+          completion: 'unknown',
+          route: 'synthetic_events',
+          summary: 'Foreground click outcome unknown.',
+          errorCode: 'foreground_unavailable',
+          error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding',
+          uncertain: true,
+        }
+      },
+    })
+    const manager1 = new ComputerManager(unknownAdapter, {
+      hyprlandWindowFocuser: async () => ({ ok: true as const }),
+    })
+    const opened1 = await manager1.openWindow({
+      turnId: 't-fg-primary-unknown',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened1.ok).toBe(true)
+    if (!opened1.ok) return
+    const res1 = await manager1.act({
+      turnId: 't-fg-primary-unknown',
+      input: {
+        action: 'click',
+        x: 50,
+        y: 60,
+        captureId: opened1.observation.snapshot.captureId,
+        deliveryMode: 'foreground',
+      },
+      visionConfirmed: true,
+    })
+    expect(res1.ok).toBe(true)
+    expect(unknownModes).toEqual(['foreground'])
+
+    const abortController = new AbortController()
+    const abortModes: Array<string | undefined> = []
+    const abortAdapter = makeFakeAdapter({
+      clickCoordinates: async (_win, _x, _y, _cap, opts): Promise<ComputerActionOutcome> => {
+        abortModes.push(opts?.deliveryMode)
+        abortController.abort()
+        return {
+          effect: 'refused',
+          completion: 'not_started',
+          route: 'synthetic_events',
+          summary: 'Foreground click refused.',
+          errorCode: 'foreground_unavailable',
+          error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding',
+          uncertain: false,
+        }
+      },
+    })
+    const manager2 = new ComputerManager(abortAdapter, {
+      hyprlandWindowFocuser: async () => ({ ok: true as const }),
+    })
+    const opened2 = await manager2.openWindow({
+      turnId: 't-fg-primary-abort',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened2.ok).toBe(true)
+    if (!opened2.ok) return
+    const res2 = await manager2.act({
+      turnId: 't-fg-primary-abort',
+      input: {
+        action: 'click',
+        x: 50,
+        y: 60,
+        captureId: opened2.observation.snapshot.captureId,
+        deliveryMode: 'foreground',
+      },
+      visionConfirmed: true,
+      signal: abortController.signal,
+    })
+    expect(res2.ok).toBe(true)
+    expect(abortModes).toEqual(['foreground'])
+  })
+
+  it('preserves foreground_primary_binding classification and notes fallback failure when background also refuses', async () => {
+    const adapter = makeFakeAdapter({
+      clickCoordinates: async (_win, _x, _y, _cap, opts): Promise<ComputerActionOutcome> => {
+        if (opts?.deliveryMode === 'foreground') {
+          return {
+            effect: 'refused',
+            completion: 'not_started',
+            route: 'synthetic_events',
+            summary: 'Foreground click refused.',
+            errorCode: 'foreground_unavailable',
+            error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding',
+            uncertain: false,
+          }
+        }
+        return {
+          effect: 'refused',
+          completion: 'not_started',
+          route: 'synthetic_events',
+          summary: 'Background click refused.',
+          errorCode: 'background_unavailable',
+          error: 'background_unavailable: no seat',
+          uncertain: false,
+        }
+      },
+    })
+    const manager = new ComputerManager(adapter, {
+      hyprlandWindowFocuser: async () => ({ ok: true as const }),
+      hyprlandWorkspaceInspector: async () => ({
+        activeWorkspaceId: 1,
+        windowWorkspaceId: 1,
+        focused: true,
+        differentWorkspace: false,
+      }),
+    })
+    const opened = await manager.openWindow({
+      turnId: 't-fg-primary-both-refuse',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const res = await manager.act({
+      turnId: 't-fg-primary-both-refuse',
+      input: {
+        action: 'click',
+        x: 50,
+        y: 60,
+        captureId: opened.observation.snapshot.captureId,
+        deliveryMode: 'foreground',
+      },
+      visionConfirmed: true,
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(res.result.outcome.failureCategory).toBe('foreground_primary_binding')
+    expect(res.result.outcome.hint).toContain('Wayland seat binding')
+    expect(res.result.outcome.summary).toContain('background fallback failed: background_unavailable: no seat')
+  })
+
+  it('falls back to hyprlandShortcut for press when both foreground and background refuse with foreground_primary_binding', async () => {
+    const pressModes: Array<string | undefined> = []
+    const shortcut = vi.fn(async () => ({
+      ok: true as const,
+      outcome: {
+        effect: 'unverifiable' as const,
+        completion: 'unknown' as const,
+        route: 'hyprland_send_shortcut',
+        summary: 'Sent Ctrl+L via Hyprland shortcut.',
+        uncertain: true,
+      },
+    }))
+    const adapter = makeFakeAdapter({
+      pressKey: async (_win, _key, _mods, _sig, opts): Promise<ComputerActionOutcome> => {
+        pressModes.push(opts?.deliveryMode)
+        if (opts?.deliveryMode === 'foreground') {
+          return {
+            effect: 'refused',
+            completion: 'not_started',
+            route: 'synthetic_events',
+            summary: 'Foreground press refused.',
+            errorCode: 'foreground_unavailable',
+            error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding',
+            uncertain: false,
+          }
+        }
+        return {
+          effect: 'refused',
+          completion: 'not_started',
+          route: 'synthetic_events',
+          summary: 'Background press refused.',
+          errorCode: 'background_unavailable',
+          error: 'background_unavailable',
+          uncertain: false,
+        }
+      },
+    })
+    const manager = new ComputerManager(adapter, {
+      hyprlandWindowFocuser: async () => ({ ok: true as const }),
+      hyprlandFallbackAvailable: () => true,
+      sendHyprlandShortcut: shortcut,
+    })
+    const opened = await manager.openWindow({
+      turnId: 't-fg-primary-press',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const res = await manager.act({
+      turnId: 't-fg-primary-press',
+      input: {
+        action: 'press',
+        key: 'l',
+        modifiers: ['ctrl'],
+        deliveryMode: 'foreground',
+      },
+      visionConfirmed: false,
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(pressModes).toEqual(['foreground', 'background'])
+    expect(shortcut).toHaveBeenCalledTimes(1)
+    expect(res.result.outcome.route).toBe('hyprland_send_shortcut')
+    expect(res.result.outcome.failureCategory).toBeUndefined()
+    expect(res.result.outcome.hint).toBeUndefined()
+    expect(res.result.outcome.summary).toContain('fell back to Hyprland shortcut after foreground seat guard refusal')
   })
 })
