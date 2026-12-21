@@ -138,4 +138,35 @@ describe('dropOldSnapshots', () => {
     dropOldSnapshots(messages)
     expect(bodies(messages)[1]).toBe(droppedText)
   })
+
+  it('drops images from evicted browser_snapshot shot entries', () => {
+    const shot = (headline: string, data: string): Message => ({
+      role: 'tool',
+      content: [
+        {
+          type: 'tool-result',
+          id: 'c1',
+          name: 'browser_snapshot',
+          content: headline,
+          images: [{ mimeType: 'image/png', path: '', inlineData: data }],
+        },
+      ],
+    })
+    const messages = [
+      shot('https://a.test/ — screenshot 1', 'base64-one'),
+      shot('https://a.test/ — screenshot 2', 'base64-two'),
+      shot('https://a.test/ — screenshot 3', 'base64-three'),
+    ]
+    dropOldSnapshots(messages)
+
+    const [first, second, third] = messages.map((m) => m.content[0])
+    expect(first?.type === 'tool-result' ? first.content : '').toContain('[page snapshot dropped')
+    expect(first?.type === 'tool-result' ? first.images : undefined).toBeUndefined()
+    expect(second?.type === 'tool-result' ? second.images : undefined).toEqual([
+      { mimeType: 'image/png', path: '', inlineData: 'base64-two' },
+    ])
+    expect(third?.type === 'tool-result' ? third.images : undefined).toEqual([
+      { mimeType: 'image/png', path: '', inlineData: 'base64-three' },
+    ])
+  })
 })

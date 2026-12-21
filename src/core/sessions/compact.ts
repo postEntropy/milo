@@ -269,6 +269,7 @@ export function dropOldSnapshots(messages: Message[], keep = KEEP_SNAPSHOTS_IN_C
       } else {
         const headline = part.content.split('\n', 1)[0] ?? ''
         part.content = `${headline}\n[page snapshot dropped to keep the request small — its refs are dead: only the newest look's refs work, and one action spends them]`
+        if (part.images?.length) delete part.images
       }
     }
   }
