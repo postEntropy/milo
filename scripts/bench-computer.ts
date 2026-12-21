@@ -9,6 +9,10 @@
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import process from 'node:process'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import {
   classifyComputerFailure,
@@ -27,7 +31,7 @@ const execFileAsync = promisify(execFile)
 
 interface BenchRow {
   scenario: string
-  passed: boolean
+  status: 'PASS' | 'FAIL' | 'UNSUPPORTED' | 'INCONCLUSIVE'
   ms: number
   duplicates: number
   detail: string
@@ -209,14 +213,14 @@ function makeControlledAdapter(overrides: Partial<ComputerDriverAdapter>): Compu
 
 async function runScenario(
   scenario: string,
-  fn: () => Promise<{ passed: boolean; duplicates?: number; detail: string }>,
+  fn: () => Promise<{ passed?: boolean; status?: BenchRow['status']; duplicates?: number; detail: string }>,
 ): Promise<BenchRow> {
   const started = performance.now()
   try {
     const res = await fn()
     return {
       scenario,
-      passed: res.passed,
+      status: res.status ?? (res.passed ? 'PASS' : 'FAIL'),
       ms: performance.now() - started,
       duplicates: res.duplicates ?? 0,
       detail: res.detail,
@@ -224,7 +228,7 @@ async function runScenario(
   } catch (error) {
     return {
       scenario,
-      passed: false,
+      status: 'FAIL',
       ms: performance.now() - started,
       duplicates: 0,
       detail: error instanceof Error ? error.message : String(error),
@@ -255,6 +259,7 @@ async function detectLiveToolkit(): Promise<'gtk3' | 'tk' | null> {
 function spawnBenchWindow(
   toolkit: 'gtk3' | 'tk',
   title: string,
+  counterPath: string,
   extraEnv?: Record<string, string>,
 ): ChildProcess {
   const script =
@@ -273,6 +278,7 @@ function spawnBenchWindow(
           'entry.set_placeholder_text("Note")',
           'def on_click(_b):',
           '    clicks[0] += 1',
+          '    with open(sys.argv[2], "w") as counter: counter.write(str(clicks[0]))',
           '    btn.set_label(f"Saved {clicks[0]}")',
           '    win.set_title(f"{sys.argv[1]} [{clicks[0]}]")',
           'btn.connect("clicked", on_click)',
@@ -292,6 +298,7 @@ function spawnBenchWindow(
           'btn = tk.Button(root, text="Save", width=20, height=3)',
           'def on_click():',
           '    clicks[0] += 1',
+          '    with open(sys.argv[2], "w") as counter: counter.write(str(clicks[0]))',
           '    btn.config(text=f"Saved {clicks[0]}")',
           '    root.title(f"{sys.argv[1]} [{clicks[0]}]")',
           'btn.config(command=on_click)',
@@ -301,7 +308,7 @@ function spawnBenchWindow(
           'root.mainloop()',
         ].join('\n')
 
-  const child = spawn('python3', ['-c', script, title], {
+  const child = spawn('python3', ['-c', script, title, counterPath], {
     env: { ...process.env, ...extraEnv },
     stdio: 'ignore',
   })
@@ -343,16 +350,34 @@ function terminateChild(child: ChildProcess | null): void {
   }
 }
 
+export function evaluateLiveClick(
+  clicks: number,
+  route: ComputerActionOutcome['route'],
+  focus: 'preserved' | 'changed' | 'unavailable',
+  hyprland: boolean,
+  toolkit: 'gtk3' | 'tk',
+): { status: BenchRow['status']; duplicates: number } {
+  const duplicates = Math.max(0, clicks - 1)
+  if (clicks > 1 || focus === 'changed') return { status: 'FAIL', duplicates }
+  if (clicks === 0) {
+    return { status: toolkit === 'tk' && route === 'synthetic_events' ? 'UNSUPPORTED' : 'FAIL', duplicates }
+  }
+  if (hyprland && focus === 'unavailable') return { status: 'INCONCLUSIVE', duplicates }
+  return { status: 'PASS', duplicates }
+}
+
 async function runLiveScenarios(rows: BenchRow[]): Promise<void> {
   const toolkit = await detectLiveToolkit()
   if (!toolkit) {
-    console.log('Live GUI checks skipped (no DISPLAY/WAYLAND_DISPLAY or python gtk3/tkinter).')
+    rows.push({ scenario: 'live GUI checks', status: 'UNSUPPORTED', ms: 0, duplicates: 0, detail: 'no DISPLAY/WAYLAND_DISPLAY or python gtk3/tkinter' })
     return
   }
 
   console.log(`Running live GUI checks (${toolkit} on ${process.env.WAYLAND_DISPLAY ? 'wayland' : `x11 ${process.env.DISPLAY ?? ''}`})...`)
   const title = `MiloBench-${process.pid}`
-  const child = spawnBenchWindow(toolkit, title)
+  const counterDir = await mkdtemp(path.join(tmpdir(), 'milo-bench-'))
+  const counterPath = path.join(counterDir, 'clicks')
+  const child = spawnBenchWindow(toolkit, title, counterPath)
   let noAtBridgeChild: ChildProcess | null = null
   const liveAdapter = new CuaDriverAdapter()
   const manager = new ComputerManager(liveAdapter)
@@ -403,6 +428,9 @@ async function runLiveScenarios(rows: BenchRow[]): Promise<void> {
           if (!snap.ok) return { passed: false, detail: snap.error }
           latestCaptureId = snap.observation.snapshot.captureId
           const elements = snap.observation.snapshot.elementList
+          saveButtonRef = elements.find(
+            (e) => e.role.includes('button') && (e.label?.includes('Save') ?? false),
+          )?.ref
           const preserved = initialElementCount === 0 || elements.length >= initialElementCount
           const hasTokens =
             initialElementCount === 0 ||
@@ -449,24 +477,38 @@ async function runLiveScenarios(rows: BenchRow[]): Promise<void> {
 
           if (!act) return { passed: false, detail: 'no button ref or valid screenshot available' }
           if (!act.ok) return { passed: false, detail: act.error }
+          await new Promise((resolve) => setTimeout(resolve, 150))
           const afterFocus = await activeHyprlandAddress()
-          const focusChanged = beforeFocus !== null && afterFocus !== null && beforeFocus !== afterFocus
-          const wins = await liveAdapter.listWindows()
-          const updatedTitle = wins.find((w) => w.windowId === targetWindow?.windowId)?.title ?? ''
-          const buttonIncremented = updatedTitle.includes('[1]')
-          const ok = act.result.outcome.effect !== 'refused' && !focusChanged
+          let clicks = 0
+          try {
+            clicks = Number(await readFile(counterPath, 'utf8'))
+            if (!Number.isSafeInteger(clicks) || clicks < 0) throw new Error('invalid click counter')
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          }
+          const focus = beforeFocus === null || afterFocus === null
+            ? 'unavailable'
+            : beforeFocus === afterFocus ? 'preserved' : 'changed'
+          const result = evaluateLiveClick(clicks, act.result.outcome.route, focus, Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE), toolkit)
+          if (act.result.outcome.effect === 'refused') result.status = 'FAIL'
           return {
-            passed: ok,
-            detail: `route=${act.result.outcome.route} effect=${act.result.outcome.effect} titleChanged=${buttonIncremented} focusSwitched=${focusChanged}`,
+            ...result,
+            detail: `route=${act.result.outcome.route} effect=${act.result.outcome.effect} clicks=${clicks} focus=${focus}`,
           }
         }),
       )
 
       if (toolkit === 'gtk3') {
+        manager.releaseTurn('live-bench')
+        if (child.exitCode === null && child.signalCode === null) {
+          const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))
+          terminateChild(child)
+          await exited
+        }
         rows.push(
           await runScenario('live (gtk3): NO_AT_BRIDGE=1 diagnosed per-app', async () => {
             const isolatedTitle = `MiloBenchNoAt-${process.pid}`
-            noAtBridgeChild = spawnBenchWindow('gtk3', isolatedTitle, { NO_AT_BRIDGE: '1' })
+            noAtBridgeChild = spawnBenchWindow('gtk3', isolatedTitle, path.join(counterDir, 'noat-clicks'), { NO_AT_BRIDGE: '1' })
             const isolatedWin = await waitForWindow(liveAdapter, isolatedTitle)
             if (!isolatedWin) return { passed: false, detail: 'NO_AT_BRIDGE window did not appear' }
             const opened = await manager.openWindow({
@@ -479,7 +521,7 @@ async function runLiveScenarios(rows: BenchRow[]): Promise<void> {
             const detected = reason.includes('NO_AT_BRIDGE')
             return {
               passed: detected,
-              detail: detected ? reason : `expected NO_AT_BRIDGE diagnosis, got "${reason}"`,
+              detail: detected ? reason : `expected NO_AT_BRIDGE diagnosis, got "${reason}"; window pid=${isolatedWin.pid} child pid=${noAtBridgeChild.pid} elements=${opened.observation.snapshot.elementList.length} degraded=${opened.observation.snapshot.degraded}`,
             }
           }),
         )
@@ -491,6 +533,7 @@ async function runLiveScenarios(rows: BenchRow[]): Promise<void> {
     await liveAdapter.close()
     terminateChild(noAtBridgeChild)
     terminateChild(child)
+    await rm(counterDir, { recursive: true, force: true })
   }
 }
 
@@ -679,16 +722,17 @@ async function main(): Promise<void> {
   }
 
   console.log('')
-  const passedCount = rows.filter((r) => r.passed).length
+  const passedCount = rows.filter((r) => r.status === 'PASS').length
+  const failedCount = rows.filter((r) => r.status === 'FAIL').length
   const totalDuplicates = rows.reduce((sum, r) => sum + r.duplicates, 0)
   for (const row of rows) {
-    console.log(`${row.passed ? 'PASS' : 'FAIL'}  ${row.scenario.padEnd(58)} ${row.ms.toFixed(1).padStart(6)}ms  ${row.detail}`)
+    console.log(`${row.status.padEnd(12)}  ${row.scenario.padEnd(58)} ${row.ms.toFixed(1).padStart(6)}ms  ${row.detail}`)
   }
   console.log('-------------------------------------')
-  console.log(`Passed: ${passedCount}/${rows.length} · Duplicate clicks: ${totalDuplicates}`)
-  if (passedCount !== rows.length || totalDuplicates > 0) {
+  console.log(`Passed: ${passedCount}/${rows.length} · Failed: ${failedCount} · Unsupported: ${rows.filter((r) => r.status === 'UNSUPPORTED').length} · Inconclusive: ${rows.filter((r) => r.status === 'INCONCLUSIVE').length} · Duplicate clicks: ${totalDuplicates}`)
+  if (failedCount > 0 || totalDuplicates > 0) {
     process.exitCode = 1
   }
 }
 
-void main()
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) void main()

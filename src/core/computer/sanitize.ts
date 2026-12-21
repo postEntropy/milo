@@ -19,6 +19,15 @@ export function sanitizeToolArgsForPersistence(name: string, args: unknown): unk
       out.text = `[redacted, ${value.length} chars]`
       continue
     }
+    if (name === 'computer_act' && key === 'verify' && value && typeof value === 'object' && !Array.isArray(value)) {
+      out.verify = Object.fromEntries(Object.entries(value).map(([verifyKey, verifyValue]) => [
+        verifyKey,
+        (verifyKey === 'value_equals' || verifyKey === 'label_contains') && typeof verifyValue === 'string'
+          ? '[redacted]'
+          : verifyValue,
+      ]))
+      continue
+    }
     if (name === 'computer_act' && key === 'steps' && Array.isArray(value)) {
       out.steps = value.map((step) => {
         if (!step || typeof step !== 'object' || Array.isArray(step)) return step
