@@ -6,8 +6,7 @@ Milo's isolated Chromium browser ([docs/browser.md](browser.md)) is used when th
 
 ## Get the extension
 
-The official installer includes the extension. For an older installation, run `milo update`.
-The bundled signed Firefox add-on is still 0.1.3. Until a new signature is available, pause it for sensitive forms and use the isolated browser. The unpacked 0.1.4 source includes field masking.
+The official installer includes the extension (including the signed Firefox add-on). For an older installation, run `milo update`.
 
 Open **Tools → Browser → Lend a tab** in `milo setup` or in Settings on the web or iPhone.
 The guide shows the extension folder on the computer running Milo. On the web, choose
