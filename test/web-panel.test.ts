@@ -8,6 +8,7 @@ import type { PanelView, ServerFrame } from '../src/gateways/web/protocol.js'
 const home = mkdtempSync(path.join(os.tmpdir(), 'milo-web-panel-'))
 process.env.MILO_HOME = home
 
+const { BrowserProfiles } = await import('../src/core/browser-profiles.js')
 const { WebHub } = await import('../src/gateways/web/hub.js')
 const { AgentRuntime } = await import('../src/core/runtime.js')
 const { createToolRegistry } = await import('../src/core/tools/index.js')
@@ -20,7 +21,7 @@ afterEach(() => {
   mkdirSync(home, { recursive: true })
 })
 
-function build(provider: Provider, browser: unknown = null): InstanceType<typeof AgentRuntime> {
+function build(provider: Provider, browser: unknown = null, browserProfiles?: InstanceType<typeof BrowserProfiles>): InstanceType<typeof AgentRuntime> {
   return new AgentRuntime({
     provider,
     model: 'test-model',
@@ -34,6 +35,7 @@ function build(provider: Provider, browser: unknown = null): InstanceType<typeof
     } as never,
     cwd: home,
     browser: browser as never,
+    browserProfiles,
   })
 }
 
@@ -344,6 +346,38 @@ describe('the live browser stream', () => {
     }
     return { browser, frame: (bytes: string) => push?.(Buffer.from(bytes)) }
   }
+
+  it('switches the live view with the Session and refuses input left over from the previous profile', async () => {
+    const profiles = new BrowserProfiles({ profileDir: home }, path.join(home, 'accounts'))
+    const work = profiles.get('work')
+    const primary = streaming()
+    const other = streaming()
+    vi.spyOn(profiles.primary, 'startScreencast').mockImplementation(primary.browser.startScreencast)
+    vi.spyOn(work, 'startScreencast').mockImplementation(other.browser.startScreencast)
+    const type = vi.spyOn(work, 'typeText').mockResolvedValue(undefined)
+    const runtime = build(new PanelProvider([{ browser: true }]), profiles.primary, profiles)
+    const hub = new WebHub(runtime, home)
+    const frames: ServerFrame[] = []
+    const client = await turn(hub, frames)
+    const sent: string[] = []
+    const off = await hub.watchBrowser(bytes => sent.push(bytes.toString()))
+    await expect(hub.watchBrowser(() => {}, 'work')).rejects.toThrow(/live panel/)
+    hub.handle(client, { type: 'command', text: '/browser profile work' }, CHAT)
+    expect(await waitFor(() => viewOf(frames)?.tabs[0]?.browserProfile === 'work')).toBe(true)
+    const stop = await hub.watchBrowser(bytes => sent.push(bytes.toString().toUpperCase()), 'work')
+    primary.frame('personal')
+    other.frame('work')
+    expect(sent).toEqual(['personal', 'WORK'])
+    const input = { kind: 'type', text: 'hello' } as const
+    hub.handle(client, { type: 'panel-input', input }, CHAT)
+    expect(type).not.toHaveBeenCalled()
+    expect(frames.at(-1)).toMatchObject({ type: 'error', message: expect.stringContaining('profile changed') })
+    hub.handle(client, { type: 'panel-input', input, browserProfile: 'work' }, CHAT)
+    expect(type).toHaveBeenCalledOnce()
+    off()
+    stop()
+    hub.close()
+  })
 
   it('repeats the last frame, so a page that is still is not a stream that died', async () => {
     // Only the beat is on the clock: everything else in this test awaits promises.

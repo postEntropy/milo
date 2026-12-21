@@ -2,7 +2,8 @@ const api = globalThis.browser ?? globalThis.chrome
 const PROTOCOL_VERSION = 1
 const DEFAULT_SERVER_URL = 'ws://127.0.0.1:7717/browser-ext/ws'
 const RECONNECT_DELAY_MS = 3000
-const NAV_TIMEOUT_MS = 20000
+// Leave time to inject and reply before the server closes the request.
+const NAV_TIMEOUT_MS = 18000
 
 const BROWSER_KIND = navigator.userAgent.toLowerCase().includes('firefox') ? 'firefox' : 'chromium'
 
@@ -119,21 +120,115 @@ async function captureLentTab(tabId) {
   }
 }
 
-function waitForTabComplete(tabId, timeoutMs) {
-  return new Promise((resolve) => {
+function isFragmentOnlyNavigation(fromUrl, toUrl) {
+  if (!fromUrl || !toUrl) return false
+  try {
+    const a = new URL(fromUrl)
+    const b = new URL(toUrl)
+    return a.origin === b.origin && a.pathname === b.pathname && a.search === b.search && a.hash !== b.hash
+  } catch {
+    return false
+  }
+}
+
+function waitForTabComplete(tabId, timeoutMs, navigateTo) {
+  return new Promise((resolve, reject) => {
     let done = false
-    const finish = () => {
+    let sawLoading = false
+    let settleTimer = null
+    let beforeUrl = ''
+    let fragmentOnly = false
+
+    const clearSettle = () => {
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer)
+        settleTimer = null
+      }
+    }
+
+    const finish = (error) => {
       if (done) return
       done = true
       clearTimeout(timer)
+      clearSettle()
       api.tabs.onUpdated.removeListener(onUpdated)
-      resolve()
+      api.tabs.onRemoved.removeListener(onRemoved)
+      if (error) reject(error)
+      else resolve()
     }
-    const onUpdated = (updatedId, changeInfo) => {
-      if (updatedId === tabId && changeInfo.status === 'complete') finish()
+
+    const scheduleSettle = () => {
+      clearSettle()
+      settleTimer = setTimeout(() => {
+        settleTimer = null
+        if (done) return
+        api.tabs.get(tabId).then((tab) => {
+          if (done) return
+          if (tab.status !== 'complete' || tab.pendingUrl) {
+            sawLoading = true
+            return
+          }
+          finish()
+        }, finish)
+      }, 120)
     }
-    const timer = setTimeout(finish, timeoutMs)
+
+    const onRemoved = (id) => {
+      if (id === tabId) finish(new Error('The browser tab closed while loading.'))
+    }
+
+    const onUpdated = (id, change, tab) => {
+      if (id !== tabId || done) return
+      if (change.status === 'loading' || tab?.pendingUrl) {
+        sawLoading = true
+        clearSettle()
+        return
+      }
+      if (change.status === 'complete') {
+        if (!navigateTo || fragmentOnly || sawLoading || (tab?.url && tab.url !== beforeUrl)) {
+          scheduleSettle()
+        }
+      }
+    }
+
+    const timer = setTimeout(() => finish(new Error('The tab is still loading. Check it with browser_snapshot.')), timeoutMs)
     api.tabs.onUpdated.addListener(onUpdated)
+    api.tabs.onRemoved.addListener(onRemoved)
+
+    const start = async () => {
+      if (navigateTo) {
+        try {
+          const before = await api.tabs.get(tabId)
+          beforeUrl = before?.url || ''
+        } catch {
+          beforeUrl = ''
+        }
+        fragmentOnly = isFragmentOnlyNavigation(beforeUrl, navigateTo)
+        await api.tabs.update(tabId, { url: navigateTo })
+      }
+      const tab = await api.tabs.get(tabId)
+      if (done) return
+      if (tab.status === 'loading' || tab.pendingUrl) {
+        sawLoading = true
+        return
+      }
+      if (tab.status !== 'complete' || !isAllowedTabUrl(tab.url)) return
+      if (!navigateTo) {
+        scheduleSettle()
+        return
+      }
+      if (fragmentOnly && tab.url === navigateTo) {
+        finish()
+        return
+      }
+      // For real navigations (including reloading the same URL), wait for a loading transition
+      // unless the URL already changed to a new destination before we observed it.
+      if (!fragmentOnly && tab.url !== beforeUrl) {
+        scheduleSettle()
+      }
+    }
+
+    start().catch(finish)
   })
 }
 
@@ -169,6 +264,7 @@ async function handleRequest(message) {
             throw new Error('The opened tab navigated away from http(s).')
           }
           await injectContentScript(tabId)
+          if (paused || !connected || lentTabId !== null) throw new Error('Browser access changed during navigation.')
           needsAccess = null
           lentTabId = tabId
           lentTabUrl = tab.url
@@ -189,11 +285,9 @@ async function handleRequest(message) {
       const tabId = params.tabId
       navigatingTabId = tabId
       try {
-        const loaded = waitForTabComplete(tabId, NAV_TIMEOUT_MS)
-        await api.tabs.update(tabId, { url: targetUrl })
-        await loaded
+        await waitForTabComplete(tabId, NAV_TIMEOUT_MS, targetUrl)
         const tab = await api.tabs.get(tabId)
-        if (lentTabId !== tabId) return
+        if (paused || !connected || lentTabId !== tabId) return
         if (!isAllowedTabUrl(tab.url)) {
           releaseTab('non-http navigation')
           return
@@ -232,13 +326,21 @@ async function handleRequest(message) {
     }
 
     if (method === 'screenshot') {
-      const dataUrl = await captureLentTab(lentTabId)
+      const tabId = lentTabId
+      const dataUrl = await captureLentTab(tabId)
+      if (paused || !connected || lentTabId !== tabId) throw new Error('Browser access changed during screenshot.')
       sendJson({ type: 'response', id, ok: true, result: dataUrl })
       return
     }
 
     if (method === 'snapshot' || method === 'text' || method === 'act') {
-      const reply = await sendToTab(lentTabId, {
+      const tabId = lentTabId
+      if (method !== 'act') {
+        const tab = await api.tabs.get(tabId)
+        if (tab.status === 'loading' || tab.pendingUrl) await waitForTabComplete(tabId, 8000)
+        if (paused || lentTabId !== tabId) throw new Error('Browser access changed during navigation.')
+      }
+      const reply = await sendToTab(tabId, {
         method,
         base: params.base,
         nonce: params.nonce,
@@ -288,6 +390,9 @@ function releaseTab(reason = 'stopped') {
 }
 
 async function lendActiveTab() {
+  if (paused) {
+    throw new Error('Browser access is paused in Milo Browser Bridge. Open the extension and choose Resume.')
+  }
   if (!connected) {
     throw new Error('Not connected to Milo. Check the server URL and token first.')
   }
@@ -299,6 +404,9 @@ async function lendActiveTab() {
     throw new Error('Only http and https tabs can be lent to Milo.')
   }
   await injectContentScript(tab.id)
+  if (paused || !connected) {
+    throw new Error('Browser access changed while attaching this tab.')
+  }
   if (lentTabId !== null && lentTabId !== tab.id) {
     releaseTab('replaced by another tab')
   }
@@ -490,7 +598,10 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === 'set_paused') {
     paused = Boolean(message.paused)
-    if (paused) releaseTab('paused by user')
+    if (paused) {
+      if (lentTabId !== null) releaseTab('paused by user')
+      else clearLeaseState()
+    }
     void api.storage.local.set({ paused }).then(() => {
       if (connected) {
         sendJson({

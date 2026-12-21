@@ -995,11 +995,11 @@ final class AppModel {
 
     /// The live browser's own stream: one request that never ends, the daemon writing a JPEG
     /// per frame and stopping when the last watcher lets go of it.
-    var browserFramesURL: URL? {
+    func browserFramesURL(profile: String?) -> URL? {
         guard let account,
               let encodedToken = account.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
         else { return nil }
-        return account.url("/browser/frames?t=\(encodedToken)")
+        return account.url("/browser/frames?t=\(encodedToken)" + (profile.map { "&profile=\($0)" } ?? ""))
     }
 
     /// How much of a document is read before it stops. The browser's own ceiling, so a file
@@ -1042,8 +1042,8 @@ final class AppModel {
 
     /// A pointer or a key the person sent into the live browser. Their own act, so nothing is
     /// confirmed; where it failed, the daemon says.
-    func sendPanelInput(_ input: PanelInput) {
-        if !client.send(.panelInput(input)) { unsent() }
+    func sendPanelInput(_ input: PanelInput, profile: String?) {
+        if !client.send(.panelInput(input, profile)) { unsent() }
     }
 
     enum SettingsRoute: Hashable {

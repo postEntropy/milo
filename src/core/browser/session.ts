@@ -1,3 +1,4 @@
+import { refreshAfterAction, waitForPage, type BrowserActionResult } from './refresh.js'
 import { randomUUID } from 'node:crypto'
 
 import { errorMessage } from '../../util/errors.js'
@@ -9,6 +10,7 @@ import { isMetadataUrl, resolvesToMetadataHost } from './metadata.js'
 import { keyStroke } from './keys.js'
 import {
   DESCRIBE_SOURCE,
+  MAX_ELEMENTS,
   PRESS_LISTENERS,
   isPageGoneError,
   mergeObservations,
@@ -40,8 +42,6 @@ export const SNAPSHOT_TIMEOUT_MS = 10_000
 
 const CONNECT_TIMEOUT_MS = 5_000
 const HANDSHAKE_TIMEOUT_MS = 8_000
-/** A page repaints after a click; looking instantly shows the frame before it. */
-const SETTLE_MS = 150
 /** How long nothing may be in flight before a load counts as settled. */
 const NETWORK_IDLE_MS = 500
 const VIEWPORT = { width: 1280, height: 800 }
@@ -143,7 +143,7 @@ const TEXT_LIMIT = 40_000
 export class BrowserSession {
   private readonly options: BrowserSessionOptions
   private connection: CdpConnection | null = null
-  private stopChrome: (() => void) | null = null
+  private ownedProcess: { stop: () => void; exited: Promise<void> } | null = null
   private starting: Promise<void> | null = null
   private generation = 0
   private mode: 'owned' | 'attached' | null = null
@@ -154,7 +154,7 @@ export class BrowserSession {
   private readonly targets = new Map<string, TargetState>()
   private readonly loadWaiters = new Map<string, Set<() => void>>()
   private readonly domWaiters = new Map<string, Set<() => void>>()
-  private readonly inflight = new Map<string, number>()
+  private readonly inflight = new Map<string, Map<string, number>>()
   private readonly lastNetworkActivity = new Map<string, number>()
   /** The realms behind the refs the model was last shown. */
   private refs = new Map<string, RefOwner>()
@@ -236,10 +236,10 @@ export class BrowserSession {
     this.generation += 1
     this.starting = null
     this.stopScreencast()
-    this.connection?.close()
+    const connection = this.connection
+    const owned = this.ownedProcess
     this.connection = null
-    this.stopChrome?.()
-    this.stopChrome = null
+    this.ownedProcess = null
     this.targets.clear()
     this.inflight.clear()
     this.lastNetworkActivity.clear()
@@ -249,6 +249,23 @@ export class BrowserSession {
     this.domWaiters.clear()
     this.pageTargetId = null
     this.mode = null
+    // Let Chromium flush cookies and site storage before releasing its profile.
+    // A remote debugging connection never gives us ownership of that browser.
+    try {
+      if (owned && connection) {
+        await connection.send('Browser.close', {}, { timeoutMs: 1500 }).catch(error =>
+          logDebug(`browser: shutdown request ended: ${errorMessage(error)}`))
+        let timer: NodeJS.Timeout | undefined
+        try {
+          await Promise.race([owned.exited, new Promise<void>(resolve => { timer = setTimeout(resolve, 2000) })])
+        } finally {
+          clearTimeout(timer)
+        }
+      }
+    } finally {
+      connection?.close()
+      owned?.stop()
+    }
   }
 
   /** Opens a URL and hands back the page as the model reads it. */
@@ -261,22 +278,26 @@ export class BrowserSession {
     const target = await this.drivePage(signal)
     const sessionId = target.sessionId!
 
-    const settled = wait === 'domcontentloaded'
-      ? this.domSettled(sessionId, signal)
-      : this.loadSettled(sessionId, signal)
+    const waiters = wait === 'domcontentloaded' ? this.domWaiters : this.loadWaiters
+    const stop = new AbortController()
+    const settled = this.settled(waiters, sessionId, AbortSignal.any([signal, stop.signal]))
     settled.catch(() => undefined)
-    const result = await this.send<{ errorText?: string }>(
-      'Page.navigate',
-      { url },
-      sessionId,
-      OPEN_TIMEOUT_MS,
-      signal,
-    )
-    if (result.errorText) throw new Error(`could not open ${url}: ${result.errorText}`)
-
-    await settled
+    try {
+      const result = await this.send<{ errorText?: string; loaderId?: string }>(
+        'Page.navigate',
+        { url },
+        sessionId,
+        OPEN_TIMEOUT_MS,
+        signal,
+      )
+      if (result.errorText) throw new Error(`could not open ${url}: ${result.errorText}`)
+      // Fragment navigation stays in the same document and emits no load event.
+      if (result.loaderId) await settled
+    } finally {
+      stop.abort()
+    }
     if (wait === 'networkidle') await this.networkIdle(sessionId, signal)
-    await sleep(SETTLE_MS, signal)
+    else await waitForPage(signal, () => this.busy(sessionId))
     return this.observe(signal)
   }
 
@@ -328,7 +349,10 @@ export class BrowserSession {
         base += value.elements.length
 
         // Then what the markup does not name but a press does reach.
-        const unnamed = await this.pressableWithoutMarkup(realm, base, signal)
+        const remaining = MAX_ELEMENTS - (base - this.refCounter)
+        const unnamed = remaining > 0
+          ? await this.pressableWithoutMarkup(realm, base, remaining, signal)
+          : []
         for (const element of unnamed) {
           value.elements.push(element)
           this.refs.set(element.ref, { nonce: this.nonce, sessionId: realm.sessionId, contextId: realm.contextId })
@@ -363,6 +387,7 @@ export class BrowserSession {
   private async pressableWithoutMarkup(
     realm: { sessionId: string; contextId: number },
     base: number,
+    remaining: number,
     signal: AbortSignal,
   ): Promise<RawElement[]> {
     try {
@@ -370,9 +395,10 @@ export class BrowserSession {
       // and it is asked again per look: a navigation makes the old ids
       // meaningless rather than merely stale.
       await this.send('DOM.getDocument', { depth: 1 }, realm.sessionId, SNAPSHOT_TIMEOUT_MS, signal)
+      const objectGroup = randomUUID()
       const body = await this.send<{ result?: { objectId?: string } }>(
         'Runtime.evaluate',
-        { expression: 'document.body', contextId: realm.contextId },
+        { expression: 'document.body', contextId: realm.contextId, objectGroup },
         realm.sessionId,
         SNAPSHOT_TIMEOUT_MS,
         signal,
@@ -380,7 +406,7 @@ export class BrowserSession {
       const objectId = body.result?.objectId
       if (!objectId) return []
 
-      const handles: { objectId: string }[] = []
+      const found: RawElement[] = []
       try {
         const listeners = await this.send<{ listeners: CdpEventListener[] }>(
           'DOMDebugger.getEventListeners',
@@ -397,51 +423,41 @@ export class BrowserSession {
               .filter((id): id is number => typeof id === 'number'),
           ),
         ]
-        if (nodes.length === 0) return []
-
-        const pushed = await this.send<{ nodeIds: number[] }>(
-          'DOM.pushNodesByBackendIdsToFrontend',
-          { backendNodeIds: nodes },
-          realm.sessionId,
-          SNAPSHOT_TIMEOUT_MS,
-          signal,
-        )
-        for (const nodeId of pushed.nodeIds) {
-          const resolved = await this.send<{ object?: { objectId?: string } }>(
-            'DOM.resolveNode',
-            { nodeId },
+        // Resolve a bounded batch in parallel. Preserve DOM order and stop
+        // after one extra visible control establishes that the list is clipped.
+        const batchSize = 32
+        for (let i = 0; i < nodes.length && found.length <= remaining; i += batchSize) {
+          const batch = nodes.slice(i, i + batchSize)
+          const resolved = await Promise.all(batch.map(backendNodeId =>
+            this.send<{ object?: { objectId?: string } }>(
+              'DOM.resolveNode',
+              { backendNodeId, executionContextId: realm.contextId, objectGroup },
+              realm.sessionId,
+              SNAPSHOT_TIMEOUT_MS,
+              signal,
+            ),
+          ))
+          const handles = resolved.flatMap(r => r.object?.objectId ? [{ objectId: r.object.objectId }] : [])
+          if (!handles.length) continue
+          const described = await this.send<{ result?: { value?: RawElement[] } }>(
+            'Runtime.callFunctionOn',
+            {
+              functionDeclaration: DESCRIBE_SOURCE,
+              executionContextId: realm.contextId,
+              arguments: [{ value: this.nonce }, { value: base + found.length }, ...handles],
+              returnByValue: true,
+            },
             realm.sessionId,
             SNAPSHOT_TIMEOUT_MS,
             signal,
           )
-          if (resolved.object?.objectId) handles.push({ objectId: resolved.object.objectId })
+          const value = described.result?.value
+          if (Array.isArray(value)) found.push(...value)
         }
-        if (handles.length === 0) return []
-
-        const described = await this.send<{ result?: { value?: RawElement[] } }>(
-          'Runtime.callFunctionOn',
-          {
-            functionDeclaration: DESCRIBE_SOURCE,
-            // The realm is named rather than taken from a receiver node: the
-            // frames of one page each have their own, and a node handed to the
-            // wrong one would describe nothing.
-            executionContextId: realm.contextId,
-            arguments: [{ value: this.nonce }, { value: base }, ...handles],
-            returnByValue: true,
-          },
-          realm.sessionId,
-          SNAPSHOT_TIMEOUT_MS,
-          signal,
-        )
-        const value = described.result?.value
-        return Array.isArray(value) ? value : []
+        return found
       } finally {
-        const toRelease = [objectId, ...handles.map((handle) => handle.objectId)]
-        for (const handleId of toRelease) {
-          void this.send('Runtime.releaseObject', { objectId: handleId }, realm.sessionId, ACT_TIMEOUT_MS).catch(
-            () => undefined,
-          )
-        }
+        void this.send('Runtime.releaseObjectGroup', { objectGroup }, realm.sessionId, ACT_TIMEOUT_MS)
+          .catch(error => logDebug(`browser: could not release listener handles: ${errorMessage(error)}`))
       }
     } catch (error) {
       logDebug(`browser: the listener pass found nothing: ${errorMessage(error)}`)
@@ -623,15 +639,15 @@ export class BrowserSession {
     request: ActRequest,
     signal: AbortSignal,
     options: { observe?: boolean } = {},
-  ): Promise<{ note: string; observation?: Observation }> {
+  ): Promise<BrowserActionResult> {
     await this.start()
     const target = await this.drivePage(signal)
 
+    const sessionId = target.sessionId!
+    const previous = new Set(this.inflight.get(sessionId)?.keys())
     const note = await this.performReportingAReplacedPage(request, target, signal)
     if (options.observe === false) return { note }
-    await sleep(SETTLE_MS, signal)
-    const observation = await this.observe(signal)
-    return { note, observation }
+    return refreshAfterAction(note, signal, () => this.observe(signal), () => this.busy(sessionId, previous))
   }
 
   private async perform(request: ActRequest, target: TargetState, signal: AbortSignal): Promise<string> {
@@ -741,7 +757,7 @@ export class BrowserSession {
             (process.platform === 'linux' ? ' (or `apt install chromium`)' : ''),
         )
       }
-      const { handle, stop } = await launchChrome({
+      const { handle, stop, exited } = await launchChrome({
         chromePath,
         profileDir: this.options.profileDir,
         headless: this.options.headless !== false,
@@ -751,7 +767,7 @@ export class BrowserSession {
         throw abortError()
       }
       // The browser is up but nothing is answering on its socket. Let it go here,
-      // because this is the only chance: the next launch overwrites `stopChrome`,
+      // because this is the only chance: the next launch overwrites `ownedProcess`,
       // and the process it named would then run on with no one holding it.
       let connection: CdpConnection
       try {
@@ -766,7 +782,7 @@ export class BrowserSession {
         throw abortError()
       }
       this.connection = connection
-      this.stopChrome = stop
+      this.ownedProcess = { stop, exited }
       this.endpoint = handle.wsUrl
       this.binary = chromePath
       this.mode = 'owned'
@@ -903,16 +919,44 @@ export class BrowserSession {
       this.fire(this.domWaiters, sessionId)
     })
 
-    connection.on('Network.requestWillBeSent', (_params, sessionId) => {
-      if (!sessionId) return
-      this.inflight.set(sessionId, (this.inflight.get(sessionId) ?? 0) + 1)
+    const isStreamingType = (type: unknown): boolean => type === 'EventSource' || type === 'WebSocket'
+    const isEventStreamResponse = (response: unknown): boolean => {
+      if (!response || typeof response !== 'object') return false
+      const rec = response as { mimeType?: unknown; headers?: Record<string, unknown> }
+      if (typeof rec.mimeType === 'string' && rec.mimeType.toLowerCase().includes('text/event-stream')) return true
+      if (rec.headers && typeof rec.headers === 'object') {
+        for (const [key, value] of Object.entries(rec.headers)) {
+          if (key.toLowerCase() === 'content-type' && typeof value === 'string' && value.toLowerCase().includes('text/event-stream')) {
+            return true
+          }
+        }
+      }
+      return false
+    }
+
+    connection.on('Network.requestWillBeSent', (params, sessionId) => {
+      if (!sessionId || typeof params.requestId !== 'string') return
+      if (isStreamingType(params.type)) {
+        this.inflight.get(sessionId)?.delete(params.requestId)
+        return
+      }
+      // A redirect reuses the request id and has only one completion event.
+      const requests = this.inflight.get(sessionId) ?? new Map<string, number>()
+      requests.set(params.requestId, Date.now())
+      this.inflight.set(sessionId, requests)
       this.lastNetworkActivity.set(sessionId, Date.now())
     })
+    connection.on('Network.responseReceived', (params, sessionId) => {
+      if (!sessionId || typeof params.requestId !== 'string') return
+      if (isStreamingType(params.type) || isEventStreamResponse(params.response)) {
+        this.inflight.get(sessionId)?.delete(params.requestId)
+      }
+    })
     for (const done of ['Network.loadingFinished', 'Network.loadingFailed']) {
-      connection.on(done, (_params, sessionId) => {
-        if (!sessionId) return
-        this.inflight.set(sessionId, Math.max(0, (this.inflight.get(sessionId) ?? 1) - 1))
-        this.lastNetworkActivity.set(sessionId, Date.now())
+      connection.on(done, (params, sessionId) => {
+        if (!sessionId || typeof params.requestId !== 'string') return
+        const deleted = this.inflight.get(sessionId)?.delete(params.requestId) ?? false
+        if (deleted) this.lastNetworkActivity.set(sessionId, Date.now())
       })
     }
   }
@@ -1089,12 +1133,19 @@ export class BrowserSession {
     }
   }
 
-  private loadSettled(sessionId: string, signal?: AbortSignal): Promise<void> {
-    return this.settled(this.loadWaiters, sessionId, signal)
-  }
-
-  private domSettled(sessionId: string, signal?: AbortSignal): Promise<void> {
-    return this.settled(this.domWaiters, sessionId, signal)
+  private busy(sessionId: string, previous?: Set<string>): boolean {
+    const requests = this.inflight.get(sessionId)
+    if (!requests?.size) return false
+    const now = Date.now()
+    const STALE_REQUEST_MS = 10_000
+    for (const [id, startedAt] of requests) {
+      if (now - startedAt > STALE_REQUEST_MS) {
+        requests.delete(id)
+        continue
+      }
+      if (!previous?.has(id)) return true
+    }
+    return false
   }
 
   /**
@@ -1138,7 +1189,7 @@ export class BrowserSession {
     const deadline = Date.now() + OPEN_TIMEOUT_MS
     while (Date.now() < deadline) {
       if (signal?.aborted) throw abortError()
-      const busy = (this.inflight.get(sessionId) ?? 0) > 0
+      const busy = this.busy(sessionId)
       const quiet = Date.now() - (this.lastNetworkActivity.get(sessionId) ?? 0)
       if (!busy && quiet >= NETWORK_IDLE_MS) return
       await sleep(50, signal)

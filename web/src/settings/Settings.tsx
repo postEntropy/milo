@@ -1730,7 +1730,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                           <span className="settings-ext-num" aria-hidden="true">3</span>
                           <div className="settings-ext-body">
                             <div className="settings-ext-title">{lendStep?.label ?? 'Lend a tab'}</div>
-                            <p className="settings-row-desc">{lendStep?.text ?? 'Open the site, then choose Lend this tab in the extension.'}</p>
+                            <p className="settings-row-desc">{lendStep?.text ?? 'Choose Use this tab in the extension.'}</p>
                           </div>
                         </li>
                       )}
@@ -1772,13 +1772,13 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                           {isLent ? (
                             <>
                               <p className="settings-row-desc">
-                                Active on <strong className="mono">{extensionStatus.host}</strong>. Choose <strong>Stop lending</strong> in the extension to end access.
+                                Active on <strong className="mono">{extensionStatus.host}</strong>.
                               </p>
                               <Disclosure label="Setup">{setupContent}</Disclosure>
                             </>
                           ) : isConnected ? (
                             <>
-                              <p className="settings-row-desc">{lendStep?.text ?? 'Open the site, then choose Lend this tab in the extension.'}</p>
+                              <p className="settings-row-desc">{lendStep?.text ?? 'Choose Use this tab in the extension.'}</p>
                               <Disclosure label="Setup">{setupContent}</Disclosure>
                             </>
                           ) : (
@@ -1788,15 +1788,20 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                             </>
                           )}
                           <p className="settings-row-desc">
-                            {isLent
-                              ? 'Milo can act as you in a private Session.'
-                              : 'Milo can act as you in a private Session. Choose Stop lending in the extension to end access.'}
+                            {guide.accessHelp}
                           </p>
                         </div>
                       </Disclosure>
                     </div>
                   )
                 })()}
+                {data.extensionGuide?.profileHelp && (
+                  <div className="settings-row settings-row-stack">
+                    <Disclosure label="Separate sign-ins" meta="Session and routine profiles">
+                      <p className="settings-row-desc">{data.extensionGuide.profileHelp}</p>
+                    </Disclosure>
+                  </div>
+                )}
                 <SettingRow
                   label="Headless mode"
                   description="Run without a visible browser window."
@@ -1893,11 +1898,6 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                     computer.setupHelp !== undefined
                       ? computer.setupHelp
                       : computerSetupHelp(computer)
-                  const capabilities = [
-                    computer.displayServer,
-                    computer.atspiAvailable ? 'AT-SPI' : null,
-                    computer.screenCaptureAvailable ? 'Capture' : null,
-                  ].filter(Boolean).join(' · ')
                   return (
                     <>
                       <SettingRow
@@ -1909,7 +1909,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                         }
                         description={
                           computer.available
-                            ? capabilities || 'Ready'
+                            ? computer.summary
                             : (computer.reason ?? 'Required host services not detected.')
                         }
                       >
@@ -1953,18 +1953,13 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                           </button>
                         </div>
                       </SettingRow>
-                      {(computer.limitations.length > 0 || computer.sdkVersion) && (
+                      {computer.limitations.length > 0 && (
                         <div className="settings-row settings-row-stack">
                           <Disclosure
                             label="Diagnostics"
-                            meta={
-                              computer.limitations.length > 0
-                                ? `${computer.limitations.length} limitation${computer.limitations.length === 1 ? '' : 's'}`
-                                : computer.sdkVersion ? `SDK ${computer.sdkVersion}` : undefined
-                            }
+                            meta={`${computer.limitations.length} limitation${computer.limitations.length === 1 ? '' : 's'}`}
                           >
                             <div className="settings-subfields">
-                              <p className="settings-row-desc">{computer.summary}</p>
                               {computer.limitations.map((limitation) => (
                                 <p className="settings-row-desc" key={limitation}>{limitation}</p>
                               ))}

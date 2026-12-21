@@ -118,7 +118,7 @@ struct SidePanel: View {
             case .image: PanelImage(tab: active)
             case .pdf: PanelPdf(tab: active)
             case .page: PanelPage(tab: active)
-            case .browser: PanelBrowser(tab: active)
+            case .browser: PanelBrowser(tab: active).id(active.key)
             case .file, .other: PanelFile(tab: active)
             }
         }

@@ -82,8 +82,8 @@ export async function issuePanelTicket(id: string): Promise<string> {
 }
 
 /** The live browser as an MJPEG stream, drawn directly in an `<img>`. */
-export function browserFramesUrl(): string {
-  return `/browser/frames?t=${encodeURIComponent(apiToken())}`
+export function browserFramesUrl(profile?: string): string {
+  return `/browser/frames?t=${encodeURIComponent(apiToken())}${profile ? `&profile=${encodeURIComponent(profile)}` : ''}`
 }
 
 async function readJsonSafe(response: Response): Promise<unknown> {

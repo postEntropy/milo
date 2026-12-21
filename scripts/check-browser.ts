@@ -5,6 +5,7 @@
  *
  *   npm run check:browser
  */
+import { BrowserProfiles } from '../src/core/browser-profiles.js'
 import { createServer } from 'node:http'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,7 +14,7 @@ import process from 'node:process'
 import { BrowserSession, type BrowserSessionOptions } from '../src/core/browser/session.js'
 import { findChrome } from '../src/core/browser/chrome.js'
 import { BROWSER_ACTIONS, type BrowserAction } from '../src/core/browser/tools.js'
-import type { RawElement } from '../src/core/browser/observer.js'
+import { MAX_ELEMENTS, type RawElement } from '../src/core/browser/observer.js'
 
 const PAGE = `<!doctype html><html><head><title>Actions</title><style>body{height:3000px}
 /* The confirm control of a framework page, copied from the one that cost a
@@ -206,6 +207,22 @@ async function runEngine(
         ok: Boolean(marked?.startsWith(`@${check.expect}`)),
       })
     }
+    const dense = await session.navigate(`${url}dense`, 'load', AbortSignal.timeout(5000))
+    const last = dense.elements.at(-1)!
+    const clicked = await session.act({ action: 'click', ref: last.ref }, AbortSignal.timeout(5000))
+    results.push({
+      what: 'late listener and delayed response',
+      ok: dense.more && dense.elements.length === MAX_ELEMENTS &&
+        dense.elements.every((element, index) => element.name === `Action ${index}`) &&
+        clicked.observation?.title === `Clicked ${MAX_ELEMENTS - 1}`,
+      said: clicked.observation?.title ?? clicked.refreshError ?? 'No snapshot',
+    })
+    const stream = await session.navigate(`${url}stream`, 'networkidle', AbortSignal.timeout(5000))
+    results.push({ what: 'idle with an open event stream', ok: stream.title === 'Connected', said: stream.title })
+    const redirected = await session.navigate(`${url}redirect`, 'networkidle', AbortSignal.timeout(5000))
+    results.push({ what: 'network idle after redirect', ok: redirected.url === url, said: redirected.url })
+    const fragment = await session.navigate(`${url}#details`, 'load', AbortSignal.timeout(5000))
+    results.push({ what: 'same-document navigation', ok: fragment.url === `${url}#details`, said: fragment.url })
     results.push(await checkEscapingPage(session, escapingUrl))
   } finally {
     await session.close()
@@ -220,6 +237,48 @@ async function main(): Promise<void> {
   writeFileSync(file, 'content')
 
   const server = createServer((request, response) => {
+    if (request.url?.startsWith('/storage')) {
+      response.writeHead(200, { 'content-type': 'text/html' })
+      response.end(`<script>
+        if (location.search) localStorage.account = location.search.slice(1)
+        document.title = localStorage.account || 'empty'
+      </script>`)
+      return
+    }
+    if (request.url === '/stream') {
+      response.setHeader('content-type', 'text/html')
+      response.end(`<script>const source = new EventSource('/events'); source.onmessage = () => document.title = 'Connected'</script>`)
+      return
+    }
+    if (request.url === '/events') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write('data: ready\n\n')
+      return
+    }
+    if (request.url === '/dense') {
+      response.setHeader('content-type', 'text/html')
+      response.end(`<body><script>
+        for (let i = 0; i < 600; i++) {
+          const el = document.createElement('div')
+          el.textContent = 'Action ' + i
+          el.addEventListener('click', async () => {
+            await fetch('/slow')
+            document.title = 'Clicked ' + i
+          })
+          document.body.appendChild(el)
+        }
+      </script>`)
+      return
+    }
+    if (request.url === '/slow') {
+      setTimeout(() => response.end('ok'), 200)
+      return
+    }
+    if (request.url === '/redirect') {
+      response.writeHead(302, { location: '/' })
+      response.end()
+      return
+    }
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
     response.end(request.url === '/escaping' ? ESCAPING : PAGE)
   })
@@ -249,6 +308,21 @@ async function main(): Promise<void> {
         file,
         `${url}escaping`,
       )
+      const accounts = new BrowserProfiles({ chromePath: chrome, profileDir: path.join(work, 'profile') }, path.join(work, 'accounts'))
+      try {
+        const workPage = accounts.get('work')
+        await workPage.navigate(`${url}storage?work`, 'load', AbortSignal.timeout(30000))
+        await workPage.close()
+        const personal = await accounts.get('personal').navigate(`${url}storage`, 'load', AbortSignal.timeout(30000))
+        const restored = await workPage.navigate(`${url}storage`, 'load', AbortSignal.timeout(30000))
+        results.push({
+          what: 'profile isolation and restart',
+          ok: personal.title === 'empty' && restored.title === 'work',
+          said: `personal: ${personal.title}, work: ${restored.title}`,
+        })
+      } finally {
+        await accounts.close()
+      }
     } catch (error) {
       startup = (error as Error).message
     }

@@ -1,3 +1,4 @@
+import type { BrowserActionResult } from './refresh.js'
 import { z } from 'zod'
 import { errorMessage } from '../../util/errors.js'
 import { humanSize } from '../../util/format.js'
@@ -33,7 +34,7 @@ export interface BrowserDriver {
     request: ActRequest,
     signal: AbortSignal,
     options?: { observe?: boolean },
-  ): Promise<{ note: string; observation?: Observation }>
+  ): Promise<BrowserActionResult>
 }
 
 function activeDriver(
@@ -324,11 +325,11 @@ function browserActTool(
           const kindLabel = element.sensitive === 'password' ? 'password' : 'sensitive credential/code'
           const summary =
             request.action === 'type'
-              ? `Type into ${kindLabel} field ${targetLabel}${request.text && element.sensitive !== 'password' ? `: ${request.text}` : ''}`
+              ? `Type into ${kindLabel} field ${targetLabel}`
               : `Upload into ${kindLabel} field ${targetLabel}`
           const verdict = await ctx.askPermission({
             tool: 'browser_act',
-            args,
+            args: { action: request.action, ref: request.ref },
             summary,
             approvalScope: null,
           })
@@ -349,6 +350,12 @@ function browserActTool(
       try {
         const result = await driver.act(request, ctx.signal, { observe: args.capture_after !== false })
         logDebug(`browser_act ${request.action} in ${Date.now() - started}ms`)
+        if (result.refreshError !== undefined) {
+          return {
+            content: `${result.note}. The follow-up snapshot failed: ${result.refreshError}. Check with browser_snapshot before repeating the action.`,
+            isError: true,
+          }
+        }
         if (!result.observation) return { content: result.note }
         return { content: `${result.note}\n\n${formatSnapshot(result.observation)}` }
       } catch (error) {

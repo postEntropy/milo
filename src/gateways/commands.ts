@@ -33,6 +33,7 @@ import { errorMessage } from '../util/errors.js'
 import { COMMAND_CATALOG } from './command-catalog.js'
 
 export interface CommandContext {
+  browserProfile?: (argument: string) => Promise<string>
   policy?: PermissionPolicy
   resetSession?: () => void | Promise<void>
   status?: string
@@ -423,7 +424,42 @@ export function buildCommandContext(options: BuildCommandContextOptions): Comman
     updateMemory: (id, text) => session.updateMemory(id, text),
     forgetMemory: (id) => session.forget(id),
     memoryLocked: memoryLockMessage(lock),
+    browserProfile: browserProfileCommand(runtime, session),
     probeComputer: () => probeComputerStatus(runtime.computer, signal, { fresh: true }),
+  }
+}
+
+/** Profiles are chosen by the person, never by page content or a model tool argument. */
+export function browserProfileCommand(runtime: AgentRuntime, session: Session) {
+  return async (argument: string): Promise<string> => {
+    const profiles = runtime.browserProfiles
+    const usage = 'Use /browser profile [name|default] or /browser routine <id> [name|default].'
+    const words = argument.trim().split(/\s+/)
+    const [action, id] = words
+    const routine = action === 'routine'
+    if ((routine && (!id || words.length > 3)) || (!routine && ((action && action !== 'profile') || words.length > 2))) return usage
+    const value = words[routine ? 2 : 1]
+    const name = value === 'default' ? undefined : value
+    if (!profiles && value !== 'default') return 'Enable Browser in Settings → Tools, save and restart Milo to use profiles.'
+    if (routine) {
+      const store = runtime.routineStore
+      if (!store) return 'Routines are not available on this surface.'
+      if (!id) return usage
+      const current = store.list().find(item => item.id === id)
+      if (!current) return `No routine has the id "${id}".`
+      if (name) profiles?.get(name)
+      const selected = value ? await store.update(id, { browserProfile: name }) : current
+      if (!selected) return `No routine has the id "${id}".`
+      return `Routine ${selected.name} · Isolated browser profile: ${selected.browserProfile ?? 'default'}.`
+    }
+    if (value) await session.setBrowserProfile(name)
+    const lines = [`Session · Isolated browser profile: ${session.browserProfile ?? 'default'}.`]
+    if (runtime.browserExtension.isAvailable()) lines.push('Browser Bridge is active. Choose Pause in the extension to use this isolated profile.')
+    if (!value && profiles) {
+      lines.push(`Profiles: ${['default', ...profiles.names()].join(', ')}.`)
+      lines.push(usage, 'A new name creates a separate sign-in on first use. Sessions using the same profile share its browser.')
+    }
+    return lines.join('\n')
   }
 }
 
@@ -1143,6 +1179,16 @@ export async function handleCommand(
       try {
         const landed = context.persistModel(asked)
         return { handled: true, reply: `Model: ${landed.model} — now answering with it. Saved for every surface.` }
+      } catch (error) {
+        return { handled: true, reply: errorMessage(error) }
+      }
+    }
+
+    case 'browser': {
+      if (context.sessionLocked) return { handled: true, reply: context.sessionLocked }
+      if (!context.browserProfile) return { handled: true, reply: 'Browser profiles are unavailable on this surface.' }
+      try {
+        return { handled: true, reply: await context.browserProfile(argument) }
       } catch (error) {
         return { handled: true, reply: errorMessage(error) }
       }

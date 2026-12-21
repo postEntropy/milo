@@ -9,7 +9,9 @@ import { canSendNativePdf } from './providers/native-pdf.js'
 import { readImageBase64 } from './images.js'
 import { readFile } from 'node:fs/promises'
 import type { MediaModelsConfig } from './config/schema.js'
-import type { BrowserExtensionBridge, BrowserFacts } from './browser/index.js'
+import { createBrowserTools, type BrowserExtensionBridge, type BrowserFacts } from './browser/index.js'
+import type { BrowserProfiles } from './browser-profiles.js'
+import { ToolRegistry } from './tools/registry.js'
 import { executeComputerRun } from './computer/runner.js'
 import {
   isComputerToolName,
@@ -31,7 +33,7 @@ import { ROUTINE_GATEWAY, ROUTINE_GATEWAYS, type RoutineGateway, type RoutineTar
 import { describeOutgoing, type OutgoingFile, type RoutineDelivery } from './outgoing.js'
 import { type BotAuthor, DEFAULT_REASONING_EFFORT, type Message, type Provider, type ReasoningEffort } from './providers/types.js'
 import type { ModelProfile } from './providers/profile.js'
-import type { PermissionAsker, PermissionPolicy, ProviderAdmin, RoutineStore, SendFileFn, SessionAdmin, SettingsAdmin, ToolEffect, ToolRegistry } from './tools/index.js'
+import type { PermissionAsker, PermissionPolicy, ProviderAdmin, RoutineStore, SendFileFn, SessionAdmin, SettingsAdmin, ToolEffect } from './tools/index.js'
 import type { JobManager } from './jobs/index.js'
 import { approvalKey, approvalScope, DefaultPermissionPolicy, isPlanTool, withApprovals, withDelegatedGrants, withGrants, withPlan } from './tools/index.js'
 import { taskDescription } from './tools/task.js'
@@ -307,6 +309,7 @@ export interface SessionOptions {
   keepSnapshots?: number
   /** What the browser is right now, read per turn. Absent when there is none. */
   browser?: () => BrowserFacts | null
+  browserProfiles?: BrowserProfiles | null
   /** Shared extension bridge for a user-lent browser tab. */
   browserExtension?: BrowserExtensionBridge | null
   /** Native desktop Computer Use manager, when enabled. */
@@ -716,7 +719,9 @@ export class Session {
    * saying a request fits while the request is bigger.
    */
   private browserFacts(allowExtension = false): BrowserFacts | null {
-    const facts = this.options.browser?.() ?? null
+    const facts = this.browserProfile !== undefined
+      ? this.options.browserProfiles?.get(this.browserProfile).facts() ?? null
+      : this.options.browser?.() ?? null
     if (!facts) return null
     if (!allowExtension) return facts
     const ext = this.options.browserExtension
@@ -756,6 +761,29 @@ export class Session {
 
   get title(): string | undefined {
     return this.record.title
+  }
+
+  get browserProfile(): string | undefined {
+    return this.record.browserProfile
+  }
+
+  async setBrowserProfile(name?: string): Promise<void> {
+    if (this.busy) throw new Error('Wait for this Session to finish before switching browser profiles.')
+    if (name !== undefined) {
+      if (!this.options.browserProfiles) throw new Error('Enable Browser and restart Milo to use named profiles.')
+      this.options.browserProfiles.get(name)
+    }
+    const lease = await this.store.tryAcquire(this.id)
+    if (!lease) throw new Error('This Session is busy. Try again after the turn finishes.')
+    try {
+      if (lease.latest) this.adoptLatest(lease.latest)
+      if (this.browserProfile === name) return
+      const next = { ...this.record, browserProfile: name, updatedAt: Date.now(), version: this.baseVersion + 1 }
+      await this.store.save(next, this.baseVersion)
+      this.adoptLatest(next)
+    } finally {
+      await lease.release()
+    }
   }
 
   get botId(): string | undefined {
@@ -969,13 +997,22 @@ export class Session {
       : opts?.mediaNotices
     const {
       system,
-      registry,
+      registry: baseRegistry,
       memory,
       cwd: sessionCwd,
       maxSteps,
       temperature,
       permissionPolicy,
     } = this.options
+    // Keep dynamic MCP tools and the normal permission path. Only replace the four
+    // browser implementations for this turn, including any delegated work.
+    let registry = baseRegistry
+    if (this.browserProfile !== undefined && this.options.browserProfiles) {
+      registry = new ToolRegistry(baseRegistry.list())
+      for (const tool of createBrowserTools(this.options.browserProfiles.get(this.browserProfile))) {
+        if (registry.has(tool.name)) registry.register(tool)
+      }
+    }
     const crew = opts?.sessionsAllowed === false ? undefined : this.options.crew
     const resolveBots = !this.record.botId && crew !== undefined && this.scope.gateway !== ROUTINE_GATEWAY
     const resolvedMentions =
@@ -2145,6 +2182,10 @@ export class Session {
     const compacted = latest.summary !== this.summary
     // In place, not reassigned: Milo's transcript is the record's array.
     this.messages.splice(0, this.messages.length, ...latest.messages)
+    if (this.record.browserProfile !== latest.browserProfile) {
+      this.record.browserProfile = latest.browserProfile
+      this.approved.clear()
+    }
     if (this.record.project !== latest.project) {
       this.record.project = latest.project
       if (this.options.resolveFolder) Object.assign(this.options, this.options.resolveFolder(latest.project))

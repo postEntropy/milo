@@ -631,7 +631,7 @@ async function handleHttp(
         response.write(`--${boundary}\r\ncontent-type: image/jpeg\r\ncontent-length: ${frame.length}\r\n\r\n`)
         response.write(frame)
         response.write('\r\n')
-      })
+      }, url.searchParams.get('profile') ?? undefined)
     } catch (error) {
       return json(response, 409, { error: error instanceof Error ? error.message : String(error) })
     }

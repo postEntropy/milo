@@ -226,7 +226,7 @@ export type ClientFrame =
   | { type: 'command'; text: string; requestId?: string }
   | { type: 'action'; actionId: string; messageId?: string }
   /** Pointer/keyboard the person sent into the live browser panel. */
-  | { type: 'panel-input'; input: PanelInput }
+  | { type: 'panel-input'; input: PanelInput; browserProfile?: string }
   /** Bring a panel tab to the front, or close it, named by its key. */
   | { type: 'panel-activate'; key: string }
   | { type: 'panel-close'; key: string }
@@ -254,6 +254,7 @@ export interface FrameAttachment {
 export type PanelKind = 'document' | 'page' | 'image' | 'pdf' | 'file' | 'browser'
 
 export interface PanelState {
+  browserProfile?: string
   kind: PanelKind
   title?: string
   /** The file behind 'document', 'page', 'image', 'pdf' or 'file'. */
@@ -547,7 +548,7 @@ export function parseClientFrame(value: unknown): ClientFrame | null {
     return frame as ClientFrame
   }
   if (frame.type === 'command' && typeof frame.text === 'string' && (frame.requestId === undefined || (typeof frame.requestId === 'string' && frame.requestId.length > 0 && frame.requestId.length <= 128))) return frame as ClientFrame
-  if (frame.type === 'panel-input' && isPanelInput(frame.input)) return frame as ClientFrame
+  if (frame.type === 'panel-input' && (frame.browserProfile === undefined || typeof frame.browserProfile === 'string') && isPanelInput(frame.input)) return frame as ClientFrame
   if ((frame.type === 'panel-activate' || frame.type === 'panel-close') && typeof frame.key === 'string' && frame.key !== '') {
     return frame as ClientFrame
   }

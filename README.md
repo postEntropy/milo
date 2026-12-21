@@ -115,6 +115,7 @@ The deep reference lives in `docs/`:
 | [iOS](docs/ios.md) | SwiftUI app, `xtool` workflow, features, notices and phone pairing (`milo pair`). |
 | [Telegram & Discord](docs/bots.md) | Enabling bots, formatting, allowlists, commands and runner architecture. |
 | [Tools](docs/tools.md) | The tool catalog, the permission policy and its modes, the classifier, web search and subagents. |
+| [Computer Use](docs/computer-use.md) | Check desktop capabilities and troubleshoot a window that does not respond. |
 | [Browser](docs/browser.md) | The Chromium toolset: how it starts, what the model is shown, and the guardrails. |
 | [Browser extension](docs/browser-extension.md) | Lend Milo one signed-in Firefox or Chromium tab and revoke access from the toolbar. |
 | [Google](docs/google.md) | Gmail and Drive — connecting, the access levels, and what each tool may do. |

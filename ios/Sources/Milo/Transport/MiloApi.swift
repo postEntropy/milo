@@ -996,6 +996,8 @@ struct SettingsOverview: Decodable {
     let config: Config?
     let auth: Auth?
     struct ExtensionGuide: Decodable {
+        let profileHelp: String?
+        let accessHelp: String?
         let folder: String?
         let missing: String?
         let prerequisite: String?

@@ -51,7 +51,7 @@
     return tag
   }
 
-  function nameOf(el) {
+  function nameOf(el, sensitive) {
     const aria = el.getAttribute('aria-label')
     if (aria?.trim()) return aria
 
@@ -87,21 +87,25 @@
     }
 
     const inner = el.innerText || el.textContent || ''
-    if (inner.trim()) return inner
-    if (typeof el.value === 'string' && el.value.trim()) return el.value
+    if (!sensitive && inner.trim()) return inner
+    if (!sensitive && typeof el.value === 'string' && el.value.trim()) return el.value
 
     const title = el.getAttribute('title')
     if (title?.trim()) return title
-    const value = el.getAttribute('value')
-    if (value?.trim()) return value
+    if (!sensitive) {
+      const value = el.getAttribute('value')
+      if (value?.trim()) return value
+    }
     return ''
   }
 
   function sensitiveOf(el) {
     const type = (el.getAttribute('type') || '').toLowerCase()
     if (type === 'password') return 'password'
-    const auto = (el.getAttribute('autocomplete') || '').toLowerCase()
-    if (/^(cc-|new-password$|current-password$|one-time-code$)/.test(auto)) return 'credential'
+    const auto = (el.getAttribute('autocomplete') || '').toLowerCase().trim()
+    if (auto?.split(/\s+/).some((token) => /^(cc-|new-password$|current-password$|one-time-code$)/.test(token))) {
+      return 'credential'
+    }
     const hint = `${el.getAttribute('name') || ''} ${el.getAttribute('id') || ''}`.toLowerCase()
     if (/(^|[^a-z])(password|passwd|pwd|otp|totp|cvv|cvc|iban|cardnumber|card-number|securitycode|security-code|secret)([^a-z]|$)/.test(hint)) {
       return 'credential'
@@ -109,7 +113,7 @@
     return null
   }
 
-  function stateOf(el, role) {
+  function stateOf(el, role, sensitive) {
     const bits = []
     if (el.disabled) bits.push('disabled')
     if (el.readOnly) bits.push('readonly')
@@ -124,14 +128,14 @@
     if (el.multiple) bits.push('multiple')
     if (role === 'textbox' || role === 'combobox') {
       if (typeof el.value === 'string' && el.value.trim()) {
-        bits.push(`value="${el.value.trim().slice(0, 40)}"`)
+        bits.push(sensitive ? 'filled' : `value="${el.value.trim().slice(0, 40)}"`)
       }
     }
     return bits.join(', ')
   }
 
-  function labelOf(el, role) {
-    const name = flatten(nameOf(el, role))
+  function labelOf(el, _role, sensitive) {
+    const name = flatten(nameOf(el, sensitive))
     return name.length > NAME_LIMIT ? `${name.slice(0, NAME_LIMIT - 1)}…` : name
   }
 
@@ -160,7 +164,8 @@
         if (matches && visible(el)) {
           const role = roleOf(el)
           if (role !== 'hidden') {
-            found.push({ el, role, state: stateOf(el, role), sensitive: sensitiveOf(el) })
+            const sensitive = sensitiveOf(el)
+            found.push({ el, role, state: stateOf(el, role, sensitive), sensitive })
           }
         }
         if (el.shadowRoot) walk(el.shadowRoot)
@@ -176,7 +181,7 @@
       elements.push({
         ref,
         role: found[i].role,
-        name: labelOf(found[i].el, found[i].role),
+        name: labelOf(found[i].el, found[i].role, found[i].sensitive),
         state: found[i].state,
         sensitive: found[i].sensitive,
       })

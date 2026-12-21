@@ -1518,8 +1518,8 @@ export default function App() {
 
   /** Pointer and keys the person sends into the live browser panel. */
   const panelInput = useCallback((input: PanelInput): void => {
-    try { socket.send({ type: 'panel-input', input }) } catch (error) { fail(error) }
-  }, [socket, fail])
+    try { socket.send({ type: 'panel-input', input, browserProfile: panel?.tabs[panel.active]?.browserProfile }) } catch (error) { fail(error) }
+  }, [socket, fail, panel])
 
   /**
    * The strip is the person's own move. Bringing a tab forward shows at once and

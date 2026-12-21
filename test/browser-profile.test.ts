@@ -1,5 +1,5 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import os, { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { copyProfile, profileBytes, readProfileOrigin } from '../src/core/browser/profile.js'
@@ -82,6 +82,17 @@ describe('copyProfile', () => {
     expect(readFileSync(path.join(target, 'Default', 'Cookies'), 'utf8')).toContain('the cookies')
   })
 
+  it('keeps the working profile when a replacement fails or the browser is open', async () => {
+    const target = profile()
+    const cookies = path.join(target, 'Default', 'Cookies')
+    writeFileSync(cookies, 'working sign-in')
+    await expect(copyProfile(dir(), target)).rejects.toThrow(/nothing in it to copy/)
+    expect(readFileSync(cookies, 'utf8')).toBe('working sign-in')
+    writeFileSync(path.join(target, 'SingletonLock'), 'in use')
+    await expect(copyProfile(profile(), target)).rejects.toThrow(/Close the browser/)
+    expect(readFileSync(cookies, 'utf8')).toBe('working sign-in')
+  })
+
   it('records where it came from, and when', async () => {
     const source = profile()
     const target = path.join(dir(), 'copied')
@@ -107,6 +118,40 @@ describe('copyProfile', () => {
   it('refuses a directory that is not a profile', async () => {
     const empty = dir()
     await expect(copyProfile(empty, path.join(dir(), 'copied'))).rejects.toThrow(/nothing in it to copy/)
+  })
+
+  it('normalizes a trailing slash on target so staging sits beside it', async () => {
+    const source = profile()
+    const target = `${path.join(dir(), 'copied')}${path.sep}`
+    const result = await copyProfile(source, target)
+
+    expect(result.dir).toBe(path.resolve(target))
+    expect(readFileSync(path.join(result.dir, 'Default', 'Cookies'), 'utf8')).toContain('the cookies')
+  })
+
+  it('replaces a profile when SingletonLock points to a dead local PID', async () => {
+    const source = profile()
+    const target = profile()
+    writeFileSync(path.join(target, 'Default', 'Cookies'), 'stale sign-in')
+    symlinkSync(`${os.hostname()}-99999999`, path.join(target, 'SingletonLock'))
+
+    await copyProfile(source, target)
+    expect(readFileSync(path.join(target, 'Default', 'Cookies'), 'utf8')).toContain('the cookies')
+  })
+
+  it('refuses replacement when SingletonLock points to a live local PID or another host', async () => {
+    const target = profile()
+    const cookies = path.join(target, 'Default', 'Cookies')
+    writeFileSync(cookies, 'working sign-in')
+
+    symlinkSync(`${os.hostname()}-${process.pid}`, path.join(target, 'SingletonLock'))
+    await expect(copyProfile(profile(), target)).rejects.toThrow(/Close the browser/)
+    expect(readFileSync(cookies, 'utf8')).toBe('working sign-in')
+
+    rmSync(path.join(target, 'SingletonLock'))
+    symlinkSync('other-host.example-99999999', path.join(target, 'SingletonLock'))
+    await expect(copyProfile(profile(), target)).rejects.toThrow(/Close the browser/)
+    expect(readFileSync(cookies, 'utf8')).toBe('working sign-in')
   })
 })
 

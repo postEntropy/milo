@@ -74,7 +74,7 @@ export function Panel({ view, onClose, onInput, onActivateTab, onCloseTab }: {
 }
 
 function renderBody(state: PanelTab, nonce: number, onInput: (input: PanelInput) => void): React.ReactNode {
-  if (state.kind === 'browser') return <BrowserView state={state} onInput={onInput} />
+  if (state.kind === 'browser') return <BrowserView key={state.key} state={state} onInput={onInput} />
   const artifact = state.artifact
   if (!artifact) return <p className="panel-state">Nothing to show.</p>
 
@@ -291,7 +291,7 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
       controller = next
       const signal = next.signal
       try {
-        const response = await fetch(browserFramesUrl(), { signal })
+        const response = await fetch(browserFramesUrl(state.browserProfile), { signal })
         if (!response.ok || !response.body) throw new Error(`the live view answered ${response.status}`)
         arm()
         const parser = frameParser(boundaryOf(response.headers.get('content-type')) ?? '')
@@ -320,7 +320,7 @@ function BrowserView({ state, onInput }: { state: PanelTab; onInput: (input: Pan
         lastFrame.current = null
       }
     }
-  }, [run])
+  }, [run, state.browserProfile])
 
   // Only reopen on tab return if the stream died or went stale while hidden.
   useEffect(() => {

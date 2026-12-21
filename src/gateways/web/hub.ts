@@ -3,7 +3,7 @@ import { statSync } from 'node:fs'
 import { basename, extname } from 'node:path'
 import { deriveIdeas, type Idea } from '../../core/ideas.js'
 import type { AgentRuntime } from '../../core/runtime.js'
-import { BrowserExtensionBridge } from '../../core/browser/index.js'
+import { BrowserExtensionBridge, type BrowserSession } from '../../core/browser/index.js'
 import { resolveBotAuthor, type ExplicitMentionRef } from '../../core/crew-mentions.js'
 import type { SendOptions, Session } from '../../core/session.js'
 import type { SessionSurface } from '../../core/sessions/types.js'
@@ -187,21 +187,8 @@ export class WebHub {
   private ideaCalledAt = 0
   /** The generations still running; `flush()` waits for them, a shutdown does not. */
   private readonly pendingIdeas = new Set<Promise<void>>()
-  /**
-   * The pages watching the live browser. The screencast runs while this is not
-   * empty and stops when the last watcher leaves, so a browser nobody is looking
-   * at is not streaming.
-   */
-  private readonly browserWatchers = new Set<(frame: Buffer) => void>()
-
-  /** The last frame the live browser sent, repeated on the beat below. */
-  private lastBrowserFrame: Buffer | null = null
-
-  /** The beat doing that repeating. One for every watcher together, not one each. */
-  private browserBeat: NodeJS.Timeout | null = null
-
-  /** Stops following the browser's URL once subscribed; see `watchBrowserUrl`. */
-  private browserUrlWatch: (() => void) | null = null
+  private readonly feeds = new Map<BrowserSession, BrowserFeed>()
+  private readonly urlWatches = new Map<BrowserSession, () => void>()
 
   /** Stops the job subscription on the way out; see the constructor. */
   private detachJobs: (() => void) | null = null
@@ -508,7 +495,11 @@ export class WebHub {
     }
 
     if (frame.type === 'panel-input') {
-      void this.browserInput(frame.input).catch((error: unknown) => {
+      if (frame.browserProfile !== chat.session.browserProfile) {
+        client.send({ type: 'error', message: 'Browser profile changed. Reopen the live view.' })
+        return
+      }
+      void this.browserInput(frame.input, chat.session.browserProfile).catch((error: unknown) => {
         client.send({ type: 'error', message: errorMessage(error) })
       })
       return
@@ -556,10 +547,10 @@ export class WebHub {
     for (const staged of this.stagedUploads.values()) clearTimeout(staged.timer)
     this.stagedUploads.clear()
     this.previews.close()
-    this.browserWatchers.clear()
-    this.browserUrlWatch?.()
-    this.browserUrlWatch = null
-    this.runtime.browser?.stopScreencast()
+    for (const off of this.urlWatches.values()) off()
+    this.urlWatches.clear()
+    for (const feed of this.feeds.values()) feed.stop()
+    this.feeds.clear()
     this.browserExtension.close()
     for (const id of this.chats.keys()) this.turns.stop(id)
     this.detachJobs?.()
@@ -836,12 +827,12 @@ export class WebHub {
       return
     }
     const baseDir = this.sessionBaseDir(chat)
-    const state = this.resolvePanel(request, baseDir)
+    const state = this.resolvePanel(request, baseDir, chat.session.browserProfile)
     if (!state) return
     const tabs = chat.panel?.requests ?? []
     const key = panelKeyOf(state)
     const existing = tabs.findIndex((one) => {
-      const resolved = this.resolvePanel(one, baseDir)
+      const resolved = this.resolvePanel(one, baseDir, chat.session.browserProfile)
       return resolved ? panelKeyOf(resolved) === key : false
     })
     chat.panel = existing >= 0
@@ -863,7 +854,7 @@ export class WebHub {
     const kept: PanelRequest[] = []
     let active = 0
     panel.requests.forEach((request, index) => {
-      const state = this.resolvePanel(request, baseDir)
+      const state = this.resolvePanel(request, baseDir, chat.session.browserProfile)
       if (!state) return
       if (index === panel.active) active = tabs.length
       kept.push(request)
@@ -935,14 +926,20 @@ export class WebHub {
    * snapshot it opened with. Subscribed once, the first time a browser panel is
    * resolved; every chat showing the browser tab is then told afresh.
    */
-  private watchBrowserUrl(): void {
-    const browser = this.runtime.browser
-    if (!browser || this.browserUrlWatch) return
-    this.browserUrlWatch = browser.onNavigate(() => {
+  private panelBrowser(profile?: string): BrowserSession | null {
+    if (profile === undefined) return this.runtime.browser
+    return this.runtime.browserProfiles?.get(profile) ?? null
+  }
+
+  private watchBrowserUrl(browser: BrowserSession): void {
+    if (this.urlWatches.has(browser)) return
+    this.urlWatches.set(browser, browser.onNavigate(() => {
       for (const [id, chat] of this.chats) {
-        if (this.hasBrowserTab(chat)) this.broadcast(id, { type: 'panel', panel: this.panelView(chat) })
+        if (this.hasBrowserTab(chat) && this.panelBrowser(chat.session.browserProfile) === browser) {
+          this.broadcast(id, { type: 'panel', panel: this.panelView(chat) })
+        }
       }
-    })
+    }))
   }
 
   /** Whether the panel a chat holds has the browser tab on it. */
@@ -960,12 +957,13 @@ export class WebHub {
    * is decided by what the file is. A file that is gone resolves to no panel
    * rather than a broken one.
    */
-  private resolvePanel(request: PanelRequest, baseDir: string = this.cwd): PanelState | null {
+  private resolvePanel(request: PanelRequest, baseDir: string = this.cwd, browserProfile?: string): PanelState | null {
     if (request.close) return null
     const title = request.title?.trim() || undefined
     if (request.browser) {
-      this.watchBrowserUrl()
-      return { kind: 'browser', ...(title ? { title } : {}), url: this.runtime.browser?.status.url ?? null }
+      const browser = this.panelBrowser(browserProfile)
+      if (browser) this.watchBrowserUrl(browser)
+      return { kind: 'browser', browserProfile, ...(title ? { title } : {}), url: browser?.status.url ?? null }
     }
     if (!request.path) return null
     const path = resolveToolPath(baseDir, request.path)
@@ -986,61 +984,19 @@ export class WebHub {
    * looking at is not streaming. Returns the off switch, which the caller keeps
    * for as long as its own stream is open.
    */
-  async watchBrowser(onFrame: (frame: Buffer) => void): Promise<() => void> {
-    const browser = this.runtime.browser
+  async watchBrowser(onFrame: (frame: Buffer) => void, profile?: string): Promise<() => void> {
+    if (profile !== undefined && ![...this.chats.values()].some(chat =>
+      chat.session.browserProfile === profile && this.hasBrowserTab(chat))) {
+      throw new Error('Open this profile in the live panel first.')
+    }
+    const browser = this.panelBrowser(profile)
     if (!browser) throw new Error('the browser is not enabled — turn it on in Settings → Tools')
-    if (this.browserWatchers.size === 0) {
-      await browser.startScreencast((frame) => this.fanBrowser(frame))
-      this.startBrowserBeat()
+    let feed = this.feeds.get(browser)
+    if (!feed) {
+      feed = new BrowserFeed(browser)
+      this.feeds.set(browser, feed)
     }
-    this.browserWatchers.add(onFrame)
-    let stopped = false
-    return () => {
-      if (stopped) return
-      stopped = true
-      this.browserWatchers.delete(onFrame)
-      if (this.browserWatchers.size === 0) {
-        browser.stopScreencast()
-        this.stopBrowserBeat()
-      }
-    }
-  }
-
-  /**
-   * The last frame, again and again: see `BROWSER_BEAT_MS` for why a screencast is
-   * not a stream without this. Started with the first watcher and stopped with the
-   * last, so nothing is sent — not even a repeat — to nobody.
-   */
-  private startBrowserBeat(): void {
-    this.lastBrowserFrame = null
-    this.browserBeat = setInterval(() => {
-      // A watcher that left without the off switch being called — a socket cut
-      // mid-frame — must not leave this running.
-      if (this.browserWatchers.size === 0) {
-        this.stopBrowserBeat()
-        return
-      }
-      if (this.lastBrowserFrame) this.fanBrowser(this.lastBrowserFrame)
-    }, BROWSER_BEAT_MS)
-    // A live view is not a reason for the process to stay up.
-    this.browserBeat.unref()
-  }
-
-  private stopBrowserBeat(): void {
-    if (this.browserBeat) clearInterval(this.browserBeat)
-    this.browserBeat = null
-    this.lastBrowserFrame = null
-  }
-
-  private fanBrowser(frame: Buffer): void {
-    this.lastBrowserFrame = frame
-    for (const watcher of this.browserWatchers) {
-      try {
-        watcher(frame)
-      } catch {
-        // A watcher whose socket died must not stop the frames for the rest.
-      }
-    }
+    return feed.watch(onFrame)
   }
 
   /**
@@ -1048,8 +1004,8 @@ export class WebHub {
    * page. It is their own action, so nothing is confirmed; a failure is reported
    * back where they acted rather than swallowed.
    */
-  async browserInput(input: PanelInput): Promise<void> {
-    const browser = this.runtime.browser
+  async browserInput(input: PanelInput, profile?: string): Promise<void> {
+    const browser = this.panelBrowser(profile)
     if (!browser) throw new Error('the browser is not enabled — turn it on in Settings → Tools')
     const signal = new AbortController().signal
     if (input.kind === 'click' || input.kind === 'move') return browser.pointer(input.kind, input.x, input.y, signal)
@@ -1573,7 +1529,7 @@ export class WebHub {
   }
 
   private commandContext(chat: Chat, session: Session, signal: AbortSignal): CommandContext {
-    return buildCommandContext({
+    const context = buildCommandContext({
       runtime: this.runtime,
       scope: chat.scope,
       session,
@@ -1583,6 +1539,18 @@ export class WebHub {
       // has nothing to protect here and every setting command stays open.
       signal,
     })
+    const select = context.browserProfile
+    if (select) context.browserProfile = async argument => {
+      const previous = session.browserProfile
+      const reply = await select(argument)
+      if (previous !== session.browserProfile) {
+        for (const sibling of this.chats.values()) {
+          if (sibling.session === session && this.hasBrowserTab(sibling)) this.broadcastPanel(sibling)
+        }
+      }
+      return reply
+    }
+    return context
   }
 
   /**
@@ -1750,6 +1718,55 @@ function panelKindOf(mimeType: string, name: string): PanelKind {
  * position, which would race the list shifting under it.
  */
 function panelKeyOf(state: PanelState): string {
-  if (state.kind === 'browser') return 'browser'
+  if (state.kind === 'browser') return state.browserProfile ? `browser:${state.browserProfile}` : 'browser'
   return state.artifact?.id ?? state.kind
+}
+
+// One stream and heartbeat per isolated browser, even when several screens attach together.
+class BrowserFeed {
+  private readonly watchers = new Set<(frame: Buffer) => void>()
+  private last: Buffer | null = null
+  private beat?: NodeJS.Timeout
+  private start?: Promise<void>
+
+  constructor(private readonly browser: BrowserSession) {}
+
+  async watch(watcher: (frame: Buffer) => void): Promise<() => void> {
+    this.start ??= this.browser.startScreencast(frame => this.send(frame))
+    const start = this.start
+    try {
+      await start
+    } catch (error) {
+      if (this.start === start) this.start = undefined
+      throw error
+    }
+    if (this.start !== start) throw new Error('Browser view closed.')
+    this.watchers.add(watcher)
+    this.beat ??= setInterval(() => {
+      if (this.last) this.send(this.last)
+    }, BROWSER_BEAT_MS).unref()
+    return () => {
+      if (this.watchers.delete(watcher) && !this.watchers.size) this.stop()
+    }
+  }
+
+  stop(): void {
+    clearInterval(this.beat)
+    this.beat = undefined
+    this.watchers.clear()
+    this.last = null
+    if (this.start) this.browser.stopScreencast()
+    this.start = undefined
+  }
+
+  private send(frame: Buffer): void {
+    this.last = frame
+    for (const watcher of this.watchers) {
+      try {
+        watcher(frame)
+      } catch (error) {
+        console.warn('Browser frame delivery failed:', errorMessage(error))
+      }
+    }
+  }
 }

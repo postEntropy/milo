@@ -87,7 +87,8 @@ export const CONFIG_NOTES: Record<string, string> = {
   'classifier.timeoutMs': 'Abort a review after this long, then fail closed to asking.',
 
   browser: 'The Chromium Milo drives for its browser tools. Off until it is turned on.',
-  'browser.enabled': 'Off means the three browser tools are not in the catalog at all.',
+  'browser.enabled': 'Enable Browser for both the separate Chromium browser and the extension.',
+  'browser.profileDir': 'Default browser folder. Restart after changing it. Use /browser profile work for a separate Session sign-in.',
   'browser.headless': 'false opens a window, which is how a sign-in is done once by hand.',
 
   search: 'The provider behind web_search. Absent, the tool is not registered.',

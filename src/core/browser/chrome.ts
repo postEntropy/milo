@@ -243,8 +243,8 @@ export async function launchChrome(options: {
   signal?: AbortSignal
   /** How long to wait for `DevToolsActivePort` — a cold Chrome is not instant. */
   timeoutMs?: number
-}): Promise<{ handle: BrowserHandle; stop: () => void }> {
-  mkdirSync(options.profileDir, { recursive: true })
+}): Promise<{ handle: BrowserHandle; stop: () => void; exited: Promise<void> }> {
+  mkdirSync(options.profileDir, { recursive: true, mode: 0o700 })
   // Before the spawn, not after: everything the loop below reads must have been
   // written by the browser it just started.
   clearActivePort(options.profileDir)
@@ -294,6 +294,7 @@ export async function launchChrome(options: {
     spawnError = error
   })
 
+  const exited = new Promise<void>(resolve => child.once('exit', () => resolve()))
   const stop = () => stopBrowserProcess(child)
 
   const deadline = Date.now() + (options.timeoutMs ?? 15_000)
@@ -317,7 +318,7 @@ export async function launchChrome(options: {
     // caller can parse once it started picking one itself.
     const port = readActivePort(portFile)
     if (port) {
-      return { handle: { wsUrl: `ws://127.0.0.1:${port.port}${port.path}` }, stop }
+      return { handle: { wsUrl: `ws://127.0.0.1:${port.port}${port.path}` }, stop, exited }
     }
     await sleep(50)
   }
@@ -334,7 +335,7 @@ export async function launchChrome(options: {
  * Windows has no such group, so `taskkill /T` walks the tree instead.
  */
 export function stopBrowserProcess(child: ChildProcess, platform = process.platform): void {
-  if (child.pid === undefined || child.killed || child.exitCode !== null) return
+  if (child.pid === undefined || child.killed || child.exitCode !== null || child.signalCode != null) return
 
   if (platform === 'win32') {
     spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })

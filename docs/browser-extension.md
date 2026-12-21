@@ -7,6 +7,8 @@ Milo's isolated Chromium browser ([docs/browser.md](browser.md)) is used when th
 ## Get the extension
 
 The official installer includes the extension. For an older installation, run `milo update`.
+The bundled signed Firefox add-on is still 0.1.3. Until a new signature is available, pause it for sensitive forms and use the isolated browser. The unpacked 0.1.4 source includes field masking.
+
 Open **Tools → Browser → Lend a tab** in `milo setup` or in Settings on the web or iPhone.
 The guide shows the extension folder on the computer running Milo. On the web, choose
 **Copy path** to paste it into the browser’s file picker. Install the extension on that computer.
@@ -53,8 +55,7 @@ Use `ws://[::1]:7717/browser-ext/ws` when the server listens on IPv6 loopback. T
 While connected and not paused, interactive private Milo Sessions route `browser_open`, `browser_snapshot`, `browser_screenshot`, and `browser_act` to the extension. Permissions follow your Session mode: in **Ask** mode `browser_act` asks (with **Allow for session**), and in **YOLO** mode it runs directly. Navigating away from `http(s)` or choosing **Release tab** detaches the active tab immediately.
 
 Allow the extension to access all sites so it can follow links and redirects in the lent tab.
-The browser grants this permission to the extension across sites. Milo only receives access
-to the tab you lend, and only on HTTP and HTTPS pages. Opening a link in a separate tab
+The browser grants this permission to the extension across sites. Milo operates on one attached tab at a time, and only on HTTP and HTTPS pages. Opening a link in a separate tab
 does not lend that tab. If the badge changes to **!**, check the extension's site permissions
 and lend the tab again on a supported page.
 
@@ -64,7 +65,7 @@ Keep the lent tab active in its window during screenshots. Milo discards the ima
 
 - **Loopback only:** `/browser-ext/ws` accepts connections only from `127.0.0.1` / `::1`, requires the Milo token (or a valid paired device token), and rejects web page and opaque origins (`http://`, `https://`, `null`).
 - **Connection policy:** Chromium ignores IPv6 literals in CSP host lists. The background script validates the parsed WebSocket URL against `127.0.0.1`, `localhost`, and `[::1]` before adding the token. CSP limits connections to WebSockets in the background and blocks direct connections from the popup.
-- **One tab at a time:** Only the tab where you explicitly clicked **Lend this tab** is accessible. Lending a second tab replaces and clears the previous lease.
+- **One tab at a time:** When connected and unpaused, Milo can attach automatically. **Release tab** ends the current attachment. Choose **Pause** to prevent automatic attachment.
 - **Interactive private Sessions only:** Routines, headless `milo run`, delegated subagents, Plan mode, and shared chats cannot access a lent tab and fall back to Milo's isolated browser.
 - **Sensitive fields and uploads:** Password, card, and one-time-code fields keep Milo's one-time confirmation prompt in `browser_act`. Local file `upload` is explicitly refused on lent tabs because content scripts cannot assign local file paths to `<input type="file">`.
 - **No profile tampering:** Milo never enables `browser.cdpUrl` automatically or edits your Firefox profile.

@@ -92,7 +92,7 @@ const ELEMENT_HELPERS = String.raw`
     return tag
   }
 
-  function nameOf(el, role) {
+  function nameOf(el, role, sensitive) {
     var aria = el.getAttribute('aria-label')
     if (aria && aria.trim()) return aria
 
@@ -123,27 +123,29 @@ const ELEMENT_HELPERS = String.raw`
     }
 
     var inner = el.innerText || el.textContent || ''
-    if (inner.trim()) return inner
-    if (el.value && typeof el.value === 'string' && el.value.trim()) return el.value
+    if (!sensitive && inner.trim()) return inner
+    if (!sensitive && el.value && typeof el.value === 'string' && el.value.trim()) return el.value
 
     var title = el.getAttribute('title')
     if (title && title.trim()) return title
-    var value = el.getAttribute('value')
-    if (value && value.trim()) return value
+    if (!sensitive) {
+      var value = el.getAttribute('value')
+      if (value && value.trim()) return value
+    }
     return ''
   }
 
   function sensitiveOf(el) {
     var type = (el.getAttribute('type') || '').toLowerCase()
     if (type === 'password') return 'password'
-    var auto = (el.getAttribute('autocomplete') || '').toLowerCase()
-    if (/^(cc-|new-password$|current-password$|one-time-code$)/.test(auto)) return 'credential'
+    var auto = (el.getAttribute('autocomplete') || '').toLowerCase().trim()
+    if (auto && auto.split(/\s+/).some(function (token) { return /^(cc-|new-password$|current-password$|one-time-code$)/.test(token) })) return 'credential'
     var hint = ((el.getAttribute('name') || '') + ' ' + (el.getAttribute('id') || '')).toLowerCase()
     if (/(^|[^a-z])(password|passwd|pwd|otp|totp|cvv|cvc|iban|cardnumber|card-number|securitycode|security-code|secret)([^a-z]|$)/.test(hint)) return 'credential'
     return null
   }
 
-  function stateOf(el, role) {
+  function stateOf(el, role, sensitive) {
     var bits = []
     if (el.disabled) bits.push('disabled')
     if (el.readOnly) bits.push('readonly')
@@ -157,7 +159,9 @@ const ELEMENT_HELPERS = String.raw`
     if (checked === 'true' || checked === 'false') bits.push(checked === 'true' ? 'checked' : 'unchecked')
     if (el.multiple) bits.push('multiple')
     if (role === 'textbox' || role === 'combobox') {
-      if (el.value && typeof el.value === 'string' && el.value.trim()) bits.push('value="' + el.value.trim().slice(0, 40) + '"')
+      if (el.value && typeof el.value === 'string' && el.value.trim()) {
+        bits.push(sensitive ? 'filled' : 'value="' + el.value.trim().slice(0, 40) + '"')
+      }
     }
     return bits.join(', ')
   }
@@ -167,8 +171,8 @@ const ELEMENT_HELPERS = String.raw`
    * could be a paragraph. Shared with the function that describes a node the
    * markup never named, so both lists spell an element the same way.
    */
-  function labelOf(el, role) {
-    var name = flatten(nameOf(el, role))
+  function labelOf(el, role, sensitive) {
+    var name = flatten(nameOf(el, role, sensitive))
     return name.length > NAME_LIMIT ? name.slice(0, NAME_LIMIT - 1) + '…' : name
   }
 `
@@ -203,7 +207,10 @@ __ELEMENT_HELPERS__
       try { matches = el.matches(SELECTOR) } catch (e) { matches = false }
       if (matches && visible(el)) {
         var role = roleOf(el)
-        if (role !== 'hidden') found.push({ el: el, role: role, state: stateOf(el, role), sensitive: sensitiveOf(el) })
+        if (role !== 'hidden') {
+          var sensitive = sensitiveOf(el)
+          found.push({ el: el, role: role, state: stateOf(el, role, sensitive), sensitive: sensitive })
+        }
       }
       if (el.shadowRoot) walk(el.shadowRoot, label)
     }
@@ -217,7 +224,7 @@ __ELEMENT_HELPERS__
     // Keyed by the observation it belongs to: a ref from an earlier look must not
     // resolve to whatever element happens to sit at that number now.
     registry[nonce + ':' + ref] = found[i].el
-    elements.push({ ref: ref, role: found[i].role, name: labelOf(found[i].el, found[i].role), state: found[i].state, sensitive: found[i].sensitive })
+    elements.push({ ref: ref, role: found[i].role, name: labelOf(found[i].el, found[i].role, found[i].sensitive), state: found[i].state, sensitive: found[i].sensitive })
   }
   globalThis.__miloRefs = registry
 
@@ -275,13 +282,14 @@ __ELEMENT_HELPERS__
     if (role === 'hidden') continue
     var ref = 'r' + (base + described.length + 1)
     registry[nonce + ':' + ref] = el
-    var state = stateOf(el, role)
+    var sensitive = sensitiveOf(el)
+    var state = stateOf(el, role, sensitive)
     described.push({
       ref: ref,
       role: role,
-      name: labelOf(el, role),
+      name: labelOf(el, role, sensitive),
       state: state ? state + ', clickable' : 'clickable',
-      sensitive: sensitiveOf(el)
+      sensitive: sensitive
     })
   }
   globalThis.__miloRefs = registry
@@ -425,11 +433,34 @@ export function formatSnapshot(observation: Observation): string {
   return lines.join('\n')
 }
 
+const SAFE_SENSITIVE_STATE_TOKENS = new Set([
+  'disabled',
+  'readonly',
+  'required',
+  'checked',
+  'unchecked',
+  'selected',
+  'expanded',
+  'collapsed',
+  'multiple',
+  'filled',
+  'clickable',
+])
+
+function safeSensitiveState(state: string): string {
+  return state
+    .split(/,\s*/)
+    .map((bit) => bit.trim())
+    .filter((bit) => SAFE_SENSITIVE_STATE_TOKENS.has(bit))
+    .join(', ')
+}
+
 /** One element, in the columns the model scans: ref, role, name, state. */
 export function formatElement(element: RawElement): string {
   const role = element.role.padEnd(ROLE_WIDTH, ' ')
   const name = element.name ? `"${element.name}"` : ''
-  const state = element.state ? `  [${element.state}]` : ''
+  const rawState = element.sensitive ? safeSensitiveState(element.state) : element.state
+  const state = rawState ? `  [${rawState}]` : ''
   const sensitive = element.sensitive ? `  <${element.sensitive} field — Milo does not fill this>` : ''
   return `${element.ref.padEnd(5, ' ')}${role}${name}${state}${sensitive}`
 }

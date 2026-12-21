@@ -485,11 +485,11 @@ describe('Composer', () => {
       />,
     )
 
-    await send(stdin, 'open @a', 40)
+    await send(stdin, 'open @a')
+    await vi.waitFor(() => expect(popupRows.at(-1)).toBe(4))
     const popupFrame = lastFrame() ?? ''
     expect(popupFrame).toContain('Files (2)')
     expect(popupFrame).toContain('▸ @src/a.ts')
-    expect(popupRows.at(-1)).toBe(4)
 
     await send(stdin, ESC)
     await send(stdin, ' and @src/b.ts')

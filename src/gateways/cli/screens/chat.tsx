@@ -47,6 +47,7 @@ import { errorMessage } from '../../../util/errors.js'
 import { formatTokens } from '../../../util/format.js'
 import { COMMAND_CATALOG } from '../../command-catalog.js'
 import {
+  browserProfileCommand,
   compactReply,
   crewCommandHandlers,
   handleCommand,
@@ -818,6 +819,7 @@ export function ChatScreen({
     memories: (limit, query, offset) => session.memories(limit, query, offset),
     updateMemory: (id, text) => session.updateMemory(id, text),
     forgetMemory: (id) => session.forget(id),
+    browserProfile: browserProfileCommand(runtime, session),
     probeComputer: () => probeComputerStatus(runtime.computer, signal, { fresh: true }),
   })
 

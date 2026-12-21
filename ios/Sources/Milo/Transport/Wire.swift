@@ -74,7 +74,7 @@ enum ClientFrame {
     case panelActivate(key: String)
     case panelClose(key: String)
     /// Pointer or keyboard the person sent into the live browser.
-    case panelInput(PanelInput)
+    case panelInput(PanelInput, String?)
 
     /// A flat object per frame, so the encoder is `JSONSerialization` and there is
     /// no second spelling of the wire to keep in step with the server's.
@@ -117,8 +117,10 @@ enum ClientFrame {
             return ["type": "panel-activate", "key": key]
         case .panelClose(let key):
             return ["type": "panel-close", "key": key]
-        case .panelInput(let input):
-            return ["type": "panel-input", "input": input.json]
+        case .panelInput(let input, let profile):
+            var frame: [String: Any] = ["type": "panel-input", "input": input.json]
+            if let profile { frame["browserProfile"] = profile }
+            return frame
         }
     }
 }
@@ -425,6 +427,7 @@ enum PanelKind: String, Decodable {
 struct PanelTab: Decodable, Identifiable, Hashable {
     let key: String
     let kind: PanelKind
+    let browserProfile: String?
     /// What the tab calls it, when the daemon named it.
     let title: String?
     /// The file behind `document`, `page`, `image`, `pdf` or `file`.

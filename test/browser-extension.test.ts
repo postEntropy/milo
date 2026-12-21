@@ -271,6 +271,37 @@ describe('BrowserExtensionBridge lease lifecycle', () => {
     expect(bridge.isLent()).toBe(false)
   })
 
+  it('distinguishes a dispatched action from a failed follow-up snapshot', async () => {
+    const bridge = new BrowserExtensionBridge()
+    const socket = connectAndHandShake(bridge)
+    const { session } = stubSession()
+    const act = createBrowserTools(session, bridge).find(tool => tool.name === 'browser_act') as Tool<unknown>
+    const run = act.execute({ action: 'press', key: 'Enter' }, {
+      cwd: '/work', signal: new AbortController().signal, browserExtensionAllowed: true,
+    })
+    const request = await waitForSent(socket, msg => msg.method === 'act')
+    socket.receive({ type: 'response', id: request.id, ok: true, result: { note: 'pressed Enter' } })
+    const look = await waitForSent(socket, msg => msg.method === 'snapshot')
+    socket.receive({ type: 'response', id: look.id, ok: false, error: 'Tab closed' })
+    const result = await run
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain('pressed Enter')
+    expect(result.content).toContain('Tab closed')
+    expect(result.content).toContain('browser_snapshot')
+    expect(socket.sent.filter(msg => msg.method === 'act')).toHaveLength(1)
+  })
+
+  it('does not read a replacement tab after dispatching an action', async () => {
+    const bridge = new BrowserExtensionBridge()
+    const socket = connectAndHandShake(bridge)
+    const run = bridge.act({ action: 'press', key: 'Enter' }, new AbortController().signal)
+    const request = await waitForSent(socket, msg => msg.method === 'act')
+    socket.receive({ type: 'response', id: request.id, ok: true, result: { note: 'pressed Enter' } })
+    socket.receive({ type: 'lend', tabId: 43, url: 'https://other.example/', title: 'Other' })
+    expect((await run).refreshError).toContain('attached tab changed')
+    expect(socket.sent.some(msg => msg.method === 'snapshot')).toBe(false)
+  })
+
   it('routes open and snapshot on demand when autoAttach is enabled without a pre-lent tab', async () => {
     const bridge = new BrowserExtensionBridge()
     const socket = new FakeSocket()
@@ -407,7 +438,10 @@ describe('browser_* routing with a lent extension tab', () => {
         heading: 'Sign in',
         text: 'Enter password.',
         textTruncated: false,
-        elements: [{ ref: 'r1', role: 'textbox', name: 'Password', state: '', sensitive: 'password' }],
+        elements: [
+          { ref: 'r1', role: 'textbox', name: 'Password', state: '', sensitive: 'password' },
+          { ref: 'r9', role: 'textbox', name: 'legacy-secret', state: 'value="legacy-secret"', sensitive: 'credential' },
+        ],
         more: false,
         unread: [],
         read: true,
@@ -415,6 +449,7 @@ describe('browser_* routing with a lent extension tab', () => {
     })
     const firstOut = await firstSnap
     expect(firstOut.content).toContain('Password')
+    expect(firstOut.content).not.toContain('legacy-secret')
 
     // Upload is explicitly refused on lent extension tabs.
     const uploadResult = await run(

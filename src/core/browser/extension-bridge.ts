@@ -1,3 +1,4 @@
+import { refreshAfterAction, waitForPage, type BrowserActionResult } from './refresh.js'
 import { randomUUID } from 'node:crypto'
 import { errorMessage } from '../../util/errors.js'
 import { logDebug } from '../../util/log.js'
@@ -25,8 +26,6 @@ import {
 /** Match `WebSocket.OPEN` without importing `ws` into core. */
 const SOCKET_OPEN = 1
 
-/** Brief repaint pause after an action so the follow-up look sees the new state. */
-const SETTLE_MS = 150
 
 /** Maximum page words kept from `text` requests, matching `BrowserSession`. */
 const TEXT_LIMIT = 40_000
@@ -202,7 +201,14 @@ export class BrowserExtensionBridge {
       if (typeof navigated?.title === 'string') this.lease.title = navigated.title
     }
 
-    await sleep(SETTLE_MS, signal)
+    const opened = lease ?? this.lease
+    if (!opened || opened.tabId !== targetTabId) throw new Error('The opened tab is no longer attached.')
+    await waitForPage(signal)
+    return this.observeAttached(opened, signal)
+  }
+
+  private observeAttached(lease: LentTab, signal: AbortSignal): Promise<Observation> {
+    if (this.lease !== lease) throw new Error('The attached tab changed. Check the current tab before continuing.')
     return this.observe(signal)
   }
 
@@ -216,6 +222,9 @@ export class BrowserExtensionBridge {
       SNAPSHOT_TIMEOUT_MS,
       signal,
     )
+    if (lease && this.lease !== lease) {
+      throw new Error('The attached tab changed. Check the current tab before continuing.')
+    }
 
     const observation = normalizeObservation(raw)
     if (observation.url && !isAllowedExtensionUrl(observation.url)) {
@@ -275,7 +284,7 @@ export class BrowserExtensionBridge {
     request: ActRequest,
     signal: AbortSignal,
     options: { observe?: boolean } = {},
-  ): Promise<{ note: string; observation?: Observation }> {
+  ): Promise<BrowserActionResult> {
     const lease = this.requireTarget(false)
     if (!lease) throw new Error('no browser tab is currently active')
 
@@ -301,9 +310,7 @@ export class BrowserExtensionBridge {
       : defaultActionNote(request)
 
     if (options.observe === false) return { note }
-    await sleep(SETTLE_MS, signal)
-    const observation = await this.observe(signal)
-    return { note, observation }
+    return refreshAfterAction(note, signal, () => this.observeAttached(lease, signal))
   }
 
   private handleMessage(socket: ExtensionSocket, message: ExtensionToServerMessage): void {
@@ -497,12 +504,17 @@ function normalizeObservation(raw: unknown): Observation {
   for (const item of record.elements.slice(0, MAX_ELEMENTS)) {
     const el = asRecord(item)
     if (!el || typeof el.ref !== 'string' || typeof el.role !== 'string') continue
+    // Older content scripts used the input value as a fallback label and
+    // copied it into state. Drop both before persisting refs or requesting approval.
+    const sensitive = typeof el.sensitive === 'string' ? el.sensitive : null
+    const state = typeof el.state === 'string' ? el.state : ''
+    const legacyValue = sensitive && state.includes('value="')
     elements.push({
       ref: el.ref,
       role: el.role,
-      name: typeof el.name === 'string' ? el.name : '',
-      state: typeof el.state === 'string' ? el.state : '',
-      sensitive: typeof el.sensitive === 'string' ? el.sensitive : null,
+      name: !legacyValue && typeof el.name === 'string' ? el.name : '',
+      state: legacyValue ? 'filled' : state,
+      sensitive,
     })
   }
   const unread = Array.isArray(record.unread)
@@ -546,20 +558,4 @@ function abortError(): Error {
   const error = new Error('The operation was aborted.')
   error.name = 'AbortError'
   return error
-}
-
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(abortError())
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer)
-      reject(abortError())
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    timer.unref?.()
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
 }

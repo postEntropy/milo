@@ -5,14 +5,43 @@ By default, Milo runs its own Chromium browser and interacts with the page throu
 It is **off until it is turned on** — `milo setup` → **Tools** → **Browser**, or
 `"browser": { "enabled": true }`. Off means the four tools are not in the catalog at all.
 
-## Use a tab where you’re already signed in
+## Choose where Milo works
 
-The Milo Browser Bridge extension lets you lend one Firefox or Chromium tab to Milo
-without copying your profile. Once connected, open the tab and choose **Lend this tab** in the
-extension. In a private interactive session, try asking “Summarize the open issues on this page.”
+| What you want | Where to start |
+| --- | --- |
+| A separate browser for web tasks or routines | Enable Browser, save and restart Milo. Leave Profile at its default. |
+| A site where you are already signed in | [Connect Browser Bridge](browser-extension.md) in Firefox or Chromium. |
+| Separate accounts for work and personal tasks | Use `/browser profile work` or `/browser profile personal`. |
+| A native desktop app | [Set up Computer Use](computer-use.md). |
 
-Milo can navigate and act in that tab using your signed-in account. Choose **Stop lending** or
-close the tab to end access. [Install and connect the extension](browser-extension.md).
+In a private interactive Session, a connected, unpaused extension takes precedence.
+Ask “What is the title of my active tab?” to check the connection. With no tab attached,
+opening a URL creates a tab and reading a page attaches the active HTTP or HTTPS tab.
+Once attached, that tab stays selected until you switch or release it. **Use this tab**
+switches tabs. **Release tab** detaches it and allows automatic attachment next time.
+**Pause** switches back to Milo’s separate browser. Routines and shared chats always use
+the separate browser.
+
+## Keep sign-ins separate
+
+1. Pause Browser Bridge. For a first login choose **Window → visible** under
+   **Tools → Browser** and restart Milo if you changed this setting.
+2. Run `/browser profile work` in the Session. Ask Milo to open the site, sign in
+   yourself and verify the account. Use `/browser` to see the selection and available names.
+3. Run `/browser profile default` to go back. Switching profiles needs no restart.
+   A fork keeps the selection. Switching does not erase messages or screenshots from the Session.
+4. Use `/browser routine <id> work` for a routine, omit the name to inspect it or
+   use `default` to reset it. The change takes effect on its next run.
+
+Names start with a lowercase letter and contain up to 32 lowercase letters, digits
+or hyphens. Each name starts local Chromium with its own storage under
+`~/.milo/browser/accounts/`. Only the default uses the configured profile directory
+or remote CDP address. Sessions and routines using the same name share sign-ins and
+the live page. Avoid concurrent work on the same account. An unpaused extension
+still takes precedence in private interactive Sessions.
+
+A profile copy is a one-time import. Reimporting replaces the previous copy for that
+browser. Close the browser using that copy first. Some sites may require a fresh login.
 
 ## Run a separate Chromium browser
 
@@ -26,7 +55,7 @@ platform's own places, de-duplicated. Firefox is not on that list: it speaks Web
 
 **Four tools, split by side effect.** `browser_open` and `browser_snapshot` are read-only, so looking
 around never asks. `browser_act` clicks, double-clicks, types, presses, hovers, scrolls, chooses and
-uploads, and it asks; `browser_screenshot` writes a picture to a path and asks too. There is no
+uploads. In Ask mode it requests approval. In YOLO mode ordinary actions run directly. Sensitive fields still require one-time approval. `browser_screenshot` writes a picture to a path and asks too. There is no
 `navigate` action inside `browser_act`.
 
 What the model is shown decides whether it picks the right element:
@@ -40,7 +69,7 @@ r4   textbox   "Search"
 r5   link      "Item 0"
 r6   combobox  "Choose Small"
 r7   button    "Go"
-r8   textbox   "Password"             [required]  <password field — Milo does not fill this>
+r8   textbox   "Password"             [required]  <password field — one-time approval required>
 r9   div       "Confirmar descadastro"  [clickable]
 (… 34 more — this list is built from the whole page, so scrolling adds nothing to it; mode "text" reads the page's words, and mode "shot" shows the page itself)
 ```

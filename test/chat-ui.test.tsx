@@ -1134,6 +1134,8 @@ describe('ChatScreen', () => {
 
     await submit(stdin, '/folder')
     await waitForFrame(lastFrame, 'Clear folder (default directory)')
+    // This picker also subscribes to Ink input after its first paint.
+    await new Promise<void>((resolve) => setImmediate(resolve))
 
     stdin.write('\u001b')
     await waitUntil(() => !(lastFrame() ?? '').includes('Enter select'))

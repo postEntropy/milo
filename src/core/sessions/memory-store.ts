@@ -156,6 +156,7 @@ export class MemorySessionStore implements SessionStore {
       // A fork is the same work carried on in another session, so it stays in the
       // project its source was working in.
       ...(source.project ? { project: source.project } : {}),
+      ...(source.browserProfile ? { browserProfile: source.browserProfile } : {}),
       ...(source.botId ? { botId: source.botId } : {}),
     }
     this.records.set(id, record)

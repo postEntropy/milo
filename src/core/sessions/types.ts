@@ -35,6 +35,8 @@ export interface SessionRecord {
    * rather than quietly working somewhere else.
    */
   project?: string
+  /** Optional isolated Chromium profile. Omitted to use the configured default. */
+  browserProfile?: string
   /** Crew bot bound to a direct conversation Session, by stable bot id. */
   botId?: string
   /** The surface that asked for this session; see `SessionSurface`. */

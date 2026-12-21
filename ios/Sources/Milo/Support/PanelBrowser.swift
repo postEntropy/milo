@@ -46,6 +46,10 @@ struct PanelBrowser: View {
     /// How far a drag may travel and still be a press on the page rather than a scroll of it.
     private static let tap: CGFloat = 8
 
+    private func sendInput(_ input: PanelInput) {
+        model.sendPanelInput(input, profile: tab.browserProfile)
+    }
+
     var body: some View {
         VStack(spacing: MiloTheme.Space.three) {
             address
@@ -178,7 +182,7 @@ struct PanelBrowser: View {
                 guard !moved else { return }
                 moved = true
                 let at = place(drag.startLocation)
-                model.sendPanelInput(.move(x: at.x, y: at.y))
+                sendInput(.move(x: at.x, y: at.y))
             }
             .onEnded { drag in
                 moved = false
@@ -186,12 +190,12 @@ struct PanelBrowser: View {
                 if abs(translation.width) < Self.tap, abs(translation.height) < Self.tap {
                     // A press is a click where the finger landed, not where it lifted.
                     let at = place(drag.startLocation)
-                    model.sendPanelInput(.click(x: at.x, y: at.y))
+                    sendInput(.click(x: at.x, y: at.y))
                 } else {
                     let at = place(drag.location)
                     // A finger going up scrolls the page down, which is a wheel of its own
                     // sign: `deltaY` is positive downwards.
-                    model.sendPanelInput(.scroll(x: at.x, y: at.y, deltaY: -Double(translation.height)))
+                    sendInput(.scroll(x: at.x, y: at.y, deltaY: -Double(translation.height)))
                 }
             }
     }
@@ -234,7 +238,7 @@ struct PanelBrowser: View {
             .glassEffect(.regular.interactive(), in: Capsule())
 
             MiloIconButton(systemName: "delete.left", size: 16, span: 44, glass: true) {
-                model.sendPanelInput(.key("Backspace", modifiers: 0))
+                sendInput(.key("Backspace", modifiers: 0))
             }
             .accessibilityLabel("Delete a character")
         }
@@ -242,10 +246,10 @@ struct PanelBrowser: View {
 
     private func commit() {
         if !typed.isEmpty {
-            model.sendPanelInput(.type(typed))
+            sendInput(.type(typed))
             typed = ""
         }
-        model.sendPanelInput(.key("Enter", modifiers: 0))
+        sendInput(.key("Enter", modifiers: 0))
     }
 
     /**
@@ -255,7 +259,7 @@ struct PanelBrowser: View {
      change what it said — the browser being off is a state, and its own words are the line.
      */
     private func watch() async {
-        guard let url = model.browserFramesURL else {
+        guard let url = model.browserFramesURL(profile: tab.browserProfile) else {
             trouble = "The daemon's address cannot reach the live view."
             return
         }

@@ -397,6 +397,17 @@ describe('the store', () => {
     expect(findRoutine(added.id)).toBeUndefined()
   })
 
+  it('retains a named browser profile until explicitly reset and rejects paths', async () => {
+    await seedRoutines([])
+    const added = await addRoutine(routine({ browserProfile: 'work' }))
+    await updateRoutine(added.id, { name: 'Weekly review' })
+    expect(findRoutine(added.id)?.browserProfile).toBe('work')
+    await expect(updateRoutine(added.id, { browserProfile: '../other' })).rejects.toThrow(/profile/)
+    expect(findRoutine(added.id)?.browserProfile).toBe('work')
+    await updateRoutine(added.id, { browserProfile: undefined })
+    expect(findRoutine(added.id)?.browserProfile).toBeUndefined()
+  })
+
   it('persists, updates and clears a routine icon, ignoring unknown values on read', async () => {
     await seedRoutines([])
     const added = await addRoutine(routine({ icon: 'mail' }))

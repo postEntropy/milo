@@ -2018,6 +2018,7 @@ export function SettingsScreen({
                   ? 'Milo uses its own browser by default. Choose Lend a tab to use a site where you are signed in.'
                   : 'Off: the browser tools are not in the catalog at all, so the model never sees them.'}
               </Text>
+              {config.browser.enabled && <Text color={theme.muted}>{guide.profileHelp}</Text>}
               {profileBlocked ? (
                 <Text color={theme.danger}>
                   That profile is a browser's own default one, and Chrome 136 and later ignore the
@@ -2130,7 +2131,7 @@ export function SettingsScreen({
             <Box flexDirection="column">
               <Text bold>3  {guide.steps[2]?.label ?? 'Lend a tab'}</Text>
               <Text>{guide.steps[2]?.text}</Text>
-              <Text color={theme.muted}>Milo can act as you in a private Session. Choose Stop lending in the extension to end access.</Text>
+              <Text color={theme.muted}>{guide.accessHelp}</Text>
             </Box>
             <Text color={theme.muted}>←/→ switch browser · Enter or Esc back</Text>
           </Box>

@@ -65,6 +65,9 @@ async function exercise(url, destination) {
   await request('after', 'text')
   await request('crossSite', 'navigate', { url: destination })
   await request('arrival', 'snapshot')
+  await request('reloadSame', 'navigate', { url: destination })
+  await request('redirect', 'navigate', { url: `${url}/redir` })
+  await request('fragment', 'navigate', { url: `${url}/final#details` })
   // A browser can still deny injection on a restricted page.
   const execute = api.scripting.executeScript
   api.scripting.executeScript = async () => { throw new Error('Missing host permission for the tab') }
@@ -81,7 +84,12 @@ async function exercise(url, destination) {
 
 const dir = await mkdtemp(join(tmpdir(), 'milo-extension-'))
 const extension = join(dir, 'extension')
-const server = createServer((_, res) => {
+const server = createServer((req, res) => {
+  if (req.url === '/redir') {
+    res.writeHead(302, { Location: '/final' })
+    res.end()
+    return
+  }
   res.setHeader('Content-Type', 'text/html')
   res.end('<button onclick="this.textContent=Number(this.textContent)+1">0</button>')
 })
@@ -137,7 +145,10 @@ try {
   assert.equal(replies.get('after').result.text, '1')
   assert.equal(replies.get('crossSite').result?.url, destination)
   assert.equal(replies.get('arrival').ok, true)
-  assert.match(replies.get('changed').error, /Lend this tab/)
+  assert.equal(replies.get('reloadSame').result?.url, destination)
+  assert.equal(replies.get('redirect').result?.url, `${url}/final`)
+  assert.equal(replies.get('fragment').result?.url, `${url}/final#details`)
+  assert.match(replies.get('changed').error, /Use this tab/)
   assert.equal(replies.get('resumed').ok, true)
   console.log('Browser passed screenshot isolation, single-click, cross-site navigation and renewed access checks.')
 } finally {

@@ -1,6 +1,7 @@
 import { resolveToolPath } from './tools/walk.js'
 import type { MediaModelsConfig, SessionsConfig } from './config/schema.js'
 import { BrowserExtensionBridge, type BrowserSession } from './browser/index.js'
+import type { BrowserProfiles } from './browser-profiles.js'
 import type { ComputerManager } from './computer/index.js'
 import type { JobManager } from './jobs/index.js'
 import type { Classifier } from './classifier/index.js'
@@ -159,6 +160,7 @@ export interface RuntimeOptions {
    * the machine to reap.
    */
   browser?: BrowserSession | null
+  browserProfiles?: BrowserProfiles | null
   /** Native desktop Computer Use manager, when enabled. */
   computer?: ComputerManager | null
   /** Optional faster/lighter model id for `computer_run` inner loops. */
@@ -199,6 +201,7 @@ const DEFAULT_MAX_CACHED_SESSIONS = 16
 
 /** What a caller may pin on a fresh session, beyond the scope it talks to. */
 export interface NewSessionOptions {
+  browserProfile?: string
   /** Tools the run may use with nobody to ask — a routine's standing grants. */
   grantedTools?: string[]
   strictGrants?: boolean
@@ -568,7 +571,8 @@ export class AgentRuntime {
     // fact the turn decided was worth keeping. Waited for together, and a
     // failure in one is not a reason to leave the rest of the way out undone.
     await Promise.allSettled([...this.cache.values()].map((session) => session.settle()))
-    await this.options.browser?.close()
+    if (this.options.browserProfiles) await this.options.browserProfiles.close()
+    else await this.options.browser?.close()
     this.browserExtension.close()
     await this.options.computer?.close()
     await this.options.mcp?.close()
@@ -581,6 +585,14 @@ export class AgentRuntime {
   }
 
   /** The browser Milo drives, when one is configured. */
+  get routineStore(): RoutineStore | undefined {
+    return this.options.routine
+  }
+
+  get browserProfiles(): BrowserProfiles | null {
+    return this.options.browserProfiles ?? null
+  }
+
   get browser(): BrowserSession | null {
     return this.options.browser ?? null
   }
@@ -822,6 +834,7 @@ export class AgentRuntime {
     }
     await this.detach(scope)
     const record = await this.store.create(scope, options?.project, options?.surface, options?.botId)
+    if (options?.browserProfile) record.browserProfile = options.browserProfile
     if (title?.trim()) record.title = title.trim()
     this.seen.mark(record.id, record.createdAt)
     await this.store.setBinding(scopeKey(scope), record.id)
@@ -968,6 +981,7 @@ export class AgentRuntime {
       // A getter, so the prompt says what the browser is now rather than what it
       // was when the runtime was built.
       browser: () => this.browser?.facts() ?? null,
+      browserProfiles: this.browserProfiles,
       browserExtension: this.browserExtension,
       computer: this.computer,
       computerFastModel: this.options.computerFastModel,

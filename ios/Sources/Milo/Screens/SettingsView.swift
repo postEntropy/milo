@@ -1485,7 +1485,7 @@ private struct BrowserSettingsView: View {
                     }
 
                     if guide.status?.state == "lent", let host = guide.status?.host, !host.isEmpty {
-                        Text("Active on \(host). Choose Stop lending in the extension on your computer to end access.")
+                        Text("Active on \(host).")
                             .font(MiloTheme.Text.small)
                     }
 
@@ -1539,7 +1539,7 @@ private struct BrowserSettingsView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("3  \(guide.steps.first(where: { $0.id == "lend" })?.label ?? "Lend a tab")")
                             .font(MiloTheme.Text.body.weight(.medium))
-                        Text(guide.steps.first(where: { $0.id == "lend" })?.text ?? "Open the site, then choose Lend this tab in the extension.")
+                        Text(guide.steps.first(where: { $0.id == "lend" })?.text ?? "Choose Use this tab in the extension.")
                             .font(MiloTheme.Text.small)
                             .foregroundStyle(MiloTheme.muted)
                     }
@@ -1550,7 +1550,7 @@ private struct BrowserSettingsView: View {
             } header: {
                 Text("Lend a tab")
             } footer: {
-                Text("Use a signed-in tab on the computer running Milo. Milo can act as you in a private Session; choose Stop lending in the extension to end access.")
+                Text(model.extensionGuide?.accessHelp ?? "Pause the extension to stop access.")
             }
 
             Section {
@@ -1566,6 +1566,7 @@ private struct BrowserSettingsView: View {
                         }
                 }
                 VStack(alignment: .leading, spacing: 4) {
+                    if let help = model.extensionGuide?.profileHelp { Text(help).font(MiloTheme.Text.small) }
                     Text("Profile directory")
                         .font(MiloTheme.Text.small)
                         .foregroundStyle(MiloTheme.muted)

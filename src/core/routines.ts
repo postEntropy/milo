@@ -5,6 +5,7 @@ import { errorMessage } from '../util/errors.js'
 import { closeParagraph } from '../util/format.js'
 import { writePrivateFile } from '../util/fs.js'
 import { logWarn } from '../util/log.js'
+import { isBrowserProfileName } from './browser-profiles.js'
 import { routinesFile } from './config/paths.js'
 import type { OutgoingFile, OutgoingMessage } from './outgoing.js'
 import { isProjectIcon, type ProjectIcon } from './project-icons.js'
@@ -52,6 +53,7 @@ export type RoutineTarget =
   | { gateway: 'none' }
 
 export interface Routine {
+  browserProfile?: string
   /** `calm-otter-7`, the same shape a session id has. */
   id: string
   /** What a person calls it, and what leads its message in the chat. */
@@ -518,6 +520,7 @@ async function changeRoutines<T>(
 
 /** Adds a routine and returns it, id and all. Throws when the list is at its ceiling. */
 export async function addRoutine(input: NewRoutine): Promise<Routine> {
+  if (input.browserProfile !== undefined && !isBrowserProfileName(input.browserProfile)) throw new Error('Invalid browser profile name.')
   return changeRoutines((routines) => {
     if (routines.length >= MAX_ROUTINES) {
       throw new Error(`at most ${MAX_ROUTINES} routines — remove one first`)
@@ -569,6 +572,10 @@ export async function updateRoutine(
       // A count with no ceiling counts nothing: taking one off drops the tally with it,
       // so a ceiling put on later starts at zero rather than part-used.
       if (target.limit === undefined) target.runs = undefined
+    }
+    if ('browserProfile' in patch) {
+      if (patch.browserProfile !== undefined && !isBrowserProfileName(patch.browserProfile)) throw new Error('Invalid browser profile name.')
+      target.browserProfile = patch.browserProfile
     }
     if (patch.allow !== undefined) target.allow = patch.allow.length > 0 ? patch.allow : undefined
     // A false takes the mode off, the way an empty grant is no grant.
@@ -713,6 +720,7 @@ export async function runRoutineOnce(
     // scheduler's business — but the turn must still be able to produce a file, so
     // the destination named here is the run itself.
     {
+      browserProfile: routine.browserProfile,
       grantedTools: routine.allow,
       strictGrants: options?.strictGrants ?? true,
       project: options?.project,
@@ -1117,6 +1125,7 @@ function isRoutine(value: unknown): value is Routine {
   if (!value || typeof value !== 'object') return false
   const routine = value as Record<string, unknown>
   return (
+    (routine.browserProfile === undefined || isBrowserProfileName(routine.browserProfile)) &&
     typeof routine.id === 'string' &&
     typeof routine.prompt === 'string' &&
     routine.prompt.length > 0 &&

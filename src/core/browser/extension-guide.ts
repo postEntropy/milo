@@ -35,6 +35,27 @@ export interface ExtensionRelease {
   versionError?: string
 }
 
+function bundledVersion(file: string, firefox: boolean): string {
+  const bytes = readFileSync(file)
+  const manifest = firefox
+    ? unzipSync(bytes, { filter: entry => entry.name === 'manifest.json' })['manifest.json']
+    : bytes
+  const { version } = JSON.parse(Buffer.from(manifest).toString('utf8'))
+  if (!isExtensionVersion(version)) throw new Error('Invalid extension version')
+  return version
+}
+
+function firefoxInstallNote(file: string): string {
+  try {
+    const version = bundledVersion(file, true)
+    return newerVersion('0.1.4', version)
+      ? `The signed Firefox build (${version}) predates sensitive field masking. Pause it on sensitive pages.`
+      : 'Signed by Mozilla. Stays installed across restarts.'
+  } catch {
+    return 'Could not verify the bundled Firefox version. Run milo update before installing.'
+  }
+}
+
 export function extensionRelease(status?: ExtensionStatus): ExtensionRelease {
   if (!status || status.state === 'disconnected') return { status }
   const folder = path.join(findInstallRoot(), 'extension')
@@ -42,12 +63,7 @@ export function extensionRelease(status?: ExtensionStatus): ExtensionRelease {
   const file = path.join(folder, firefox ? FIREFOX_XPI_NAME : 'manifest.json')
   if (!existsSync(file)) return { status, versionError: 'Extension package missing. Run milo update.' }
   try {
-    const bytes = readFileSync(file)
-    const manifest = firefox
-      ? unzipSync(bytes, { filter: entry => entry.name === 'manifest.json' })['manifest.json']
-      : bytes
-    const { version } = JSON.parse(Buffer.from(manifest).toString('utf8'))
-    if (!isExtensionVersion(version)) throw new Error('Invalid extension version')
+    const version = bundledVersion(file, firefox)
     // Only 0.1.0 and 0.1.1 shipped without an extension version in hello.
     const update = newerVersion(version, status.extensionVersion ?? '0.1.1')
     return { status, updateVersion: update ? version : undefined }
@@ -64,12 +80,14 @@ export function extensionGuide(web: { host: string; port: number }, status?: Ext
   return {
     folder: existsSync(path.join(folder, 'manifest.json')) ? folder : null,
     missing: 'Extension missing. Run milo update on the computer running Milo.',
+    profileHelp: 'For separate sign-ins, pause Browser Bridge and run /browser profile work in a Session. Sign in once in a visible window. Use /browser profile default to switch back or /browser to list profiles and routine commands.',
+    accessHelp: 'Milo can act as you in private Sessions. Release tab lets Milo attach again on the next request. Pause stops access until you resume.',
     prerequisite: 'Enable Browser, save, then restart Milo to use a lent tab.',
     firefox: hasSignedFirefox
       ? 'Open the signed add-on in Firefox and choose Add once.'
       : 'Open about:debugging → This Firefox → Load Temporary Add-on → select manifest.json.',
     firefoxNote: hasSignedFirefox
-      ? 'Signed by Mozilla. Stays installed across restarts.'
+      ? firefoxInstallNote(xpiPath)
       : 'Firefox removes temporary add-ons on restart.',
     ...(hasSignedFirefox ? { firefoxXpiPath: xpiPath, firefoxInstallUrl: FIREFOX_INSTALL_PATH } : {}),
     chromium: 'Open chrome://extensions → Developer mode → Load unpacked → select the folder.',
@@ -86,8 +104,8 @@ export function extensionGuide(web: { host: string; port: number }, status?: Ext
       },
       {
         id: 'lend',
-        label: 'Lend a tab',
-        text: 'Open the site, then choose Lend this tab in the extension.',
+        label: 'Use your signed-in browser',
+        text: 'In a private Session, ask Milo to read the active page or open a URL. Choose Use this tab to switch tabs, or Pause to use Milo’s separate browser.',
       },
     ] satisfies ExtensionGuideStep[],
     address: `ws://${host}:${web.port}/browser-ext/ws`,

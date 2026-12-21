@@ -52,6 +52,83 @@ describe('formatElement', () => {
     )
   })
 
+  it('strips leaked values from sensitive element state while keeping safe tokens', () => {
+    const formatted = formatElement(
+      element('r9', 'textbox', 'OTP', 'required, value="000123", filled, secret-extra', 'credential'),
+    )
+    expect(formatted).toContain('[required, filled]')
+    expect(formatted).not.toContain('000123')
+    expect(formatted).not.toContain('value=')
+    expect(formatted).not.toContain('secret-extra')
+    expect(formatted).toContain('<credential field — Milo does not fill this>')
+  })
+
+  it('never leaks sensitive values from OBSERVER_SOURCE or DESCRIBE_SOURCE into state or name', () => {
+    function makeInput(attrs: Record<string, string>, value: string) {
+      return {
+        nodeType: 1,
+        tagName: 'INPUT',
+        hidden: false,
+        disabled: false,
+        readOnly: false,
+        required: attrs.required === 'true',
+        checked: false,
+        multiple: false,
+        value,
+        innerText: '',
+        textContent: '',
+        labels: [],
+        shadowRoot: null,
+        getAttribute: (k: string) => attrs[k] ?? null,
+        getClientRects: () => [{ width: 100, height: 24 }],
+        matches: () => true,
+        querySelectorAll: () => [],
+      }
+    }
+
+    const pwd = makeInput({ type: 'password', 'aria-label': 'Password' }, 'fict-pass-9999')
+    const otp = makeInput({ type: 'text', autocomplete: 'one-time-code' }, '000123')
+    const card = makeInput({ type: 'text', autocomplete: 'billing cc-number', 'aria-label': 'Card' }, '4111-1111-1111-1111')
+    const normal = makeInput({ type: 'text', 'aria-label': 'Search' }, 'hello world')
+
+    const origDocument = (globalThis as { document?: unknown }).document
+    const origGetComputedStyle = (globalThis as { getComputedStyle?: unknown }).getComputedStyle
+    const origLocation = (globalThis as { location?: unknown }).location
+    try {
+      ;(globalThis as { document?: unknown }).document = {
+        title: 'Form',
+        body: {
+          innerText: 'Form',
+          querySelectorAll: () => [pwd, otp, card, normal],
+        },
+        querySelector: () => null,
+        getElementById: () => null,
+      }
+      ;(globalThis as { getComputedStyle?: unknown }).getComputedStyle = () => ({
+        visibility: 'visible',
+        display: 'block',
+        opacity: '1',
+      })
+      ;(globalThis as { location?: unknown }).location = { href: 'https://example.com/login' }
+
+      const run = new Function(`return (${OBSERVER_SOURCE})('main', 0, 'n1')`)
+      const obs = run() as FrameObservation
+      const text = formatSnapshot(mergeObservations([{ ...obs, frame: 'main', more: false }]))
+      expect(text).not.toContain('fict-pass-9999')
+      expect(text).not.toContain('000123')
+      expect(text).not.toContain('4111-1111-1111-1111')
+      expect(obs.elements[0]?.state).toBe('filled')
+      expect(obs.elements[1]?.state).toBe('filled')
+      expect(obs.elements[1]?.name).toBe('')
+      expect(obs.elements[2]?.state).toBe('filled')
+      expect(obs.elements[3]?.state).toBe('value="hello world"')
+    } finally {
+      ;(globalThis as { document?: unknown }).document = origDocument
+      ;(globalThis as { getComputedStyle?: unknown }).getComputedStyle = origGetComputedStyle
+      ;(globalThis as { location?: unknown }).location = origLocation
+    }
+  })
+
   it('keeps the columns aligned across different role lengths', () => {
     const lines = [
       formatElement(element('r1', 'link', 'A')),

@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
-import { chmod, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readFile, readlink, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { ensurePrivateDir, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE } from '../../util/fs.js'
@@ -198,6 +198,39 @@ export interface CopyResult {
   parts: number
 }
 
+async function isProfileLocked(target: string): Promise<boolean> {
+  const lockPath = path.join(target, 'SingletonLock')
+  let linkTarget: string
+  try {
+    linkTarget = await readlink(lockPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    // Non-symlink or unreadable lock: preserve the existing profile conservatively.
+    return true
+  }
+
+  const dash = linkTarget.lastIndexOf('-')
+  if (dash <= 0) return true
+  const lockHost = linkTarget.slice(0, dash)
+  const pidText = linkTarget.slice(dash + 1)
+  if (!/^\d+$/.test(pidText)) return true
+  const pid = Number.parseInt(pidText, 10)
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true
+
+  // A lock from another hostname cannot be verified locally.
+  if (lockHost !== os.hostname()) return true
+
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    if (code === 'ESRCH') return false
+    // EPERM or any unexpected error means the process may still be alive.
+    return true
+  }
+}
+
 /**
  * Copies the parts of `source` that carry a sign-in into `target`, replacing
  * whatever was there. Returns what landed, for a screen that has to say
@@ -208,13 +241,51 @@ export async function copyProfile(
   target: string,
   options: { onProgress?: (line: string) => void; label?: string } = {},
 ): Promise<CopyResult> {
+  const normalizedTarget = path.resolve(target)
+  if (existsSync(normalizedTarget) && (await isProfileLocked(normalizedTarget))) {
+    throw new Error('Close the browser using this profile before replacing it.')
+  }
+  // Build beside the destination so a failed import cannot erase working sign-ins.
+  const parent = path.dirname(normalizedTarget)
+  ensurePrivateDir(parent)
+  const staging = await mkdtemp(path.join(parent, `.${path.basename(normalizedTarget)}.import-`))
+  const previous = path.join(staging, 'previous')
+  const next = path.join(staging, 'next')
+  let retained = false
+  try {
+    const result = await stageProfile(source, next, options)
+    if (existsSync(normalizedTarget)) {
+      if (await isProfileLocked(normalizedTarget)) {
+        throw new Error('Close the browser using this profile before replacing it.')
+      }
+      await rename(normalizedTarget, previous)
+      retained = true
+    }
+    try {
+      await rename(next, normalizedTarget)
+    } catch (error) {
+      if (retained) {
+        await rename(previous, normalizedTarget)
+        retained = false
+      }
+      throw error
+    }
+    retained = false
+    return { ...result, dir: normalizedTarget }
+  } finally {
+    if (!retained) await rm(staging, { recursive: true, force: true })
+  }
+}
+
+async function stageProfile(
+  source: string,
+  target: string,
+  options: { onProgress?: (line: string) => void; label?: string },
+): Promise<CopyResult> {
   const report = options.onProgress ?? (() => undefined)
   let bytes = 0
   let parts = 0
 
-  // From scratch: a leftover cookie database next to a fresh one is two
-  // versions of the same site, and which one wins is not ours to decide.
-  await rm(target, { recursive: true, force: true })
   ensurePrivateDir(target)
 
   for (const file of ROOT_FILES) {

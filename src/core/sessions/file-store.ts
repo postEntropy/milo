@@ -459,6 +459,7 @@ export class FileSessionStore implements SessionStore {
         // A fork is the same work carried on in another session, so it stays in
         // the project its source was working in.
         ...(source.project ? { project: source.project } : {}),
+      ...(source.browserProfile ? { browserProfile: source.browserProfile } : {}),
         ...(source.botId ? { botId: source.botId } : {}),
       }
       // Nothing to write yet, so it lives in memory like a minted session does.
@@ -640,6 +641,7 @@ function parseRecord(value: unknown): SessionRecord | null {
     // still readable, just unattributable.
     scope: readScope(raw.scope),
     project: typeof raw.project === 'string' && raw.project.length > 0 ? raw.project : undefined,
+    ...(raw.browserProfile !== undefined ? { browserProfile: raw.browserProfile } : {}),
     ...(typeof raw.botId === 'string' && raw.botId.length > 0 ? { botId: raw.botId } : {}),
     ...(typeof raw.surface === 'string' && SESSION_SURFACES.includes(raw.surface as SessionSurface)
       ? { surface: raw.surface as SessionSurface }

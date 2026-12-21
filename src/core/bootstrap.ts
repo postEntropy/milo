@@ -2,7 +2,7 @@ import { DEFAULT_SYSTEM_PROMPT } from './agent/system.js'
 import { CrewStore } from './crew.js'
 import { BackgroundTaskStore } from './background-tasks.js'
 import { TriggerStore, testTriggerSource } from './triggers/index.js'
-import { BrowserSession } from './browser/index.js'
+import { BrowserProfiles } from './browser-profiles.js'
 import { ComputerManager, CuaDriverAdapter } from './computer/index.js'
 import { chatGptModels } from './chatgpt/models.js'
 import { browserProfileDir, embedEngineDir, historyDir, memoryDir, recapsDir, sessionsDir, scratchDir, skillsDir } from './config/paths.js'
@@ -100,8 +100,8 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
   // Only built when the feature is on: the browser is a process with a lifetime
   // and three tools in the catalog, and neither should exist for an install that
   // never asked for one. Nothing is started here — the first browser call does.
-  const browser = loaded.config.browser.enabled
-    ? new BrowserSession({
+  const browserProfiles = loaded.config.browser.enabled
+    ? new BrowserProfiles({
         chromePath: loaded.config.browser.chromePath,
         // Its own unless one was named — and a named one is expanded like every
         // other path Milo takes, so `~/profiles/chrome-copy` means what it says.
@@ -113,6 +113,7 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
       })
     : null
 
+  const browser = browserProfiles?.primary ?? null
   const computer = loaded.config.computer.enabled
     ? new ComputerManager(new CuaDriverAdapter())
     : null
@@ -272,6 +273,7 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
     google: googleState(loaded.config, auth),
     credentials,
     browser,
+    browserProfiles,
     computer,
     computerFastModel: loaded.config.computer.fastModel,
     jobs,
