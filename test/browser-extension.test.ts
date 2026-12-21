@@ -371,6 +371,56 @@ describe('BrowserExtensionBridge lease lifecycle', () => {
     })
     expect(bridge.isAvailable()).toBe(false)
   })
+
+  it('keeps isolated browser routing when host permissions are missing and autoAttach is false', async () => {
+    const bridge = new BrowserExtensionBridge()
+    const socket = new FakeSocket()
+    bridge.attach(socket)
+    socket.receive({
+      type: 'hello',
+      version: BROWSER_EXT_PROTOCOL_VERSION,
+      browser: 'firefox',
+      extensionVersion: '0.1.4',
+      autoAttach: false,
+    })
+
+    expect(bridge.isConnected()).toBe(true)
+    expect(bridge.isLent()).toBe(false)
+    expect(bridge.isAvailable()).toBe(false)
+
+    const { session, calls } = stubSession()
+    const tools = createBrowserTools(session, bridge)
+    const openTool = tools.find((tool) => tool.name === 'browser_open') as Tool<unknown>
+
+    const result = await openTool.execute(
+      { url: 'https://isolated.example' },
+      { cwd: '/work', signal: new AbortController().signal, browserExtensionAllowed: true },
+    )
+    expect(result.content).toContain('Isolated Go')
+    expect(calls).toEqual(['navigate'])
+    expect(socket.sent.some((msg) => msg.type === 'request')).toBe(false)
+  })
+
+  it('translates host permission errors into actionable site access guidance', async () => {
+    const bridge = new BrowserExtensionBridge()
+    const socket = connectAndHandShake(bridge)
+
+    for (const rawError of [
+      'Missing host permission for the tab',
+      'Cannot access contents of url "https://shop.example/". Extension manifest must request permission.',
+    ]) {
+      const promise = bridge.observe(new AbortController().signal)
+      const request = await waitForSent(socket, (msg) => msg.type === 'request' && msg.method === 'snapshot')
+      socket.sent.length = 0
+      socket.receive({ type: 'response', id: request.id, ok: false, error: rawError })
+      await expect(promise).rejects.toThrow(/about:addons/)
+    }
+
+    const promise = bridge.observe(new AbortController().signal)
+    const request = await waitForSent(socket, (msg) => msg.type === 'request' && msg.method === 'snapshot')
+    socket.receive({ type: 'response', id: request.id, ok: false, error: 'Missing host permission for the tab' })
+    await expect(promise).rejects.toThrow(/Access your data for all websites.*Allow site access.*isolated browser/i)
+  })
 })
 
 describe('browser_* routing with a lent extension tab', () => {

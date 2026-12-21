@@ -27,6 +27,14 @@ import {
 const SOCKET_OPEN = 1
 
 
+const HOST_PERMISSION_ERROR_RE = /missing host permission|cannot access contents of/i
+const HOST_PERMISSION_GUIDANCE =
+  'The browser extension does not have site access yet. In Firefox, open about:addons → Milo Browser Bridge → Permissions and enable "Access your data for all websites" (or choose Allow site access in the extension popup). You can also pause Browser Bridge to use Milo\'s isolated browser instead.'
+
+function normalizeExtensionError(error: string): string {
+  return HOST_PERMISSION_ERROR_RE.test(error) ? HOST_PERMISSION_GUIDANCE : error
+}
+
 /** Maximum page words kept from `text` requests, matching `BrowserSession`. */
 const TEXT_LIMIT = 40_000
 
@@ -385,7 +393,7 @@ export class BrowserExtensionBridge {
         this.pending.delete(message.id)
         entry.cleanup()
         if (message.ok) entry.resolve(message.result)
-        else entry.reject(new Error(message.error))
+        else entry.reject(new Error(normalizeExtensionError(message.error)))
         return
       }
     }

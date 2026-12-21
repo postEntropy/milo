@@ -55,6 +55,7 @@ Use `ws://[::1]:7717/browser-ext/ws` when the server listens on IPv6 loopback. T
 While connected and not paused, interactive private Milo Sessions route `browser_open`, `browser_snapshot`, `browser_screenshot`, and `browser_act` to the extension. Permissions follow your Session mode: in **Ask** mode `browser_act` asks (with **Allow for session**), and in **YOLO** mode it runs directly. Navigating away from `http(s)` or choosing **Release tab** detaches the active tab immediately.
 
 Allow the extension to access all sites so it can follow links and redirects in the lent tab.
+In Firefox, open `about:addons` → **Milo Browser Bridge** → **Permissions** and enable **Access your data for all websites**, or choose **Allow site access** in the extension popup.
 The browser grants this permission to the extension across sites. Milo operates on one attached tab at a time, and only on HTTP and HTTPS pages. Opening a link in a separate tab
 does not lend that tab. If the badge changes to **!**, check the extension's site permissions
 and lend the tab again on a supported page.

@@ -81,7 +81,7 @@ export function extensionGuide(web: { host: string; port: number }, status?: Ext
     folder: existsSync(path.join(folder, 'manifest.json')) ? folder : null,
     missing: 'Extension missing. Run milo update on the computer running Milo.',
     profileHelp: 'For separate sign-ins, pause Browser Bridge and run /browser profile work in a Session. Sign in once in a visible window. Use /browser profile default to switch back or /browser to list profiles and routine commands.',
-    accessHelp: 'Milo can act as you in private Sessions. Release tab lets Milo attach again on the next request. Pause stops access until you resume.',
+    accessHelp: 'Milo can act as you in private Sessions. In Firefox, enable "Access your data for all websites" in about:addons → Milo Browser Bridge → Permissions (or choose Allow site access in the popup). Release tab lets Milo attach again on the next request. Pause stops access until you resume.',
     prerequisite: 'Enable Browser, save, then restart Milo to use a lent tab.',
     firefox: hasSignedFirefox
       ? 'Open the signed add-on in Firefox and choose Add once.'

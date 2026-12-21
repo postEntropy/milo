@@ -5,6 +5,7 @@ const statusText = document.getElementById('status-text')
 const lentCard = document.getElementById('lent-card')
 const lentTitle = document.getElementById('lent-title')
 const errorEl = document.getElementById('error')
+const grantAccessBtn = document.getElementById('grant-access-btn')
 const toggleBtn = document.getElementById('toggle-btn')
 const releaseBtn = document.getElementById('release-btn')
 const pauseBtn = document.getElementById('pause-btn')
@@ -41,6 +42,9 @@ function render(status, tab) {
   const lentThisTab = lent && tab?.id !== undefined && status.lentTabId === tab.id
   const lentOtherTab = lent && !lentThisTab
   const pending = status.needsAccess
+  const isConnected = Boolean(status.connected)
+  const isPaused = Boolean(status.paused)
+  const missingSiteAccess = isConnected && !isPaused && status.hasHostPermissions === false
   const eligible = /^https?:\/\//i.test(tab?.url ?? '')
   const hasError = Boolean(!status.connected && status.lastError)
   const isCustomUrl = Boolean(serverUrlInput.value && serverUrlInput.value !== serverUrlInput.defaultValue)
@@ -50,18 +54,19 @@ function render(status, tab) {
   if (!connected && status.connected) settingsEl.open = false
   initialized = true
   hadError = hasError
-  connected = status.connected
-  paused = Boolean(status.paused)
-  statusDot.className = lent ? 'dot lent' : connected && !paused ? 'dot connected' : 'dot'
-  statusText.textContent = paused ? 'Paused' : lent ? 'Active' : pending ? 'Access ended' : connected ? 'Connected'
+  connected = isConnected
+  paused = isPaused
+  statusDot.className = lent ? 'dot lent' : connected && !paused && !missingSiteAccess ? 'dot connected' : 'dot'
+  statusText.textContent = paused ? 'Paused' : lent ? 'Active' : missingSiteAccess ? 'Site access needed' : pending ? 'Access ended' : connected ? 'Connected'
     : !status.hasToken ? 'Set up' : status.lastError ? 'Disconnected' : 'Connecting…'
 
-  const showSite = connected && !paused && (lent || eligible || pending)
+  const showSite = connected && !paused && (lent || (!missingSiteAccess && (eligible || pending)))
   lentCard.hidden = !showSite
   toggleBtn.parentElement.hidden = !connected
-  toggleBtn.hidden = paused || (!lent && !eligible)
-  releaseBtn.hidden = paused || !(lentOtherTab && eligible)
-  if (lentThisTab || (lentOtherTab && !eligible)) {
+  grantAccessBtn.hidden = !missingSiteAccess
+  toggleBtn.hidden = paused || (!lent && (missingSiteAccess || !eligible))
+  releaseBtn.hidden = paused || missingSiteAccess || !(lentOtherTab && eligible)
+  if (lentThisTab || (lentOtherTab && (!eligible || missingSiteAccess))) {
     toggleAction = 'release'
     toggleBtn.textContent = 'Release tab'
     toggleBtn.className = 'stop'
@@ -80,6 +85,8 @@ function render(status, tab) {
     guidance = status.hasToken ? '' : 'Start milo serve. In Milo, open Tools → Browser → Lend a tab → Copy token.'
   } else if (paused) {
     guidance = 'Browser access is paused. Milo uses its isolated browser until you resume.'
+  } else if (missingSiteAccess) {
+    guidance = 'Site access is required for automatic tabs. Choose Allow site access, or pause to use Milo\'s isolated browser.'
   } else if (lentThisTab) {
     guidance = 'Milo is attached to this tab in your private Session.'
   } else if (lentOtherTab) {
@@ -105,6 +112,7 @@ async function update(payload = { type: 'status' }) {
   if (saveBtn.disabled) return
   const request = ++revision
   if (!polling) {
+    grantAccessBtn.disabled = true
     toggleBtn.disabled = true
     releaseBtn.disabled = true
     pauseBtn.disabled = true
@@ -123,6 +131,7 @@ async function update(payload = { type: 'status' }) {
     showError(message)
   } finally {
     if (!polling) {
+      grantAccessBtn.disabled = false
       toggleBtn.disabled = false
       releaseBtn.disabled = false
       pauseBtn.disabled = false
@@ -130,6 +139,22 @@ async function update(payload = { type: 'status' }) {
     }
   }
 }
+
+grantAccessBtn.addEventListener('click', () => {
+  if (typeof api.permissions?.request !== 'function') {
+    actionError = 'Enable "Access your data for all websites" in Firefox about:addons → Milo Browser Bridge → Permissions.'
+    showError(actionError)
+    return
+  }
+  const permissionRequest = api.permissions.request({ origins: ['<all_urls>'] })
+  Promise.resolve(permissionRequest).then(
+    () => update({ type: 'refresh_permissions' }),
+    (error) => {
+      actionError = error?.message || String(error)
+      showError(actionError)
+    },
+  )
+})
 
 toggleBtn.addEventListener('click', () => {
   void update({ type: toggleAction })

@@ -7,6 +7,11 @@ const NAV_TIMEOUT_MS = 18000
 
 const BROWSER_KIND = navigator.userAgent.toLowerCase().includes('firefox') ? 'firefox' : 'chromium'
 
+const HOST_PERMISSION_PATTERN = '<all_urls>'
+const HOST_PERMISSION_ERROR_RE = /missing host permission|cannot access contents of/i
+const HOST_PERMISSION_GUIDANCE =
+  'Milo Browser Bridge does not have site access yet. Open Milo Browser Bridge and choose Allow site access (or enable "Access your data for all websites" in Firefox about:addons → Permissions), or pause Browser Bridge to use Milo\'s isolated browser.'
+
 let socket = null
 let connected = false
 let reconnectTimer = null
@@ -17,6 +22,7 @@ let lastError = ''
 let navigatingTabId = null
 let needsAccess = null
 let paused = false
+let hasHostPermissions = true
 let config = { serverUrl: DEFAULT_SERVER_URL, token: '' }
 
 function isAllowedTabUrl(rawUrl) {
@@ -55,10 +61,42 @@ function sendJson(payload) {
   }
 }
 
+function sendHello() {
+  sendJson({
+    type: 'hello',
+    version: PROTOCOL_VERSION,
+    browser: BROWSER_KIND,
+    extensionVersion: api.runtime.getManifest().version,
+    autoAttach: !paused && hasHostPermissions,
+  })
+}
+
+function isHostPermissionError(error) {
+  const message = error instanceof Error ? error.message : String(error)
+  return HOST_PERMISSION_ERROR_RE.test(message)
+}
+
+async function checkHostPermissions() {
+  let granted = true
+  if (typeof api.permissions?.contains === 'function') {
+    try {
+      granted = await api.permissions.contains({ origins: [HOST_PERMISSION_PATTERN] })
+    } catch {
+      granted = false
+    }
+  }
+  const changed = granted !== hasHostPermissions
+  hasHostPermissions = granted
+  if (changed && granted && lentTabId === null && !needsAccess) setBadge(false)
+  if (changed && connected) sendHello()
+  return granted
+}
+
 function getStatus() {
   return {
     connected,
     paused,
+    hasHostPermissions,
     serverUrl: config.serverUrl,
     hasToken: Boolean(config.token),
     lentTabId,
@@ -250,6 +288,11 @@ async function handleRequest(message) {
       }
       if (navigatingTabId !== null) throw new Error('Wait for the current page to finish loading.')
       if (!hasExplicitTab) {
+        if (!hasHostPermissions) {
+          void api.action.setBadgeText({ text: '!' })
+          sendJson({ type: 'response', id, ok: false, error: HOST_PERMISSION_GUIDANCE })
+          return
+        }
         if (lentTabId !== null) releaseTab('replaced by a new tab')
         const created = await api.tabs.create({ url: targetUrl, active: true })
         if (!created || typeof created.id !== 'number') {
@@ -263,7 +306,17 @@ async function handleRequest(message) {
           if (!tab?.url || !isAllowedTabUrl(tab.url)) {
             throw new Error('The opened tab navigated away from http(s).')
           }
-          await injectContentScript(tabId)
+          try {
+            await injectContentScript(tabId)
+          } catch (error) {
+            if (isHostPermissionError(error)) {
+              hasHostPermissions = false
+              void api.action.setBadgeText({ text: '!' })
+              if (connected) sendHello()
+              throw new Error(HOST_PERMISSION_GUIDANCE)
+            }
+            throw error
+          }
           if (paused || !connected || lentTabId !== null) throw new Error('Browser access changed during navigation.')
           needsAccess = null
           lentTabId = tabId
@@ -403,7 +456,17 @@ async function lendActiveTab() {
   if (!tab.url || !isAllowedTabUrl(tab.url)) {
     throw new Error('Only http and https tabs can be lent to Milo.')
   }
-  await injectContentScript(tab.id)
+  try {
+    await injectContentScript(tab.id)
+  } catch (error) {
+    if (isHostPermissionError(error)) {
+      hasHostPermissions = false
+      void api.action.setBadgeText({ text: '!' })
+      if (connected) sendHello()
+      throw new Error(HOST_PERMISSION_GUIDANCE)
+    }
+    throw error
+  }
   if (paused || !connected) {
     throw new Error('Browser access changed while attaching this tab.')
   }
@@ -467,21 +530,14 @@ function connect() {
   socket = nextSocket
   // Chromium suspends idle MV3 workers after 30 seconds. Refresh the
   // handshake while connected so an idle tab stays available.
-  const hello = () => sendJson({
-    type: 'hello',
-    version: PROTOCOL_VERSION,
-    browser: BROWSER_KIND,
-    extensionVersion: api.runtime.getManifest().version,
-    autoAttach: !paused,
-  })
   let heartbeat
   nextSocket.addEventListener('open', () => {
     if (socket !== nextSocket) return
     lastError = ''
-    hello()
+    sendHello()
     if (BROWSER_KIND === 'chromium') {
       heartbeat = setInterval(() => {
-        if (socket === nextSocket) hello()
+        if (socket === nextSocket) sendHello()
       }, 20000)
     }
   })
@@ -554,12 +610,24 @@ api.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
 })
 
+if (api.permissions?.onAdded?.addListener) {
+  api.permissions.onAdded.addListener(() => {
+    void checkHostPermissions()
+  })
+}
+
+if (api.permissions?.onRemoved?.addListener) {
+  api.permissions.onRemoved.addListener(() => {
+    void checkHostPermissions()
+  })
+}
+
 api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.source !== 'milo-popup') return false
 
-  if (message.type === 'status') {
-    sendResponse({ ok: true, status: getStatus() })
-    return false
+  if (message.type === 'status' || message.type === 'refresh_permissions') {
+    void checkHostPermissions().then(() => sendResponse({ ok: true, status: getStatus() }))
+    return true
   }
 
   if (message.type === 'save_config') {
@@ -603,15 +671,7 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       else clearLeaseState()
     }
     void api.storage.local.set({ paused }).then(() => {
-      if (connected) {
-        sendJson({
-          type: 'hello',
-          version: PROTOCOL_VERSION,
-          browser: BROWSER_KIND,
-          extensionVersion: api.runtime.getManifest().version,
-          autoAttach: !paused,
-        })
-      }
+      if (connected) sendHello()
       sendResponse({ ok: true, status: getStatus() })
     }).catch((error) => sendResponse({ ok: false, error: String(error) }))
     return true
@@ -633,6 +693,7 @@ async function boot() {
     token: typeof stored.token === 'string' ? stored.token.trim() : '',
   }
   paused = stored.paused === true
+  await checkHostPermissions()
   setBadge(false)
   if (config.token) connect()
 }
