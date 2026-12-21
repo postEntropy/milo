@@ -5379,4 +5379,250 @@ describe('Computer Use capability', () => {
     expect(setCalls).toBe(2)
     expect(typeElement).not.toHaveBeenCalled()
   })
+
+  it('upgrades suspected_noop accessibility type to confirmed when refreshed snapshot value contains typed text', async () => {
+    let snapSeq = 0
+    let currentValue = ''
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => {
+        snapSeq += 1
+        const id = `snap-noop-${snapSeq}`
+        return {
+          snapshotId: id,
+          pid: win.pid,
+          windowId: win.windowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [
+            {
+              elementIndex: 0n,
+              role: 'text box',
+              depth: 1,
+              elementToken: `${id}:0`,
+              label: 'Editor',
+              value: currentValue,
+              enabled: true,
+              actions: ['set_value'],
+            },
+          ],
+          elementsComplete: true,
+          degraded: false,
+          truncated: false,
+        }
+      },
+      setElementValue: async (_win, _token, value): Promise<ComputerActionOutcome> => {
+        currentValue = value
+        return {
+          effect: 'suspected_noop',
+          completion: 'unknown',
+          route: 'accessibility',
+          summary: 'Set value returned suspected_noop.',
+          uncertain: true,
+        }
+      },
+    })
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({
+      turnId: 't-noop-upgrade',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+    const ref = opened.ok ? opened.observation.snapshot.elementList[0]!.ref : ''
+    const act = await manager.act({
+      turnId: 't-noop-upgrade',
+      input: { action: 'type', ref, text: 'Hello from omawrite!' },
+      visionConfirmed: false,
+    })
+    expect(act.ok).toBe(true)
+    if (act.ok) {
+      expect(act.result.outcome.effect).toBe('confirmed')
+      expect(act.result.outcome.completion).toBe('completed')
+      expect(act.result.outcome.uncertain).toBe(false)
+      expect(act.result.outcome.evidence?.some((e) => e.kind === 'value_readback')).toBe(true)
+    }
+  })
+
+  it('does not mark computer_run stopped_early on clean suspected_noop accessibility actions with a refreshed capture', async () => {
+    const runCase = async (options: { withError?: boolean; failRefresh?: boolean }) => {
+      let snapSeq = 0
+      let acted = false
+      const adapter = makeFakeAdapter({
+        getWindowState: async (win): Promise<RawWindowState> => {
+          snapSeq += 1
+          if (options.failRefresh && acted) {
+            throw new Error('Refresh failed')
+          }
+          const id = `snap-sn-${snapSeq}`
+          return {
+            snapshotId: id,
+            pid: win.pid,
+            windowId: win.windowId,
+            appName: win.appName,
+            windowTitle: win.title,
+            elements: [
+              {
+                elementIndex: 0n,
+                role: 'text box',
+                depth: 1,
+                elementToken: `${id}:0`,
+                label: 'Editor',
+                value: '',
+                enabled: true,
+                actions: ['set_value'],
+              },
+            ],
+            elementsComplete: true,
+            degraded: false,
+            truncated: false,
+          }
+        },
+        setElementValue: async (): Promise<ComputerActionOutcome> => {
+          acted = true
+          return {
+            effect: 'suspected_noop',
+            completion: 'unknown',
+            route: 'accessibility',
+            summary: 'Set value returned suspected_noop.',
+            uncertain: true,
+            ...(options.withError ? { error: 'atspi_write_failed' } : {}),
+          }
+        },
+      })
+      const manager = new ComputerManager(adapter)
+      const registry = createToolRegistry({ computer: manager })
+      const ctx = {
+        cwd: process.cwd(),
+        turnId: `turn-sn-${Math.random().toString(36).slice(2)}`,
+        computer: manager,
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      }
+      await registry.get('computer_open')!.execute({ windowId: '94321041156240' }, ctx)
+
+      let callIdx = 0
+      let runResult = ''
+      const provider: Provider = {
+        id: 'fake',
+        stream: async function* (): AsyncIterable<StreamEvent> {
+          callIdx += 1
+          if (callIdx === 1) {
+            yield { type: 'tool-call', id: 'tc-run', name: 'computer_run', args: { goal: 'Write text' } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 2) {
+            yield { type: 'tool-call', id: 'tc-type', name: 'computer_act', args: { action: 'type', ref: 'c1', text: 'abc' } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 3) {
+            yield { type: 'text', delta: 'Checked result.' }
+            yield { type: 'done', finishReason: 'stop' }
+            return
+          }
+          yield { type: 'text', delta: 'Done.' }
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      }
+      for await (const ev of runAgent({
+        provider,
+        model: 'fake',
+        system: 'Outer',
+        tools: registry.specs(),
+        registry,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Write text' }] }],
+        permission: { policy: new DefaultPermissionPolicy({ mode: 'yolo' }), ask: async () => ({ allowed: true }) },
+        context: ctx,
+      })) {
+        if (ev.type === 'tool-end' && ev.name === 'computer_run') runResult = ev.result
+      }
+      return runResult
+    }
+
+    expect(await runCase({})).toContain('[completed]')
+    expect(await runCase({ withError: true })).toContain('[stopped_early (action refused or uncertain delivery)]')
+    expect(await runCase({ failRefresh: true })).toContain('[stopped_early (action refused or uncertain delivery)]')
+  })
+
+  it('parses STATUS: PARTIAL and STATUS: BLOCKED in computer_run and strips the status line from Summary', async () => {
+    const runWithFinalText = async (innerText: string) => {
+      const manager = new ComputerManager(makeFakeAdapter())
+      const registry = createToolRegistry({ computer: manager })
+      const ctx = {
+        cwd: process.cwd(),
+        turnId: `turn-status-${Math.random().toString(36).slice(2)}`,
+        computer: manager,
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      }
+      await registry.get('computer_open')!.execute({ windowId: '94321041156240' }, ctx)
+
+      let callIdx = 0
+      let liveContent = ''
+      let isError = false
+      const provider: Provider = {
+        id: 'fake',
+        stream: async function* (req: ChatRequest): AsyncIterable<StreamEvent> {
+          callIdx += 1
+          if (callIdx === 1) {
+            yield { type: 'tool-call', id: 'tc-run', name: 'computer_run', args: { goal: 'Calculate 1+2' } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 2) {
+            yield { type: 'text', delta: innerText }
+            yield { type: 'done', finishReason: 'stop' }
+            return
+          }
+          const toolMsg = req.messages.find((m) => m.role === 'tool')
+          const part = toolMsg?.content.find((p) => p.type === 'tool-result' && p.name === 'computer_run')
+          if (part && part.type === 'tool-result') liveContent = part.content
+          yield { type: 'text', delta: 'Done.' }
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      }
+      for await (const ev of runAgent({
+        provider,
+        model: 'fake',
+        system: 'Outer',
+        tools: registry.specs(),
+        registry,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Calculate' }] }],
+        permission: { policy: new DefaultPermissionPolicy({ mode: 'yolo' }), ask: async () => ({ allowed: true }) },
+        context: ctx,
+      })) {
+        if (ev.type === 'tool-end' && ev.name === 'computer_run') isError = ev.isError
+      }
+      return { content: liveContent, isError }
+    }
+
+    const partial = await runWithFinalText('Entered 1+2, Equals not clicked yet.\nSTATUS: PARTIAL')
+    expect(partial.isError).toBe(false)
+    expect(partial.content).toContain('Status: partial (goal not yet finished)')
+    expect(partial.content).toContain('Summary: Entered 1+2, Equals not clicked yet.')
+    expect(partial.content).not.toContain('STATUS: PARTIAL')
+
+    const blocked = await runWithFinalText('status: blocked\nForeground permission is required.')
+    expect(blocked.isError).toBe(true)
+    expect(blocked.content).toContain('Status: blocked')
+    expect(blocked.content).toContain('Summary: Foreground permission is required.')
+    expect(blocked.content).not.toContain('status: blocked')
+  })
+
+  it('redacts secrets inside computer_run.goal when sanitizing tool args for persistence', () => {
+    const fakeKey = `sk-${'ant-api03-abcdefghijklmnopqrstuvwxyz0123456789'}`
+    const sanitized = sanitizeToolArgsForPersistence('computer_run', {
+      goal: `Paste ${fakeKey} into the token field`,
+      app: 'Notes',
+      delivery_mode: 'background',
+    }) as Record<string, unknown>
+
+    expect(typeof sanitized.goal).toBe('string')
+    expect(sanitized.goal).not.toContain(fakeKey)
+    expect(sanitized.app).toBe('Notes')
+    expect(sanitized.delivery_mode).toBe('background')
+  })
 })

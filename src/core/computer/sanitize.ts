@@ -24,13 +24,13 @@ export function sanitizeToolArgsForPersistence(name: string, args: unknown): unk
         verifyKey,
         (verifyKey === 'value_equals' || verifyKey === 'label_contains') && typeof verifyValue === 'string'
           ? '[redacted]'
-          : verifyValue,
+          : redactSecretsInValue(verifyValue),
       ]))
       continue
     }
     if (name === 'computer_act' && key === 'steps' && Array.isArray(value)) {
       out.steps = value.map((step) => {
-        if (!step || typeof step !== 'object' || Array.isArray(step)) return step
+        if (!step || typeof step !== 'object' || Array.isArray(step)) return redactSecretsInValue(step)
         const stepOut: Record<string, unknown> = {}
         for (const [sKey, sVal] of Object.entries(step as Record<string, unknown>)) {
           if (sKey.startsWith('__')) continue
@@ -38,7 +38,7 @@ export function sanitizeToolArgsForPersistence(name: string, args: unknown): unk
             stepOut.text = `[redacted, ${sVal.length} chars]`
             continue
           }
-          stepOut[sKey] = sVal
+          stepOut[sKey] = redactSecretsInValue(sVal)
         }
         return stepOut
       })
@@ -48,7 +48,7 @@ export function sanitizeToolArgsForPersistence(name: string, args: unknown): unk
       out.query = '[redacted]'
       continue
     }
-    out[key] = value
+    out[key] = redactSecretsInValue(value)
   }
   return out
 }

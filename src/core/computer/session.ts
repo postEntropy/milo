@@ -1557,7 +1557,7 @@ export class ComputerManager {
         }
       }
 
-      const finalOutcome = stepOutcomes[stepOutcomes.length - 1]!.outcome
+      let finalOutcome = stepOutcomes[stepOutcomes.length - 1]!.outcome
 
       // Optional deterministic post-action verification before returning the refreshed snapshot.
       let verification: ComputerVerifyResult | undefined
@@ -1617,6 +1617,65 @@ export class ComputerManager {
           }
         } catch (error) {
           refreshError = errorMessage(error)
+        }
+      }
+
+      // Some toolkits (e.g. Qt/QML editors via AT-SPI) report `suspected_noop` even when
+      // typing visibly succeeded. Upgrade only when the refreshed snapshot unambiguously
+      // shows the target element's value now contains the typed text.
+      if (
+        steps.length === 1 &&
+        steps[0]!.action === 'type' &&
+        typeof steps[0]!.text === 'string' &&
+        steps[0]!.text.length > 0 &&
+        finalOutcome.effect === 'suspected_noop' &&
+        finalOutcome.route === 'accessibility' &&
+        !finalOutcome.error &&
+        !finalOutcome.errorCode &&
+        fresh?.snapshot &&
+        prevSnapshot
+      ) {
+        const targetRef = steps[0]!.ref?.trim()
+        const originalEl = targetRef ? prevSnapshot.elements.get(targetRef) : undefined
+        if (originalEl && !isSensitiveElement(originalEl)) {
+          const typedText = steps[0]!.text
+          const normRole = originalEl.role.trim().toLowerCase()
+          const prevLabel = (originalEl.label ?? '').trim().toLowerCase()
+          const roleMatches = fresh.snapshot.elementList.filter(
+            (el) => !isSensitiveElement(el) && el.role.trim().toLowerCase() === normRole,
+          )
+          let candidates = prevLabel
+            ? roleMatches.filter((el) => (el.label ?? '').trim().toLowerCase() === prevLabel)
+            : roleMatches.filter(
+                (el) => el.elementIndex === originalEl.elementIndex && el.depth === originalEl.depth,
+              )
+          if (candidates.length > 1) {
+            const byIdentity = candidates.filter(
+              (el) => el.elementIndex === originalEl.elementIndex && el.depth === originalEl.depth,
+            )
+            if (byIdentity.length > 0) candidates = byIdentity
+          }
+          const refreshedValue = candidates.length === 1 ? candidates[0]!.value : undefined
+          if (
+            typeof refreshedValue === 'string' &&
+            refreshedValue.includes(typedText) &&
+            refreshedValue !== originalEl.value
+          ) {
+            finalOutcome = {
+              ...finalOutcome,
+              effect: 'confirmed',
+              completion: 'completed',
+              uncertain: false,
+              summary: `${finalOutcome.summary} (confirmed by post-action snapshot readback)`,
+              evidence: [
+                ...(finalOutcome.evidence ?? []),
+                {
+                  kind: 'value_readback',
+                  detail: `Refreshed element value contains typed text (${typedText.length} chars)`,
+                },
+              ],
+            }
+          }
         }
       }
 

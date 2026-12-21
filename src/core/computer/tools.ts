@@ -386,7 +386,7 @@ const verifySchema = z.object({
 
 const actStepFields = {
   action: z.enum(COMPUTER_ACTIONS).describe('The desktop action to perform on the authorized window.'),
-  ref: z.string().optional().describe('Accessibility element ref from the latest snapshot (e.g. "c4"). Required for \'type\' (must be an editable field) and preferred over pixel coordinates for \'click\' and \'scroll\'.'),
+  ref: z.string().optional().describe('Accessibility element ref from the latest snapshot (e.g. "c4"). Required for \'type\' (must be an editable field, even in foreground mode) and preferred over pixel coordinates for \'click\' and \'scroll\'.'),
   x: z.number().optional().describe('Window-local X pixel coordinate from the latest exact-window screenshot (only when no accessibility ref is available).'),
   y: z.number().optional().describe('Window-local Y pixel coordinate from the latest exact-window screenshot.'),
   capture_id: z.string().optional().describe('The captureId from the latest snapshot when acting by pixel coordinates.'),
@@ -415,7 +415,7 @@ const actSchema = z.object({
     .min(1)
     .max(MAX_ACT_BATCH_STEPS)
     .optional()
-    .describe(`Optional batch of up to ${MAX_ACT_BATCH_STEPS} sequential actions to execute in one round-trip with one fresh snapshot at the end.`),
+    .describe(`Optional batch of up to ${MAX_ACT_BATCH_STEPS} sequential actions to execute in one round-trip with one fresh snapshot at the end. Valid batches: clicking a field then typing into that same ref, typing/pressing keys/scrolling, or a key sequence. You cannot target a different element or pixel coordinate after a click or menu action in the same batch — split clicks on separate buttons into separate calls.`),
   verify: verifySchema
     .optional()
     .describe('Optional deterministic postcondition check run via verify_state after the action.'),
@@ -659,7 +659,7 @@ const runSchema = z.object({
   delivery_mode: z
     .enum(['background', 'foreground'])
     .optional()
-    .describe("Input delivery mode for actions inside this task (default 'background')."),
+    .describe("Input delivery mode for actions inside this task (default 'background'). Pass 'foreground' when the user already authorized bringing the window forward or when background input was refused — mentioning foreground inside goal alone does not authorize it."),
 })
 
 export type ComputerRunArgs = z.infer<typeof runSchema>
@@ -702,6 +702,7 @@ function computerRunTool(manager: ComputerManager): Tool<ComputerRunArgs> {
       'Execute a fixed, self-contained task on a desktop window in a fast lean-context loop with one upfront approval.',
       'Pass `app` or `windowId` directly to bind/launch and run in one call, or omit them to reuse the window already bound by computer_open in this turn.',
       'Use this for multi-step fixed desktop tasks (e.g. filling a form, navigating menus, or repeating actions) instead of approving every click one by one.',
+      'If the user already authorized bringing the window forward or background input was refused, pass delivery_mode: "foreground" directly — writing it inside goal alone does not authorize foreground input.',
       'Requires interactive user confirmation once upfront in Ask and Auto modes; runs without prompting in Unrestricted mode.',
     ].join(' '),
     schema: runSchema,
