@@ -595,7 +595,19 @@ function computerActTool(manager: ComputerManager): Tool<ComputerActArgs> {
         if (snapshot && (outcome.uncertain || outcome.completion === 'unknown')) {
           statusLines.push('Delivery is unknown/uncertain: inspect the refreshed window state below before considering any retry or next action.')
         }
-        if (outcome.effect !== 'refused' && outcome.error) statusLines.push(`Error: ${outcome.error}`)
+        const isBenignAtspiUnknownAdvisory =
+          outcome.effect === 'unverifiable' &&
+          outcome.completion === 'unknown' &&
+          outcome.route === 'accessibility' &&
+          !outcome.errorCode &&
+          typeof outcome.error === 'string' &&
+          !/[\r\n]/.test(outcome.error) &&
+          /^click:[ \t]+AT-SPI activation outcome is unknown(?:[ \t]+for element \[\d+\](?:[ \t]+\(pid \d+\))?)?(?:;[ \t]*refresh state before another action\.?)?$/i.test(
+            outcome.error.trim(),
+          )
+        if (outcome.effect !== 'refused' && outcome.error && !isBenignAtspiUnknownAdvisory) {
+          statusLines.push(`Error: ${outcome.error}`)
+        }
         if (outcome.hint && outcome.hint !== refusalReason) statusLines.push(`Guidance: ${outcome.hint}`)
 
         const actionLabel =

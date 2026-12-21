@@ -105,6 +105,7 @@ function makeFakeAdapter(options: {
   getWindowState?: ComputerDriverAdapter['getWindowState']
   clickElement?: ComputerDriverAdapter['clickElement']
   clickCoordinates?: ComputerDriverAdapter['clickCoordinates']
+  clickDesktopCoordinates?: ComputerDriverAdapter['clickDesktopCoordinates']
   setElementValue?: ComputerDriverAdapter['setElementValue']
   focusElement?: ComputerDriverAdapter['focusElement']
   typeText?: ComputerDriverAdapter['typeText']
@@ -201,6 +202,9 @@ function makeFakeAdapter(options: {
           uncertain: false,
         })),
     ),
+    ...(options.clickDesktopCoordinates
+      ? { clickDesktopCoordinates: vi.fn(options.clickDesktopCoordinates) }
+      : {}),
     setElementValue: vi.fn(
       options.setElementValue ??
         (async (): Promise<ComputerActionOutcome> => ({
@@ -6229,6 +6233,483 @@ describe('Computer Use capability', () => {
     expect(res.result.outcome.failureCategory).toBe('foreground_primary_binding')
     expect(res.result.outcome.hint).toContain('Wayland seat binding')
     expect(res.result.outcome.summary).toContain('background fallback failed: background_unavailable: no seat')
+    expect(res.result.outcome.error).toContain('background fallback failed: background_unavailable: no seat')
+  })
+
+  it('falls back to virtual pointer clickDesktopCoordinates on focused primary-monitor window when foreground hits foreground_primary_binding and background hits primary_target_busy', async () => {
+    const desktopClick = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'global_input',
+      summary: 'Clicked desktop coordinates via virtual pointer.',
+      uncertain: false,
+    }))
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => ({
+        snapshotId: 's-vp-1',
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        elements: [],
+        degraded: false,
+        truncated: false,
+        screenshot: {
+          mimeType: 'image/png',
+          data: FAKE_PNG_B64,
+          width: 800,
+          height: 1000,
+          frameValid: true,
+          scale: 2,
+          windowBounds: { x: 100, y: 200, width: 400, height: 500 },
+        },
+      }),
+      clickCoordinates: async (_win, _x, _y, _cap, opts): Promise<ComputerActionOutcome> => {
+        if (opts?.deliveryMode === 'foreground') {
+          return {
+            effect: 'refused',
+            completion: 'not_started',
+            route: 'synthetic_events',
+            summary: 'Foreground click refused.',
+            errorCode: 'foreground_unavailable',
+            error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding',
+            uncertain: false,
+          }
+        }
+        return {
+          effect: 'refused',
+          completion: 'not_started',
+          route: 'synthetic_events',
+          summary: 'Background click refused.',
+          errorCode: 'primary_target_busy',
+          error: 'primary_target_busy',
+          uncertain: false,
+        }
+      },
+      clickDesktopCoordinates: desktopClick,
+    })
+    const inspector = vi.fn(async () => ({
+      activeWorkspaceId: 1,
+      windowWorkspaceId: 1,
+      focused: true,
+      differentWorkspace: false,
+      monitorId: 0,
+      monitorBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      windowBounds: { x: 120, y: 240, width: 400, height: 500 },
+    }))
+    const manager = new ComputerManager(adapter, {
+      hyprlandWindowFocuser: async () => ({ ok: true as const }),
+      hyprlandWorkspaceInspector: inspector,
+    })
+    const opened = await manager.openWindow({
+      turnId: 't-vp-ok',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const res = await manager.act({
+      turnId: 't-vp-ok',
+      input: {
+        action: 'click',
+        x: 100,
+        y: 200,
+        count: 2,
+        captureId: opened.observation.snapshot.captureId,
+        deliveryMode: 'foreground',
+      },
+      visionConfirmed: true,
+    })
+    expect(res.ok).toBe(true)
+    if (!res.ok) return
+    expect(inspector).toHaveBeenCalledTimes(1)
+    // desktopX = 120 + 100 / 2 = 170, desktopY = 240 + 200 / 2 = 340
+    expect(desktopClick).toHaveBeenCalledWith(170, 340, { button: 'left', count: 2 }, undefined)
+    expect(res.result.usedPixelCoords).toBe(true)
+    expect(res.result.outcome.effect).toBe('confirmed')
+    expect(res.result.outcome.failureCategory).toBeUndefined()
+    expect(res.result.outcome.hint).toBeUndefined()
+    expect(res.result.outcome.summary).toContain('fell back to virtual pointer after foreground seat guard refusal')
+    expect(res.result.outcome.summary).not.toContain('foreground_primary_binding')
+  })
+
+  it('blocks virtual-pointer fallback when safety preconditions fail', async () => {
+    const runGuardCase = async (options: {
+      wsInfo: {
+        activeWorkspaceId: number | null
+        windowWorkspaceId: number | null
+        focused: boolean
+        differentWorkspace: boolean
+        monitorId?: number | null
+        monitorBounds?: { x: number; y: number; width: number; height: number }
+        windowBounds?: { x: number; y: number; width: number; height: number }
+      }
+      x?: number
+      y?: number
+      button?: 'left' | 'right' | 'middle'
+      abortInInspector?: boolean
+      screenshot?: { width: number; height: number; scale?: number }
+      omitOriginalError?: boolean
+    }) => {
+      const desktopClick = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+        effect: 'confirmed',
+        completion: 'completed',
+        route: 'global_input',
+        summary: 'Should not run.',
+        uncertain: false,
+      }))
+      const ac = new AbortController()
+      const adapter = makeFakeAdapter({
+        ...(options.screenshot
+          ? {
+              getWindowState: async (win): Promise<RawWindowState> => ({
+                snapshotId: 'snap-guard',
+                pid: win.pid,
+                windowId: win.windowId,
+                appName: win.appName,
+                windowTitle: win.title,
+                elements: [],
+                degraded: false,
+                truncated: false,
+                screenshot: {
+                  mimeType: 'image/png',
+                  data: FAKE_PNG_B64,
+                  width: options.screenshot!.width,
+                  height: options.screenshot!.height,
+                  frameValid: true,
+                  ...(options.screenshot!.scale !== undefined ? { scale: options.screenshot!.scale } : {}),
+                },
+              }),
+            }
+          : {}),
+        clickCoordinates: async (_win, _x, _y, _cap, opts): Promise<ComputerActionOutcome> => {
+          if (opts?.deliveryMode === 'foreground') {
+            return {
+              effect: 'refused',
+              completion: 'not_started',
+              route: 'synthetic_events',
+              summary: 'Foreground click refused: foreground_primary_binding.',
+              errorCode: 'foreground_unavailable',
+              ...(options.omitOriginalError
+                ? {}
+                : { error: 'foreground_unavailable (primary_target_busy): foreground_primary_binding' }),
+              uncertain: false,
+            }
+          }
+          return {
+            effect: 'refused',
+            completion: 'not_started',
+            route: 'synthetic_events',
+            summary: 'Background click refused.',
+            errorCode: 'primary_target_busy',
+            error: 'primary_target_busy',
+            uncertain: false,
+          }
+        },
+        clickDesktopCoordinates: desktopClick,
+      })
+      const manager = new ComputerManager(adapter, {
+        hyprlandWindowFocuser: async () => ({ ok: true as const }),
+        hyprlandWorkspaceInspector: async () => {
+          if (options.abortInInspector) ac.abort()
+          return options.wsInfo
+        },
+      })
+      const opened = await manager.openWindow({
+        turnId: 't-vp-guard',
+        expectedWindow: sampleWindow(),
+        visionConfirmed: true,
+      })
+      expect(opened.ok).toBe(true)
+      if (!opened.ok) throw new Error('open failed')
+      const res = await manager.act({
+        turnId: 't-vp-guard',
+        input: {
+          action: 'click',
+          x: options.x ?? 50,
+          y: options.y ?? 60,
+          ...(options.button ? { button: options.button } : {}),
+          captureId: opened.observation.snapshot.captureId,
+          deliveryMode: 'foreground',
+        },
+        visionConfirmed: true,
+        ...(options.abortInInspector ? { signal: ac.signal } : {}),
+      })
+      return { res, desktopClick }
+    }
+
+    const baseBounds = { x: 100, y: 100, width: 400, height: 500 }
+    const primaryMonitorBounds = { x: 0, y: 0, width: 1920, height: 1080 }
+
+    // (a) Not focused
+    const unfocused = await runGuardCase({
+      wsInfo: { activeWorkspaceId: 1, windowWorkspaceId: 1, focused: false, differentWorkspace: false, monitorId: 0, monitorBounds: primaryMonitorBounds, windowBounds: baseBounds },
+    })
+    expect(unfocused.desktopClick).not.toHaveBeenCalled()
+    expect(unfocused.res.ok && unfocused.res.result.outcome.failureCategory).toBe('foreground_primary_binding')
+    expect(unfocused.res.ok && unfocused.res.result.outcome.error).toContain('virtual-pointer fallback failed:')
+
+    // (a2) Different workspace
+    const diffWs = await runGuardCase({
+      wsInfo: { activeWorkspaceId: 2, windowWorkspaceId: 1, focused: true, differentWorkspace: true, monitorId: 0, monitorBounds: primaryMonitorBounds, windowBounds: baseBounds },
+    })
+    expect(diffWs.desktopClick).not.toHaveBeenCalled()
+    expect(diffWs.res.ok && diffWs.res.result.outcome.error).toContain('virtual-pointer fallback failed:')
+
+    // (b) Secondary monitor
+    const secondaryMon = await runGuardCase({
+      wsInfo: { activeWorkspaceId: 1, windowWorkspaceId: 1, focused: true, differentWorkspace: false, monitorId: 1, monitorBounds: { x: 1920, y: 0, width: 1920, height: 1080 }, windowBounds: baseBounds },
+    })
+    expect(secondaryMon.desktopClick).not.toHaveBeenCalled()
+    expect(secondaryMon.res.ok && secondaryMon.res.result.outcome.error).toContain('secondary monitor 1')
+
+    // (b2) Primary monitor bounds missing or non-zero origin
+    const nonZeroOrigin = await runGuardCase({
+      wsInfo: { activeWorkspaceId: 1, windowWorkspaceId: 1, focused: true, differentWorkspace: false, monitorId: 0, monitorBounds: { x: 100, y: 0, width: 1920, height: 1080 }, windowBounds: baseBounds },
+    })
+    expect(nonZeroOrigin.desktopClick).not.toHaveBeenCalled()
+    expect(nonZeroOrigin.res.ok && nonZeroOrigin.res.result.outcome.error).toContain('primary monitor bounds')
+
+    // (b3) Partially off-screen / spanning window whose mapped point exceeds primary monitor bounds
+    const offPrimaryMonitor = await runGuardCase({
+      x: 350,
+      y: 60,
+      wsInfo: {
+        activeWorkspaceId: 1,
+        windowWorkspaceId: 1,
+        focused: true,
+        differentWorkspace: false,
+        monitorId: 0,
+        monitorBounds: primaryMonitorBounds,
+        windowBounds: { x: 1700, y: 100, width: 400, height: 500 },
+      },
+    })
+    expect(offPrimaryMonitor.desktopClick).not.toHaveBeenCalled()
+    expect(offPrimaryMonitor.res.ok && offPrimaryMonitor.res.result.outcome.error).toContain('outside primary monitor bounds')
+
+    // (c) Missing live window bounds (must not fall back to stale screenshot or parent window bounds)
+    const missingLiveBounds = await runGuardCase({
+      wsInfo: { activeWorkspaceId: 1, windowWorkspaceId: 1, focused: true, differentWorkspace: false, monitorId: 0, monitorBounds: primaryMonitorBounds },
+      omitOriginalError: true,
+    })
+    expect(missingLiveBounds.desktopClick).not.toHaveBeenCalled()
+    expect(missingLiveBounds.res.ok && missingLiveBounds.res.result.outcome.error).toContain('live window bounds are unavailable')
+
+    // (c2) Unverified / mismatched screenshot scale (missing scale with 800x1000 capture vs 400x500 live bounds)
+    const scaleMismatch = await runGuardCase({
+      screenshot: { width: 800, height: 1000 },
+      wsInfo: { activeWorkspaceId: 1, windowWorkspaceId: 1, focused: true, differentWorkspace: false, monitorId: 0, monitorBounds: primaryMonitorBounds, windowBounds: baseBounds },
+    })
+    expect(scaleMismatch.desktopClick).not.toHaveBeenCalled()
+    expect(scaleMismatch.res.ok && scaleMismatch.res.result.outcome.error).toContain('does not match live window bounds')
+
+    // (d) Right click
+    const rightClick = await runGuardCase({
+      button: 'right',
+      wsInfo: { activeWorkspaceId: 1, windowWorkspaceId: 1, focused: true, differentWorkspace: false, monitorId: 0, monitorBounds: primaryMonitorBounds, windowBounds: baseBounds },
+    })
+    expect(rightClick.desktopClick).not.toHaveBeenCalled()
+    expect(rightClick.res.ok && rightClick.res.result.outcome.error).toContain('background fallback failed:')
+
+    // (e) Aborted during hyprlandWorkspaceInspector
+    const aborted = await runGuardCase({
+      abortInInspector: true,
+      wsInfo: { activeWorkspaceId: 1, windowWorkspaceId: 1, focused: true, differentWorkspace: false, monitorId: 0, monitorBounds: primaryMonitorBounds, windowBounds: baseBounds },
+    })
+    expect(aborted.desktopClick).not.toHaveBeenCalled()
+    expect(aborted.res.ok).toBe(false)
+  })
+
+  it('prefers ref coordinates over explicit x/y during virtual-pointer fallback on mixed inputs', async () => {
+    const desktopClick = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'global_input',
+      summary: 'Clicked via virtual pointer.',
+      uncertain: false,
+    }))
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => ({
+        snapshotId: 'snap-ref-precedence',
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        elements: [
+          {
+            elementIndex: 0n,
+            role: 'button',
+            depth: 1,
+            label: 'Update',
+            enabled: true,
+            screenshotFrame: { x: 40, y: 80, width: 20, height: 20 },
+          },
+        ],
+        degraded: false,
+        truncated: false,
+        screenshot: {
+          mimeType: 'image/png',
+          data: FAKE_PNG_B64,
+          width: 400,
+          height: 500,
+          frameValid: true,
+          scale: 1,
+        },
+      }),
+      clickCoordinates: async (_win, _x, _y, _cap, opts): Promise<ComputerActionOutcome> => ({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'synthetic_events',
+        summary: 'Click refused.',
+        errorCode: opts?.deliveryMode === 'foreground' ? 'foreground_unavailable' : 'primary_target_busy',
+        error:
+          opts?.deliveryMode === 'foreground'
+            ? 'foreground_unavailable (primary_target_busy): foreground_primary_binding'
+            : 'primary_target_busy',
+        uncertain: false,
+      }),
+      clickDesktopCoordinates: desktopClick,
+    })
+    const manager = new ComputerManager(adapter, {
+      hyprlandWindowFocuser: async () => ({ ok: true as const }),
+      hyprlandWorkspaceInspector: async () => ({
+        activeWorkspaceId: 1,
+        windowWorkspaceId: 1,
+        focused: true,
+        differentWorkspace: false,
+        monitorId: 0,
+        monitorBounds: { x: 0, y: 0, width: 1920, height: 1080 },
+        windowBounds: { x: 100, y: 200, width: 400, height: 500 },
+      }),
+    })
+    const opened = await manager.openWindow({
+      turnId: 't-vp-ref-prec',
+      expectedWindow: sampleWindow(),
+      visionConfirmed: true,
+    })
+    expect(opened.ok).toBe(true)
+    if (!opened.ok) return
+
+    const res = await manager.act({
+      turnId: 't-vp-ref-prec',
+      input: {
+        action: 'click',
+        ref: 'c1',
+        x: 350,
+        y: 450,
+        captureId: opened.observation.snapshot.captureId,
+        deliveryMode: 'foreground',
+      },
+      visionConfirmed: true,
+    })
+    expect(res.ok).toBe(true)
+    // Center of screenshotFrame {x:40, y:80, w:20, h:20} is (50, 90) -> desktop (150, 290), NOT (450, 650)
+    expect(desktopClick).toHaveBeenCalledWith(150, 290, { button: 'left', count: undefined }, undefined)
+  })
+
+  it('does not mark computer_run stopped_early on AT-SPI unverifiable click with benign unknown-outcome advisory', async () => {
+    const runAtspiCase = async (errorText: string) => {
+      const adapter = makeFakeAdapter({
+        clickElement: async (): Promise<ComputerActionOutcome> => ({
+          effect: 'unverifiable',
+          completion: 'unknown',
+          route: 'accessibility',
+          summary: 'AT-SPI click dispatched.',
+          uncertain: true,
+          error: errorText,
+        }),
+      })
+      const manager = new ComputerManager(adapter)
+      const registry = createToolRegistry({ computer: manager })
+      const ctx = {
+        cwd: process.cwd(),
+        turnId: `atspi-advisory-${errorText.length}`,
+        computer: manager,
+        computerAllowed: true,
+        visionConfirmed: false,
+        signal: new AbortController().signal,
+      }
+      await registry.get('computer_open')!.execute({ windowId: '94321041156240' }, ctx)
+
+      let callIdx = 0
+      let runResult = ''
+      const provider: Provider = {
+        id: 'fake',
+        stream: async function* (): AsyncIterable<StreamEvent> {
+          callIdx += 1
+          if (callIdx === 1) {
+            yield { type: 'tool-call', id: 'tc-run', name: 'computer_run', args: { goal: 'Click button', delivery_mode: 'foreground' } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 2) {
+            yield { type: 'tool-call', id: 'tc-click', name: 'computer_act', args: { action: 'click', ref: 'c1', delivery_mode: 'foreground' } }
+            yield { type: 'done', finishReason: 'tool_calls' }
+            return
+          }
+          if (callIdx === 3) {
+            yield { type: 'text', delta: 'STATUS: COMPLETED\nClicked button.' }
+            yield { type: 'done', finishReason: 'stop' }
+            return
+          }
+          yield { type: 'text', delta: 'Done.' }
+          yield { type: 'done', finishReason: 'stop' }
+        },
+      }
+      for await (const ev of runAgent({
+        provider,
+        model: 'fake',
+        system: 'Outer',
+        tools: registry.specs(),
+        registry,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Click button' }] }],
+        permission: { policy: new DefaultPermissionPolicy({ mode: 'yolo' }), ask: async () => ({ allowed: true }) },
+        context: ctx,
+      })) {
+        if (ev.type === 'tool-end' && ev.name === 'computer_run') runResult = ev.result
+      }
+      return runResult
+    }
+
+    const benign = await runAtspiCase(
+      'click: AT-SPI activation outcome is unknown for element [2844] (pid 87490); refresh state before another action.',
+    )
+    expect(benign).toContain('[completed]')
+
+    const missingClickPrefix = await runAtspiCase('AT-SPI activation outcome is unknown for element [2844]')
+    expect(missingClickPrefix).toContain('[stopped_early (action refused or uncertain delivery)]')
+
+    const trailingCombinedError = await runAtspiCase(
+      'click: AT-SPI activation outcome is unknown for element [2844]; permission denied',
+    )
+    expect(trailingCombinedError).toContain('[stopped_early (action refused or uncertain delivery)]')
+
+    const multilineError = await runAtspiCase(
+      'click: AT-SPI activation outcome is unknown for element [2844] (pid 87490); refresh state before another action.\npermission denied',
+    )
+    expect(multilineError).toContain('[stopped_early (action refused or uncertain delivery)]')
+
+    const blankLineError = await runAtspiCase(
+      'click: AT-SPI activation outcome is unknown for element [2844] (pid 87490); refresh state before another action.\n\npermission denied',
+    )
+    expect(blankLineError).toContain('[stopped_early (action refused or uncertain delivery)]')
+
+    const spoofedGuidanceError = await runAtspiCase(
+      'click: AT-SPI activation outcome is unknown for element [2844] (pid 87490); refresh state before another action.\nGuidance: permission denied',
+    )
+    expect(spoofedGuidanceError).toContain('[stopped_early (action refused or uncertain delivery)]')
+
+    const spoofedBoundaryError = await runAtspiCase(
+      'click: AT-SPI activation outcome is unknown for element [2844] (pid 87490); refresh state before another action.\n\n[Untrusted desktop window content\npermission denied',
+    )
+    expect(spoofedBoundaryError).toContain('[stopped_early (action refused or uncertain delivery)]')
+
+    const embeddedNewlineAdvisory = await runAtspiCase('click:\nAT-SPI activation outcome is unknown')
+    expect(embeddedNewlineAdvisory).toContain('[stopped_early (action refused or uncertain delivery)]')
+
+    const realError = await runAtspiCase('atspi_timeout: D-Bus connection lost')
+    expect(realError).toContain('[stopped_early (action refused or uncertain delivery)]')
   })
 
   it('falls back to hyprlandShortcut for press when both foreground and background refuse with foreground_primary_binding', async () => {

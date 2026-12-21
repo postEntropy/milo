@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { errorMessage } from '../../util/errors.js'
 import { logDebug } from '../../util/log.js'
-import type { ComputerActionOutcome, DiscoveredWindow } from './types.js'
+import type { ComputerActionOutcome, DiscoveredWindow, WindowBounds } from './types.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -19,6 +19,9 @@ export type HyprlandWorkspaceInfo = {
   windowWorkspaceId: number | null
   focused: boolean
   differentWorkspace: boolean
+  monitorId?: number | null
+  monitorBounds?: WindowBounds
+  windowBounds?: WindowBounds
 }
 
 export type HyprlandWorkspaceInspector = (
@@ -192,10 +195,11 @@ export const inspectHyprlandWindowWorkspace: HyprlandWorkspaceInspector = async 
   const targetAddr = addr.hexAddress.toLowerCase()
 
   try {
-    const [activeWorkspaceRaw, activeWindowRaw, clientsRaw] = await Promise.all([
+    const [activeWorkspaceRaw, activeWindowRaw, clientsRaw, monitorsRaw] = await Promise.all([
       queryHyprlandJson(['activeworkspace', '-j'], signal),
       queryHyprlandJson(['activewindow', '-j'], signal),
       queryHyprlandJson(['clients', '-j'], signal),
+      queryHyprlandJson(['monitors', '-j'], signal),
     ])
     const activeWorkspace =
       activeWorkspaceRaw && typeof activeWorkspaceRaw === 'object'
@@ -206,14 +210,62 @@ export const inspectHyprlandWindowWorkspace: HyprlandWorkspaceInspector = async 
         ? (activeWindowRaw as { address?: unknown })
         : null
     const clients = Array.isArray(clientsRaw) ? clientsRaw : []
+    const monitors = Array.isArray(monitorsRaw) ? monitorsRaw : []
     const matchedClient = clients.find(
-      (entry): entry is { address?: unknown; workspace?: { id?: unknown } } =>
+      (entry): entry is {
+        address?: unknown
+        workspace?: { id?: unknown }
+        monitor?: unknown
+        at?: unknown
+        size?: unknown
+      } =>
         Boolean(entry && typeof entry === 'object' && typeof (entry as { address?: unknown }).address === 'string') &&
         (entry as { address: string }).address.toLowerCase() === targetAddr,
     )
 
     const activeWorkspaceId = parseNumericId(activeWorkspace?.id)
     const windowWorkspaceId = parseNumericId(matchedClient?.workspace?.id)
+    const monitorId = parseNumericId(matchedClient?.monitor)
+    const matchedMonitor =
+      monitorId !== null
+        ? monitors.find(
+            (entry): entry is { id?: unknown; x?: unknown; y?: unknown; width?: unknown; height?: unknown; scale?: unknown; transform?: unknown } =>
+              Boolean(entry && typeof entry === 'object') &&
+              parseNumericId((entry as { id?: unknown }).id) === monitorId,
+          )
+        : undefined
+    const monX = parseNumericId(matchedMonitor?.x)
+    const monY = parseNumericId(matchedMonitor?.y)
+    const monW = parseNumericId(matchedMonitor?.width)
+    const monH = parseNumericId(matchedMonitor?.height)
+    const monScale = parseNumericId(matchedMonitor?.scale)
+    const monTransform = parseNumericId(matchedMonitor?.transform)
+    const validMonitorMeta =
+      monScale !== null &&
+      monScale > 0 &&
+      monTransform !== null &&
+      Number.isInteger(monTransform) &&
+      monTransform >= 0 &&
+      monTransform <= 7
+    const swapped = validMonitorMeta && monTransform % 2 === 1
+    const logicalMonW =
+      validMonitorMeta && monW !== null && monH !== null ? Math.round((swapped ? monH : monW) / monScale) : null
+    const logicalMonH =
+      validMonitorMeta && monW !== null && monH !== null ? Math.round((swapped ? monW : monH) / monScale) : null
+    const monitorBounds: WindowBounds | undefined =
+      monX !== null && monY !== null && logicalMonW !== null && logicalMonH !== null && logicalMonW > 0 && logicalMonH > 0
+        ? { x: monX, y: monY, width: logicalMonW, height: logicalMonH }
+        : undefined
+    const at = Array.isArray(matchedClient?.at) ? matchedClient.at : null
+    const size = Array.isArray(matchedClient?.size) ? matchedClient.size : null
+    const x = at ? parseNumericId(at[0]) : null
+    const y = at ? parseNumericId(at[1]) : null
+    const width = size ? parseNumericId(size[0]) : null
+    const height = size ? parseNumericId(size[1]) : null
+    const windowBounds: WindowBounds | undefined =
+      x !== null && y !== null && width !== null && height !== null && width > 0 && height > 0
+        ? { x, y, width, height }
+        : undefined
     const focused =
       typeof activeWindow?.address === 'string' && activeWindow.address.toLowerCase() === targetAddr
     const differentWorkspace =
@@ -224,6 +276,9 @@ export const inspectHyprlandWindowWorkspace: HyprlandWorkspaceInspector = async 
       windowWorkspaceId,
       focused,
       differentWorkspace,
+      monitorId,
+      ...(monitorBounds ? { monitorBounds } : {}),
+      ...(windowBounds ? { windowBounds } : {}),
     }
   } catch (error) {
     logDebug(`computer: hyprland workspace inspection failed: ${errorMessage(error)}`)

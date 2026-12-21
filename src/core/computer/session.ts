@@ -1561,18 +1561,151 @@ export class ComputerManager {
                 summary: `${shortcutRes.outcome.summary} (fell back to Hyprland shortcut after foreground seat guard refusal)`,
               }
             } else {
+              const note = ` (background fallback refused: ${fallbackRes.outcome.error ?? fallbackRes.outcome.summary}; Hyprland shortcut fallback failed: ${shortcutRes.error})`
               outcome = {
                 ...outcome,
-                summary: `${outcome.summary} (background fallback refused: ${fallbackRes.outcome.error ?? fallbackRes.outcome.summary}; Hyprland shortcut fallback failed: ${shortcutRes.error})`,
+                summary: `${outcome.summary}${note}`,
+                error: `${outcome.error ?? outcome.summary}${note}`,
+              }
+            }
+          } else if (
+            step.action === 'click' &&
+            !step.fromZoom &&
+            (step.button ?? 'left') === 'left' &&
+            this.adapter.clickDesktopCoordinates &&
+            fallbackRes.ok &&
+            fallbackRes.outcome.effect === 'refused' &&
+            fallbackRes.outcome.completion === 'not_started'
+          ) {
+            let localCoords: { x: number; y: number } | null = null
+            let desktopFallbackReason: string | null = null
+            const trimmedStepRef = step.ref?.trim()
+            if (trimmedStepRef) {
+              const el = prevSnapshot?.elements.get(trimmedStepRef)
+              if (el) {
+                const resolved = resolveElementClickPoint(el, prevSnapshot?.screenshot)
+                if (resolved.ok) {
+                  localCoords = { x: resolved.x, y: resolved.y }
+                } else {
+                  desktopFallbackReason = resolved.error
+                }
+              } else {
+                desktopFallbackReason = `element ref "${trimmedStepRef}" not found in current snapshot`
+              }
+            } else if (typeof step.x === 'number' && typeof step.y === 'number') {
+              localCoords = { x: Math.round(step.x), y: Math.round(step.y) }
+            } else {
+              desktopFallbackReason = 'no window-local coordinates available'
+            }
+
+            let adoptedDesktop = false
+            if (localCoords) {
+              const wsInfo = await this.hyprlandWorkspaceInspector(currentWindow, options.signal)
+              if (options.signal?.aborted || lease.revoked) {
+                if (stepOutcomes.length === 0) {
+                  return { ok: false, error: 'The desktop action was cancelled.' }
+                }
+                stoppedEarly = true
+                break
+              }
+              const bounds = wsInfo?.windowBounds
+              const hasValidLiveBounds = Boolean(bounds && bounds.width > 0 && bounds.height > 0)
+              const monitorBounds = wsInfo?.monitorBounds
+              const hasValidPrimaryMonitorBounds = Boolean(
+                monitorBounds &&
+                  monitorBounds.x === 0 &&
+                  monitorBounds.y === 0 &&
+                  monitorBounds.width > 0 &&
+                  monitorBounds.height > 0,
+              )
+              const shot = prevSnapshot?.screenshot
+              const hasValidShotDims = Boolean(shot && shot.width > 0 && shot.height > 0)
+              if (wsInfo?.focused !== true || wsInfo.differentWorkspace) {
+                desktopFallbackReason = 'window is not focused on the active workspace'
+              } else if (wsInfo.monitorId !== 0 || !hasValidPrimaryMonitorBounds || !monitorBounds) {
+                desktopFallbackReason =
+                  wsInfo.monitorId !== null && wsInfo.monitorId !== undefined && wsInfo.monitorId !== 0
+                    ? `window is on secondary monitor ${wsInfo.monitorId}`
+                    : 'primary monitor bounds with origin (0, 0) could not be verified'
+              } else if (!hasValidLiveBounds || !bounds) {
+                desktopFallbackReason = 'live window bounds are unavailable'
+              } else if (!hasValidShotDims || !shot) {
+                desktopFallbackReason = 'screenshot capture geometry is unavailable to verify scale'
+              } else {
+                const scale = shot.scale && shot.scale > 0 ? shot.scale : 1
+                const expectedWidth = Math.round(shot.width / scale)
+                const expectedHeight = Math.round(shot.height / scale)
+                const scaleMatchesBounds =
+                  Math.abs(expectedWidth - bounds.width) <= 2 && Math.abs(expectedHeight - bounds.height) <= 2
+                if (!scaleMatchesBounds) {
+                  desktopFallbackReason = `screenshot scale (${scale}) does not match live window bounds (${bounds.width}x${bounds.height} vs ${expectedWidth}x${expectedHeight})`
+                } else {
+                  const desktopX = Math.round(bounds.x + localCoords.x / scale)
+                  const desktopY = Math.round(bounds.y + localCoords.y / scale)
+                  const insideBounds =
+                    Number.isFinite(desktopX) &&
+                    Number.isFinite(desktopY) &&
+                    desktopX >= bounds.x &&
+                    desktopX < bounds.x + bounds.width &&
+                    desktopY >= bounds.y &&
+                    desktopY < bounds.y + bounds.height
+                  const insideMonitorBounds =
+                    Number.isFinite(desktopX) &&
+                    Number.isFinite(desktopY) &&
+                    desktopX >= monitorBounds.x &&
+                    desktopX < monitorBounds.x + monitorBounds.width &&
+                    desktopY >= monitorBounds.y &&
+                    desktopY < monitorBounds.y + monitorBounds.height
+                  if (!insideBounds) {
+                    desktopFallbackReason = `mapped point (${desktopX}, ${desktopY}) is outside window bounds`
+                  } else if (!insideMonitorBounds) {
+                    desktopFallbackReason = `mapped point (${desktopX}, ${desktopY}) is outside primary monitor bounds (${monitorBounds.width}x${monitorBounds.height})`
+                  } else {
+                    const desktopOutcome = await this.adapter.clickDesktopCoordinates(
+                      desktopX,
+                      desktopY,
+                      { button: 'left', count: step.count },
+                      options.signal,
+                    )
+                    if (options.signal?.aborted || lease.revoked) {
+                      if (stepOutcomes.length === 0) {
+                        return { ok: false, error: 'The desktop action was cancelled.' }
+                      }
+                      stoppedEarly = true
+                      break
+                    }
+                    if (desktopOutcome.effect !== 'refused') {
+                      usedPixelCoords = true
+                      adoptedDesktop = true
+                      outcome = {
+                        ...desktopOutcome,
+                        summary: `${desktopOutcome.summary} (fell back to virtual pointer after foreground seat guard refusal)`,
+                      }
+                    } else {
+                      desktopFallbackReason = desktopOutcome.error ?? desktopOutcome.summary
+                    }
+                  }
+                }
+              }
+            }
+
+            if (!adoptedDesktop) {
+              const note = ` (background fallback refused: ${fallbackRes.outcome.error ?? fallbackRes.outcome.summary}; virtual-pointer fallback failed: ${desktopFallbackReason ?? 'unknown'})`
+              outcome = {
+                ...outcome,
+                summary: `${outcome.summary}${note}`,
+                error: `${outcome.error ?? outcome.summary}${note}`,
               }
             }
           } else {
             const fallbackDetail = fallbackRes.ok
               ? fallbackRes.outcome.error ?? fallbackRes.outcome.summary
               : fallbackRes.error
+            const note = ` (background fallback failed: ${fallbackDetail})`
             outcome = {
               ...outcome,
-              summary: `${outcome.summary} (background fallback failed: ${fallbackDetail})`,
+              summary: `${outcome.summary}${note}`,
+              error: `${outcome.error ?? outcome.summary}${note}`,
             }
           }
         }

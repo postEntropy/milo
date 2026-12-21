@@ -282,6 +282,12 @@ export interface ComputerDriverAdapter {
     },
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome>
+  clickDesktopCoordinates?(
+    x: number,
+    y: number,
+    options?: { button?: 'left' | 'right' | 'middle'; count?: number },
+    signal?: AbortSignal,
+  ): Promise<ComputerActionOutcome>
   setElementValue?(
     window: DiscoveredWindow,
     elementToken: string,

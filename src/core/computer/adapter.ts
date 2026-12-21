@@ -1603,6 +1603,36 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
     }
   }
 
+  async clickDesktopCoordinates(
+    x: number,
+    y: number,
+    options?: { button?: 'left' | 'right' | 'middle'; count?: number },
+    signal?: AbortSignal,
+  ): Promise<ComputerActionOutcome> {
+    const { sdk, driver } = await this.ensureDriver()
+    const button =
+      options?.button === 'right'
+        ? sdk.ClickButton.Right
+        : options?.button === 'middle'
+          ? sdk.ClickButton.Middle
+          : sdk.ClickButton.Left
+    try {
+      const result = await driver.click(
+        sdk.ClickInput.new({
+          target: new sdk.ActionTarget.Desktop({ displayId: 'primary' }),
+          position: new sdk.ClickPosition.Coordinates({ x: Math.round(x), y: Math.round(y) }),
+          deliveryMode: sdk.InputDeliveryMode.Foreground,
+          button,
+          count: options?.count ?? 1,
+        }),
+        signal ? { signal } : undefined,
+      )
+      return toOutcome(result)
+    } catch (error) {
+      return errorOutcome('global_input', 'Desktop coordinate click', error)
+    }
+  }
+
   async setElementValue(
     window: DiscoveredWindow,
     elementToken: string,
