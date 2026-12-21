@@ -17,6 +17,12 @@ export const EXTENSION_MAX_REASON_LENGTH = 512
 
 export type ExtensionBrowser = 'firefox' | 'chromium'
 
+/** Last browser extension seen on a valid `hello`, persisted across restarts. */
+export interface ExtensionLastSeen {
+  browser: ExtensionBrowser
+  extensionVersion?: string
+}
+
 /**
  * Sanitized view of the bridge for settings surfaces: never exposes tab titles,
  * full URLs, query strings, or internal tab IDs.
@@ -36,7 +42,7 @@ export function extensionBrowserLabel(browser: ExtensionBrowser): string {
 
 export function extensionStatusLabel(status?: ExtensionStatus): string | null {
   if (!status) return null
-  if (status.state === 'lent') return `Lending · ${status.host}`
+  if (status.state === 'lent') return `Active · ${status.host}`
   if (status.state === 'connected') return `Connected · ${extensionBrowserLabel(status.browser)}`
   return 'Disconnected'
 }

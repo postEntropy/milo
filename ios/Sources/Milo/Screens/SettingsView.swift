@@ -1478,6 +1478,22 @@ private struct BrowserSettingsView: View {
                         }
                     }
 
+                    if let updateVersion = guide.updateVersion {
+                        HStack {
+                            Text("Update available")
+                            Spacer()
+                            Text("Milo Browser Bridge \(updateVersion)")
+                                .foregroundStyle(MiloTheme.muted)
+                        }
+                        Text(
+                            guide.updateBrowser == "chromium"
+                                ? "Reload the extension in chrome://extensions on your computer."
+                                : "Update in Milo Web on your computer."
+                        )
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(MiloTheme.muted)
+                    }
+
                     if !model.browserEnabled, let prerequisite = guide.prerequisite {
                         Text(prerequisite)
                             .font(MiloTheme.Text.small)
@@ -1537,7 +1553,7 @@ private struct BrowserSettingsView: View {
                     .padding(.vertical, 4)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("3  \(guide.steps.first(where: { $0.id == "lend" })?.label ?? "Lend a tab")")
+                        Text("3  \(guide.steps.first(where: { $0.id == "lend" })?.label ?? "Use your signed-in browser")")
                             .font(MiloTheme.Text.body.weight(.medium))
                         Text(guide.steps.first(where: { $0.id == "lend" })?.text ?? "Choose Use this tab in the extension.")
                             .font(MiloTheme.Text.small)
@@ -1545,10 +1561,10 @@ private struct BrowserSettingsView: View {
                     }
                     .padding(.vertical, 4)
                 } else {
-                    Text("Update Milo on your computer to set up tab lending.")
+                    Text("Update Milo on your computer to set up the browser extension.")
                 }
             } header: {
-                Text("Lend a tab")
+                Text("Browser extension")
             } footer: {
                 Text(model.extensionGuide?.accessHelp ?? "Pause the extension to stop access.")
             }

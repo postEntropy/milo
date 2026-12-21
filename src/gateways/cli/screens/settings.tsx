@@ -1,3 +1,4 @@
+import { readExtensionLastSeen } from '../../../core/browser/extension-bridge.js'
 import { extensionGuide } from '../../../core/browser/extension-guide.js'
 import os from 'node:os'
 import path from 'node:path'
@@ -23,6 +24,7 @@ import { mutateConfig, mutateAuth } from '../../../core/settings.js'
 import { readAuth } from '../../../core/config/load.js'
 import {
   browserChromeDir,
+  browserExtensionStateFile,
   browserProfileDir,
   browserProfilesDir,
   DEFAULT_WORKING_DIRECTORY,
@@ -269,7 +271,7 @@ const TITLE: Record<string, string> = {
   display: 'Setup · Display',
   displayEdit: 'Setup · Display',
   browser: 'Setup · Tools · Browser',
-  extensionGuide: 'Setup · Tools · Browser · Lend a tab',
+  extensionGuide: 'Setup · Tools · Browser · Browser extension',
   browserPick: 'Setup · Tools · Browser',
   browserProfile: 'Setup · Tools · Browser',
   browserProfileConfirm: 'Setup · Tools · Browser',
@@ -917,7 +919,11 @@ export function SettingsScreen({
   ]
 
   const [extensionBrowser, setExtensionBrowser] = useState<'firefox' | 'chromium'>('firefox')
-  const guide = useMemo(() => extensionGuide(config.web), [config.web])
+  // biome-ignore lint/correctness/useExhaustiveDependencies: view re-reads the persisted extension state when navigating
+  const guide = useMemo(
+    () => extensionGuide(config.web, undefined, readExtensionLastSeen(browserExtensionStateFile())),
+    [config.web, view],
+  )
   const browserItems: MenuItem[] = [
     {
       label: 'Enabled',
@@ -965,7 +971,7 @@ export function SettingsScreen({
       hint: `${config.browser.keepSnapshots} in context (0 → 1 → 2 → 4)`,
       hintColor: theme.accent,
     },
-    { label: 'Lend a tab', hint: 'Firefox or Chromium extension setup' },
+    { label: 'Browser extension', hint: 'Firefox or Chromium extension setup' },
   ]
 
   /**
@@ -2015,7 +2021,7 @@ export function SettingsScreen({
             <Box marginTop={1} flexDirection="column">
               <Text color={theme.muted}>
                 {config.browser.enabled
-                  ? 'Milo uses its own browser by default. Choose Lend a tab to use a site where you are signed in.'
+                  ? 'Milo uses its own browser by default. Choose Browser extension to use your signed-in browser.'
                   : 'Off: the browser tools are not in the catalog at all, so the model never sees them.'}
               </Text>
               {config.browser.enabled && <Text color={theme.muted}>{guide.profileHelp}</Text>}
@@ -2096,6 +2102,14 @@ export function SettingsScreen({
 
         {view.kind === 'extensionGuide' && (
           <Box flexDirection="column" gap={1}>
+            {guide.updateVersion && (
+              <Text color={theme.warning}>
+                Update available: Milo Browser Bridge {guide.updateVersion}
+                {guide.updateBrowser === 'chromium'
+                  ? ' — reload the extension in chrome://extensions.'
+                  : ' — update in Milo Web or open the signed .xpi in Firefox.'}
+              </Text>
+            )}
             {!config.browser.enabled && (
               <Text color={theme.warning}>{guide.prerequisite}</Text>
             )}
@@ -2129,7 +2143,7 @@ export function SettingsScreen({
               <Text color={theme.muted}>Address: {guide.address}</Text>
             </Box>
             <Box flexDirection="column">
-              <Text bold>3  {guide.steps[2]?.label ?? 'Lend a tab'}</Text>
+              <Text bold>3  {guide.steps[2]?.label ?? 'Use your signed-in browser'}</Text>
               <Text>{guide.steps[2]?.text}</Text>
               <Text color={theme.muted}>{guide.accessHelp}</Text>
             </Box>

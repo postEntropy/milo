@@ -48,6 +48,7 @@ import {
 } from './sessions/index.js'
 import { errorMessage } from '../util/errors.js'
 import { logWarn } from '../util/log.js'
+import { browserExtensionStateFile } from './config/paths.js'
 import { findPreset } from './config/presets.js'
 import { setProvider as persistProvider } from './config/load.js'
 
@@ -246,7 +247,7 @@ export class AgentRuntime {
   /** Told when a session's working folder changed; see `onSessionFolderChanged`. */
   private readonly folderListeners = new Set<(sessionId: string, project?: ProjectPlacement) => void>()
   /** Local WebExtension bridge for a single user-lent browser tab. */
-  readonly browserExtension = new BrowserExtensionBridge()
+  readonly browserExtension = new BrowserExtensionBridge({ stateFile: browserExtensionStateFile() })
   private fireTriggerHandler?: RuntimeOptions['fireTriggerNow']
   private kickBackgroundTasksHandler?: () => void
 

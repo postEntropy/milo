@@ -1014,8 +1014,8 @@ struct SettingsOverview: Decodable {
             var displayLabel: String {
                 switch state {
                 case "lent":
-                    if let host, !host.isEmpty { return "Lending · \(host)" }
-                    return "Lending"
+                    if let host, !host.isEmpty { return "Active · \(host)" }
+                    return "Active"
                 case "connected":
                     if let browser, !browser.isEmpty {
                         return "Connected · \(browser == "firefox" ? "Firefox" : "Chromium")"
@@ -1034,6 +1034,10 @@ struct SettingsOverview: Decodable {
         let steps: [Step]
         let address: String
         let status: Status?
+        let updateVersion: String?
+        let installedVersion: String?
+        let updateBrowser: String?
+        let bundledVersion: String?
     }
     let extensionGuide: ExtensionGuide?
     let updates: UpdateBadgeSummary?

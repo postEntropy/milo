@@ -1030,15 +1030,14 @@ describe('SettingsScreen', () => {
 
   it('shows how to lend a desktop tab before the browser is enabled', async () => {
     const app = renderSettings()
-    for (const item of ['Tools', 'Browser', 'Lend a tab']) {
+    for (const item of ['Tools', 'Browser', 'Browser extension']) {
       await moveTo(app, item)
       await press(app, '\r')
     }
     const firefoxFrame = flatFrame(app)
-    expect(firefoxFrame).toContain('Enable Browser, save, then restart Milo to use a lent tab.')
+    expect(firefoxFrame).toContain('Enable Browser, save, then restart Milo to use the browser extension.')
     expect(firefoxFrame).toContain('milo-browser-bridge.xpi')
     expect(firefoxFrame).toContain('ws://127.0.0.1:7717/browser-ext/ws')
-    expect(firefoxFrame).toContain('Release tab')
     expect(firefoxFrame).toContain('Pause stops access')
     await press(app, '\u001b[C')
     await waitUntil(() => flatFrame(app).includes('chrome://extensions'))

@@ -1,12 +1,17 @@
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import path from 'node:path'
 import { refreshAfterAction, waitForPage, type BrowserActionResult } from './refresh.js'
 import { randomUUID } from 'node:crypto'
 import { errorMessage } from '../../util/errors.js'
+import { writeFileAtomicSync } from '../../util/fs.js'
 import { logDebug } from '../../util/log.js'
 import {
   BROWSER_EXT_PROTOCOL_VERSION,
   isAllowedExtensionUrl,
+  isExtensionVersion,
   parseExtensionMessage,
   type ExtensionBrowser,
+  type ExtensionLastSeen,
   type ExtensionMethod,
   type ExtensionStatus,
   type ExtensionToServerMessage,
@@ -54,7 +59,27 @@ export interface LentTab {
   browser: ExtensionBrowser
 }
 
-export type { ExtensionStatus }
+export type { ExtensionLastSeen, ExtensionStatus }
+
+/** Reads the last persisted extension identity, returning `null` if missing or invalid. */
+export function readExtensionLastSeen(stateFile: string): ExtensionLastSeen | null {
+  try {
+    if (!existsSync(stateFile)) return null
+    const raw = JSON.parse(readFileSync(stateFile, 'utf8')) as unknown
+    const record = asRecord(raw)
+    if (!record) return null
+    if (record.browser !== 'firefox' && record.browser !== 'chromium') return null
+    if (record.extensionVersion !== undefined && !isExtensionVersion(record.extensionVersion)) {
+      return null
+    }
+    return {
+      browser: record.browser,
+      ...(record.extensionVersion !== undefined ? { extensionVersion: record.extensionVersion } : {}),
+    }
+  } catch {
+    return null
+  }
+}
 
 interface PendingRpc {
   resolve: (value: unknown) => void
@@ -79,6 +104,19 @@ export class BrowserExtensionBridge {
   private refCounter = 0
   private readonly elements = new Map<string, RawElement>()
   private readonly pending = new Map<string, PendingRpc>()
+  private readonly stateFile?: string
+  private lastSeenState: ExtensionLastSeen | null = null
+
+  constructor(options?: { stateFile?: string }) {
+    this.stateFile = options?.stateFile
+    if (this.stateFile) {
+      this.lastSeenState = readExtensionLastSeen(this.stateFile)
+    }
+  }
+
+  lastSeen(): ExtensionLastSeen | null {
+    return this.lastSeenState ? { ...this.lastSeenState } : null
+  }
 
   isConnected(): boolean {
     return this.socket !== null && this.socket.readyState === SOCKET_OPEN && this.welcomed
@@ -353,6 +391,18 @@ export class BrowserExtensionBridge {
         this.browser = message.browser
         this.autoAttach = message.autoAttach === true
         this.welcomed = true
+        this.lastSeenState = {
+          browser: message.browser,
+          ...(message.extensionVersion ? { extensionVersion: message.extensionVersion } : {}),
+        }
+        if (this.stateFile) {
+          try {
+            mkdirSync(path.dirname(this.stateFile), { recursive: true })
+            writeFileAtomicSync(this.stateFile, `${JSON.stringify(this.lastSeenState, null, 2)}\n`, 0o600)
+          } catch (error) {
+            logDebug(`browser-ext: failed to persist extension state: ${errorMessage(error)}`)
+          }
+        }
         this.sendMessage(socket, {
           type: 'welcome',
           version: BROWSER_EXT_PROTOCOL_VERSION,

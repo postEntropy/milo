@@ -6,6 +6,8 @@ import {
   extensionBrowserLabel,
   isExtensionVersion,
   extensionStatusLabel,
+  type ExtensionBrowser,
+  type ExtensionLastSeen,
   type ExtensionStatus,
 } from './extension-protocol.js'
 
@@ -32,6 +34,9 @@ function newerVersion(available: string, installed: string): boolean {
 export interface ExtensionRelease {
   status?: ExtensionStatus
   updateVersion?: string
+  installedVersion?: string
+  updateBrowser?: ExtensionBrowser
+  bundledVersion?: string
   versionError?: string
 }
 
@@ -45,6 +50,16 @@ function bundledVersion(file: string, firefox: boolean): string {
   return version
 }
 
+function tryReadBundledVersion(folder: string, firefox: boolean): string | undefined {
+  const file = path.join(folder, firefox ? FIREFOX_XPI_NAME : 'manifest.json')
+  if (!existsSync(file)) return undefined
+  try {
+    return bundledVersion(file, firefox)
+  } catch {
+    return undefined
+  }
+}
+
 function firefoxInstallNote(file: string): string {
   try {
     const version = bundledVersion(file, true)
@@ -56,23 +71,58 @@ function firefoxInstallNote(file: string): string {
   }
 }
 
-export function extensionRelease(status?: ExtensionStatus): ExtensionRelease {
-  if (!status || status.state === 'disconnected') return { status }
+export function extensionRelease(
+  status?: ExtensionStatus,
+  lastSeen?: ExtensionLastSeen | null,
+): ExtensionRelease {
   const folder = path.join(findInstallRoot(), 'extension')
-  const firefox = status.browser === 'firefox'
+  const active = status && status.state !== 'disconnected'
+    ? { browser: status.browser, extensionVersion: status.extensionVersion }
+    : undefined
+  const effective = active ?? lastSeen ?? undefined
+
+  if (!effective) {
+    const bundled = tryReadBundledVersion(folder, true) ?? tryReadBundledVersion(folder, false)
+    return { status, ...(bundled ? { bundledVersion: bundled } : {}) }
+  }
+
+  const firefox = effective.browser === 'firefox'
   const file = path.join(folder, firefox ? FIREFOX_XPI_NAME : 'manifest.json')
-  if (!existsSync(file)) return { status, versionError: 'Extension package missing. Run milo update.' }
+  if (!existsSync(file)) {
+    return {
+      status,
+      updateBrowser: effective.browser,
+      ...(effective.extensionVersion ? { installedVersion: effective.extensionVersion } : {}),
+      versionError: 'Extension package missing. Run milo update.',
+    }
+  }
   try {
     const version = bundledVersion(file, firefox)
     // Only 0.1.0 and 0.1.1 shipped without an extension version in hello.
-    const update = newerVersion(version, status.extensionVersion ?? '0.1.1')
-    return { status, updateVersion: update ? version : undefined }
+    const installed = effective.extensionVersion ?? '0.1.1'
+    const update = newerVersion(version, installed)
+    return {
+      status,
+      installedVersion: effective.extensionVersion,
+      updateBrowser: effective.browser,
+      bundledVersion: version,
+      updateVersion: update ? version : undefined,
+    }
   } catch {
-    return { status, versionError: 'Could not read the bundled extension version.' }
+    return {
+      status,
+      updateBrowser: effective.browser,
+      ...(effective.extensionVersion ? { installedVersion: effective.extensionVersion } : {}),
+      versionError: 'Could not read the bundled extension version.',
+    }
   }
 }
 
-export function extensionGuide(web: { host: string; port: number }, status?: ExtensionStatus) {
+export function extensionGuide(
+  web: { host: string; port: number },
+  status?: ExtensionStatus,
+  lastSeen?: ExtensionLastSeen | null,
+) {
   const folder = path.join(findInstallRoot(), 'extension')
   const xpiPath = path.join(folder, FIREFOX_XPI_NAME)
   const hasSignedFirefox = existsSync(xpiPath)
@@ -81,8 +131,8 @@ export function extensionGuide(web: { host: string; port: number }, status?: Ext
     folder: existsSync(path.join(folder, 'manifest.json')) ? folder : null,
     missing: 'Extension missing. Run milo update on the computer running Milo.',
     profileHelp: 'For separate sign-ins, pause Browser Bridge and run /browser profile work in a Session. Sign in once in a visible window. Use /browser profile default to switch back or /browser to list profiles and routine commands.',
-    accessHelp: 'Milo can act as you in private Sessions. In Firefox, enable "Access your data for all websites" in about:addons → Milo Browser Bridge → Permissions (or choose Allow site access in the popup). Release tab lets Milo attach again on the next request. Pause stops access until you resume.',
-    prerequisite: 'Enable Browser, save, then restart Milo to use a lent tab.',
+    accessHelp: 'Milo uses your connected browser in private Sessions, one active tab at a time. In Firefox, enable "Access your data for all websites" in about:addons → Milo Browser Bridge → Permissions (or choose Allow site access in the popup). Pause stops access until you resume.',
+    prerequisite: 'Enable Browser, save, then restart Milo to use the browser extension.',
     firefox: hasSignedFirefox
       ? 'Open the signed add-on in Firefox and choose Add once.'
       : 'Open about:debugging → This Firefox → Load Temporary Add-on → select manifest.json.',
@@ -109,7 +159,7 @@ export function extensionGuide(web: { host: string; port: number }, status?: Ext
       },
     ] satisfies ExtensionGuideStep[],
     address: `ws://${host}:${web.port}/browser-ext/ws`,
-    ...extensionRelease(status),
+    ...extensionRelease(status, lastSeen),
   }
 }
 

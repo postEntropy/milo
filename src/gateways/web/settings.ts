@@ -166,7 +166,11 @@ export class WebSettings {
   async handle(action: string, body: Record<string, unknown> = {}, context?: { principal?: string }): Promise<unknown> {
     switch (action) {
       case 'overview': return this.overview()
-      case 'extension-status': return extensionRelease(this.runtime.browserExtension?.status() ?? { state: 'disconnected' })
+      case 'extension-status':
+        return extensionRelease(
+          this.runtime.browserExtension?.status() ?? { state: 'disconnected' },
+          this.runtime.browserExtension?.lastSeen(),
+        )
       case 'update-summary': return this.updates.badgeSummary()
       case 'update-status': return this.updates.status()
       case 'update-check': return this.updates.check()
@@ -474,7 +478,11 @@ export class WebSettings {
     return {
       chatgpt: chatGptStatus(),
       providerAccounts: listAllProviderAccounts(),
-      extensionGuide: extensionGuide(config.web, this.runtime.browserExtension?.status()),
+      extensionGuide: extensionGuide(
+        config.web,
+        this.runtime.browserExtension?.status(),
+        this.runtime.browserExtension?.lastSeen(),
+      ),
       updates: await this.updates.badgeSummary(),
       config: sanitizeConfig(config),
       auth: {

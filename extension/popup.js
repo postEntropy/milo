@@ -82,7 +82,7 @@ function render(status, tab) {
   }
   let guidance
   if (!connected) {
-    guidance = status.hasToken ? '' : 'Start milo serve. In Milo, open Tools → Browser → Lend a tab → Copy token.'
+    guidance = status.hasToken ? '' : 'Start milo serve. In Milo, open Tools → Browser → Browser extension → Copy token.'
   } else if (paused) {
     guidance = 'Browser access is paused. Milo uses its isolated browser until you resume.'
   } else if (missingSiteAccess) {

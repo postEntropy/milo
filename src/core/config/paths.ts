@@ -56,6 +56,8 @@ export const browserProfileDir = (): string => path.join(browserDir(), 'profile'
 export const browserChromeDir = (): string => path.join(browserDir(), 'chrome')
 /** Profiles copied out of a browser the person already uses, one directory each. */
 export const browserProfilesDir = (): string => path.join(browserDir(), 'profiles')
+/** Last connected browser extension (`browser`, `extensionVersion`), so updates remain visible after restart. */
+export const browserExtensionStateFile = (): string => path.join(browserDir(), 'extension-state.json')
 /** One append-only JSONL per day: what was asked, answered and run. */
 export const historyDir = (): string => path.join(MILO_HOME, 'history')
 /**

@@ -1645,6 +1645,8 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                   const connectStep = guide.steps.find((s) => s.id === 'connect')
                   const lendStep = guide.steps.find((s) => s.id === 'lend')
                   const dotClass = isLent ? 'settings-dot is-ok' : isConnected ? 'settings-dot is-ok' : 'settings-dot is-off'
+                  const updateBrowser = release?.updateBrowser ?? (extensionStatus && extensionStatus.state !== 'disconnected' ? extensionStatus.browser : undefined)
+                  const bundledVersion = release?.bundledVersion ?? guide.bundledVersion
 
                   const setupContent = (
                     <ol className="settings-ext-steps">
@@ -1665,9 +1667,13 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                               </p>
                               {extensionBrowser === 'firefox' && guide.firefoxInstallUrl ? (
                                 <div className="settings-ext-copy-row">
-                                  <span className="settings-ext-value">Signed Firefox add-on</span>
+                                  <span className="settings-ext-value">
+                                    Signed Firefox add-on{bundledVersion ? ` ${bundledVersion}` : ''}
+                                  </span>
                                   <a className="button settings-btn-sm" href={guide.firefoxInstallUrl}>
-                                    Install in Firefox
+                                    {release?.updateVersion && updateBrowser === 'firefox'
+                                      ? `Update to ${release.updateVersion}`
+                                      : 'Install in Firefox'}
                                   </a>
                                 </div>
                               ) : (
@@ -1729,7 +1735,7 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                         <li className="settings-ext-step">
                           <span className="settings-ext-num" aria-hidden="true">3</span>
                           <div className="settings-ext-body">
-                            <div className="settings-ext-title">{lendStep?.label ?? 'Lend a tab'}</div>
+                            <div className="settings-ext-title">{lendStep?.label ?? 'Use your signed-in browser'}</div>
                             <p className="settings-row-desc">{lendStep?.text ?? 'Choose Use this tab in the extension.'}</p>
                           </div>
                         </li>
@@ -1740,30 +1746,30 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                   return (
                     <div className="settings-row settings-row-stack">
                       <Disclosure
-                        label="Lend a tab"
+                        label="Browser extension"
                         meta={
                           statusLabel ? (
                             <span className="settings-status-label">
                               <span className={dotClass} aria-hidden="true" />
                               <span>{statusLabel}{release?.updateVersion && ' · Update available'}</span>
                             </span>
-                          ) : 'Desktop extension'
+                          ) : (release?.updateVersion ? 'Desktop extension · Update available' : 'Desktop extension')
                         }
                       >
                         <div className="settings-subfields">
                           {release?.versionError && <p className="settings-row-desc">{release.versionError}</p>}
-                          {release?.updateVersion && extensionStatus && extensionStatus.state !== 'disconnected' && (
+                          {release?.updateVersion && (
                             <div className="settings-ext-copy-row">
                               <span className="settings-ext-value">
-                                Milo Browser Bridge{extensionStatus.extensionVersion && ` ${extensionStatus.extensionVersion}`}
+                                Milo Browser Bridge{release.installedVersion ? ` ${release.installedVersion}` : ''}
                               </span>
-                              {extensionStatus.browser === 'firefox' ? (
+                              {updateBrowser === 'firefox' && guide.firefoxInstallUrl ? (
                                 <a className="button settings-btn-sm" href={guide.firefoxInstallUrl}>
                                   Update to {release.updateVersion}
                                 </a>
-                              ) : (
+                              ) : updateBrowser === 'chromium' ? (
                                 <span className="settings-row-desc">Reload the extension in chrome://extensions for {release.updateVersion}.</span>
-                              )}
+                              ) : null}
                             </div>
                           )}
                           {browserDisabled && (

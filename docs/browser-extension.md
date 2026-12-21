@@ -8,7 +8,7 @@ Milo's isolated Chromium browser ([docs/browser.md](browser.md)) is used when th
 
 The official installer includes the extension (including the signed Firefox add-on). For an older installation, run `milo update`.
 
-Open **Tools → Browser → Lend a tab** in `milo setup` or in Settings on the web or iPhone.
+Open **Tools → Browser → Browser extension** in `milo setup` or in Settings on the web or iPhone.
 The guide shows the extension folder on the computer running Milo. On the web, choose
 **Copy path** to paste it into the browser’s file picker. Install the extension on that computer.
 
@@ -18,9 +18,9 @@ folder. No build step is needed. Keep the folder in place while using it.
 
 ## Install in Firefox 121 or later
 
-Open **Tools → Browser → Lend a tab** in Milo Web and click **Install in Firefox**. Choose **Add** once in Firefox — the add-on is signed by Mozilla (unlisted) and stays installed across restarts.
+Open **Tools → Browser → Browser extension** in Milo Web and click **Install in Firefox**. Choose **Add** once in Firefox — the add-on is signed by Mozilla (unlisted) and stays installed across restarts.
 
-With the extension connected, **Settings → Tools → Browser → Lend a tab** shows
+With the extension connected, **Settings → Tools → Browser → Browser extension** shows
 **Update available** when Milo includes a newer signed version. Open Milo Web in Firefox
 on the computer running Milo, choose **Update to** followed by the version number and
 confirm in Firefox. The notice clears when the updated extension reconnects. Updating
@@ -38,7 +38,7 @@ To load the unpacked source instead during development, open `about:debugging` �
 
 Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked**, and select the `extension/` directory. Chromium uses the Manifest V3 service worker. Firefox uses the background scripts in the same manifest.
 
-## Connect and lend a tab
+## Connect and use your browser
 
 1. Start Milo's web server (`milo serve` or `milo web`), which listens on `127.0.0.1:7717` by default.
 2. Copy the local token from the `/?t=<token>` URL printed by `milo serve` (or from Settings).

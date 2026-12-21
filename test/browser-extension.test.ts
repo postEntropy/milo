@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import WebSocket from 'ws'
 import {
@@ -8,6 +11,7 @@ import {
   parseExtensionMessage,
   type ExtensionSocket,
 } from '../src/core/browser/index.js'
+import { readExtensionLastSeen } from '../src/core/browser/extension-bridge.js'
 import { extensionGuide, extensionRelease, extensionStatusLabel } from '../src/core/browser/extension-guide.js'
 import { createBrowserTools } from '../src/core/browser/tools.js'
 import { refreshAfterAction } from '../src/core/browser/refresh.js'
@@ -665,7 +669,7 @@ describe('system prompt lent tab line', () => {
       title: 'Private Inbox',
     })
     expect(bridge.status()).toEqual({ state: 'lent', browser: 'firefox', host: 'mail.example.com' })
-    expect(extensionStatusLabel(bridge.status())).toBe('Lending · mail.example.com')
+    expect(extensionStatusLabel(bridge.status())).toBe('Active · mail.example.com')
 
     const guide = extensionGuide({ host: '127.0.0.1', port: 7717 }, bridge.status())
     expect(guide.steps.map((step) => step.id)).toEqual(['install', 'connect', 'lend'])
@@ -678,6 +682,53 @@ describe('system prompt lent tab line', () => {
     expect(standalone.status).toBeUndefined()
     expect(standalone.firefoxInstallUrl).toBe('/browser-ext/firefox.xpi')
     expect(extensionStatusLabel(undefined)).toBeNull()
+  })
+
+  it('persists and reloads the last seen extension across bridge restarts', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'milo-ext-state-'))
+    const stateFile = path.join(dir, 'browser', 'extension-state.json')
+    try {
+      const first = new BrowserExtensionBridge({ stateFile })
+      expect(first.lastSeen()).toBeNull()
+
+      const socket = new FakeSocket()
+      first.attach(socket)
+      socket.receive({
+        type: 'hello',
+        version: BROWSER_EXT_PROTOCOL_VERSION,
+        browser: 'firefox',
+        extensionVersion: '0.1.3',
+      })
+      expect(first.lastSeen()).toEqual({ browser: 'firefox', extensionVersion: '0.1.3' })
+
+      const restarted = new BrowserExtensionBridge({ stateFile })
+      expect(restarted.status()).toEqual({ state: 'disconnected' })
+      expect(restarted.lastSeen()).toEqual({ browser: 'firefox', extensionVersion: '0.1.3' })
+
+      writeFileSync(stateFile, '{not-json', 'utf8')
+      expect(readExtensionLastSeen(stateFile)).toBeNull()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reports available updates for the last seen extension while disconnected', () => {
+    const pending = extensionRelease(
+      { state: 'disconnected' },
+      { browser: 'firefox', extensionVersion: '0.1.3' },
+    )
+    expect(pending.updateVersion).toBe('0.1.4')
+    expect(pending.installedVersion).toBe('0.1.3')
+    expect(pending.updateBrowser).toBe('firefox')
+    expect(pending.bundledVersion).toBe('0.1.4')
+
+    const current = extensionRelease(
+      { state: 'disconnected' },
+      { browser: 'firefox', extensionVersion: '0.1.4' },
+    )
+    expect(current.updateVersion).toBeUndefined()
+    expect(current.installedVersion).toBe('0.1.4')
+    expect(current.updateBrowser).toBe('firefox')
   })
 
   it('serves the signed Firefox .xpi from loopback with xpinstall content type', async () => {
