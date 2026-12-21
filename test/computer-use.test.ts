@@ -2,7 +2,6 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { evaluateLiveClick } from '../scripts/bench-computer.js'
 import { groupComputerRuns } from '../src/gateways/tool-line.js'
 import { runAgent } from '../src/core/agent/loop.js'
 import { runSubagent } from '../src/core/agent/subagent.js'
@@ -56,20 +55,6 @@ import {
 } from '../src/core/tools/index.js'
 import { TracedProvider, type TraceEvent, type TraceWriter } from '../src/core/traces.js'
 import { toolApprovalTitle, toolDetail, toolDisplayName } from '../src/gateways/tool-line.js'
-
-describe('live computer benchmark evidence', () => {
-  it('requires one observed click and records duplicates', () => {
-    expect(evaluateLiveClick(0, 'accessibility', 'preserved', true, 'gtk3').status).toBe('FAIL')
-    expect(evaluateLiveClick(1, 'accessibility', 'preserved', true, 'gtk3').status).toBe('PASS')
-    expect(evaluateLiveClick(3, 'accessibility', 'preserved', true, 'gtk3')).toEqual({ status: 'FAIL', duplicates: 2 })
-  })
-
-  it('reports unavailable Tk synthetic input and Hyprland focus without passing', () => {
-    expect(evaluateLiveClick(0, 'synthetic_events', 'unavailable', false, 'tk').status).toBe('UNSUPPORTED')
-    expect(evaluateLiveClick(1, 'accessibility', 'unavailable', true, 'gtk3').status).toBe('INCONCLUSIVE')
-    expect(evaluateLiveClick(1, 'accessibility', 'changed', true, 'gtk3').status).toBe('FAIL')
-  })
-})
 
 const FAKE_PNG_B64 = Buffer.from('fake-png-bytes').toString('base64')
 
@@ -4349,7 +4334,10 @@ describe('Computer Use capability', () => {
     await manager.openWindow({ turnId: 'stale-throw', expectedWindow: sampleWindow(), visionConfirmed: false })
     const result = await manager.act({ turnId: 'stale-throw', input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
     expect(result.ok).toBe(true)
-    if (result.ok) expect(result.result.outcome).toMatchObject({ effect, completion, uncertain })
+    if (result.ok) {
+      expect(result.result.outcome).toMatchObject({ effect, completion, uncertain })
+      expect(result.result.recoveredStaleRef).toBeUndefined()
+    }
     expect(clicks).toBe(2)
   })
 
@@ -4673,7 +4661,7 @@ describe('Computer Use capability', () => {
     const validPlan = await manager.planAction('t-zoom', { action: 'click', x: 50, y: 50, fromZoom: true })
     expect(validPlan.ok).toBe(true)
 
-    for (const [x, y] of [[200, 0], [0, 200], [-1, 0], [0, Infinity], [NaN, 0]] as const) {
+    for (const [x, y] of [[200, 0], [0, 200], [199.6, 0], [0, 199.5], [-1, 0], [0, Infinity], [NaN, 0]] as const) {
       const invalid = await manager.planAction('t-zoom', { action: 'click', x, y, fromZoom: true })
       expect(invalid.ok).toBe(false)
     }

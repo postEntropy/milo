@@ -12,7 +12,6 @@ import process from 'node:process'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import {
   classifyComputerFailure,
@@ -350,7 +349,7 @@ function terminateChild(child: ChildProcess | null): void {
   }
 }
 
-export function evaluateLiveClick(
+function evaluateLiveClick(
   clicks: number,
   route: ComputerActionOutcome['route'],
   focus: 'preserved' | 'changed' | 'unavailable',
@@ -717,6 +716,29 @@ async function main(): Promise<void> {
     }),
   )
 
+  rows.push(
+    await runScenario('benchmark: live click evaluator enforces click & focus proof', async () => {
+      const zeroGtk = evaluateLiveClick(0, 'accessibility', 'preserved', true, 'gtk3')
+      const okGtk = evaluateLiveClick(1, 'accessibility', 'preserved', true, 'gtk3')
+      const dupGtk = evaluateLiveClick(3, 'accessibility', 'preserved', true, 'gtk3')
+      const tkSynth = evaluateLiveClick(0, 'synthetic_events', 'unavailable', false, 'tk')
+      const hyprNoFocus = evaluateLiveClick(1, 'accessibility', 'unavailable', true, 'gtk3')
+      const focusChanged = evaluateLiveClick(1, 'accessibility', 'changed', true, 'gtk3')
+      const ok =
+        zeroGtk.status === 'FAIL' &&
+        okGtk.status === 'PASS' &&
+        dupGtk.status === 'FAIL' &&
+        dupGtk.duplicates === 2 &&
+        tkSynth.status === 'UNSUPPORTED' &&
+        hyprNoFocus.status === 'INCONCLUSIVE' &&
+        focusChanged.status === 'FAIL'
+      return {
+        passed: ok,
+        detail: [zeroGtk.status, okGtk.status, dupGtk.status, tkSynth.status, hyprNoFocus.status, focusChanged.status].join('/'),
+      }
+    }),
+  )
+
   if (!skipLive) {
     await runLiveScenarios(rows)
   }
@@ -735,4 +757,4 @@ async function main(): Promise<void> {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) void main()
+void main()

@@ -799,7 +799,10 @@ export class ComputerManager {
           if (!Number.isFinite(args.x) || !Number.isFinite(args.y) || args.x < 0 || args.y < 0) {
             return { ok: false, error: `Zoom coordinates (${args.x}, ${args.y}) must be finite non-negative numbers.` }
           }
-          if (args.x >= ctx.lastZoom.outputWidth || args.y >= ctx.lastZoom.outputHeight) {
+          if (
+            Math.round(args.x) >= ctx.lastZoom.outputWidth ||
+            Math.round(args.y) >= ctx.lastZoom.outputHeight
+          ) {
             return { ok: false, error: `Zoom coordinates (${args.x}, ${args.y}) are outside the ${ctx.lastZoom.outputWidth}x${ctx.lastZoom.outputHeight} image.` }
           }
           const routeCheck = await this.validateBackgroundPointerRoute(deliveryMode, signal)
@@ -1483,8 +1486,10 @@ export class ComputerManager {
             )
             if (recovered) {
               outcome = recovered
-              recoveredStaleRef = true
-              anyRecoveredStaleRef = true
+              if (recovered.effect !== 'refused' && !recovered.uncertain) {
+                recoveredStaleRef = true
+                anyRecoveredStaleRef = true
+              }
             }
           }
         }
