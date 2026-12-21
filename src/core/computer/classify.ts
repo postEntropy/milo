@@ -88,7 +88,7 @@ export function classifyComputerFailure(
   if (code === 'client_drops_background_keys' || /\bclient_drops_background_keys\b/i.test(text)) {
     return {
       category: 'client_drops_background_keys',
-      hint: `"${app}" drops background keyboard events (common for Qt 6). Use type on an editable AT-SPI ref (set_value), menu actions, or ask before retrying with delivery_mode: "foreground".`,
+      hint: `"${app}" drops background keyboard events (common for Qt 6). Stay in background by clicking AT-SPI button/control refs (action: "click" with ref), using type on an editable AT-SPI ref (set_value), or menu actions; only ask for delivery_mode: "foreground" if no AT-SPI controls can complete the task.`,
     }
   }
 

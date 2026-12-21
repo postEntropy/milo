@@ -7117,4 +7117,81 @@ describe('Computer Use capability', () => {
     expect(unexpectedNoopCategory.isError).toBe(true)
     expect(unexpectedNoopCategory.content).toContain('Status: stopped_early')
   })
+
+  it('guides client_drops_background_keys to AT-SPI button clicks and lets computer_run recover in background', async () => {
+    const classified = classifyComputerFailure(
+      { errorCode: 'client_drops_background_keys', summary: 'Background key refused.' },
+      { appName: 'omacalc', action: 'press', deliveryMode: 'background' },
+    )
+    expect(classified?.category).toBe('client_drops_background_keys')
+    expect(classified?.hint).toContain('clicking AT-SPI button/control refs')
+    expect(classified?.hint).toContain('Stay in background')
+
+    const calcWin = sampleWindow({ appName: 'omacalc', title: 'Calculator' })
+    const manager = new ComputerManager(
+      makeFakeAdapter({
+        listWindows: async () => [calcWin],
+        pressKey: async (): Promise<ComputerActionOutcome> => ({
+          effect: 'refused',
+          completion: 'not_started',
+          route: 'synthetic_events',
+          summary: 'Background key refused.',
+          errorCode: 'client_drops_background_keys',
+          error: 'background_unavailable (client_drops_background_keys): client_drops_background_keys',
+          uncertain: false,
+        }),
+        clickElement: async (): Promise<ComputerActionOutcome> => ({
+          effect: 'unverifiable',
+          completion: 'unknown',
+          route: 'accessibility',
+          summary: 'Clicked AT-SPI button.',
+          uncertain: true,
+        }),
+      }),
+    )
+    const opened = await manager.openWindow({
+      turnId: 't-bg-atspi-recover',
+      expectedWindow: calcWin,
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+
+    let seenSystem = ''
+    const provider: Provider = {
+      id: 'fake',
+      stream: async function* (req): AsyncIterable<StreamEvent> {
+        seenSystem = req.system ?? ''
+        const turnCount = req.messages.filter((m) => m.role === 'assistant').length
+        if (turnCount === 1) {
+          yield { type: 'tool-call', id: 'k1', name: 'computer_act', args: { action: 'press', key: '8' } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        if (turnCount === 2) {
+          const freshRef = manager.currentSnapshot('t-bg-atspi-recover')!.elementList[0]!.ref
+          yield { type: 'tool-call', id: 'b1', name: 'computer_act', args: { action: 'click', ref: freshRef } }
+          yield { type: 'done', finishReason: 'tool_calls' }
+          return
+        }
+        yield { type: 'text', delta: 'STATUS: COMPLETED\nClicked button 8 in background.' }
+        yield { type: 'done', finishReason: 'stop' }
+      },
+    }
+
+    const res = await executeComputerRun({
+      manager,
+      provider,
+      model: 'fake',
+      visionConfirmed: false,
+      cwd: process.cwd(),
+      turnId: 't-bg-atspi-recover',
+      goal: 'Enter 8 on the calculator in background',
+      maxSteps: 6,
+      deliveryMode: 'background',
+    })
+    expect(seenSystem).toContain('client_drops_background_keys')
+    expect(seenSystem).toContain('Qt 6 drop background keys while AT-SPI refs work directly')
+    expect(res.isError).toBe(false)
+    expect(res.content).toContain('Status: completed')
+  })
 })
