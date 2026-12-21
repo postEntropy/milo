@@ -90,4 +90,52 @@ describe('dropOldSnapshots', () => {
     expect(estimateTokens(messages)).toBeLessThan(threeSnapshots)
     expect(before).toBeGreaterThan(threeSnapshots * 3)
   })
+
+  it('keeps independent budgets for desktop, browser UI, and browser text snapshots', () => {
+    const uiSnap = (url: string) =>
+      snapshot('browser_snapshot', `${url} — "Page"\nh1: Title\n\nr1   link      "${'item '.repeat(140)}"`)
+    const textSnap = (url: string) =>
+      snapshot('browser_snapshot', `${url} — "Article"\n\n${'word '.repeat(200)}`)
+    const deskSnap = (title: string) => ({
+      role: 'tool' as const,
+      content: [
+        {
+          type: 'tool-result' as const,
+          id: 'c1',
+          name: 'computer_act',
+          content: long(title),
+          persistedContent: title,
+        },
+      ],
+    })
+
+    const messages: Message[] = [
+      uiSnap('https://ui-1.test/'),
+      textSnap('https://text-1.test/'),
+      deskSnap('desktop 1'),
+      deskSnap('desktop 2'),
+      deskSnap('desktop 3'),
+    ]
+    dropOldSnapshots(messages)
+
+    const [ui1, text1, d1, d2, d3] = bodies(messages)
+    // Desktop snapshots only evict older desktop snapshots.
+    expect(ui1).not.toContain('dropped')
+    expect(text1).not.toContain('dropped')
+    expect(d1).toContain('[desktop snapshot dropped')
+    expect(d2).toBe(long('desktop 2'))
+    expect(d3).toBe(long('desktop 3'))
+
+    // Adding more browser text reads only evicts the oldest text read, leaving UI untouched.
+    messages.push(textSnap('https://text-2.test/'), textSnap('https://text-3.test/'))
+    dropOldSnapshots(messages)
+    expect(bodies(messages)[0]).not.toContain('dropped')
+    expect(bodies(messages)[1]).toContain('[page text snapshot dropped')
+    expect(bodies(messages)[1]).toContain('mode: "text"')
+
+    // Second pass is idempotent for the text bucket as well.
+    const droppedText = bodies(messages)[1]
+    dropOldSnapshots(messages)
+    expect(bodies(messages)[1]).toBe(droppedText)
+  })
 })

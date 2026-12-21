@@ -243,34 +243,61 @@ const SNAPSHOT_CHARS = 500
  */
 export function dropOldSnapshots(messages: Message[], keep = KEEP_SNAPSHOTS_IN_CONTEXT): void {
   if (keep < 0) return
-  const snapshots: ToolResultPart[] = []
+  const buckets: Record<SnapshotBucket, ToolResultPart[]> = {
+    desktop: [],
+    browserText: [],
+    browserUi: [],
+  }
   for (const message of messages) {
     for (const part of message.content) {
-      if (part.type !== 'tool-result' || !isSnapshot(part.name)) continue
+      if (part.type !== 'tool-result') continue
+      const bucket = snapshotBucket(part)
+      if (!bucket) continue
       if (part.content.length <= SNAPSHOT_CHARS && !part.images?.length) continue
-      snapshots.push(part)
+      buckets[bucket].push(part)
     }
   }
-  for (const part of snapshots.slice(0, Math.max(0, snapshots.length - keep))) {
-    if (part.persistedContent) {
-      part.content = `${part.persistedContent}\n[desktop snapshot dropped to keep the request small — its refs are dead; call computer_snapshot if you need fresh state]`
-      delete part.images
-    } else {
-      const headline = part.content.split('\n', 1)[0] ?? ''
-      part.content = `${headline}\n[page snapshot dropped to keep the request small — its refs are dead: only the newest look's refs work, and one action spends them]`
+  for (const bucket of ['desktop', 'browserText', 'browserUi'] as const) {
+    const snapshots = buckets[bucket]
+    for (const part of snapshots.slice(0, Math.max(0, snapshots.length - keep))) {
+      if (bucket === 'desktop' && part.persistedContent) {
+        part.content = `${part.persistedContent}\n[desktop snapshot dropped to keep the request small — its refs are dead; call computer_snapshot if you need fresh state]`
+        delete part.images
+      } else if (bucket === 'browserText') {
+        const headline = part.content.split('\n', 1)[0] ?? ''
+        part.content = `${headline}\n[page text snapshot dropped to keep the request small — call browser_snapshot(mode: "text") to read it again]`
+      } else {
+        const headline = part.content.split('\n', 1)[0] ?? ''
+        part.content = `${headline}\n[page snapshot dropped to keep the request small — its refs are dead: only the newest look's refs work, and one action spends them]`
+      }
     }
   }
 }
 
-/** The tools that answer with the page or desktop window as it is, and whose answers are big. */
-function isSnapshot(name: string): boolean {
+type SnapshotBucket = 'desktop' | 'browserText' | 'browserUi'
+
+/** Partition snapshots so desktop actions, text reads, and UI snapshots do not evict each other. */
+function snapshotBucket(part: ToolResultPart): SnapshotBucket | null {
+  if (part.name === 'computer_open' || part.name === 'computer_snapshot' || part.name === 'computer_act') {
+    return 'desktop'
+  }
+  if (part.name === 'browser_open' || part.name === 'browser_act') {
+    return 'browserUi'
+  }
+  if (part.name === 'browser_snapshot') {
+    if (part.images?.length) return 'browserUi'
+    if (isBrowserElementsSnapshot(part.content)) return 'browserUi'
+    return 'browserText'
+  }
+  return null
+}
+
+function isBrowserElementsSnapshot(content: string): boolean {
   return (
-    name === 'browser_open' ||
-    name === 'browser_snapshot' ||
-    name === 'browser_act' ||
-    name === 'computer_open' ||
-    name === 'computer_snapshot' ||
-    name === 'computer_act'
+    /\nr\d+\s+[a-z]/i.test(content) ||
+    content.includes('(no interactive elements on this page)') ||
+    content.includes('(could not read the page:') ||
+    content.includes('[page snapshot dropped')
   )
 }
 
