@@ -2824,22 +2824,33 @@ function computeSnapshotDiff(
 function formatElementsTree(elements: WindowElementRef[], raw: RawWindowState): string {
   const lines: string[] = []
   for (const el of elements) {
-    const indent = '  '.repeat(Math.min(el.depth, 8))
+    const indent = ' '.repeat(Math.min(el.depth, 8))
     const parts = [`${indent}${el.ref}`, el.role]
     if (el.label) parts.push(`"${el.label.replace(/\s+/g, ' ').slice(0, 120)}"`)
     if (isSensitiveElement(el)) {
       if (el.value !== undefined && el.value !== '') parts.push('[filled]')
       parts.push(
         el.isPassword || el.role.toLowerCase().includes('password')
-          ? '<password field — Milo will not fill this>'
-          : '<sensitive field — Milo will not fill this>',
+          ? '<password — do not fill>'
+          : '<sensitive — do not fill>',
       )
     } else if (el.value !== undefined && el.value !== '') {
       parts.push(`value="${el.value.replace(/\s+/g, ' ').slice(0, 80)}"`)
     }
     if (el.enabled === false) parts.push('[disabled]')
     if (el.selected === true) parts.push('[selected]')
-    if (el.actions && el.actions.length > 0) parts.push(`[actions=${el.actions.slice(0, 6).join(',')}]`)
+    if (el.actions && el.actions.length > 0) {
+      const seenActions = new Set<string>()
+      const dedupedActions: string[] = []
+      for (const action of el.actions) {
+        const key = action.toLowerCase()
+        if (seenActions.has(key)) continue
+        seenActions.add(key)
+        dedupedActions.push(action)
+        if (dedupedActions.length >= 6) break
+      }
+      parts.push(`[actions=${dedupedActions.join(',')}]`)
+    }
     lines.push(parts.join(' '))
   }
   if (lines.length === 0 && raw.treeMarkdown) {

@@ -261,7 +261,7 @@ export function dropOldSnapshots(messages: Message[], keep = KEEP_SNAPSHOTS_IN_C
     const snapshots = buckets[bucket]
     for (const part of snapshots.slice(0, Math.max(0, snapshots.length - keep))) {
       if (bucket === 'desktop' && part.persistedContent) {
-        part.content = `${part.persistedContent}\n[desktop snapshot dropped to keep the request small — its refs are dead; call computer_snapshot if you need fresh state]`
+        part.content = `${part.persistedContent}\n[desktop snapshot dropped — refs expired]`
         delete part.images
       } else if (bucket === 'browserText') {
         const headline = part.content.split('\n', 1)[0] ?? ''

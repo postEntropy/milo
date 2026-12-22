@@ -8548,4 +8548,83 @@ describe('Computer Use capability', () => {
     expect(nonText.ok).toBe(false)
   })
 
+  it('skips redundant model screenshots for clean healthy AT-SPI unverifiable clicks only when the tree changed and deduplicates element actions', async () => {
+    const win = sampleWindow()
+    let clickCount = 0
+    const adapter = makeFakeAdapter({
+      listWindows: async () => [win],
+      getWindowState: async (_w, opts) => ({
+        snapshotId: `s-dedup-${clickCount}`,
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        degraded: false,
+        truncated: false,
+        elements: [
+          {
+            elementIndex: 0n,
+            role: 'push button',
+            depth: 1,
+            label: 'Seven',
+            enabled: true,
+            elementToken: `s-dedup-${clickCount}:0`,
+            actions: ['Press', 'Set Focus', 'press'],
+          },
+          {
+            elementIndex: 1n,
+            role: 'label',
+            depth: 1,
+            label: clickCount === 1 ? 'Status: updated' : 'Status: idle',
+            enabled: true,
+            elementToken: `s-dedup-${clickCount}:1`,
+          },
+        ],
+        ...(opts.includeScreenshot
+          ? { screenshot: { mimeType: 'image/png', data: FAKE_PNG_B64, width: 320, height: 240, frameValid: true } }
+          : {}),
+      }),
+      clickElement: async () => {
+        clickCount += 1
+        return {
+          effect: 'unverifiable',
+          completion: 'unknown',
+          route: 'accessibility',
+          summary: 'Activated Seven via AT-SPI.',
+          uncertain: true,
+        }
+      },
+    })
+    const manager = new ComputerManager(adapter)
+    const registry = createToolRegistry({ computer: manager })
+    const openTool = registry.get('computer_open')!
+    const actTool = registry.get('computer_act')!
+    const ctx = {
+      cwd: process.cwd(),
+      turnId: 't-atspi-opt',
+      computer: manager,
+      computerAllowed: true,
+      visionConfirmed: true,
+      signal: new AbortController().signal,
+    }
+    const opened = await openTool.execute({ windowId: win.windowId }, ctx)
+    expect(opened.content).toContain('[actions=Press,Set Focus]')
+    expect(opened.content).not.toContain('Press,Set Focus,press')
+
+    // Click 1: AT-SPI tree changed ('Status: idle' -> 'Status: updated') -> skips redundant screenshot.
+    const ref1 = manager.currentSnapshot('t-atspi-opt')!.elementList[0]!.ref
+    const act1 = await actTool.execute({ action: 'click', ref: ref1 }, ctx)
+    expect(act1.images).toBeUndefined()
+    expect(act1.previewImage?.data).toBe(FAKE_PNG_B64)
+
+    // Click 2: AT-SPI tree changed back -> still skips unless include_screenshot: true.
+    const ref2 = manager.currentSnapshot('t-atspi-opt')!.elementList[0]!.ref
+    const act2 = await actTool.execute({ action: 'click', ref: ref2, include_screenshot: true }, ctx)
+    expect(act2.images).toHaveLength(1)
+
+    // Click 3: AT-SPI tree did NOT change (visual-only app display) -> keeps screenshot so model can verify visually.
+    const ref3 = manager.currentSnapshot('t-atspi-opt')!.elementList[0]!.ref
+    const act3 = await actTool.execute({ action: 'click', ref: ref3 }, ctx)
+    expect(act3.images).toHaveLength(1)
+  })
 })
