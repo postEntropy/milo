@@ -10,6 +10,7 @@ import type {
 } from '@trycua/cua-driver'
 import { errorMessage } from '../../util/errors.js'
 import type { ImageMime } from '../providers/types.js'
+import { redactSecrets } from '../secrets.js'
 import { isPreDispatchRefusalCode } from './classify.js'
 import type {
   ComputerActionCompletion,
@@ -412,7 +413,8 @@ function mapEvidenceList(raw: unknown): ComputerActionEvidence[] | undefined {
           ? 'window_change'
           : null
     if (!kind) continue
-    const detail = typeof rec.detail === 'string' && rec.detail.trim() ? rec.detail.trim() : undefined
+    const rawDetail = typeof rec.detail === 'string' && rec.detail.trim() ? rec.detail.trim() : undefined
+    const detail = rawDetail ? redactSecrets(rawDetail).text : undefined
     out.push({ kind, ...(detail ? { detail } : {}) })
   }
   return out.length > 0 ? out : undefined
@@ -860,6 +862,52 @@ export function isSensitiveElement(element: {
   )
 }
 
+const TREE_SENSITIVE_VALUE_RE = /\bvalue=(?:"[^"]*"|'[^']*'|[^\s\]]+)|(?<=\s)=(?:"[^"]*"|'[^']*'|[^\s\]]+)/g
+
+/**
+ * Redacts values on sensitive accessibility tree lines and passes the full text
+ * through `redactSecrets`.
+ */
+export function sanitizeDesktopTreeText(text: string): string {
+  const sanitized = text
+    .split('\n')
+    .map((line) => {
+      if (!isSensitiveElement({ role: line, label: line })) return line
+      return line.replace(TREE_SENSITIVE_VALUE_RE, (match) =>
+        match.startsWith('value=') ? 'value=[filled]' : '=[filled]',
+      )
+    })
+    .join('\n')
+  return redactSecrets(sanitized).text
+}
+
+function redactSensitiveValues(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    return node.map(redactSensitiveValues)
+  }
+  const rec = asRecord(node)
+  if (!rec) return node
+  const next: Record<string, unknown> = {}
+  const sensitive = isSensitiveElement(rec)
+  for (const [key, value] of Object.entries(rec)) {
+    if (sensitive && key === 'value' && typeof value === 'string' && value.length > 0) {
+      next[key] = '[filled]'
+    } else {
+      next[key] = redactSensitiveValues(value)
+    }
+  }
+  return next
+}
+
+function sanitizeObservedJson(rawJson: string): string {
+  try {
+    const parsed: unknown = JSON.parse(rawJson)
+    return redactSecrets(JSON.stringify(redactSensitiveValues(parsed))).text
+  } catch {
+    return redactSecrets(rawJson).text
+  }
+}
+
 /**
  * Parses either a `callTool('get_window_state')` structured JSON payload or a
  * typed UniFFI `WindowStateOutput` into Milo's `RawWindowState`, enforcing
@@ -971,7 +1019,7 @@ export function parseWindowStatePayload(
       : undefined
 
   const rawObs = Array.isArray(parsed.observations) ? parsed.observations : []
-  const observationsText =
+  const rawObservationsText =
     rawObs.length > 0
       ? rawObs
           .slice(0, 60)
@@ -989,6 +1037,7 @@ export function parseWindowStatePayload(
           .filter(Boolean)
           .join('\n') || undefined
       : undefined
+  const observationsText = rawObservationsText ? redactSecrets(rawObservationsText).text : undefined
 
   const rawElements = Array.isArray(parsed.elements) ? parsed.elements : []
   const elements: RawWindowElement[] = []
@@ -1044,12 +1093,13 @@ export function parseWindowStatePayload(
       : typeof parsed.elementsComplete === 'boolean'
         ? parsed.elementsComplete
         : undefined
-  const treeMarkdown =
+  const rawTreeMarkdown =
     typeof parsed.tree_markdown === 'string' && parsed.tree_markdown
       ? parsed.tree_markdown
       : typeof parsed.treeMarkdown === 'string' && parsed.treeMarkdown
         ? parsed.treeMarkdown
         : undefined
+  const treeMarkdown = rawTreeMarkdown ? sanitizeDesktopTreeText(rawTreeMarkdown) : undefined
   const degradedReason =
     typeof parsed.degraded_reason === 'string' && parsed.degraded_reason.trim()
       ? parsed.degraded_reason.trim()
@@ -1074,12 +1124,13 @@ export function parseWindowStatePayload(
       : typeof parsed.sinceStatus === 'string' && parsed.sinceStatus.trim()
         ? parsed.sinceStatus.trim()
         : undefined
-  const treeDiff =
+  const rawTreeDiff =
     typeof parsed.tree_diff === 'string' && parsed.tree_diff.trim()
       ? parsed.tree_diff.trim()
       : typeof parsed.treeDiff === 'string' && parsed.treeDiff.trim()
         ? parsed.treeDiff.trim()
         : undefined
+  const treeDiff = rawTreeDiff ? sanitizeDesktopTreeText(rawTreeDiff) : undefined
   const popups = parsePopups(parsed.popups)
   const dialogs = parsePopups(parsed.dialogs)
   const rawPid = readNum(parsed.pid) ?? window.pid
@@ -1885,13 +1936,13 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
           stable: false,
           elapsedMs: 0,
           samples: 0,
-          details: result.text ? [result.text] : ['No verification output returned.'],
+          details: result.text ? [redactSecrets(result.text).text] : ['No verification output returned.'],
         }
       }
       const status = ver.status === 0 ? 'satisfied' : ver.status === 1 ? 'unsatisfied' : 'unknown'
       const details = ver.predicates.map((p) => {
         const pStatus = p.status === 0 ? 'satisfied' : p.status === 1 ? 'unsatisfied' : 'unknown'
-        return p.observedJson ? `${pStatus}: ${p.observedJson}` : pStatus
+        return p.observedJson ? `${pStatus}: ${sanitizeObservedJson(p.observedJson)}` : pStatus
       })
       return {
         status,
@@ -1957,17 +2008,24 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
 
   async clipboardReadText(signal?: AbortSignal): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
     const { sdk, driver } = await this.ensureDriver()
+    const isEmptySeatClipboard = (msg: string) => /clipboard(?: of the requested seat)? is empty/i.test(msg)
     try {
       const result = await driver.clipboardRead(
         sdk.ClipboardReadInput.new({ includeText: true }),
         signal ? { signal } : undefined,
       )
-      if (result.isError) return { ok: false, error: result.text || 'Could not read clipboard.' }
+      if (result.isError) {
+        const msg = result.text || 'Could not read clipboard.'
+        if (isEmptySeatClipboard(msg)) return { ok: true, text: '' }
+        return { ok: false, error: msg }
+      }
       const parsed = result.structuredJson ? asRecord(JSON.parse(result.structuredJson)) : null
       const text = typeof parsed?.text === 'string' ? parsed.text : ''
       return { ok: true, text }
     } catch (error) {
-      return { ok: false, error: driverErrorInfo(error).message }
+      const msg = driverErrorInfo(error).message
+      if (isEmptySeatClipboard(msg)) return { ok: true, text: '' }
+      return { ok: false, error: msg }
     }
   }
 

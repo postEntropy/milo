@@ -161,14 +161,14 @@ function makeControlledAdapter(overrides: Partial<ComputerDriverAdapter>): Compu
       deliveryMode: 'background',
       deliveredCount: 1,
     }),
-    setElementValue: async (): Promise<ComputerActionOutcome> => ({
+    setElementValue: async (_win, _token, value): Promise<ComputerActionOutcome> => ({
       effect: 'confirmed',
       completion: 'completed',
       route: 'accessibility',
       summary: 'Set value.',
       uncertain: false,
       deliveryMode: 'background',
-      evidence: [{ kind: 'value_readback', detail: 'reunião' }],
+      evidence: [{ kind: 'value_readback', detail: value }],
     }),
     typeText: async (): Promise<ComputerActionOutcome> => ({
       effect: 'confirmed',
@@ -435,12 +435,16 @@ async function runLiveScenarios(rows: BenchRow[]): Promise<void> {
           saveButtonRef = elements.find(
             (e) => e.role.includes('button') && (e.label?.includes('Save') ?? false),
           )?.ref
-          const preserved = initialElementCount === 0 || elements.length >= initialElementCount
-          const hasTokens =
-            initialElementCount === 0 ||
-            elements.every(
-              (e) => !e.elementToken || e.elementToken.startsWith(`${snap.observation.snapshot.captureId}:`),
-            )
+          if (initialElementCount === 0) {
+            return {
+              status: 'INCONCLUSIVE',
+              detail: `before=0 after=${elements.length} sinceStatus=${snap.observation.snapshot.sinceStatus ?? 'full'} (no initial elements to verify preservation)`,
+            }
+          }
+          const preserved = elements.length >= initialElementCount
+          const hasTokens = elements.every(
+            (e) => !e.elementToken || e.elementToken.startsWith(`${snap.observation.snapshot.captureId}:`),
+          )
           return {
             passed: preserved && hasTokens,
             detail: `before=${initialElementCount} after=${elements.length} sinceStatus=${snap.observation.snapshot.sinceStatus ?? 'full'}`,
@@ -637,16 +641,40 @@ async function main(): Promise<void> {
 
   rows.push(
     await runScenario('unicode: set_value preserves PT-BR accents', async () => {
-      const mgr = new ComputerManager(makeControlledAdapter({}))
-      await mgr.openWindow({ turnId: 't2', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
+      const expected = 'reunião de avaliação'
+      let received: string | undefined
+      const adapter = makeControlledAdapter({
+        setElementValue: async (_win, _token, value): Promise<ComputerActionOutcome> => {
+          received = value
+          return {
+            effect: 'confirmed',
+            completion: 'completed',
+            route: 'accessibility',
+            summary: 'Set value.',
+            uncertain: false,
+            deliveryMode: 'background',
+            evidence: [{ kind: 'value_readback', detail: value }],
+          }
+        },
+      })
+      const mgr = new ComputerManager(adapter)
+      const open = await mgr.openWindow({ turnId: 't2', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
+      if (!open.ok) return { passed: false, detail: open.error }
       const act = await mgr.act({
         turnId: 't2',
-        input: { action: 'type', ref: 'c2', text: 'reunião de avaliação' },
+        input: { action: 'type', ref: 'c2', text: expected },
         visionConfirmed: false,
       })
       if (!act.ok) return { passed: false, detail: act.error }
-      const ok = act.result.outcome.effect === 'confirmed' && act.result.outcome.evidence?.[0]?.kind === 'value_readback'
-      return { passed: ok, detail: `effect=${act.result.outcome.effect} evidence=${act.result.outcome.evidence?.length ?? 0}` }
+      const readback = act.result.outcome.evidence?.find((e) => e.kind === 'value_readback')?.detail ?? ''
+      const ok =
+        act.result.outcome.effect === 'confirmed' &&
+        received === expected &&
+        readback.includes(expected)
+      return {
+        passed: ok,
+        detail: `effect=${act.result.outcome.effect} received=${JSON.stringify(received)} readback=${JSON.stringify(readback)}`,
+      }
     }),
   )
 
@@ -667,10 +695,12 @@ async function main(): Promise<void> {
         },
       })
       const mgr = new ComputerManager(adapter)
-      await mgr.openWindow({ turnId: 't3', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
+      const open = await mgr.openWindow({ turnId: 't3', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
+      if (!open.ok) return { passed: false, detail: open.error }
+      const initialCaptureId = open.observation.snapshot.captureId
       const act = await mgr.act({ turnId: 't3', input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
       if (!act.ok) return { passed: false, detail: act.error }
-      const refreshed = act.result.snapshot !== undefined
+      const refreshed = act.result.snapshot !== null && act.result.snapshot.captureId !== initialCaptureId
       const ok = act.result.outcome.effect === 'refused' && refreshed && clicks === 1
       return { passed: ok, duplicates: Math.max(0, clicks - 1), detail: `clicks=${clicks} refreshed=${refreshed}` }
     }),
@@ -692,11 +722,14 @@ async function main(): Promise<void> {
         },
       })
       const mgr = new ComputerManager(adapter)
-      await mgr.openWindow({ turnId: 't4', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
+      const open = await mgr.openWindow({ turnId: 't4', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
+      if (!open.ok) return { passed: false, detail: open.error }
+      const initialCaptureId = open.observation.snapshot.captureId
       const act = await mgr.act({ turnId: 't4', input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
       if (!act.ok) return { passed: false, detail: act.error }
-      const ok = clicks === 1 && act.result.outcome.uncertain
-      return { passed: ok, duplicates: Math.max(0, clicks - 1), detail: `clicks=${clicks} uncertain=${act.result.outcome.uncertain}` }
+      const refreshed = act.result.snapshot !== null && act.result.snapshot.captureId !== initialCaptureId
+      const ok = clicks === 1 && act.result.outcome.uncertain && refreshed
+      return { passed: ok, duplicates: Math.max(0, clicks - 1), detail: `clicks=${clicks} uncertain=${act.result.outcome.uncertain} refreshed=${refreshed}` }
     }),
   )
 
@@ -743,12 +776,14 @@ async function main(): Promise<void> {
   console.log('')
   const passedCount = rows.filter((r) => r.status === 'PASS').length
   const failedCount = rows.filter((r) => r.status === 'FAIL').length
+  const unsupportedCount = rows.filter((r) => r.status === 'UNSUPPORTED').length
+  const inconclusiveCount = rows.filter((r) => r.status === 'INCONCLUSIVE').length
   const totalDuplicates = rows.reduce((sum, r) => sum + r.duplicates, 0)
   for (const row of rows) {
     console.log(`${row.status.padEnd(12)}  ${row.scenario.padEnd(58)} ${row.ms.toFixed(1).padStart(6)}ms  ${row.detail}`)
   }
   console.log('-------------------------------------')
-  console.log(`Passed: ${passedCount}/${rows.length} · Failed: ${failedCount} · Unsupported: ${rows.filter((r) => r.status === 'UNSUPPORTED').length} · Inconclusive: ${rows.filter((r) => r.status === 'INCONCLUSIVE').length} · Duplicate clicks: ${totalDuplicates}`)
+  console.log(`Passed: ${passedCount}/${rows.length} · Failed: ${failedCount} · Unsupported: ${unsupportedCount} · Inconclusive: ${inconclusiveCount} · Duplicate clicks: ${totalDuplicates}`)
   if (failedCount > 0 || totalDuplicates > 0) {
     process.exitCode = 1
   }

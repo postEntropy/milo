@@ -438,13 +438,13 @@ describe('runAgent', () => {
     const { requests, events } = await runRounds(6, true)
     expect(requests[3].systemDynamic).toContain('Change strategy')
     expect(requests[6].tools).toBeUndefined()
-    expect(events.at(-1)).toMatchObject({ type: 'done', finishReason: 'paused', message: expect.stringContaining('repeated actions') })
+    expect(events.at(-1)).toMatchObject({ type: 'done', finishReason: 'paused', pauseReason: 'stalled', message: expect.stringContaining('repeated actions') })
   })
 
   it('allows only a closing report after 500 rounds by default', async () => {
     const { requests, events } = await runRounds(500)
     expect(requests[500].tools).toBeUndefined()
-    expect(events.at(-1)).toEqual({ type: 'done', finishReason: 'paused', message: 'Paused after 500 steps.' })
+    expect(events.at(-1)).toEqual({ type: 'done', finishReason: 'paused', pauseReason: 'max_steps', message: 'Paused after 500 steps.' })
   })
 
   it('stops after maxSteps when the model keeps calling tools', async () => {

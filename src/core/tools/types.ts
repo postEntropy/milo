@@ -208,6 +208,8 @@ export interface ToolContext {
   browserExtension?: import('../browser/extension-bridge.js').BrowserExtensionBridge
   /** Shared desktop manager, when Computer Use is enabled. */
   computer?: ComputerManager
+  /** Default delivery mode for `computer_act`, set only inside an upfront-approved `computer_run` inner loop. */
+  computerDefaultDeliveryMode?: 'background' | 'foreground'
   /** Runs a scoped `computer_run` inner loop against the currently bound window. */
   runComputerTask?: (input: {
     turnId: string

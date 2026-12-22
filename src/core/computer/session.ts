@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { errorMessage } from '../../util/errors.js'
-import { driverErrorInfo, hyprlandPluginLimitation, hyprlandRefusalGuidance, inspectProcessA11yEnv, isSensitiveElement } from './adapter.js'
+import { driverErrorInfo, hyprlandPluginLimitation, hyprlandRefusalGuidance, inspectProcessA11yEnv, isSensitiveElement, sanitizeDesktopTreeText } from './adapter.js'
 import { classifyComputerFailure } from './classify.js'
 import {
   focusHyprlandWindow,
@@ -345,6 +345,16 @@ function missingTypeRefError(snap: BoundSnapshot | null, deliveryMode: ComputerI
     return `${base} When the accessibility tree is degraded with no editable refs, click the field and retry type with delivery_mode: "foreground" (only if the user allows bringing the window forward).`
   }
   return base
+}
+
+function cancelledOutcome(): ComputerActionOutcome {
+  return {
+    effect: 'refused',
+    completion: 'not_started',
+    route: 'driver',
+    summary: 'The desktop action was cancelled.',
+    uncertain: false,
+  }
 }
 function windowLabel(win: Pick<DiscoveredWindow, 'appName' | 'title' | 'pid' | 'windowId'>): string {
   const title = win.title.trim() ? `"${win.title.trim()}"` : '(untitled window)'
@@ -1046,6 +1056,7 @@ export class ComputerManager {
         summary: `Stopped before typing into ${element.ref}: foreground focus click was ${clickOutcome.effect} (${clickOutcome.completion}) — re-observe window state before retrying.`,
       }
     }
+    if (signal?.aborted || lease.revoked) return cancelledOutcome()
     const typeOutcome = await this.adapter.typeText(window, text, signal, { deliveryMode: 'foreground' })
     return this.maybeFallbackUnicodeType(window, element, text, typeOutcome, lease, signal)
   }
@@ -1447,6 +1458,10 @@ export class ComputerManager {
         }
       }
 
+      if (options.signal?.aborted || lease.revoked) {
+        return { ok: false, error: 'The desktop action was cancelled.' }
+      }
+
       const prevSnapshot = lease.snapshot
 
       // Expire all action references and zoom coordinates immediately before dispatching.
@@ -1462,14 +1477,17 @@ export class ComputerManager {
       let focusedInBatch = false
 
       for (let i = 0; i < steps.length; i += 1) {
+        if (options.signal?.aborted || lease.revoked) {
+          if (stepOutcomes.length === 0) {
+            return { ok: false, error: 'The desktop action was cancelled.' }
+          }
+          stoppedEarly = true
+          break
+        }
         const step = steps[i]!
         const deliveryMode: ComputerInputDeliveryMode =
           step.deliveryMode === 'foreground' ? 'foreground' : 'background'
         if (i > 0) {
-          if (options.signal?.aborted || lease.revoked) {
-            stoppedEarly = true
-            break
-          }
           const betweenCheck = await this.verifyLeaseAndWindow(options.turnId, options.signal)
           if (!betweenCheck.ok) {
             stoppedEarly = true
@@ -1748,6 +1766,8 @@ export class ComputerManager {
         // Recover typing and scrolling once when the driver proves input never started.
         // A stale click requires a new observation and an explicit action on the fresh ref.
         if (
+          !options.signal?.aborted &&
+          !lease.revoked &&
           (step.action === 'type' || step.action === 'scroll') &&
           outcome.effect === 'refused' &&
           outcome.completion === 'not_started' &&
@@ -1762,6 +1782,7 @@ export class ComputerManager {
               originalEl,
               step,
               deliveryMode,
+              lease,
               options.signal,
             )
             if (recovered) {
@@ -1862,7 +1883,13 @@ export class ComputerManager {
 
       // Optional deterministic post-action verification before returning the refreshed snapshot.
       let verification: ComputerVerifyResult | undefined
-      if (options.input.verify && this.adapter.verifyState && finalOutcome.effect !== 'refused') {
+      if (
+        options.input.verify &&
+        this.adapter.verifyState &&
+        finalOutcome.effect !== 'refused' &&
+        !options.signal?.aborted &&
+        !lease.revoked
+      ) {
         const { timeoutMs, stableSamples, ...predicate } = options.input.verify
         verification = await this.adapter.verifyState(
           currentWindow,
@@ -1999,8 +2026,10 @@ export class ComputerManager {
     originalEl: WindowElementRef,
     step: ComputerActStepInput,
     deliveryMode: ComputerInputDeliveryMode,
+    lease: TurnLease,
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome | null> {
+    if (signal?.aborted || lease.revoked) return null
     let fresh: RawWindowState
     try {
       fresh = await this.adapter.getWindowState(
@@ -2016,6 +2045,7 @@ export class ComputerManager {
     } catch {
       return null
     }
+    if (signal?.aborted || lease.revoked) return null
     if (fresh.pid !== window.pid || fresh.windowId !== window.windowId || fresh.truncated || fresh.elementsComplete === false) {
       return null
     }
@@ -2114,6 +2144,9 @@ export class ComputerManager {
     lease: TurnLease,
     signal?: AbortSignal,
   ): Promise<{ outcome: ComputerActionOutcome; reason?: never } | { outcome?: never; reason: string }> {
+    if (signal?.aborted || lease.revoked) {
+      return { reason: 'action was cancelled before reading clipboard' }
+    }
     if (!this.adapter.clipboardReadText || !this.adapter.clipboardWriteText) {
       return { reason: 'clipboard text reading or writing is unavailable' }
     }
@@ -2124,6 +2157,9 @@ export class ComputerManager {
       prevClipboard = read.text
     } catch (error) {
       return { reason: `could not read clipboard text: ${String(error)}` }
+    }
+    if (signal?.aborted || lease.revoked) {
+      return { reason: 'action was cancelled before writing clipboard' }
     }
     try {
       const write = await this.adapter.clipboardWriteText(text, signal)
@@ -2259,6 +2295,8 @@ export class ComputerManager {
               setRes.errorCode === 'stale_token' || setRes.errorCode === 'stale_bare_row'
             if (setRes.effect !== 'refused' || setRes.completion !== 'not_started' || isStaleTokenRefusal) {
               outcome = setRes
+            } else if (signal?.aborted || lease.revoked) {
+              outcome = cancelledOutcome()
             } else if (this.adapter.focusElement) {
               const focusOutcome = await this.adapter.focusElement(
                 liveWindow,
@@ -2270,6 +2308,8 @@ export class ComputerManager {
                   ...focusOutcome,
                   summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
                 }
+              } else if (signal?.aborted || lease.revoked) {
+                outcome = cancelledOutcome()
               } else {
                 const typedOutcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
                 outcome =
@@ -2331,6 +2371,8 @@ export class ComputerManager {
                 ...focusOutcome,
                 summary: `Stopped before typing into ${resolvedElement.ref}: non-activating focus was ${focusOutcome.effect} (${focusOutcome.completion}) — re-observe window state before retrying.`,
               }
+            } else if (signal?.aborted || lease.revoked) {
+              outcome = cancelledOutcome()
             } else {
               const typedOutcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
               outcome =
@@ -2435,6 +2477,7 @@ export class ComputerManager {
       return { ok: false, error: 'No desktop window is authorized for this turn. Call computer_open first.' }
     }
     const status = await this.probe(signal)
+    if (lease.revoked || signal?.aborted) return { ok: false, error: 'Desktop access ended during the window check.' }
     if (!status.available) {
       return { ok: false, error: status.reason ?? `Computer Use is unavailable: ${status.summary}` }
     }
@@ -2539,8 +2582,13 @@ export class ComputerManager {
       }
     }
 
+    const SPARSE_CONTAINER_ROLES = new Set(['window', 'frame', 'application', 'root pane'])
     const isSparse = (state: RawWindowState): boolean =>
-      !state.elements.some((e) => e.actions?.length || (e.elementToken && e.role !== 'window'))
+      !state.elements.some(
+        (e) =>
+          Boolean(e.actions?.length) ||
+          (Boolean(e.elementToken) && !SPARSE_CONTAINER_ROLES.has(e.role.trim().toLowerCase())),
+      )
 
     // GTK4, Qt6, and Electron often populate AT-SPI lazily after the first read.
     if (
@@ -2578,7 +2626,7 @@ export class ComputerManager {
     }
 
     let sinceStatus = raw.sinceStatus
-    let treeDiff = raw.treeDiff
+    let treeDiff = raw.treeDiff ? sanitizeDesktopTreeText(raw.treeDiff) : undefined
     if (diffAgainst && !query) {
       if (raw.sinceStatus === 'no_change') {
         sinceStatus = 'no_change'
@@ -2617,7 +2665,7 @@ export class ComputerManager {
       elements,
       elementList,
       treeText,
-      ...(raw.observationsText ? { observationsText: raw.observationsText } : {}),
+      ...(raw.observationsText ? { observationsText: sanitizeDesktopTreeText(raw.observationsText) } : {}),
       ...(raw.totalElementCount !== undefined ? { totalElementCount: raw.totalElementCount } : {}),
       ...(raw.returnedElementCount !== undefined ? { returnedElementCount: raw.returnedElementCount } : {}),
       ...(raw.filteredElementCount !== undefined ? { filteredElementCount: raw.filteredElementCount } : {}),
@@ -2795,7 +2843,7 @@ function formatElementsTree(elements: WindowElementRef[], raw: RawWindowState): 
     lines.push(parts.join(' '))
   }
   if (lines.length === 0 && raw.treeMarkdown) {
-    return raw.treeMarkdown.slice(0, 8000)
+    return sanitizeDesktopTreeText(raw.treeMarkdown).slice(0, 8000)
   }
   return lines.join('\n')
 }

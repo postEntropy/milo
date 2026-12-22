@@ -16,7 +16,7 @@ export interface ReasoningEnd {
 
 export type AgentDoneEvent =
   | { type: 'done'; finishReason: string }
-  | { type: 'done'; finishReason: 'paused'; message: string }
+  | { type: 'done'; finishReason: 'paused'; message: string; pauseReason?: 'max_steps' | 'stalled' }
 
 export type AgentEvent =
   | { type: 'response-waiting' }

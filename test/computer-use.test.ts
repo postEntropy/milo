@@ -8,6 +8,7 @@ import { executeComputerRun } from '../src/core/computer/runner.js'
 import { runAgent } from '../src/core/agent/loop.js'
 import { runSubagent } from '../src/core/agent/subagent.js'
 import { buildSystemPrompt } from '../src/core/agent/system.js'
+import { sanitizeDesktopTreeText } from '../src/core/computer/adapter.js'
 import {
   classifyComputerFailure,
   COMPUTER_SETUP_HELP_LABEL,
@@ -26,6 +27,7 @@ import {
   PREVIEW_MAX_LONG_EDGE,
   probeHyprlandPluginStatus,
   resolveElementClickPoint,
+  sanitizeMessagesForPersistence,
   sanitizeToolArgsForPersistence,
   isComputerToolName,
   toOutcome,
@@ -7606,4 +7608,944 @@ describe('Computer Use capability', () => {
     expect(prompt).toContain('Do not fall back to `shell_command`, Hyprland, `wtype`, or `ydotool`')
     expect(prompt).toContain('degraded with no editable `ref`s')
   })
+
+  it('clears snapshotFailed after a subsequent successful computer_act returns a fresh capture', async () => {
+    let snapCalls = 0
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win, opts) => {
+        snapCalls += 1
+        if (snapCalls === 2) throw new Error('temporary snapshot timeout')
+        return {
+          snapshotId: `s-b1-${snapCalls}`,
+          pid: win.pid,
+          windowId: win.windowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [
+            {
+              elementIndex: 0n,
+              role: 'button',
+              depth: 1,
+              elementToken: `tok-b1-${snapCalls}`,
+              label: 'Seven',
+              enabled: true,
+              actions: ['click'],
+              frame: { x: 10, y: 20, width: 40, height: 30 },
+            },
+          ],
+          degraded: false,
+          truncated: false,
+          ...(opts.includeScreenshot
+            ? { screenshot: { mimeType: 'image/png', data: FAKE_PNG_B64, width: 400, height: 500, frameValid: true } }
+            : {}),
+        }
+      },
+    })
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({ turnId: 't-b1', expectedWindow: sampleWindow(), visionConfirmed: true })
+    expect(opened.ok).toBe(true)
+
+    const provider = scriptedProvider([
+      () => [
+        { type: 'tool-call', id: 'tc-snap-fail', name: 'computer_snapshot', args: {} },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'tool-call', id: 'tc-act-ok', name: 'computer_act', args: { action: 'click', ref: manager.currentSnapshot('t-b1')!.elementList.find((e) => e.label === 'Seven')!.ref } },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'text', delta: 'Clicked Seven and verified.\nSTATUS: COMPLETED' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ])
+
+    const result = await executeComputerRun({
+      manager,
+      provider,
+      model: 'test-model',
+      visionConfirmed: true,
+      cwd: process.cwd(),
+      turnId: 't-b1',
+      goal: 'Click Seven after recovering from snapshot failure',
+      maxSteps: 5,
+      deliveryMode: 'background',
+    })
+    expect(result.isError).toBe(false)
+    expect(result.content).toContain('Status: completed')
+  })
+
+  it('allows recovery after a multi-step batch whose first step was refused before dispatch', async () => {
+    const clickElement = vi
+      .fn<NonNullable<ComputerDriverAdapter['clickElement']>>()
+      .mockResolvedValueOnce({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'accessibility',
+        summary: 'Pre-dispatch refusal.',
+        errorCode: 'stale_token',
+        uncertain: false,
+      })
+      .mockResolvedValueOnce({
+        effect: 'confirmed',
+        completion: 'completed',
+        route: 'accessibility',
+        summary: 'Clicked Seven.',
+        uncertain: false,
+      })
+    const adapter = makeFakeAdapter({ clickElement })
+    const manager = new ComputerManager(adapter)
+    expect((await manager.openWindow({ turnId: 't-b2', expectedWindow: sampleWindow(), visionConfirmed: true })).ok).toBe(true)
+    const ref = manager.currentSnapshot('t-b2')!.elementList.find((e) => e.label === 'Seven')!.ref
+
+    const provider = scriptedProvider([
+      () => [
+        {
+          type: 'tool-call',
+          id: 'tc-batch-refused',
+          name: 'computer_act',
+          args: {
+            steps: [
+              { action: 'click', ref },
+              { action: 'press', key: 'Return' },
+            ],
+          },
+        },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        {
+          type: 'tool-call',
+          id: 'tc-act-retry',
+          name: 'computer_act',
+          args: { action: 'click', ref: manager.currentSnapshot('t-b2')!.elementList.find((e) => e.label === 'Seven')!.ref },
+        },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'text', delta: 'Recovered and clicked.\nSTATUS: COMPLETED' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ])
+
+    const result = await executeComputerRun({
+      manager,
+      provider,
+      model: 'test-model',
+      visionConfirmed: true,
+      cwd: process.cwd(),
+      turnId: 't-b2',
+      goal: 'Recover from pre-dispatch refusal',
+      maxSteps: 5,
+      deliveryMode: 'background',
+    })
+    expect(clickElement).toHaveBeenCalledTimes(2)
+    expect(result.isError).toBe(false)
+    expect(result.content).toContain('Status: completed')
+  })
+
+  it('allows completion when a batch has confirmed earlier steps and a clean unverifiable last step', async () => {
+    const adapter = makeFakeAdapter({
+      clickElement: async () => ({
+        effect: 'confirmed',
+        completion: 'completed',
+        route: 'accessibility',
+        summary: 'Clicked Seven.',
+        uncertain: false,
+      }),
+      pressKey: async () => ({
+        effect: 'unverifiable',
+        completion: 'unknown',
+        route: 'hyprland_send_shortcut',
+        summary: 'Shortcut sent via Hyprland.',
+        uncertain: true,
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    expect((await manager.openWindow({ turnId: 't-b3', expectedWindow: sampleWindow(), visionConfirmed: true })).ok).toBe(true)
+    const ref = manager.currentSnapshot('t-b3')!.elementList.find((e) => e.label === 'Seven')!.ref
+
+    const provider = scriptedProvider([
+      () => [
+        {
+          type: 'tool-call',
+          id: 'tc-b3-batch',
+          name: 'computer_act',
+          args: {
+            steps: [
+              { action: 'click', ref },
+              { action: 'press', key: 'Return' },
+            ],
+          },
+        },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'tool-call', id: 'tc-b3-snap', name: 'computer_snapshot', args: {} },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'text', delta: 'Observed expected result after shortcut.\nSTATUS: COMPLETED' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ])
+
+    const result = await executeComputerRun({
+      manager,
+      provider,
+      model: 'test-model',
+      visionConfirmed: true,
+      cwd: process.cwd(),
+      turnId: 't-b3',
+      goal: 'Click and press Return then verify',
+      maxSteps: 5,
+      deliveryMode: 'background',
+    })
+    expect(result.isError).toBe(false)
+    expect(result.content).toContain('Status: completed')
+  })
+
+  it('preserves uncertain delivery and failed verification diagnostics across later snapshots and budget exhaustion', async () => {
+    const adapter = makeFakeAdapter({
+      clickElement: async () => ({
+        effect: 'unverifiable',
+        completion: 'unknown',
+        route: 'accessibility',
+        summary: 'Uncertain click failure.',
+        error: 'ipc disconnect',
+        uncertain: true,
+      }),
+    })
+    adapter.verifyState = vi.fn(async () => ({
+      status: 'unsatisfied' as const,
+      stable: true,
+      elapsedMs: 120,
+      samples: 2,
+      details: ['unsatisfied: label mismatch'],
+    }))
+    const manager = new ComputerManager(adapter)
+    expect((await manager.openWindow({ turnId: 't-b4', expectedWindow: sampleWindow(), visionConfirmed: true })).ok).toBe(true)
+    const ref = manager.currentSnapshot('t-b4')!.elementList.find((e) => e.label === 'Seven')!.ref
+
+    // Run until maxSteps is reached with an uncertain click and a subsequent snapshot + blocked retry.
+    const provider = scriptedProvider([
+      () => [
+        {
+          type: 'tool-call',
+          id: 'tc-b4-act',
+          name: 'computer_act',
+          args: { action: 'click', ref, verify: { role: 'button', label_contains: 'Result' } },
+        },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'tool-call', id: 'tc-b4-snap', name: 'computer_snapshot', args: {} },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'tool-call', id: 'tc-b4-blocked', name: 'computer_act', args: { action: 'click', ref } },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+    ])
+
+    const budgetRes = await executeComputerRun({
+      manager,
+      provider,
+      model: 'test-model',
+      visionConfirmed: true,
+      cwd: process.cwd(),
+      turnId: 't-b4',
+      goal: 'Click with verification and hit budget',
+      maxSteps: 3,
+      deliveryMode: 'background',
+    })
+    expect(budgetRes.isError).toBe(true)
+    expect(budgetRes.content).toContain('budget_exhausted (3 round limit reached; action refused or uncertain delivery; action verification failed)')
+
+    // Also verify failed verification alone is preserved even when the model later takes a snapshot and hits maxSteps.
+    const verifyFailAdapter = makeFakeAdapter()
+    verifyFailAdapter.verifyState = vi.fn(async () => ({
+      status: 'unsatisfied' as const,
+      stable: true,
+      elapsedMs: 120,
+      samples: 2,
+      details: ['unsatisfied: expected text absent'],
+    }))
+    const verifyManager = new ComputerManager(verifyFailAdapter)
+    expect((await verifyManager.openWindow({ turnId: 't-b5', expectedWindow: sampleWindow(), visionConfirmed: true })).ok).toBe(true)
+    const verifyRef = verifyManager.currentSnapshot('t-b5')!.elementList.find((e) => e.label === 'Seven')!.ref
+
+    const verifyProvider = scriptedProvider([
+      () => [
+        {
+          type: 'tool-call',
+          id: 'tc-b5-act',
+          name: 'computer_act',
+          args: { action: 'click', ref: verifyRef, verify: { role: 'text', label_contains: 'Done' } },
+        },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+      () => [
+        { type: 'tool-call', id: 'tc-b5-snap', name: 'computer_snapshot', args: {} },
+        { type: 'done', finishReason: 'tool_calls' },
+      ],
+    ])
+    const verifyBudgetRes = await executeComputerRun({
+      manager: verifyManager,
+      provider: verifyProvider,
+      model: 'test-model',
+      visionConfirmed: true,
+      cwd: process.cwd(),
+      turnId: 't-b5',
+      goal: 'Preserve verification failure across maxSteps',
+      maxSteps: 2,
+      deliveryMode: 'background',
+    })
+    expect(verifyBudgetRes.isError).toBe(true)
+    expect(verifyBudgetRes.content).toContain('budget_exhausted (2 round limit reached; action verification failed)')
+  })
+
+  it('reports stopped_early for repeated no-progress actions instead of budget_exhausted', async () => {
+    let snapCount = 0
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win) => {
+        snapCount += 1
+        if (snapCount > 1) throw new Error('repeated snapshot failure')
+        return {
+          snapshotId: 's-static',
+          pid: win.pid,
+          windowId: win.windowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [
+            {
+              elementIndex: 0n,
+              role: 'button',
+              depth: 1,
+              elementToken: 'tok-static',
+              label: 'Seven',
+              enabled: true,
+              actions: ['click'],
+            },
+          ],
+          degraded: false,
+          truncated: false,
+        }
+      },
+    })
+    const manager = new ComputerManager(adapter)
+    expect((await manager.openWindow({ turnId: 't-b6', expectedWindow: sampleWindow(), visionConfirmed: false })).ok).toBe(true)
+
+    const repeatedSteps = Array.from({ length: 8 }, (_, idx) => () => [
+      { type: 'tool-call' as const, id: `tc-rep-${idx}`, name: 'computer_snapshot', args: { query: 'Seven' } },
+      { type: 'done' as const, finishReason: 'tool_calls' as const },
+    ])
+    const result = await executeComputerRun({
+      manager,
+      provider: scriptedProvider(repeatedSteps),
+      model: 'test-model',
+      visionConfirmed: false,
+      cwd: process.cwd(),
+      turnId: 't-b6',
+      goal: 'Trigger stalled repetition detection',
+      maxSteps: 10,
+      deliveryMode: 'background',
+    })
+    expect(result.isError).toBe(true)
+    expect(result.content).toContain('stopped_early (repeated actions made no progress')
+    expect(result.content).not.toContain('budget_exhausted')
+  })
+
+  it('parses formatted STATUS lines across LF/CRLF and rejects conflicting or missing status declarations', async () => {
+    const cases: Array<{ text: string; expectedStatus: string; isError: boolean }> = [
+      { text: 'All good.\nSTATUS: COMPLETED.', expectedStatus: 'Status: completed', isError: false },
+      { text: 'Halfway.\r\nSTATUS: PARTIAL.', expectedStatus: 'Status: partial (goal not yet finished)', isError: false },
+      { text: 'Cannot proceed.\r\nSTATUS: BLOCKED.', expectedStatus: 'Status: blocked', isError: true },
+      { text: 'Done.\n**STATUS: COMPLETED.**', expectedStatus: 'Status: completed', isError: false },
+      { text: 'In progress.\n**STATUS:** PARTIAL', expectedStatus: 'Status: partial (goal not yet finished)', isError: false },
+      { text: 'Done.\n- STATUS: COMPLETED.', expectedStatus: 'Status: completed', isError: false },
+      { text: 'Done.\n`STATUS: COMPLETED`', expectedStatus: 'Status: completed', isError: false },
+      {
+        text: 'Middle note.\nSTATUS: PARTIAL\nMore text.\nSTATUS: COMPLETED',
+        expectedStatus: 'Status: stopped_early (missing or invalid completion status)',
+        isError: true,
+      },
+      {
+        text: 'Everything appears done without a status line.',
+        expectedStatus: 'Status: stopped_early (missing or invalid completion status)',
+        isError: true,
+      },
+    ]
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const c = cases[i]!
+      const manager = new ComputerManager(makeFakeAdapter())
+      const turnId = `t-c-${i}`
+      expect((await manager.openWindow({ turnId, expectedWindow: sampleWindow(), visionConfirmed: false })).ok).toBe(true)
+      const res = await executeComputerRun({
+        manager,
+        provider: scriptedProvider([
+          () => [
+            { type: 'text', delta: c.text },
+            { type: 'done', finishReason: 'stop' },
+          ],
+        ]),
+        model: 'test-model',
+        visionConfirmed: false,
+        cwd: process.cwd(),
+        turnId,
+        goal: `Status parse case ${i}`,
+        maxSteps: 3,
+        deliveryMode: 'background',
+      })
+      expect(res.content).toContain(c.expectedStatus)
+      expect(res.isError).toBe(c.isError)
+    }
+  })
+
+  it('applies authorized foreground delivery_mode before planAction inside computer_run and refuses foreground when authorized for background', async () => {
+    const noBgPointerStatus = readyStatus({
+      inputModes: {
+        accessibility: true,
+        windowScopedPointer: false,
+        xsendEvent: false,
+        hyprlandPlugin: false,
+      },
+    })
+    const clickCoordsSpy = vi.fn<ComputerDriverAdapter['clickCoordinates']>(async () => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'global_input',
+      summary: 'Clicked foreground coords.',
+      uncertain: false,
+    }))
+    const scrollSpy = vi.fn<ComputerDriverAdapter['scroll']>(async () => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'global_input',
+      summary: 'Scrolled foreground coords.',
+      uncertain: false,
+    }))
+    const typeSpy = vi.fn<ComputerDriverAdapter['typeText']>(async () => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'global_input',
+      summary: 'Typed foreground text.',
+      uncertain: false,
+    }))
+    const pressSpy = vi.fn<ComputerDriverAdapter['pressKey']>(async () => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'global_input',
+      summary: 'Pressed key.',
+      uncertain: false,
+    }))
+
+    const degradedWin = sampleWindow({ appName: 'google-chrome', title: 'Form - Google Chrome' })
+    const adapter = makeFakeAdapter({
+      status: noBgPointerStatus,
+      listWindows: async () => [degradedWin],
+      getWindowState: async (win, opts) => ({
+        snapshotId: 's-d-fg',
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        degraded: true,
+        truncated: false,
+        elements: [{ elementIndex: 0n, role: 'window', depth: 0, label: win.title, enabled: true }],
+        ...(opts.includeScreenshot
+          ? { screenshot: { mimeType: 'image/png', data: FAKE_PNG_B64, width: 400, height: 500, frameValid: true } }
+          : {}),
+      }),
+      clickCoordinates: clickCoordsSpy,
+      scroll: scrollSpy,
+      typeText: typeSpy,
+      pressKey: pressSpy,
+    })
+    adapter.zoomRegion = vi.fn(async (_win, region) => ({
+      ok: true as const,
+      mimeType: 'image/png' as const,
+      data: FAKE_PNG_B64,
+      width: 200,
+      height: 200,
+      region,
+    }))
+
+    const manager = new ComputerManager(adapter)
+    expect((await manager.openWindow({ turnId: 't-d-fg', expectedWindow: degradedWin, visionConfirmed: true })).ok).toBe(true)
+    const captureId = manager.currentSnapshot('t-d-fg')!.captureId
+
+    const fgRes = await executeComputerRun({
+      manager,
+      provider: scriptedProvider([
+        // Coordinate click with omitted delivery_mode -> foreground
+        () => [
+          { type: 'tool-call', id: 'tc-d-click', name: 'computer_act', args: { action: 'click', x: 50, y: 60, capture_id: captureId } },
+          { type: 'done', finishReason: 'tool_calls' },
+        ],
+        // Scroll with coords and omitted delivery_mode -> foreground
+        (req) => {
+          const cid = req.messages.map((m) => JSON.stringify(m)).join('\n').match(/capture_id:\s*([a-z0-9_-]+)/i)?.[1] ?? captureId
+          return [
+            { type: 'tool-call', id: 'tc-d-scroll', name: 'computer_act', args: { action: 'scroll', x: 50, y: 60, direction: 'down', capture_id: cid } },
+            { type: 'done', finishReason: 'tool_calls' },
+          ]
+        },
+        // Zoom then click from_zoom with omitted delivery_mode -> foreground
+        () => [
+          { type: 'tool-call', id: 'tc-d-zoom', name: 'computer_snapshot', args: { zoom: { x1: 20, y1: 30, x2: 120, y2: 130 } } },
+          { type: 'done', finishReason: 'tool_calls' },
+        ],
+        () => [
+          { type: 'tool-call', id: 'tc-d-zclick', name: 'computer_act', args: { action: 'click', x: 40, y: 40, from_zoom: true } },
+          { type: 'done', finishReason: 'tool_calls' },
+        ],
+        // Degraded ref-less type with omitted delivery_mode -> foreground
+        () => [
+          { type: 'tool-call', id: 'tc-d-type', name: 'computer_act', args: { action: 'type', text: 'hello' } },
+          { type: 'done', finishReason: 'tool_calls' },
+        ],
+        // Batch with omitted delivery_mode -> foreground
+        () => [
+          { type: 'tool-call', id: 'tc-d-batch', name: 'computer_act', args: { steps: [{ action: 'type', text: 'hi' }, { action: 'press', key: 'Return' }] } },
+          { type: 'done', finishReason: 'tool_calls' },
+        ],
+        () => [
+          { type: 'text', delta: 'Foreground steps done.\nSTATUS: COMPLETED' },
+          { type: 'done', finishReason: 'stop' },
+        ],
+      ]),
+      model: 'test-model',
+      visionConfirmed: true,
+      cwd: process.cwd(),
+      turnId: 't-d-fg',
+      goal: 'Execute foreground steps with omitted delivery_mode',
+      maxSteps: 8,
+      deliveryMode: 'foreground',
+    })
+    expect(fgRes.isError).toBe(false)
+    expect(fgRes.content).toContain('Status: completed')
+    expect(clickCoordsSpy).toHaveBeenCalledTimes(2)
+    expect(clickCoordsSpy).toHaveBeenCalledWith(expect.anything(), 50, 60, expect.any(String), expect.objectContaining({ deliveryMode: 'foreground' }), expect.anything())
+    expect(clickCoordsSpy).toHaveBeenCalledWith(expect.anything(), 40, 40, expect.any(String), expect.objectContaining({ deliveryMode: 'foreground', fromZoom: true }), expect.anything())
+    expect(scrollSpy).toHaveBeenCalledWith(expect.anything(), 50, 60, 'down', expect.any(Number), expect.anything(), expect.objectContaining({ deliveryMode: 'foreground' }))
+    expect(typeSpy).toHaveBeenCalledWith(expect.anything(), 'hello', expect.anything(), { deliveryMode: 'foreground' })
+    expect(pressSpy).toHaveBeenCalledWith(expect.anything(), 'Return', undefined, expect.anything(), { deliveryMode: 'foreground' })
+
+    // Explicit top-level delivery_mode: 'background' on a batch stays 'background' even inside a foreground run.
+    typeSpy.mockClear()
+    const batchBgRes = await executeComputerRun({
+      manager,
+      provider: scriptedProvider([
+        () => [
+          {
+            type: 'tool-call',
+            id: 'tc-d-bg-batch',
+            name: 'computer_act',
+            args: { delivery_mode: 'background', steps: [{ action: 'press', key: 'Return' }] },
+          },
+          { type: 'done', finishReason: 'tool_calls' },
+        ],
+        () => [
+          { type: 'text', delta: 'Batch stayed background.\nSTATUS: COMPLETED' },
+          { type: 'done', finishReason: 'stop' },
+        ],
+      ]),
+      model: 'test-model',
+      visionConfirmed: true,
+      cwd: process.cwd(),
+      turnId: 't-d-fg',
+      goal: 'Ensure explicit background batch stays background',
+      maxSteps: 3,
+      deliveryMode: 'foreground',
+    })
+    expect(batchBgRes.isError).toBe(false)
+    expect(pressSpy).toHaveBeenLastCalledWith(expect.anything(), 'Return', undefined, expect.anything(), { deliveryMode: 'background' })
+
+    // When authorized for background, omitted stays background and explicit foreground is refused.
+    const bgAdapter = makeFakeAdapter({ pressKey: pressSpy })
+    const bgManager = new ComputerManager(bgAdapter)
+    expect((await bgManager.openWindow({ turnId: 't-d-bg', expectedWindow: sampleWindow(), visionConfirmed: false })).ok).toBe(true)
+    pressSpy.mockClear()
+    const bgRefused = await executeComputerRun({
+      manager: bgManager,
+      provider: scriptedProvider([
+        () => [
+          { type: 'tool-call', id: 'tc-d-bg-omitted', name: 'computer_act', args: { action: 'press', key: 'Return' } },
+          { type: 'done', finishReason: 'tool_calls' },
+        ],
+        () => [
+          { type: 'tool-call', id: 'tc-d-bg-fg', name: 'computer_act', args: { action: 'press', key: 'Return', delivery_mode: 'foreground' } },
+          { type: 'done', finishReason: 'tool_calls' },
+        ],
+        () => [
+          { type: 'text', delta: 'Done.\nSTATUS: COMPLETED' },
+          { type: 'done', finishReason: 'stop' },
+        ],
+      ]),
+      model: 'test-model',
+      visionConfirmed: false,
+      cwd: process.cwd(),
+      turnId: 't-d-bg',
+      goal: 'Background mode refuses explicit foreground',
+      maxSteps: 4,
+      deliveryMode: 'background',
+    })
+    expect(pressSpy).toHaveBeenCalledTimes(1)
+    expect(pressSpy).toHaveBeenCalledWith(expect.anything(), 'Return', undefined, expect.anything(), { deliveryMode: 'background' })
+    expect(bgRefused.isError).toBe(true)
+    expect(bgRefused.content).toContain('action refused or uncertain delivery')
+  })
+
+  it('aborts cleanly across await boundaries during planAction, stale-token recovery, focus-and-type, and clipboard paste', async () => {
+    // 1. Abort while probe awaits inside validateBackgroundPointerRoute during planAction.
+    const clickCoordsSpy = vi.fn<ComputerDriverAdapter['clickCoordinates']>()
+    const ac1 = new AbortController()
+    const probeStatus = readyStatus({
+      inputModes: { accessibility: true, windowScopedPointer: false, xsendEvent: false, hyprlandPlugin: false },
+    })
+    let probeCalls = 0
+    const adapter1 = makeFakeAdapter({
+      status: probeStatus,
+      probe: async () => {
+        probeCalls += 1
+        if (probeCalls >= 2) ac1.abort()
+        return probeStatus
+      },
+      clickCoordinates: clickCoordsSpy,
+    })
+    const m1 = new ComputerManager(adapter1)
+    expect((await m1.openWindow({ turnId: 't-e1', expectedWindow: sampleWindow(), visionConfirmed: true })).ok).toBe(true)
+    const cid1 = m1.currentSnapshot('t-e1')!.captureId
+    const res1 = await m1.act({
+      turnId: 't-e1',
+      input: { action: 'click', x: 10, y: 20, captureId: cid1, deliveryMode: 'background' },
+      visionConfirmed: true,
+      signal: ac1.signal,
+    })
+    expect(res1.ok).toBe(false)
+    expect(clickCoordsSpy).not.toHaveBeenCalled()
+
+    // 2. Abort during getWindowState inside tryRecoverStaleToken prevents redispatching setElementValue.
+    const ac2 = new AbortController()
+    let getStateCalls = 0
+    const setValueSpy = vi
+      .fn<NonNullable<ComputerDriverAdapter['setElementValue']>>()
+      .mockResolvedValueOnce({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'accessibility',
+        summary: 'Stale token.',
+        errorCode: 'stale_token',
+        uncertain: false,
+      })
+    const adapter2 = makeFakeAdapter({
+      setElementValue: setValueSpy,
+      getWindowState: async (win) => {
+        getStateCalls += 1
+        if (getStateCalls === 2) ac2.abort()
+        return {
+          snapshotId: `s-e2-${getStateCalls}`,
+          pid: win.pid,
+          windowId: win.windowId,
+          appName: win.appName,
+          windowTitle: win.title,
+          elements: [
+            { elementIndex: 0n, role: 'text box', depth: 1, elementToken: `tok-e2-${getStateCalls}`, label: 'Expression', enabled: true },
+          ],
+          degraded: false,
+          truncated: false,
+        }
+      },
+    })
+    const m2 = new ComputerManager(adapter2)
+    expect((await m2.openWindow({ turnId: 't-e2', expectedWindow: sampleWindow(), visionConfirmed: false })).ok).toBe(true)
+    const ref2 = m2.currentSnapshot('t-e2')!.elementList[0]!.ref
+    await m2.act({
+      turnId: 't-e2',
+      input: { action: 'type', ref: ref2, text: '123', deliveryMode: 'background' },
+      visionConfirmed: false,
+      signal: ac2.signal,
+    })
+    expect(setValueSpy).toHaveBeenCalledTimes(1)
+
+    // 3. Abort after clickElement in focusAndTypeForeground prevents calling typeText.
+    const ac3 = new AbortController()
+    const typeSpy3 = vi.fn<ComputerDriverAdapter['typeText']>()
+    const adapter3 = makeFakeAdapter({
+      clickElement: async () => {
+        ac3.abort()
+        return { effect: 'confirmed', completion: 'completed', route: 'accessibility', summary: 'Focused.', uncertain: false }
+      },
+      typeText: typeSpy3,
+    })
+    const m3 = new ComputerManager(adapter3)
+    expect((await m3.openWindow({ turnId: 't-e3', expectedWindow: sampleWindow(), visionConfirmed: false })).ok).toBe(true)
+    const ref3 = m3.currentSnapshot('t-e3')!.elementList.find((e) => e.label === 'Expression')!.ref
+    await m3.act({
+      turnId: 't-e3',
+      input: { action: 'type', ref: ref3, text: 'abc', deliveryMode: 'foreground' },
+      visionConfirmed: false,
+      signal: ac3.signal,
+    })
+    expect(typeSpy3).not.toHaveBeenCalled()
+
+    // 4. Abort after clipboardReadText prevents clipboardWriteText; abort mid-paste restores prior clipboard text.
+    const chromeWin = sampleWindow({ appName: 'google-chrome', title: 'Chat - Google Chrome' })
+    const ac4a = new AbortController()
+    const writeClip4a = vi.fn(async () => ({ ok: true as const }))
+    const adapter4a = makeFakeAdapter({
+      listWindows: async () => [chromeWin],
+      getWindowState: async () => ({
+        snapshotId: 's-e4a',
+        pid: chromeWin.pid,
+        windowId: chromeWin.windowId,
+        appName: chromeWin.appName,
+        windowTitle: chromeWin.title,
+        degraded: true,
+        truncated: false,
+        elements: [{ elementIndex: 0n, role: 'window', depth: 0, label: chromeWin.title, enabled: true }],
+      }),
+      typeText: async () => ({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'global_input',
+        summary: 'Refused unicode.',
+        errorCode: 'unsupported_layout',
+        uncertain: false,
+      }),
+    })
+    adapter4a.clipboardReadText = async () => {
+      ac4a.abort()
+      return { ok: true, text: 'prior-clip' }
+    }
+    adapter4a.clipboardWriteText = writeClip4a
+    const m4a = new ComputerManager(adapter4a)
+    expect((await m4a.openWindow({ turnId: 't-e4a', expectedWindow: chromeWin, visionConfirmed: true })).ok).toBe(true)
+    await m4a.act({
+      turnId: 't-e4a',
+      input: { action: 'type', text: 'Olá!', deliveryMode: 'foreground' },
+      visionConfirmed: true,
+      signal: ac4a.signal,
+    })
+    expect(writeClip4a).not.toHaveBeenCalled()
+
+    // Mid-paste abort still restores prior clipboard text.
+    const ac4b = new AbortController()
+    let clip4b = 'original-clip'
+    const adapter4b = makeFakeAdapter({
+      listWindows: async () => [chromeWin],
+      getWindowState: async () => ({
+        snapshotId: 's-e4b',
+        pid: chromeWin.pid,
+        windowId: chromeWin.windowId,
+        appName: chromeWin.appName,
+        windowTitle: chromeWin.title,
+        degraded: true,
+        truncated: false,
+        elements: [{ elementIndex: 0n, role: 'window', depth: 0, label: chromeWin.title, enabled: true }],
+      }),
+      typeText: async () => ({
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'global_input',
+        summary: 'Refused unicode.',
+        errorCode: 'unsupported_layout',
+        uncertain: false,
+      }),
+      pressKey: async () => {
+        ac4b.abort()
+        return { effect: 'confirmed', completion: 'completed', route: 'global_input', summary: 'Pasted.', uncertain: false }
+      },
+    })
+    adapter4b.clipboardReadText = async () => ({ ok: true, text: clip4b })
+    adapter4b.clipboardWriteText = async (next) => {
+      clip4b = next
+      return { ok: true }
+    }
+    const m4b = new ComputerManager(adapter4b)
+    expect((await m4b.openWindow({ turnId: 't-e4b', expectedWindow: chromeWin, visionConfirmed: true })).ok).toBe(true)
+    await m4b.act({
+      turnId: 't-e4b',
+      input: { action: 'type', text: 'Olá!', deliveryMode: 'foreground' },
+      visionConfirmed: true,
+      signal: ac4b.signal,
+    })
+    expect(clip4b).toBe('original-clip')
+  })
+
+  it('masks synthetic sensitive values in window trees, diffs, observations, verifyState, and persisted history while keeping non-value tokens', async () => {
+    const synthPass = 'SynthPass#9941'
+    const synthOtp = '839201'
+    const sanitized = sanitizeDesktopTreeText(
+      `- password text "Password" value="${synthPass}" [actions=click,focus]\n- text box "One-time OTP code" value="${synthOtp}" [actions=click,focus]`,
+    )
+    expect(sanitized).not.toContain(synthPass)
+    expect(sanitized).not.toContain(synthOtp)
+    expect(sanitized).toContain('value=[filled]')
+    expect(sanitized).toContain('[actions=click,focus]')
+
+    const parsed = parseWindowStatePayload(
+      {
+        snapshotId: 's-f1',
+        treeMarkdown: `- password text "Password" value="${synthPass}" [actions=click,focus]`,
+        treeDiff: `+ text box "Verification OTP" value="${synthOtp}" [actions=click,focus]`,
+        observations: [
+          { role: 'password text', label: 'Password', value: synthPass },
+          { role: 'text box', label: 'Verification OTP', value: synthOtp },
+        ],
+        elements: [],
+      },
+      [],
+      sampleWindow(),
+      false,
+    )
+    expect(parsed.treeMarkdown).not.toContain(synthPass)
+    expect(parsed.treeMarkdown).toContain('[actions=click,focus]')
+    expect(parsed.treeDiff).not.toContain(synthOtp)
+    expect(parsed.treeDiff).toContain('[actions=click,focus]')
+    expect(parsed.observationsText).not.toContain(synthPass)
+    expect(parsed.observationsText).not.toContain(synthOtp)
+
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win) => ({
+        snapshotId: 's-f-mgr',
+        pid: win.pid,
+        windowId: win.windowId,
+        appName: win.appName,
+        windowTitle: win.title,
+        treeMarkdown: `- password text "Password" value="${synthPass}" [actions=click,focus]`,
+        treeDiff: `+ text box "OTP code" value="${synthOtp}" [actions=click,focus]`,
+        observationsText: `password text "Password" value="${synthPass}" [actions=click,focus]`,
+        elements: [],
+        degraded: false,
+        truncated: false,
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({ turnId: 't-f1', expectedWindow: sampleWindow(), visionConfirmed: false })
+    expect(opened.ok).toBe(true)
+    const snap = manager.currentSnapshot('t-f1')!
+    expect(snap.treeDiff ?? '').not.toContain(synthOtp)
+    expect(snap.observationsText ?? '').not.toContain(synthPass)
+
+    // Verify sanitizeObservedJson inside CuaDriverAdapter.verifyState masks sensitive JSON values.
+    const cuaAdapter = new CuaDriverAdapter({ platform: 'linux' })
+    const fakeSdk = {
+      ElementSelector: { new: (x: unknown) => x },
+      ElementPredicate: { new: (x: unknown) => x },
+      VerifyStateInput: { new: (x: unknown) => x },
+      StatePredicate: { new: (x: unknown) => x },
+    }
+    const fakeDriver = {
+      verifyState: async () => ({
+        verification: {
+          status: 1,
+          stable: true,
+          elapsedMs: 10n,
+          samples: 1n,
+          predicates: [
+            {
+              status: 1,
+              observedJson: JSON.stringify({ role: 'password text', label: 'Password', value: synthPass }),
+            },
+            {
+              status: 1,
+              observedJson: JSON.stringify({ role: 'text box', label: 'OTP Code', value: synthOtp }),
+            },
+          ],
+        },
+      }),
+    }
+    ;(cuaAdapter as unknown as { ensureDriver: () => Promise<unknown> }).ensureDriver = async () => ({
+      sdk: fakeSdk,
+      driver: fakeDriver,
+    })
+    const ver = await cuaAdapter.verifyState(sampleWindow(), { role: 'password text', labelContains: 'Password' })
+    expect(ver.details.join('\n')).not.toContain(synthPass)
+    expect(ver.details.join('\n')).not.toContain(synthOtp)
+    expect(ver.details.join('\n')).toContain('[filled]')
+
+    // Persisted messages strip sensitive computer_snapshot contents.
+    const persisted = sanitizeMessagesForPersistence([
+      {
+        role: 'tool',
+        content: [
+          {
+            type: 'tool-result',
+            id: 'tr-f1',
+            name: 'computer_snapshot',
+            content: `Password value="${synthPass}" OTP="${synthOtp}"`,
+            persistedContent: 'Snapshot captured.',
+          },
+        ],
+      },
+    ])
+    expect(JSON.stringify(persisted)).not.toContain(synthPass)
+    expect(JSON.stringify(persisted)).not.toContain(synthOtp)
+  })
+
+  it('marks a Linux AT-SPI root frame-only tree as degraded so foreground ref-less typing is allowed', async () => {
+    const win = sampleWindow({ appName: 'electron', title: 'Degraded Electron' })
+    const adapter = makeFakeAdapter({
+      listWindows: async () => [win],
+      getWindowState: async () => ({
+        windowId: win.windowId,
+        pid: win.pid,
+        appName: win.appName,
+        windowTitle: win.title,
+        snapshotId: 's-frame-only',
+        degraded: false,
+        truncated: false,
+        elements: [
+          {
+            elementIndex: 0n,
+            role: 'frame',
+            depth: 0,
+            label: win.title,
+            enabled: true,
+            elementToken: 's-frame-only:0',
+          },
+        ],
+      }),
+    })
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({ turnId: 't-frame-only', expectedWindow: win, visionConfirmed: true })
+    expect(opened.ok).toBe(true)
+    if (opened.ok) {
+      expect(opened.observation.snapshot.degraded).toBe(true)
+    }
+    const fgPlan = await manager.planAction('t-frame-only', {
+      action: 'type',
+      text: 'Olá',
+      deliveryMode: 'foreground',
+    })
+    expect(fgPlan.ok).toBe(true)
+  })
+
+  it('treats an empty Wayland seat clipboard as empty text while still refusing non-text clipboard errors', async () => {
+    const cuaAdapter = new CuaDriverAdapter()
+    const fakeSdk = {
+      ClipboardReadInput: { new: (x: unknown) => x },
+    }
+    let response: { isError: boolean; text?: string; structuredJson?: string } = {
+      isError: true,
+      text: 'Clipboard read is unavailable: The clipboard of the requested seat is empty',
+    }
+    ;(cuaAdapter as unknown as { ensureDriver: () => Promise<unknown> }).ensureDriver = async () => ({
+      sdk: fakeSdk,
+      driver: { clipboardRead: async () => response },
+    })
+
+    expect(await cuaAdapter.clipboardReadText()).toEqual({ ok: true, text: '' })
+
+    response = {
+      isError: true,
+      text: 'Clipboard read is unavailable: No suitable type of content copied',
+    }
+    const nonText = await cuaAdapter.clipboardReadText()
+    expect(nonText.ok).toBe(false)
+  })
+
 })

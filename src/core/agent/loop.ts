@@ -7,6 +7,7 @@ import {
   isComputerToolName,
   toActInput,
   validateComputerRunArgs,
+  withDefaultDeliveryMode,
   type ComputerActArgs,
 } from '../computer/tools.js'
 import { saveImage } from '../images.js'
@@ -723,10 +724,11 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
     messages.push({ role: 'assistant', content: [...closingThoughts, { type: 'text', text: closing }] })
   }
 
+  const pauseReason = stalled ? 'stalled' : 'max_steps'
   const pause = stalled
     ? 'Paused because repeated actions returned the same result.'
     : `Paused after ${maxSteps} ${maxSteps === 1 ? 'step' : 'steps'}.`
-  yield { type: 'done', finishReason: 'paused', message: closing ? pause : `${pause} No final answer was available.` }
+  yield { type: 'done', finishReason: 'paused', pauseReason, message: closing ? pause : `${pause} No final answer was available.` }
   } finally {
     if (trackTurnJobs) {
       jobs!.endTurn(turnId!, { aborted: Boolean(options.signal?.aborted || toolContext.signal.aborted) })
@@ -1016,7 +1018,10 @@ async function executeCall(
       }
     }
   } else if (call.name === 'computer_act' && call.args && typeof call.args === 'object' && context.computer && context.turnId) {
-    const planned = await context.computer.planAction(context.turnId, toActInput(call.args as ComputerActArgs), context.signal)
+    const actArgs = context.computerDefaultDeliveryMode
+      ? withDefaultDeliveryMode(call.args as ComputerActArgs, context.computerDefaultDeliveryMode)
+      : (call.args as ComputerActArgs)
+    const planned = await context.computer.planAction(context.turnId, toActInput(actArgs), context.signal)
     if (!planned.ok) {
       return { content: planned.error, isError: true }
     }

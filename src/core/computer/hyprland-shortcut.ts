@@ -14,6 +14,32 @@ const FOCUS_POLL_TIMEOUT_MS = 400
 const FOCUS_POLL_INTERVAL_MS = 50
 const FOCUS_SETTLE_DELAY_MS = 50
 
+const PRE_SEND_SPAWN_CODES = new Set(['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR', 'EISDIR'])
+const PRE_SEND_HYPRCTL_RE =
+  /\b(?:couldn't connect to|hyprland_instance_signature not set|invalid dispatcher|expected a dispatcher|unknown request|window not found|no such window|invalid window|invalid address)\b|send_shortcut:[^\n]*(?:invalid|unknown|missing|bad)/i
+
+function isPreSendHyprctlFailure(error: unknown, stdout: string, stderr: string): boolean {
+  const errObj =
+    error && typeof error === 'object'
+      ? (error as { name?: unknown; code?: unknown; killed?: unknown; signal?: unknown })
+      : null
+  if (
+    errObj?.name === 'AbortError' ||
+    errObj?.code === 'ABORT_ERR' ||
+    errObj?.code === 'ETIMEDOUT' ||
+    errObj?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ||
+    errObj?.killed === true ||
+    (typeof errObj?.signal === 'string' && errObj.signal.length > 0)
+  ) {
+    return false
+  }
+  if (typeof errObj?.code === 'string' && PRE_SEND_SPAWN_CODES.has(errObj.code)) {
+    return true
+  }
+  const combined = `${stdout}\n${stderr}`.trim()
+  return combined.length > 0 && PRE_SEND_HYPRCTL_RE.test(combined)
+}
+
 export type HyprlandWorkspaceInfo = {
   activeWorkspaceId: number | null
   windowWorkspaceId: number | null
@@ -301,12 +327,18 @@ export const focusHyprlandWindow: HyprlandWindowFocuser = async (window, signal)
   if (!formatted.ok) return formatted
   const targetAddr = formatted.hexAddress.toLowerCase()
 
+  if (signal?.aborted) {
+    return { ok: false, error: 'Hyprland focus was aborted.' }
+  }
   try {
     const activeWindowRaw = await queryHyprlandJson(['activewindow', '-j'], signal)
     if (matchesHyprlandWindow(activeWindowRaw, targetAddr, window.pid)) {
       return { ok: true, alreadyFocused: true }
     }
   } catch {
+    if (signal?.aborted) {
+      return { ok: false, error: 'Hyprland focus was aborted.' }
+    }
     // Continue to dispatch when pre-check fails.
   }
 
@@ -328,6 +360,9 @@ export const focusHyprlandWindow: HyprlandWindowFocuser = async (window, signal)
   }
 
   if (!dispatched) {
+    if (signal?.aborted) {
+      return { ok: false, error: 'Hyprland focus was aborted.' }
+    }
     try {
       const { stdout, stderr } = await execFileAsync('hyprctl', ['dispatch', ...formatted.classicArgs], {
         timeout: DISPATCH_TIMEOUT_MS,
@@ -360,6 +395,9 @@ export const focusHyprlandWindow: HyprlandWindowFocuser = async (window, signal)
         if (matchesHyprlandWindow(settledWindow, targetAddr, window.pid)) return { ok: true }
       }
     } catch {
+      if (signal?.aborted) {
+        return { ok: false, error: 'Hyprland focus check was aborted.' }
+      }
       // Keep polling until deadline.
     }
     const remaining = deadline - Date.now()
@@ -388,6 +426,7 @@ export const sendHyprlandShortcut: HyprlandShortcutSender = async (window, key, 
   if (signal?.aborted) return { ok: false, error: 'Hyprland shortcut was cancelled before dispatch.' }
 
   let failure: string
+  let preSend = false
   try {
     const { stdout, stderr } = await execFileAsync('hyprctl', ['dispatch', formatted.luaArg], {
       timeout: DISPATCH_TIMEOUT_MS,
@@ -408,8 +447,19 @@ export const sendHyprlandShortcut: HyprlandShortcutSender = async (window, key, 
       }
     }
     failure = `${stdout}\n${stderr}`.trim() || 'unexpected output'
+    preSend = isPreSendHyprctlFailure(null, stdout, stderr)
   } catch (error) {
+    const errRec =
+      error && typeof error === 'object'
+        ? (error as { stdout?: unknown; stderr?: unknown })
+        : null
+    const stdout = typeof errRec?.stdout === 'string' ? errRec.stdout : ''
+    const stderr = typeof errRec?.stderr === 'string' ? errRec.stderr : ''
     failure = errorMessage(error)
+    preSend = isPreSendHyprctlFailure(error, stdout, stderr)
+  }
+  if (preSend) {
+    return { ok: false, error: `hyprctl send_shortcut refused: ${failure}` }
   }
   // Once hyprctl starts, a failed response cannot establish that nothing was sent.
   return {
