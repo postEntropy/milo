@@ -179,6 +179,16 @@ async function queryHyprlandJson(args: string[], signal?: AbortSignal): Promise<
   return JSON.parse(stdout)
 }
 
+function matchesHyprlandWindow(value: unknown, targetAddress: string, pid: number): boolean {
+  if (!value || typeof value !== 'object') return false
+  const candidate = value as { address?: unknown; pid?: unknown }
+  return (
+    typeof candidate.address === 'string' &&
+    candidate.address.toLowerCase() === targetAddress &&
+    candidate.pid === pid
+  )
+}
+
 function isHyprctlOk(stdout: string, stderr: string): boolean {
   const combined = `${stdout}\n${stderr}`.trim()
   return stdout.trim().startsWith('ok') && !/^(error|warning):/im.test(combined)
@@ -205,10 +215,6 @@ export const inspectHyprlandWindowWorkspace: HyprlandWorkspaceInspector = async 
       activeWorkspaceRaw && typeof activeWorkspaceRaw === 'object'
         ? (activeWorkspaceRaw as { id?: unknown })
         : null
-    const activeWindow =
-      activeWindowRaw && typeof activeWindowRaw === 'object'
-        ? (activeWindowRaw as { address?: unknown })
-        : null
     const clients = Array.isArray(clientsRaw) ? clientsRaw : []
     const monitors = Array.isArray(monitorsRaw) ? monitorsRaw : []
     const matchedClient = clients.find(
@@ -219,8 +225,7 @@ export const inspectHyprlandWindowWorkspace: HyprlandWorkspaceInspector = async 
         at?: unknown
         size?: unknown
       } =>
-        Boolean(entry && typeof entry === 'object' && typeof (entry as { address?: unknown }).address === 'string') &&
-        (entry as { address: string }).address.toLowerCase() === targetAddr,
+        matchesHyprlandWindow(entry, targetAddr, window.pid),
     )
 
     const activeWorkspaceId = parseNumericId(activeWorkspace?.id)
@@ -266,8 +271,7 @@ export const inspectHyprlandWindowWorkspace: HyprlandWorkspaceInspector = async 
       x !== null && y !== null && width !== null && height !== null && width > 0 && height > 0
         ? { x, y, width, height }
         : undefined
-    const focused =
-      typeof activeWindow?.address === 'string' && activeWindow.address.toLowerCase() === targetAddr
+    const focused = matchesHyprlandWindow(activeWindowRaw, targetAddr, window.pid)
     const differentWorkspace =
       activeWorkspaceId !== null && windowWorkspaceId !== null && activeWorkspaceId !== windowWorkspaceId
 
@@ -299,11 +303,7 @@ export const focusHyprlandWindow: HyprlandWindowFocuser = async (window, signal)
 
   try {
     const activeWindowRaw = await queryHyprlandJson(['activewindow', '-j'], signal)
-    const activeAddress =
-      activeWindowRaw && typeof activeWindowRaw === 'object'
-        ? (activeWindowRaw as { address?: unknown }).address
-        : undefined
-    if (typeof activeAddress === 'string' && activeAddress.toLowerCase() === targetAddr) {
+    if (matchesHyprlandWindow(activeWindowRaw, targetAddr, window.pid)) {
       return { ok: true, alreadyFocused: true }
     }
   } catch {
@@ -354,13 +354,10 @@ export const focusHyprlandWindow: HyprlandWindowFocuser = async (window, signal)
     }
     try {
       const activeWindowRaw = await queryHyprlandJson(['activewindow', '-j'], signal)
-      const activeAddress =
-        activeWindowRaw && typeof activeWindowRaw === 'object'
-          ? (activeWindowRaw as { address?: unknown }).address
-          : undefined
-      if (typeof activeAddress === 'string' && activeAddress.toLowerCase() === targetAddr) {
+      if (matchesHyprlandWindow(activeWindowRaw, targetAddr, window.pid)) {
         await delay(FOCUS_SETTLE_DELAY_MS, undefined, { signal })
-        return { ok: true }
+        const settledWindow = await queryHyprlandJson(['activewindow', '-j'], signal)
+        if (matchesHyprlandWindow(settledWindow, targetAddr, window.pid)) return { ok: true }
       }
     } catch {
       // Keep polling until deadline.
@@ -388,28 +385,43 @@ export const sendHyprlandShortcut: HyprlandShortcutSender = async (window, key, 
   const formatted = formatHyprlandShortcutArgs(window.windowId, key, modifiers)
   if (!formatted.ok) return formatted
 
+  if (signal?.aborted) return { ok: false, error: 'Hyprland shortcut was cancelled before dispatch.' }
+
+  let failure: string
   try {
     const { stdout, stderr } = await execFileAsync('hyprctl', ['dispatch', formatted.luaArg], {
       timeout: DISPATCH_TIMEOUT_MS,
       maxBuffer: DISPATCH_MAX_BUFFER,
       signal,
     })
-    const combined = `${stdout}\n${stderr}`.trim()
-    if (!isHyprctlOk(stdout, stderr)) {
-      return { ok: false, error: `hyprctl send_shortcut failed: ${combined || 'unexpected output'}` }
+    if (isHyprctlOk(stdout, stderr)) {
+      return {
+        ok: true,
+        outcome: {
+          effect: 'unverifiable',
+          completion: 'unknown',
+          route: 'hyprland_send_shortcut',
+          summary: `Dispatched ${formatted.label} to "${window.title || window.appName}" via Hyprland send_shortcut.`,
+          uncertain: true,
+          hint: 'Hyprland accepted the shortcut dispatch, but app delivery was not confirmed. Inspect the refreshed window state before repeating.',
+        },
+      }
     }
-    return {
-      ok: true,
-      outcome: {
-        effect: 'unverifiable',
-        completion: 'unknown',
-        route: 'hyprland_send_shortcut',
-        summary: `Dispatched ${formatted.label} to "${window.title || window.appName}" via Hyprland send_shortcut.`,
-        uncertain: true,
-        hint: 'Hyprland accepted the shortcut dispatch, but app delivery was not confirmed. Inspect the refreshed window state before repeating.',
-      },
-    }
+    failure = `${stdout}\n${stderr}`.trim() || 'unexpected output'
   } catch (error) {
-    return { ok: false, error: `hyprctl send_shortcut failed: ${errorMessage(error)}` }
+    failure = errorMessage(error)
+  }
+  // Once hyprctl starts, a failed response cannot establish that nothing was sent.
+  return {
+    ok: true,
+    outcome: {
+      effect: 'unverifiable',
+      completion: 'unknown',
+      route: 'hyprland_send_shortcut',
+      summary: 'Hyprland shortcut delivery could not be verified.',
+      error: `hyprctl send_shortcut failed: ${failure}`,
+      uncertain: true,
+      hint: 'Inspect the refreshed window state before repeating the shortcut.',
+    },
   }
 }

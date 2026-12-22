@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { errorMessage } from '../../util/errors.js'
-import { driverErrorInfo, hyprlandPluginLimitation, hyprlandRefusalGuidance, inspectProcessA11yEnv } from './adapter.js'
+import { driverErrorInfo, hyprlandPluginLimitation, hyprlandRefusalGuidance, inspectProcessA11yEnv, isSensitiveElement } from './adapter.js'
 import { classifyComputerFailure } from './classify.js'
 import {
   focusHyprlandWindow,
@@ -68,6 +68,7 @@ interface TurnLease {
   nextRef: number
   /** Child popup/dialog windowIds explicitly reported by the driver for the bound window's pid. */
   allowedChildWindowIds: Set<string>
+  unsupportedLayoutWindows: Set<string>
   lastZoom?: {
     zoomId: string
     windowId: string
@@ -178,7 +179,6 @@ export interface ComputerActResult {
   insufficientEvidence?: string
 }
 
-const PASSWORD_PATTERN = /\b(password|passcode|pin|secret|otp|one[- ]time|cvv|cvc|card number)\b/i
 const INPUT_ROUTE_REFUSAL_RE = /background|input[_ -]?route|hyprland|wayland|compositor|plugin|unsupported|no[_ -]?route|shortcut|synthetic|client_xwayland|client_not_bound|client_drops_background_keys|primary_target_busy|stale_target|popup_keyboard_grab|window_not_key/i
 const WORKSPACE_REFUSAL_RE = /primary_target_busy|foreground_unavailable|background_unavailable|foreground_primary_binding/i
 const FOREGROUND_PRIMARY_BINDING_RE = /\bforeground_primary_binding\b/i
@@ -327,14 +327,6 @@ function isEditableTextElement(el: WindowElementRef): boolean {
   return EDITABLE_TEXT_ROLES.has(el.role.trim().toLowerCase())
 }
 
-function isSensitiveElement(el: WindowElementRef): boolean {
-  if (el.isPassword === true) return true
-  const role = el.role.toLowerCase()
-  if (role.includes('password')) return true
-  const label = (el.label ?? '').toLowerCase()
-  return PASSWORD_PATTERN.test(label)
-}
-
 function windowLabel(win: Pick<DiscoveredWindow, 'appName' | 'title' | 'pid' | 'windowId'>): string {
   const title = win.title.trim() ? `"${win.title.trim()}"` : '(untitled window)'
   return `${title} (${win.appName}, pid ${win.pid}, id ${win.windowId})`
@@ -417,7 +409,6 @@ export class ComputerManager {
   private pendingOpens = new Map<string, PendingOpenTarget>()
   private pendingActions = new Map<string, { planned: PlannedActionCheck; requireTitleMatch: boolean }>()
   private queue: Promise<void> = Promise.resolve()
-  private foregroundKeysUnsupportedLayout = false
   private readonly hyprlandShortcut: HyprlandShortcutSender
   private readonly hyprlandFallbackAvailable: () => boolean
   private readonly hyprlandWindowFocuser: HyprlandWindowFocuser
@@ -985,9 +976,12 @@ export class ComputerManager {
     element: WindowElementRef,
     text: string,
     outcome: ComputerActionOutcome,
+    lease: TurnLease,
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome> {
     if (
+      !signal?.aborted &&
+      !lease.revoked &&
       outcome.effect === 'refused' &&
       outcome.completion === 'not_started' &&
       Array.from(text).some((ch) => (ch.codePointAt(0) ?? 0) > 0x7f) &&
@@ -996,7 +990,7 @@ export class ComputerManager {
         [outcome.errorCode, outcome.error, outcome.summary].join(' '),
       )
     ) {
-      const pasted = await this.tryTypeUnicodeViaClipboard(window, text, signal)
+      const pasted = await this.tryTypeUnicodeViaClipboard(window, text, lease, signal)
       if (pasted.outcome) return pasted.outcome
       const detail = `clipboard paste unavailable: ${pasted.reason}`
       return { ...outcome, summary: `${outcome.summary} (${detail})`, error: `${outcome.error ?? outcome.summary} (${detail})` }
@@ -1008,6 +1002,7 @@ export class ComputerManager {
     window: DiscoveredWindow,
     element: WindowElementRef,
     text: string,
+    lease: TurnLease,
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome> {
     const clickOutcome = await this.adapter.clickElement(
@@ -1023,7 +1018,7 @@ export class ComputerManager {
       }
     }
     const typeOutcome = await this.adapter.typeText(window, text, signal, { deliveryMode: 'foreground' })
-    return this.maybeFallbackUnicodeType(window, element, text, typeOutcome, signal)
+    return this.maybeFallbackUnicodeType(window, element, text, typeOutcome, lease, signal)
   }
 
   private async validateBackgroundPointerRoute(
@@ -1238,6 +1233,7 @@ export class ComputerManager {
         snapshot: null,
         nextRef: 1,
         allowedChildWindowIds: new Set<string>(),
+        unsupportedLayoutWindows: new Set(),
         revoked: false,
       }
       this.leases.set(options.turnId, lease)
@@ -1486,6 +1482,7 @@ export class ComputerManager {
           currentWindow,
           prevSnapshot,
           step,
+          lease,
           options.signal,
         )
         if (!stepResult.ok) {
@@ -1525,6 +1522,7 @@ export class ComputerManager {
             currentWindow,
             prevSnapshot,
             { ...step, deliveryMode: 'background' },
+            lease,
             options.signal,
           )
           if (options.signal?.aborted || lease.revoked) {
@@ -1543,6 +1541,7 @@ export class ComputerManager {
           } else if (
             step.action === 'press' &&
             this.hyprlandFallbackAvailable() &&
+            !lease.unsupportedLayoutWindows.has(currentWindow.windowId) &&
             fallbackRes.ok &&
             fallbackRes.outcome.effect === 'refused' &&
             fallbackRes.outcome.completion === 'not_started'
@@ -1620,7 +1619,13 @@ export class ComputerManager {
               )
               const shot = prevSnapshot?.screenshot
               const hasValidShotDims = Boolean(shot && shot.width > 0 && shot.height > 0)
-              if (wsInfo?.focused !== true || wsInfo.differentWorkspace) {
+              if (
+                wsInfo?.focused !== true ||
+                wsInfo.differentWorkspace ||
+                wsInfo.activeWorkspaceId === null ||
+                wsInfo.windowWorkspaceId === null ||
+                wsInfo.activeWorkspaceId !== wsInfo.windowWorkspaceId
+              ) {
                 desktopFallbackReason = 'window is not focused on the active workspace'
               } else if (wsInfo.monitorId !== 0 || !hasValidPrimaryMonitorBounds || !monitorBounds) {
                 desktopFallbackReason =
@@ -1710,9 +1715,10 @@ export class ComputerManager {
           }
         }
 
-        // Safe single-shot stale_token recovery: only when the SDK explicitly proved
-        // the action never started and exactly one non-sensitive element matches role + label.
+        // Recover typing and scrolling once when the driver proves input never started.
+        // A stale click requires a new observation and an explicit action on the fresh ref.
         if (
+          (step.action === 'type' || step.action === 'scroll') &&
           outcome.effect === 'refused' &&
           outcome.completion === 'not_started' &&
           (outcome.errorCode === 'stale_token' || outcome.errorCode === 'stale_bare_row') &&
@@ -1907,21 +1913,15 @@ export class ComputerManager {
           const typedText = steps[0]!.text
           const normRole = originalEl.role.trim().toLowerCase()
           const prevLabel = (originalEl.label ?? '').trim().toLowerCase()
-          const roleMatches = fresh.snapshot.elementList.filter(
-            (el) => !isSensitiveElement(el) && el.role.trim().toLowerCase() === normRole,
+          const candidates = fresh.snapshot.elementList.filter(
+            (el) =>
+              el.elementIndex === originalEl.elementIndex &&
+              el.depth === originalEl.depth &&
+              el.role.trim().toLowerCase() === normRole &&
+              (el.label ?? '').trim().toLowerCase() === prevLabel,
           )
-          let candidates = prevLabel
-            ? roleMatches.filter((el) => (el.label ?? '').trim().toLowerCase() === prevLabel)
-            : roleMatches.filter(
-                (el) => el.elementIndex === originalEl.elementIndex && el.depth === originalEl.depth,
-              )
-          if (candidates.length > 1) {
-            const byIdentity = candidates.filter(
-              (el) => el.elementIndex === originalEl.elementIndex && el.depth === originalEl.depth,
-            )
-            if (byIdentity.length > 0) candidates = byIdentity
-          }
-          const refreshedValue = candidates.length === 1 ? candidates[0]!.value : undefined
+          const candidate = candidates.length === 1 ? candidates[0] : undefined
+          const refreshedValue = candidate && !isSensitiveElement(candidate) ? candidate.value : undefined
           const originalValue = originalEl.value ?? ''
           const typedAdded =
             typeof refreshedValue === 'string' &&
@@ -1971,10 +1971,6 @@ export class ComputerManager {
     deliveryMode: ComputerInputDeliveryMode,
     signal?: AbortSignal,
   ): Promise<ComputerActionOutcome | null> {
-    if (step.action === 'click' && /\b(delete|remove|erase|trash|send|submit|pay|buy|confirm|approve|purchase|excluir|apagar|remover|lixeira|enviar|submeter|pagar|comprar|confirmar|aprovar)\b/i.test(
-      (originalEl.label ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, ''),
-    )) return null
-
     let fresh: RawWindowState
     try {
       fresh = await this.adapter.getWindowState(
@@ -1999,7 +1995,7 @@ export class ComputerManager {
       (el) =>
         Boolean(el.elementToken) &&
         el.enabled !== false &&
-        !isSensitiveElement({ ...el, ref: '' }) &&
+        !isSensitiveElement(el) &&
         el.role.trim().toLowerCase() === normRole &&
         (el.label ?? '').trim().toLowerCase() === normLabel,
     )
@@ -2007,14 +2003,7 @@ export class ComputerManager {
     const token = matches[0]!.elementToken!
     try {
       let outcome: ComputerActionOutcome
-      if (step.action === 'click') {
-        outcome = await this.adapter.clickElement(
-          window,
-          token,
-          { button: step.button, count: step.count, deliveryMode },
-          signal,
-        )
-      } else if (step.action === 'type' && this.adapter.setElementValue && step.text !== undefined) {
+      if (step.action === 'type' && this.adapter.setElementValue && step.text !== undefined) {
         outcome = await this.adapter.setElementValue(window, token, step.text, signal, { deliveryMode })
       } else if (step.action === 'scroll' && step.direction) {
         outcome = await this.adapter.scroll(
@@ -2049,9 +2038,50 @@ export class ComputerManager {
     }
   }
 
+  private async pressWindowKey(
+    window: DiscoveredWindow,
+    key: string,
+    modifiers: string[] | undefined,
+    deliveryMode: ComputerInputDeliveryMode,
+    lease: TurnLease,
+    signal?: AbortSignal,
+  ): Promise<ComputerActionOutcome> {
+    const canUseShortcut = deliveryMode === 'foreground' && this.hyprlandFallbackAvailable()
+    const triedShortcut = canUseShortcut && lease.unsupportedLayoutWindows.has(window.windowId)
+    if (triedShortcut && !signal?.aborted && !lease.revoked) {
+      const shortcut = await this.hyprlandShortcut(window, key, modifiers, signal)
+      if (shortcut.ok) return shortcut.outcome
+    }
+    if (signal?.aborted || lease.revoked) {
+      return {
+        effect: 'refused',
+        completion: 'not_started',
+        route: 'driver',
+        summary: 'The desktop action was cancelled.',
+        uncertain: false,
+      }
+    }
+    const outcome = await this.adapter.pressKey(window, key, modifiers, signal, { deliveryMode })
+    if (
+      canUseShortcut &&
+      !triedShortcut &&
+      !signal?.aborted &&
+      !lease.revoked &&
+      outcome.effect === 'refused' &&
+      outcome.completion === 'not_started' &&
+      /unsupported_layout/i.test([outcome.errorCode, outcome.error, outcome.summary].join(' '))
+    ) {
+      lease.unsupportedLayoutWindows.add(window.windowId)
+      const shortcut = await this.hyprlandShortcut(window, key, modifiers, signal)
+      if (shortcut.ok) return shortcut.outcome
+    }
+    return outcome
+  }
+
   private async tryTypeUnicodeViaClipboard(
     window: DiscoveredWindow,
     text: string,
+    lease: TurnLease,
     signal?: AbortSignal,
   ): Promise<{ outcome: ComputerActionOutcome; reason?: never } | { outcome?: never; reason: string }> {
     if (!this.adapter.clipboardReadText || !this.adapter.clipboardWriteText) {
@@ -2075,17 +2105,7 @@ export class ComputerManager {
     let pasteOutcome: ComputerActionOutcome
     let restoreFailure: string | undefined
     try {
-      pasteOutcome = await this.adapter.pressKey(window, 'v', ['ctrl'], signal, { deliveryMode: 'foreground' })
-      if (
-        pasteOutcome.effect === 'refused' &&
-        pasteOutcome.completion === 'not_started' &&
-        this.hyprlandFallbackAvailable() &&
-        /unsupported_layout/i.test([pasteOutcome.errorCode, pasteOutcome.error, pasteOutcome.summary].join(' '))
-      ) {
-        this.foregroundKeysUnsupportedLayout = true
-        const fallback = await this.hyprlandShortcut(window, 'v', ['ctrl'], signal)
-        if (fallback.ok) pasteOutcome = fallback.outcome
-      }
+      pasteOutcome = await this.pressWindowKey(window, 'v', ['ctrl'], 'foreground', lease, signal)
       dispatchedPaste = pasteOutcome.effect !== 'refused'
     } finally {
       const restoreSignal = AbortSignal.timeout(1000)
@@ -2123,6 +2143,7 @@ export class ComputerManager {
     liveWindow: DiscoveredWindow,
     prevSnapshot: BoundSnapshot | null,
     step: ComputerActStepInput,
+    lease: TurnLease,
     signal?: AbortSignal,
   ): Promise<{ ok: true; outcome: ComputerActionOutcome; usedPixelCoords: boolean } | { ok: false; error: string }> {
     const trimmedRef = step.ref?.trim()
@@ -2219,7 +2240,7 @@ export class ComputerManager {
                 const typedOutcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
                 outcome =
                   deliveryMode === 'foreground'
-                    ? await this.maybeFallbackUnicodeType(liveWindow, resolvedElement, step.text!, typedOutcome, signal)
+                    ? await this.maybeFallbackUnicodeType(liveWindow, resolvedElement, step.text!, typedOutcome, lease, signal)
                     : typedOutcome
               }
             } else if (deliveryMode === 'background') {
@@ -2261,6 +2282,7 @@ export class ComputerManager {
                 liveWindow,
                 resolvedElement,
                 step.text!,
+                lease,
                 signal,
               )
             }
@@ -2279,7 +2301,7 @@ export class ComputerManager {
               const typedOutcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
               outcome =
                 deliveryMode === 'foreground'
-                  ? await this.maybeFallbackUnicodeType(liveWindow, resolvedElement, step.text!, typedOutcome, signal)
+                  ? await this.maybeFallbackUnicodeType(liveWindow, resolvedElement, step.text!, typedOutcome, lease, signal)
                   : typedOutcome
             }
           } else if (deliveryMode === 'foreground') {
@@ -2287,6 +2309,7 @@ export class ComputerManager {
               liveWindow,
               resolvedElement,
               step.text!,
+              lease,
               signal,
             )
           } else if (this.adapter.typeElement) {
@@ -2321,33 +2344,7 @@ export class ComputerManager {
           outcome = await this.adapter.invokeMenu(liveWindow, pathSegments, { deliveryMode }, signal)
         }
       } else if (step.action === 'press') {
-        const canUseHyprlandFallback = deliveryMode === 'foreground' && this.hyprlandFallbackAvailable()
-        if (canUseHyprlandFallback && this.foregroundKeysUnsupportedLayout) {
-          const fallback = await this.hyprlandShortcut(liveWindow, step.key!, step.modifiers, signal)
-          if (fallback.ok) {
-            return { ok: true, outcome: fallback.outcome, usedPixelCoords }
-          }
-        }
-        outcome = await this.adapter.pressKey(
-          liveWindow,
-          step.key!,
-          step.modifiers,
-          signal,
-          { deliveryMode },
-        )
-        const rawRefusal = [outcome.errorCode, outcome.error, outcome.summary].filter(Boolean).join(' ')
-        if (
-          canUseHyprlandFallback &&
-          outcome.effect === 'refused' &&
-          outcome.completion === 'not_started' &&
-          /unsupported_layout/i.test(rawRefusal)
-        ) {
-          this.foregroundKeysUnsupportedLayout = true
-          const fallback = await this.hyprlandShortcut(liveWindow, step.key!, step.modifiers, signal)
-          if (fallback.ok) {
-            outcome = fallback.outcome
-          }
-        }
+        outcome = await this.pressWindowKey(liveWindow, step.key!, step.modifiers, deliveryMode, lease, signal)
       } else {
         if (resolvedElement?.elementToken) {
           outcome = await this.adapter.scroll(

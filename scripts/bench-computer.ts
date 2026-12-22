@@ -651,26 +651,17 @@ async function main(): Promise<void> {
   )
 
   rows.push(
-    await runScenario('recovery: stale_token recovers single unambiguous match', async () => {
+    await runScenario('safety: stale click refreshes without redispatch', async () => {
       let clicks = 0
       const adapter = makeControlledAdapter({
         clickElement: async () => {
           clicks += 1
-          if (clicks === 1) {
-            return {
-              effect: 'refused',
-              completion: 'not_started',
-              route: 'accessibility',
-              errorCode: 'stale_token',
-              summary: 'stale token',
-              uncertain: false,
-            }
-          }
           return {
-            effect: 'confirmed',
-            completion: 'completed',
+            effect: 'refused',
+            completion: 'not_started',
             route: 'accessibility',
-            summary: 'Clicked Save.',
+            errorCode: 'stale_token',
+            summary: 'stale token',
             uncertain: false,
           }
         },
@@ -679,8 +670,9 @@ async function main(): Promise<void> {
       await mgr.openWindow({ turnId: 't3', expectedWindow: SAMPLE_WINDOW, visionConfirmed: false })
       const act = await mgr.act({ turnId: 't3', input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
       if (!act.ok) return { passed: false, detail: act.error }
-      const ok = act.result.recoveredStaleRef === true && act.result.outcome.effect === 'confirmed' && clicks === 2
-      return { passed: ok, duplicates: Math.max(0, clicks - 2), detail: `clicks=${clicks} recovered=${act.result.recoveredStaleRef}` }
+      const refreshed = act.result.snapshot !== undefined
+      const ok = act.result.outcome.effect === 'refused' && refreshed && clicks === 1
+      return { passed: ok, duplicates: Math.max(0, clicks - 1), detail: `clicks=${clicks} refreshed=${refreshed}` }
     }),
   )
 

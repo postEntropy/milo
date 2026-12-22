@@ -26,6 +26,7 @@ use a signed-in tab through the extension.
 | Qt 6 keys (`client_drops_background_keys`) | Qt 6 accepts background clicks/scrolls but drops background keys. Use `type` on an editable ref (`set_value`), `menu`, or explicitly allow `foreground`. |
 | Popup or dialog holds focus | Inspect the reported popup/dialog with `computer_snapshot({ window_id })` before acting again. |
 | Background input unavailable | Try an accessible button, editable field, or `menu` path. If you want the window brought forward, explicitly allow foreground input. |
+| Stale element reference | Inspect the refreshed window before deciding whether to click a fresh ref. Milo can retry typing or scrolling once if the driver reports that input never started and exactly one matching control remains. |
 | Stale target | The desktop backend could not verify the target. Inspect the updated window and prefer an accessibility action. Never replay the click automatically. |
 | Target busy | Finish interacting with the window, then ask Milo to inspect it. Check whether the action already happened before retrying. |
 | Unverified result | A dispatched click or Hyprland shortcut can still work. Read the new state before repeating it, especially for toggles or submissions. |
@@ -37,5 +38,5 @@ problems. A ready plugin can still refuse input to a busy window. The accessibil
 tree, screenshot capture and background input are separate capabilities.
 
 Run `npm run bench:computer` to check host probes and controlled reliability
-scenarios (action evidence, HiDPI geometry, `stale_token` recovery, and zero
+scenarios (action evidence, HiDPI geometry, stale-click refresh, and zero
 duplicate clicks).

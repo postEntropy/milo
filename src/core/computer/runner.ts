@@ -53,37 +53,13 @@ type ReportedRunStatus = 'completed' | 'partial' | 'blocked'
 
 function parseReportedStatus(rawText: string): { reportedStatus: ReportedRunStatus | null; summary: string } {
   const lines = rawText.trim().split('\n')
-  const firstIdx = lines.findIndex((line) => line.trim().length > 0)
-  let lastIdx = -1
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (lines[i]!.trim().length > 0) {
-      lastIdx = i
-      break
-    }
-  }
   const statusRe = /^\s*(?:\*\*)?STATUS:\s*(COMPLETED|PARTIAL|BLOCKED)(?:\*\*)?(?:\s*[—:-]\s*(.*))?$/i
-  let reportedStatus: ReportedRunStatus | null = null
-  const applyMatch = (idx: number, match: RegExpExecArray): void => {
-    reportedStatus = match[1]!.toLowerCase() as ReportedRunStatus
-    const trailing = match[2]?.trim()
-    if (trailing) {
-      lines[idx] = trailing
-    } else {
-      lines.splice(idx, 1)
-    }
-  }
-  if (firstIdx !== -1) {
-    const firstMatch = statusRe.exec(lines[firstIdx]!)
-    if (firstMatch) {
-      applyMatch(firstIdx, firstMatch)
-    } else if (lastIdx !== -1 && lastIdx !== firstIdx) {
-      const lastMatch = statusRe.exec(lines[lastIdx]!)
-      if (lastMatch) {
-        applyMatch(lastIdx, lastMatch)
-      }
-    }
-  }
-  return { reportedStatus, summary: lines.join('\n').trim() }
+  const first = statusRe.exec(lines[0]!)
+  const last = lines.length > 1 ? statusRe.exec(lines[lines.length - 1]!) : null
+  const match = first ?? last
+  if (!match || (first && last)) return { reportedStatus: null, summary: rawText.trim() }
+  lines[first ? 0 : lines.length - 1] = match[2]?.trim() ?? ''
+  return { reportedStatus: match[1]!.toLowerCase() as ReportedRunStatus, summary: lines.join('\n').trim() }
 }
 
 const UNVERIFIABLE_INSPECTABLE_ROUTES = new Set([
@@ -199,7 +175,10 @@ export async function executeComputerRun(options: ExecuteComputerRunOptions): Pr
     latestPreview = formatted.previewImage
   }
 
-  let lastActionRefusedOrUncertain = false
+  let actionRefused = false
+  let actionUncertain = false
+  let actionReachedTool = false
+  let verificationFailed = false
 
   const innerRegistry = new ToolRegistry()
   for (const tool of createComputerTools(manager)) {
@@ -210,15 +189,34 @@ export async function executeComputerRun(options: ExecuteComputerRunOptions): Pr
       innerRegistry.register({
         ...actTool,
         async execute(args: ComputerActArgs, ctx: ToolContext): Promise<ToolResult> {
+          actionReachedTool = true
+          if (actionUncertain || verificationFailed) {
+            return {
+              content: 'Further desktop actions are blocked after uncertain delivery or failed verification. Inspect the window with computer_snapshot and report the observed state.',
+              isError: true,
+            }
+          }
           if (deliveryMode === 'background' && requestsForeground(args)) {
-            lastActionRefusedOrUncertain = true
+            actionRefused = true
             return {
               content: 'Foreground delivery is not authorized for this computer_run (approved for background delivery only).',
               isError: true,
             }
           }
           const exec = await executeComputerAct(manager, withDefaultDeliveryMode(args, deliveryMode), ctx)
-          lastActionRefusedOrUncertain = isActionRefusedOrUncertain(exec)
+          if (isActionRefusedOrUncertain(exec)) {
+            const refusedBeforeDispatch =
+              !exec.isBatch &&
+              exec.refreshed &&
+              exec.outcome?.effect === 'refused' &&
+              exec.outcome.completion === 'not_started' &&
+              !exec.outcome.uncertain
+            if (refusedBeforeDispatch) actionRefused = true
+            else actionUncertain = true
+          } else {
+            actionRefused = false
+          }
+          verificationFailed ||= exec.verificationFailed === true
           return exec.toolResult
         },
       } as Tool<unknown>)
@@ -277,6 +275,8 @@ export async function executeComputerRun(options: ExecuteComputerRunOptions): Pr
   let actionCalls = 0
   let snapshotCalls = 0
   let errorCount = 0
+  let snapshotFailed = false
+  let paused = false
   let pausedMessage: string | null = null
   let runError: string | null = null
 
@@ -305,12 +305,18 @@ export async function executeComputerRun(options: ExecuteComputerRunOptions): Pr
       if (event.type === 'text-delta') {
         text += event.delta
       } else if (event.type === 'tool-start') {
-        if (event.name === 'computer_act') actionCalls += 1
-        else if (event.name === 'computer_snapshot') snapshotCalls += 1
+        text = ''
+        if (event.name === 'computer_act') {
+          actionCalls += 1
+          actionReachedTool = false
+        } else if (event.name === 'computer_snapshot') snapshotCalls += 1
       } else if (event.type === 'tool-end') {
         if (event.previewImage) latestPreview = event.previewImage
         if (event.isError) errorCount += 1
+        if (event.name === 'computer_act' && event.isError && !actionReachedTool) actionRefused = true
+        if (event.name === 'computer_snapshot') snapshotFailed = event.isError
       } else if (event.type === 'done' && event.finishReason === 'paused') {
+        paused = true
         pausedMessage = 'message' in event ? event.message : null
       }
     }
@@ -324,45 +330,26 @@ export async function executeComputerRun(options: ExecuteComputerRunOptions): Pr
   const finalSnap = manager.currentSnapshot(turnId)
   const totalToolCalls = actionCalls + snapshotCalls
 
-  if (signal.aborted) {
-    return {
-      content: `Status: cancelled\nSteps: ${totalToolCalls} tool call(s) (${actionCalls} computer_act, ${snapshotCalls} computer_snapshot)\nSummary: The desktop task was cancelled.`,
-      persistedContent: `computer_run [cancelled] on ${bound.appName} (${actionCalls} act, ${snapshotCalls} snap)`,
-      isError: true,
-      ...(latestPreview ? { previewImage: latestPreview } : {}),
-    }
-  }
-
-  if (runError) {
-    return {
-      content: `computer_run failed after ${actionCalls} action call(s) and ${snapshotCalls} snapshot(s): ${runError}`,
-      persistedContent: `computer_run [failed] on ${bound.appName} (${actionCalls} act, ${snapshotCalls} snap)`,
-      isError: true,
-      ...(latestPreview ? { previewImage: latestPreview } : {}),
-    }
-  }
-
   const { reportedStatus, summary: cleanedSummary } = parseReportedStatus(text)
 
-  const status = !finalWindow
-    ? 'stopped_early (bound window closed or authorization revoked)'
-    : pausedMessage
-      ? `budget_exhausted (${maxSteps} round limit reached)`
-      : lastActionRefusedOrUncertain
-        ? 'stopped_early (action refused or uncertain delivery)'
-        : errorCount > 0 && actionCalls === 0
-          ? 'stopped_early (snapshot failed)'
-          : reportedStatus === 'blocked'
-            ? 'blocked'
-            : reportedStatus === 'partial'
-              ? 'partial (goal not yet finished)'
-              : 'completed'
+  let status: string
+  if (signal.aborted) status = 'cancelled'
+  else if (runError) status = 'failed'
+  else if (!finalWindow) status = 'stopped_early (bound window closed or authorization revoked)'
+  else if (paused) status = `budget_exhausted (${maxSteps} round limit reached)`
+  else if (actionUncertain || actionRefused) status = 'stopped_early (action refused or uncertain delivery)'
+  else if (verificationFailed) status = 'stopped_early (action verification failed)'
+  else if (snapshotFailed) status = 'stopped_early (snapshot failed)'
+  else if (reportedStatus === 'partial') status = 'partial (goal not yet finished)'
+  else status = reportedStatus ?? 'stopped_early (missing or invalid completion status)'
 
   const windowSummary = finalWindow
     ? `"${finalWindow.title || '(untitled)'}" (${finalWindow.appName}, windowId ${finalWindow.windowId})${finalSnap ? ` · capture ${finalSnap.captureId} · ${finalSnap.elementList.length} elements` : ''}`
     : 'none (window closed or revoked)'
 
-  const summaryBody = cleanedSummary || pausedMessage || 'No summary produced.'
+  const summaryBody = signal.aborted
+    ? 'The desktop task was cancelled.'
+    : (runError ?? (cleanedSummary || pausedMessage || 'No summary produced.'))
   const lines = [
     `Status: ${status}`,
     `Steps: ${totalToolCalls} tool call(s) (${actionCalls} computer_act, ${snapshotCalls} computer_snapshot${errorCount > 0 ? `, ${errorCount} error(s)` : ''})`,
@@ -370,19 +357,15 @@ export async function executeComputerRun(options: ExecuteComputerRunOptions): Pr
     `Summary: ${summaryBody}`,
   ]
 
-  const isError =
-    !finalWindow ||
-    Boolean(pausedMessage) ||
-    lastActionRefusedOrUncertain ||
-    reportedStatus === 'blocked'
-
   const modelReportedOverride =
-    status.startsWith('stopped_early') && reportedStatus ? ` model_reported=${reportedStatus}` : ''
+    (status.startsWith('stopped_early') || status.startsWith('budget_exhausted')) && reportedStatus
+      ? ` model_reported=${reportedStatus}`
+      : ''
 
   return {
     content: lines.join('\n'),
     persistedContent: `computer_run [${status}]${modelReportedOverride} on ${bound.appName} (${actionCalls} act, ${snapshotCalls} snap)`,
-    isError,
+    isError: status !== 'completed' && !status.startsWith('partial'),
     ...(latestPreview ? { previewImage: latestPreview } : {}),
   }
 }

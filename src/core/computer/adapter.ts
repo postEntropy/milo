@@ -847,6 +847,22 @@ export async function probeHyprlandPluginStatus(
   }
 }
 
+const SENSITIVE_LABEL_PATTERN = /\b(password|passcode|pin|secret|otp|one[- ]time|cvv|cvc|card number)\b/i
+
+export function isSensitiveElement(element: {
+  role?: unknown
+  label?: unknown
+  isPassword?: unknown
+  is_password?: unknown
+}): boolean {
+  return (
+    element.isPassword === true ||
+    element.is_password === true ||
+    (typeof element.role === 'string' && element.role.toLowerCase().includes('password')) ||
+    (typeof element.label === 'string' && SENSITIVE_LABEL_PATTERN.test(element.label))
+  )
+}
+
 /**
  * Parses either a `callTool('get_window_state')` structured JSON payload or a
  * typed UniFFI `WindowStateOutput` into Milo's `RawWindowState`, enforcing
@@ -957,7 +973,6 @@ export function parseWindowStatePayload(
         }
       : undefined
 
-  const sensitiveObsPattern = /\b(password|passcode|pin|secret|otp|one[- ]time|cvv|cvc|card number)\b/i
   const rawObs = Array.isArray(parsed.observations) ? parsed.observations : []
   const observationsText =
     rawObs.length > 0
@@ -971,11 +986,7 @@ export function parseWindowStatePayload(
             const label = typeof obs.label === 'string' ? obs.label : undefined
             const value = typeof obs.value === 'string' ? obs.value : undefined
             if (label) bits.push(`"${label}"`)
-            if (value) {
-              const isSensitive =
-                role.toLowerCase().includes('password') || sensitiveObsPattern.test(label ?? '')
-              bits.push(isSensitive ? '[filled]' : `=${value}`)
-            }
+            if (value) bits.push(isSensitiveElement(obs) ? '[filled]' : `=${value}`)
             return bits.join(' ')
           })
           .filter(Boolean)
@@ -1015,7 +1026,7 @@ export function parseWindowStatePayload(
       depth: typeof el.depth === 'number' && Number.isFinite(el.depth) ? el.depth : 0,
       ...(elementToken ? { elementToken } : {}),
       ...(typeof el.label === 'string' ? { label: el.label } : {}),
-      ...(rawValue !== undefined && !isPassword ? { value: rawValue } : {}),
+      ...(rawValue !== undefined && !isSensitiveElement(el) ? { value: rawValue } : {}),
       ...(typeof el.enabled === 'boolean' ? { enabled: el.enabled } : {}),
       ...(typeof el.selected === 'boolean' ? { selected: el.selected } : {}),
       ...(isPassword !== undefined ? { isPassword } : {}),

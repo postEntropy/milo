@@ -3547,7 +3547,7 @@ describe('Computer Use capability', () => {
       errorCode: 'foreground_unavailable',
       error: 'foreground_unavailable (unsupported_layout): unsupported_layout',
     }))
-    const fallbackPress = vi.fn(async (_win: DiscoveredWindow, key: string, modifiers?: string[]) => ({
+    const fallbackPress = vi.fn(async (_win: DiscoveredWindow, key: string, modifiers?: string[]): Promise<{ ok: true; outcome: ComputerActionOutcome }> => ({
       ok: true as const,
       outcome: {
         effect: 'confirmed' as const,
@@ -3601,6 +3601,37 @@ describe('Computer Use capability', () => {
     }
     expect(sdkPress).toHaveBeenCalledTimes(1)
     expect(fallbackPress).toHaveBeenCalledTimes(2)
+
+    fallbackPress.mockResolvedValueOnce({
+      ok: true,
+      outcome: {
+        effect: 'unverifiable',
+        completion: 'unknown',
+        route: 'hyprland_send_shortcut',
+        summary: 'Shortcut delivery could not be verified.',
+        error: 'hyprctl timed out',
+        uncertain: true,
+      },
+    })
+    const timedOut = await manager.act({
+      turnId: ctx.turnId,
+      input: { action: 'press', key: 'k', modifiers: ['ctrl'], deliveryMode: 'foreground' },
+      visionConfirmed: false,
+    })
+    expect(timedOut.ok && timedOut.result.outcome.completion).toBe('unknown')
+    expect(sdkPress).toHaveBeenCalledTimes(1)
+    expect(fallbackPress).toHaveBeenCalledTimes(3)
+
+    const nextCtx = { ...ctx, turnId: 'turn-hl-new-lease' }
+    expect((await registry.get('computer_open')!.execute({ windowId: '94321041156240' }, nextCtx)).isError).toBeUndefined()
+    const next = await manager.act({
+      turnId: nextCtx.turnId,
+      input: { action: 'press', key: 'j', modifiers: ['ctrl'], deliveryMode: 'foreground' },
+      visionConfirmed: false,
+    })
+    expect(next.ok && next.result.outcome.route).toBe('hyprland_send_shortcut')
+    expect(sdkPress).toHaveBeenCalledTimes(2)
+    expect(fallbackPress).toHaveBeenCalledTimes(4)
   })
 
   it('does not mark computer_run stopped_early on clean unverifiable accessibility clicks, while still stopping on synthetic_events errors', async () => {
@@ -3651,7 +3682,7 @@ describe('Computer Use capability', () => {
             return
           }
           if (callIdx === 3) {
-            yield { type: 'text', delta: 'Checked result.' }
+            yield { type: 'text', delta: 'STATUS: COMPLETED\nChecked result.' }
             yield { type: 'done', finishReason: 'stop' }
             return
           }
@@ -3744,7 +3775,7 @@ describe('Computer Use capability', () => {
             return
           }
           if (callIdx === 3) {
-            yield { type: 'text', delta: 'Account page opened.' }
+            yield { type: 'text', delta: 'STATUS: COMPLETED\nAccount page opened.' }
             yield { type: 'done', finishReason: 'stop' }
             return
           }
@@ -3985,7 +4016,7 @@ describe('Computer Use capability', () => {
           return
         }
         if (callIdx === 5) {
-          yield { type: 'text', delta: 'Clicked directly.' }
+          yield { type: 'text', delta: 'STATUS: COMPLETED\nClicked directly.' }
           yield { type: 'done', finishReason: 'stop' }
           return
         }
@@ -4309,12 +4340,12 @@ describe('Computer Use capability', () => {
     expect((await manager.snapshot({ turnId: 'popup-timeout', windowId: popupId, visionConfirmed: false })).ok).toBe(true)
   })
 
-  it('recovers stale_token once when strictly one non-sensitive element matches and refuses ambiguous matches', async () => {
-    let clicks = 0
+  it('recovers stale_token for scrolling once when strictly one non-sensitive element matches and refuses ambiguous matches', async () => {
+    let scrolls = 0
     const uniqueAdapter = makeFakeAdapter({
-      clickElement: async () => {
-        clicks += 1
-        if (clicks === 1) {
+      scroll: async () => {
+        scrolls += 1
+        if (scrolls === 1) {
           return {
             effect: 'refused',
             completion: 'not_started',
@@ -4328,7 +4359,7 @@ describe('Computer Use capability', () => {
           effect: 'confirmed',
           completion: 'completed',
           route: 'accessibility',
-          summary: 'Clicked Seven.',
+          summary: 'Scrolled Seven.',
           uncertain: false,
         }
       },
@@ -4337,7 +4368,7 @@ describe('Computer Use capability', () => {
     await uniqueManager.openWindow({ turnId: 't-stale-ok', expectedWindow: sampleWindow(), visionConfirmed: false })
     const resOk = await uniqueManager.act({
       turnId: 't-stale-ok',
-      input: { action: 'click', ref: 'c1' },
+      input: { action: 'scroll', direction: 'down', ref: 'c1' },
       visionConfirmed: false,
     })
     expect(resOk.ok).toBe(true)
@@ -4345,9 +4376,9 @@ describe('Computer Use capability', () => {
       expect(resOk.result.recoveredStaleRef).toBe(true)
       expect(resOk.result.outcome.effect).toBe('confirmed')
     }
-    expect(clicks).toBe(2)
+    expect(scrolls).toBe(2)
 
-    let ambigClicks = 0
+    let ambigScrolls = 0
     const ambigAdapter = makeFakeAdapter({
       getWindowState: async (win) => ({
         snapshotId: 'snap-ambig',
@@ -4362,8 +4393,8 @@ describe('Computer Use capability', () => {
           { elementIndex: 1n, role: 'button', depth: 1, elementToken: 'tok-b', label: 'Seven', enabled: true, actions: ['click'] },
         ],
       }),
-      clickElement: async () => {
-        ambigClicks += 1
+      scroll: async () => {
+        ambigScrolls += 1
         return {
           effect: 'refused',
           completion: 'not_started',
@@ -4378,7 +4409,7 @@ describe('Computer Use capability', () => {
     await ambigManager.openWindow({ turnId: 't-stale-ambig', expectedWindow: sampleWindow(), visionConfirmed: false })
     const resAmbig = await ambigManager.act({
       turnId: 't-stale-ambig',
-      input: { action: 'click', ref: 'c1' },
+      input: { action: 'scroll', direction: 'down', ref: 'c1' },
       visionConfirmed: false,
     })
     expect(resAmbig.ok).toBe(true)
@@ -4386,57 +4417,80 @@ describe('Computer Use capability', () => {
       expect(resAmbig.result.recoveredStaleRef).toBeUndefined()
       expect(resAmbig.result.outcome.effect).toBe('refused')
     }
-    expect(ambigClicks).toBe(1)
+    expect(ambigScrolls).toBe(1)
+  })
+
+  it.each(['Transfer', 'Yes', 'Save'])('refreshes without redispatching a stale click on %s', async (label) => {
+    let captures = 0
+    const clickElement = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'refused', completion: 'not_started', route: 'accessibility',
+      errorCode: 'stale_token', summary: 'stale token', uncertain: false,
+    }))
+    const adapter = makeFakeAdapter({
+      getWindowState: async (win): Promise<RawWindowState> => {
+        const snapshotId = `snap-${++captures}`
+        return {
+          snapshotId, pid: win.pid, windowId: win.windowId, appName: win.appName,
+          windowTitle: win.title, degraded: false, truncated: false, elementsComplete: true,
+          elements: [{ elementIndex: 0n, role: 'button', depth: 1, elementToken: `${snapshotId}:0`, label, enabled: true, actions: ['click'] }],
+        }
+      },
+      clickElement,
+    })
+    const manager = new ComputerManager(adapter)
+    await manager.openWindow({ turnId: 'stale-click', expectedWindow: sampleWindow(), visionConfirmed: false })
+    const result = await manager.act({ turnId: 'stale-click', input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
+    expect(result.ok && result.result.outcome.effect).toBe('refused')
+    expect(result.ok && result.result.recoveredStaleRef).toBeUndefined()
+    expect(result.ok && result.result.snapshot?.elementList[0]).toMatchObject({ label, elementToken: 'snap-2:0' })
+    expect(clickElement).toHaveBeenCalledTimes(1)
   })
 
   it.each([
-    { label: 'Delete item', truncated: false, elementsComplete: true },
-    { label: 'Enviar mensagem', truncated: false, elementsComplete: true },
-    { label: 'Seven', truncated: true, elementsComplete: true },
-    { label: 'Seven', truncated: false, elementsComplete: false },
-  ])('does not redispatch a destructive click or use an incomplete snapshot: $label', async ({ label, truncated, elementsComplete }) => {
-    let clicks = 0
+    { truncated: true, elementsComplete: true },
+    { truncated: false, elementsComplete: false },
+  ])('refuses to recover stale scrolling from an incomplete observation ($truncated, $elementsComplete)', async ({ truncated, elementsComplete }) => {
+    let scrolls = 0
     const adapter = makeFakeAdapter({
       getWindowState: async (win): Promise<RawWindowState> => ({
         snapshotId: 'snap', pid: win.pid, windowId: win.windowId, appName: win.appName,
-        windowTitle: win.title, degraded: false, truncated: clicks > 0 && truncated,
-        elementsComplete: clicks === 0 || elementsComplete,
-        elements: [{ elementIndex: 0n, role: 'button', depth: 1, elementToken: 'token', label, enabled: true, actions: ['click'] }],
+        windowTitle: win.title, degraded: false, truncated: scrolls > 0 && truncated,
+        elementsComplete: scrolls === 0 || elementsComplete,
+        elements: [{ elementIndex: 0n, role: 'list', depth: 1, elementToken: 'token', label: 'Items', enabled: true }],
       }),
-      clickElement: async () => {
-        clicks++
+      scroll: async () => {
+        scrolls++
         return { effect: 'refused', completion: 'not_started', route: 'accessibility', errorCode: 'stale_token', summary: 'stale token', uncertain: false }
       },
     })
     const manager = new ComputerManager(adapter)
     await manager.openWindow({ turnId: 'stale-incomplete', expectedWindow: sampleWindow(), visionConfirmed: false })
-    const result = await manager.act({ turnId: 'stale-incomplete', input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
-    expect(result.ok).toBe(true)
-    if (result.ok) expect(result.result.outcome.effect).toBe('refused')
-    expect(clicks).toBe(1)
+    const result = await manager.act({ turnId: 'stale-incomplete', input: { action: 'scroll', direction: 'down', ref: 'c1' }, visionConfirmed: false })
+    expect(result.ok && result.result.outcome.effect).toBe('refused')
+    expect(scrolls).toBe(1)
   })
 
   it.each([
     { error: new Error('connection lost'), effect: 'unverifiable', completion: 'unknown', uncertain: true },
     { error: { tag: 'ActionInterrupted', inner: { completion: 'not_started', message: 'not dispatched' } }, effect: 'refused', completion: 'not_started', uncertain: false },
   ])('reports the outcome of a thrown stale ref redispatch', async ({ error, effect, completion, uncertain }) => {
-    let clicks = 0
+    let scrolls = 0
     const adapter = makeFakeAdapter({
-      clickElement: async () => {
-        clicks++
-        if (clicks > 1) throw error
+      scroll: async () => {
+        scrolls++
+        if (scrolls > 1) throw error
         return { effect: 'refused', completion: 'not_started', route: 'accessibility', errorCode: 'stale_token', summary: 'stale token', uncertain: false }
       },
     })
     const manager = new ComputerManager(adapter)
     await manager.openWindow({ turnId: 'stale-throw', expectedWindow: sampleWindow(), visionConfirmed: false })
-    const result = await manager.act({ turnId: 'stale-throw', input: { action: 'click', ref: 'c1' }, visionConfirmed: false })
+    const result = await manager.act({ turnId: 'stale-throw', input: { action: 'scroll', direction: 'down', ref: 'c1' }, visionConfirmed: false })
     expect(result.ok).toBe(true)
     if (result.ok) {
       expect(result.result.outcome).toMatchObject({ effect, completion, uncertain })
       expect(result.result.recoveredStaleRef).toBeUndefined()
     }
-    expect(clicks).toBe(2)
+    expect(scrolls).toBe(2)
   })
 
   it('supports menu invocation, scroll by ref, verifyState postcondition, and query redaction', async () => {
@@ -4511,6 +4565,28 @@ describe('Computer Use capability', () => {
       query: '[redacted]',
       since: true,
     })
+  })
+
+  it('redacts passwords and sensitive fields from parsed elements and observations', () => {
+    const fields = [
+      { role: 'text box', label: 'Account', is_password: true, isPassword: false, value: 'snake-secret' },
+      { role: 'text box', label: 'Key', isPassword: true, is_password: false, value: 'camel-secret' },
+      { role: 'password text', label: 'Access', value: 'role-secret' },
+      { role: 'text box', label: 'Card number', value: 'label-secret' },
+      { role: 'text box', label: 'Note', isPassword: false, value: 'ordinary value' },
+    ]
+    const parsed = parseWindowStatePayload({ elements: fields, observations: fields }, [], sampleWindow(), false)
+    expect(parsed.elements.map((element) => element.value)).toEqual([
+      undefined, undefined, undefined, undefined, 'ordinary value',
+    ])
+    expect(parsed.elements.slice(0, 2).map((element) => element.isPassword)).toEqual([true, true])
+    expect(parsed.observationsText).toBe([
+      'text box "Account" [filled]',
+      'text box "Key" [filled]',
+      'password text "Access" [filled]',
+      'text box "Card number" [filled]',
+      'text box "Note" =ordinary value',
+    ].join('\n'))
   })
 
   it('requires explicit screenshot_frame_valid=true and preserves BigInt windowId, geometry, and popups in parseWindowStatePayload', () => {
@@ -5106,11 +5182,11 @@ describe('Computer Use capability', () => {
   it('refuses stale_token recovery when the refreshed candidate is sensitive or belongs to a mismatched pid', async () => {
     let freshPid = 4242
     let freshIsPassword = false
-    let clicks = 0
+    let scrolls = 0
     const adapter = makeFakeAdapter({
       getWindowState: async (win): Promise<RawWindowState> => ({
-        snapshotId: `snap-${clicks}`,
-        pid: clicks === 0 ? win.pid : freshPid,
+        snapshotId: `snap-${scrolls}`,
+        pid: scrolls === 0 ? win.pid : freshPid,
         windowId: win.windowId,
         appName: win.appName,
         windowTitle: win.title,
@@ -5121,16 +5197,16 @@ describe('Computer Use capability', () => {
             elementIndex: 0n,
             role: 'button',
             depth: 1,
-            elementToken: `snap-${clicks}:0`,
+            elementToken: `snap-${scrolls}:0`,
             label: 'Seven',
             enabled: true,
             actions: ['click'],
-            ...(clicks > 0 && freshIsPassword ? { isPassword: true } : {}),
+            ...(scrolls > 0 && freshIsPassword ? { isPassword: true } : {}),
           },
         ],
       }),
-      clickElement: async () => {
-        clicks += 1
+      scroll: async () => {
+        scrolls += 1
         return {
           effect: 'refused',
           completion: 'not_started',
@@ -5154,15 +5230,15 @@ describe('Computer Use capability', () => {
     expect(openedSens.ok).toBe(true)
     const sensAct = await manager.act({
       turnId: 't-stale-sens',
-      input: { action: 'click', ref: openedSens.ok ? openedSens.observation.snapshot.elementList[0]?.ref : undefined },
+      input: { action: 'scroll', direction: 'down', ref: openedSens.ok ? openedSens.observation.snapshot.elementList[0]?.ref : undefined },
       visionConfirmed: false,
     })
     expect(sensAct.ok).toBe(true)
     if (sensAct.ok) expect(sensAct.result.recoveredStaleRef).toBeUndefined()
-    expect(clicks).toBe(1)
+    expect(scrolls).toBe(1)
 
     // 2. Mismatched pid on the fresh snapshot -> refuses auto-recovery.
-    clicks = 0
+    scrolls = 0
     freshIsPassword = false
     freshPid = 9999
     const openedPid = await manager.openWindow({
@@ -5173,12 +5249,12 @@ describe('Computer Use capability', () => {
     expect(openedPid.ok).toBe(true)
     const pidAct = await manager.act({
       turnId: 't-stale-pid',
-      input: { action: 'click', ref: openedPid.ok ? openedPid.observation.snapshot.elementList[0]?.ref : undefined },
+      input: { action: 'scroll', direction: 'down', ref: openedPid.ok ? openedPid.observation.snapshot.elementList[0]?.ref : undefined },
       visionConfirmed: false,
     })
     expect(pidAct.ok).toBe(true)
     if (pidAct.ok) expect(pidAct.result.recoveredStaleRef).toBeUndefined()
-    expect(clicks).toBe(1)
+    expect(scrolls).toBe(1)
   })
 
   it('retries once on initial degraded/sparse AT-SPI capture and rejects post-menu targets in a single batch', async () => {
@@ -5389,68 +5465,74 @@ describe('Computer Use capability', () => {
     expect(typeElement).not.toHaveBeenCalled()
   })
 
-  it('upgrades suspected_noop accessibility type to confirmed when refreshed snapshot value contains typed text', async () => {
-    let snapSeq = 0
-    let currentValue = ''
-    const adapter = makeFakeAdapter({
-      getWindowState: async (win): Promise<RawWindowState> => {
-        snapSeq += 1
-        const id = `snap-noop-${snapSeq}`
-        return {
-          snapshotId: id,
-          pid: win.pid,
-          windowId: win.windowId,
-          appName: win.appName,
-          windowTitle: win.title,
-          elements: [
-            {
-              elementIndex: 0n,
-              role: 'text box',
-              depth: 1,
-              elementToken: `${id}:0`,
-              label: 'Editor',
-              value: currentValue,
-              enabled: true,
-              actions: ['set_value'],
-            },
-          ],
-          elementsComplete: true,
-          degraded: false,
-          truncated: false,
-        }
-      },
-      setElementValue: async (_win, _token, value): Promise<ComputerActionOutcome> => {
-        currentValue = value
-        return {
-          effect: 'suspected_noop',
-          completion: 'unknown',
-          route: 'accessibility',
-          summary: 'Set value returned suspected_noop.',
-          uncertain: true,
-        }
-      },
-    })
-    const manager = new ComputerManager(adapter)
-    const opened = await manager.openWindow({
-      turnId: 't-noop-upgrade',
-      expectedWindow: sampleWindow(),
-      visionConfirmed: false,
-    })
-    expect(opened.ok).toBe(true)
-    const ref = opened.ok ? opened.observation.snapshot.elementList[0]!.ref : ''
-    const act = await manager.act({
-      turnId: 't-noop-upgrade',
-      input: { action: 'type', ref, text: 'Hello from omawrite!' },
-      visionConfirmed: false,
-    })
-    expect(act.ok).toBe(true)
-    if (act.ok) {
-      expect(act.result.outcome.effect).toBe('confirmed')
-      expect(act.result.outcome.completion).toBe('completed')
-      expect(act.result.outcome.uncertain).toBe(false)
-      expect(act.result.outcome.evidence?.some((e) => e.kind === 'value_readback')).toBe(true)
-    }
-  })
+  it.each(['unchanged identity', 'different index', 'different depth', 'different label', 'duplicate identity'])(
+    'confirms accessibility typing by readback only for an unambiguous target (%s)',
+    async (identity) => {
+      let snapSeq = 0
+      let currentValue = ''
+      const adapter = makeFakeAdapter({
+        getWindowState: async (win): Promise<RawWindowState> => {
+          snapSeq += 1
+          const id = `snap-noop-${snapSeq}`
+          const afterTyping = currentValue !== ''
+          const element = {
+            elementIndex: afterTyping && identity === 'different index' ? 1n : 0n,
+            role: 'text box',
+            depth: afterTyping && identity === 'different depth' ? 2 : 1,
+            elementToken: `${id}:0`,
+            label: afterTyping && identity === 'different label' ? 'Different editor' : 'Editor',
+            value: currentValue,
+            enabled: true,
+            actions: ['set_value'],
+          }
+          return {
+            snapshotId: id,
+            pid: win.pid,
+            windowId: win.windowId,
+            appName: win.appName,
+            windowTitle: win.title,
+            elements: afterTyping && identity === 'duplicate identity'
+              ? [element, { ...element, elementToken: `${id}:duplicate` }]
+              : [element],
+            elementsComplete: true,
+            degraded: false,
+            truncated: false,
+          }
+        },
+        setElementValue: async (_win, _token, value): Promise<ComputerActionOutcome> => {
+          currentValue = value
+          return {
+            effect: 'suspected_noop',
+            completion: 'unknown',
+            route: 'accessibility',
+            summary: 'Set value returned suspected_noop.',
+            uncertain: true,
+          }
+        },
+      })
+      const manager = new ComputerManager(adapter)
+      const opened = await manager.openWindow({
+        turnId: 't-noop-upgrade',
+        expectedWindow: sampleWindow(),
+        visionConfirmed: false,
+      })
+      expect(opened.ok).toBe(true)
+      const ref = opened.ok ? opened.observation.snapshot.elementList[0]!.ref : ''
+      const act = await manager.act({
+        turnId: 't-noop-upgrade',
+        input: { action: 'type', ref, text: 'Hello from omawrite!' },
+        visionConfirmed: false,
+      })
+      expect(act.ok).toBe(true)
+      if (act.ok) {
+        const confirmed = identity === 'unchanged identity'
+        expect(act.result.outcome.effect).toBe(confirmed ? 'confirmed' : 'suspected_noop')
+        expect(act.result.outcome.completion).toBe(confirmed ? 'completed' : 'unknown')
+        expect(act.result.outcome.uncertain).toBe(!confirmed)
+        expect(Boolean(act.result.outcome.evidence?.some((e) => e.kind === 'value_readback'))).toBe(confirmed)
+      }
+    },
+  )
 
   it('does not mark computer_run stopped_early on clean suspected_noop accessibility actions with a refreshed capture', async () => {
     const runCase = async (options: { withError?: boolean; failRefresh?: boolean }) => {
@@ -5527,7 +5609,7 @@ describe('Computer Use capability', () => {
             return
           }
           if (callIdx === 3) {
-            yield { type: 'text', delta: 'Checked result.' }
+            yield { type: 'text', delta: 'STATUS: COMPLETED\nChecked result.' }
             yield { type: 'done', finishReason: 'stop' }
             return
           }
@@ -5619,6 +5701,87 @@ describe('Computer Use capability', () => {
     expect(blocked.content).toContain('Status: blocked')
     expect(blocked.content).toContain('Summary: Foreground permission is required.')
     expect(blocked.content).not.toContain('status: blocked')
+
+    for (const text of ['Done.', 'STATUS: DONE', 'STATUS: COMPLETED\nDone.\nSTATUS: BLOCKED']) {
+      const missing = await runWithFinalText(text)
+      expect(missing.isError).toBe(true)
+      expect(missing.content).toContain('Status: stopped_early (missing or invalid completion status)')
+    }
+  })
+
+  it.each([
+    { problem: 'uncertain delivery', status: 'stopped_early (action refused or uncertain delivery)', dispatches: 1 },
+    { problem: 'verification failed', status: 'stopped_early (action verification failed)', dispatches: 1 },
+    { problem: 'snapshot failed', status: 'stopped_early (snapshot failed)', dispatches: 1 },
+    { problem: 'pre-dispatch refusal', status: 'completed', dispatches: 2 },
+  ])('reports $problem consistently in the desktop run result', async ({ problem, status, dispatches }) => {
+    const confirmed: ComputerActionOutcome = {
+      effect: 'confirmed', completion: 'completed', route: 'accessibility', summary: 'Clicked.', uncertain: false,
+    }
+    const clickElement = vi.fn(async (): Promise<ComputerActionOutcome> => confirmed)
+    if (problem === 'uncertain delivery') {
+      clickElement.mockResolvedValueOnce({
+        effect: 'unverifiable', completion: 'unknown', route: 'accessibility',
+        summary: 'Click failed.', uncertain: true, error: 'AT-SPI timed out.',
+      })
+    } else if (problem === 'pre-dispatch refusal') {
+      clickElement.mockResolvedValueOnce({
+        effect: 'refused', completion: 'not_started', route: 'accessibility', summary: 'Refused.', uncertain: false,
+      })
+    }
+    const adapter = makeFakeAdapter({ clickElement })
+    adapter.verifyState = async () => ({
+      status: 'unsatisfied', stable: false, elapsedMs: 0, samples: 1, details: [],
+    })
+    const manager = new ComputerManager(adapter)
+    const turnId = 'turn-run-outcome'
+    const opened = await manager.openWindow({ turnId, expectedWindow: sampleWindow(), visionConfirmed: false })
+    expect(opened.ok).toBe(true)
+    const snapshot = vi.spyOn(manager, 'snapshot')
+    if (problem === 'snapshot failed') {
+      snapshot.mockResolvedValueOnce({ ok: false, error: 'Could not read the window.' })
+    }
+
+    let round = 0
+    const provider: Provider = {
+      id: 'fake',
+      stream: async function* (): AsyncIterable<StreamEvent> {
+        round += 1
+        if (round === 1) {
+          yield {
+            type: 'tool-call', id: 'first-action', name: 'computer_act',
+            args: {
+              action: 'click', ref: 'c3',
+              ...(problem === 'verification failed' ? { verify: { label_contains: 'Result' } } : {}),
+            },
+          }
+          yield { type: 'done', finishReason: 'tool_calls' }
+        } else if (round === 2) {
+          yield problem === 'snapshot failed'
+            ? { type: 'tool-call', id: 'check-snapshot', name: 'computer_snapshot', args: {} }
+            : {
+                type: 'tool-call', id: 'second-action', name: 'computer_act',
+                args: {
+                  action: 'click',
+                  ref: manager.currentSnapshot(turnId)?.elementList.find((element) => element.label === 'Seven')?.ref,
+                },
+              }
+          yield { type: 'done', finishReason: 'tool_calls' }
+        } else {
+          yield { type: 'text', delta: 'STATUS: COMPLETED\nDone.' }
+          yield { type: 'done', finishReason: 'stop' }
+        }
+      },
+    }
+    const result = await executeComputerRun({
+      manager, provider, model: 'fake', visionConfirmed: false, cwd: process.cwd(), turnId,
+      goal: 'Click a button and verify the result', maxSteps: 4, deliveryMode: 'background',
+    })
+
+    expect(clickElement).toHaveBeenCalledTimes(dispatches)
+    expect(result.content).toContain(`Status: ${status}`)
+    expect(result.persistedContent).toContain(`[${status}]`)
+    expect(result.isError).toBe(status !== 'completed')
   })
 
   it('redacts secrets inside computer_run.goal when sanitizing tool args for persistence', () => {
@@ -6458,6 +6621,11 @@ describe('Computer Use capability', () => {
     })
     expect(diffWs.desktopClick).not.toHaveBeenCalled()
     expect(diffWs.res.ok && diffWs.res.result.outcome.error).toContain('virtual-pointer fallback failed:')
+
+    const unknownWorkspace = await runGuardCase({
+      wsInfo: { activeWorkspaceId: null, windowWorkspaceId: 1, focused: true, differentWorkspace: false, monitorId: 0, monitorBounds: primaryMonitorBounds, windowBounds: baseBounds },
+    })
+    expect(unknownWorkspace.desktopClick).not.toHaveBeenCalled()
 
     // (b) Secondary monitor
     const secondaryMon = await runGuardCase({

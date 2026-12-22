@@ -520,6 +520,7 @@ export interface ComputerActExecution {
   isBatch: boolean
   stoppedEarly: boolean
   hasBenignAtspiAdvisory: boolean
+  verificationFailed?: boolean
 }
 
 export async function executeComputerAct(
@@ -613,6 +614,13 @@ export async function executeComputerAct(
       const verDetail = verification.details.length > 0 ? ` — ${verification.details.join('; ')}` : ''
       statusLines.push(`Verification: ${verification.status}${verification.stable ? ' (stable)' : ''} in ${verification.elapsedMs}ms (${verification.samples} sample(s))${verDetail}`)
     }
+    const verificationFailed =
+      args.verify !== undefined &&
+      outcome.effect !== 'refused' &&
+      (verification?.status !== 'satisfied' || !verification.stable)
+    if (verificationFailed && !verification) {
+      statusLines.push('Verification: unavailable')
+    }
 
     if (snapshot && (outcome.uncertain || outcome.completion === 'unknown')) {
       statusLines.push('Delivery is unknown/uncertain: inspect the refreshed window state below before considering any retry or next action.')
@@ -642,6 +650,7 @@ export async function executeComputerAct(
       `computer_act (${actionLabel}) on ${win.appName}: ${outcome.effect}${codeTag}${catTag} (${outcome.completion}) via ${outcome.route}`,
       isBatchCall && stepOutcomes ? `steps=${stepOutcomes.length}/${totalPlanned}` : null,
       hasReadbackConfirmed ? 'readback=confirmed' : null,
+      verificationFailed ? `verification=${verification?.status === 'satisfied' ? 'unstable' : (verification?.status ?? 'unavailable')}` : null,
       stoppedEarly ? '(stopped early)' : null,
       outcome.uncertain || outcome.completion === 'unknown' ? (snapshot ? '(unknown delivery, state re-inspected)' : '(unknown delivery)') : null,
       outcome.effect === 'refused' && outcome.hint && outcome.hint !== refusalReason ? `Guidance: ${outcome.hint}` : null,
@@ -663,6 +672,7 @@ export async function executeComputerAct(
         isBatch: isBatchCall,
         stoppedEarly: Boolean(stoppedEarly),
         hasBenignAtspiAdvisory: isBenignAtspiUnknownAdvisory,
+        verificationFailed,
       }
     }
 
@@ -694,6 +704,7 @@ export async function executeComputerAct(
       isBatch: isBatchCall,
       stoppedEarly: Boolean(stoppedEarly),
       hasBenignAtspiAdvisory: isBenignAtspiUnknownAdvisory,
+      verificationFailed,
     }
   } catch (error) {
     const actionLabel = args.steps && args.steps.length > 1 ? `${args.steps.length} steps` : (args.action ?? 'act')
