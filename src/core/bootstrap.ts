@@ -10,7 +10,8 @@ import { readAuth, readConfig, resolveProvider, resolveSearchKey, type LoadedCon
 import { credentialStatuses, resolveClassifier } from './config/credentials.js'
 import { findPreset } from './config/presets.js'
 import { fileHistory } from './history.js'
-import { tokenSource } from './google/access.js'
+import { GoogleTokenPool, tokenSource } from './google/access.js'
+import { resolveGoogleAccount } from './google/accounts.js'
 import { googleState } from './google/state.js'
 import { JobManager } from './jobs/index.js'
 import { createMcpServers } from './mcp/servers.js'
@@ -153,6 +154,7 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
   const recaps = new FileRecapStore({ dir: recapsDir() })
   const backgroundTasks = new BackgroundTaskStore()
   const triggers = new TriggerStore()
+  const googlePool = loaded.config.google.enabled ? new GoogleTokenPool(readAuth) : null
   const googleTokens = google ? tokenSource(google.account) : undefined
   // A run leaves a session behind once it is spoken in, so the directory is
   // pruned on the way in — and the empties a run opened but never used are
@@ -273,6 +275,7 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
     // knows when search is configured without an API key instead of calling it off.
     search: searchStatus,
     google: googleState(loaded.config, auth),
+    resolveGoogleAccount: (name) => resolveGoogleAccount(readAuth(), name),
     credentials,
     browser,
     browserProfiles,
@@ -299,7 +302,9 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
         cwd: opts?.cwd || cwd,
         signal: opts?.signal,
         maxEvents: opts?.maxEvents,
+        account: opts?.account,
         getGoogleTokens: googleTokens,
+        getGoogleTokensFor: googlePool ? (account) => googlePool.forAccount(account) : undefined,
         mcp,
       }),
     backgroundTasks,

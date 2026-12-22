@@ -1,7 +1,7 @@
 import { errorMessage } from '../../util/errors.js'
 import { validateTriggerForBot, validateTriggerSensorForBot } from '../bot-environment.js'
 import { filterPriorReports, formatPriorReports, type BotMemoryMode, type CrewBot } from '../crew.js'
-import type { TokenSource } from '../google/access.js'
+import { resolveMailTokenSource, type TokenSource } from '../google/access.js'
 import type { McpServers } from '../mcp/servers.js'
 import type { OutgoingMessage } from '../outgoing.js'
 import { runRoutineOnce, type Routine, type RoutineRunResult } from '../routines.js'
@@ -35,6 +35,7 @@ export interface TriggerRunnerOptions {
   runtime: AgentRuntime
   cwd: string
   getGoogleTokens?: TokenSource
+  getGoogleTokensFor?: (account?: string) => TokenSource | undefined
   mcp?: Pick<McpServers, 'isReadOnlyTool' | 'callReadOnlyTool'> | null
   deliver: (trigger: BotTrigger, bot: CrewBot | undefined, message: OutgoingMessage) => Promise<void>
   onChanged?: () => void
@@ -88,13 +89,15 @@ export class TriggerRunner {
 
   async testSource(
     source: TriggerSource | NewTriggerSource,
-    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal },
+    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal; account?: string },
   ): Promise<SensorOutcome> {
     return runSourceProbe(source, {
       cwd: options?.cwd || this.options.cwd,
       signal: options?.signal,
       maxEvents: options?.maxEvents,
+      account: options?.account,
       getGoogleTokens: this.options.getGoogleTokens,
+      getGoogleTokensFor: this.options.getGoogleTokensFor,
       mcp: this.options.mcp,
       now: this.now(),
     })
@@ -250,6 +253,11 @@ export class TriggerRunner {
     try {
       const nextCheckAt = computeNextCheckAt(trigger.source, now)
       const maxEvents = trigger.maxEventsPerTick ?? DEFAULT_MAX_EVENTS
+      const bot = this.options.runtime.crew?.get(trigger.botId)
+      if (this.options.runtime.crew && !bot) {
+        await this.recordSensorError(trigger, 'The Crew bot owning this trigger no longer exists.', now, nextCheckAt)
+        return
+      }
       let outcome: SensorOutcome
 
       if (trigger.source.kind === 'schedule') {
@@ -263,14 +271,30 @@ export class TriggerRunner {
           }],
         }
       } else if (trigger.source.kind === 'mail') {
-        outcome = await probeMail(trigger.source, trigger.state, {
-          getTokens: this.options.getGoogleTokens,
-          signal: controller.signal,
-          maxEvents,
-          now,
+        const sensorCheck = validateTriggerSensorForBot(bot, trigger.source, {
+          project: trigger.project,
+          resolveProjectPath: (id) => this.options.runtime.resolveProjectPath(id),
+          registry: this.options.runtime.registry,
+          googleEnabled: this.options.runtime.googleEnabled,
+          resolveGoogleAccount: (name) => this.options.runtime.resolveGoogleAccount(name),
         })
+        if (!sensorCheck.ok) {
+          await this.recordSensorError(trigger, sensorCheck.error, now, nextCheckAt)
+          return
+        }
+        const effectiveAccount = sensorCheck.value.googleAccount
+        const getTokens = resolveMailTokenSource(effectiveAccount, this.options)
+        outcome = await probeMail(
+          effectiveAccount !== undefined ? { ...trigger.source, account: effectiveAccount } : trigger.source,
+          trigger.state,
+          {
+            getTokens,
+            signal: controller.signal,
+            maxEvents,
+            now,
+          },
+        )
       } else if (trigger.source.kind === 'command') {
-        const bot = this.options.runtime.crew?.get(trigger.botId)
         const sensorCheck = validateTriggerSensorForBot(bot, trigger.source, {
           project: trigger.project,
           resolveProjectPath: (id) => this.options.runtime.resolveProjectPath(id),
@@ -290,7 +314,6 @@ export class TriggerRunner {
           now,
         })
       } else if (trigger.source.kind === 'mcp') {
-        const bot = this.options.runtime.crew?.get(trigger.botId)
         const sensorCheck = validateTriggerSensorForBot(bot, trigger.source, {
           project: trigger.project,
           resolveProjectPath: (id) => this.options.runtime.resolveProjectPath(id),
@@ -442,6 +465,8 @@ export class TriggerRunner {
       {
         registry: this.options.runtime.registry,
         resolveProjectPath: (id) => this.options.runtime.resolveProjectPath(id),
+        googleEnabled: this.options.runtime.googleEnabled,
+        resolveGoogleAccount: (name) => this.options.runtime.resolveGoogleAccount(name),
       },
     )
     if (!triggerCheck.ok) {
@@ -508,6 +533,10 @@ export class TriggerRunner {
       createdAt: trigger.createdAt,
     }
 
+    const runGoogleAccount =
+      !bot.environment?.googleAccount && trigger.source.kind === 'mail'
+        ? trigger.source.account
+        : undefined
     let result: RoutineRunResult
     try {
       result = await runRoutineOnce(this.options.runtime, routine, {
@@ -516,6 +545,7 @@ export class TriggerRunner {
         strictGrants: true,
         strictProject: Boolean(trigger.project),
         botId: trigger.botId,
+        ...(runGoogleAccount !== undefined ? { googleAccount: runGoogleAccount } : {}),
         scopeChatId: `trigger:${trigger.id}`,
       })
     } catch (error) {

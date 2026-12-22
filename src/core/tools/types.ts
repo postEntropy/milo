@@ -113,6 +113,8 @@ export interface ToolEffect {
 export interface ToolContext {
   cwd: string
   signal: AbortSignal
+  /** Named Google account bound to the current turn, if any. */
+  googleAccount?: string
   /**
    * The folder a write may not leave, when the turn works in a project. Absent
    * everywhere else, where the install is the subject and there is no boundary to
@@ -154,8 +156,9 @@ export interface ToolContext {
   triggers?: TriggerStore
   testTriggerSource?: (
     source: TriggerSource | NewTriggerSource,
-    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal },
+    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal; account?: string },
   ) => Promise<SensorOutcome>
+  resolveGoogleAccount?: (name?: string) => import('../config/schema.js').GoogleAccount | null
   projectId?: string
   resolveProjectPath?: (id: string) => string | undefined
   /** Tools explicitly approved for an unattended run. */

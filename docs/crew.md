@@ -37,6 +37,7 @@ inherits Milo's defaults:
 
 - `provider` / `model` / `reasoningEffort` — pin the bot to a configured provider, model id, and effort level (`provider` requires `model`). Explicit Session model overrides take precedence over bot defaults.
 - `browserProfile` — isolate the bot in a named browser profile (1–32 lowercase letters, digits, or hyphens, starting with a letter; `default` is reserved). Removing a bot keeps the profile directory on disk and reports it back to the user.
+- `googleAccount` — pin the bot's Gmail, Drive, and mail trigger access to a named Google account connected with `milo google connect --account <name>` (never falls back to the default account).
 - `tools` — restrict tools with `{ mode: 'all' }`, `{ mode: 'allow', names: [...] }`, or `{ mode: 'deny', names: [...] }`.
 - `mcpServers` — restrict MCP servers to a list of names (`[]` disables all MCP servers).
 - `skills` — restrict skills with `{ mode: 'all' }`, `{ mode: 'only', names: [...] }`, or `{ mode: 'none' }`.
@@ -65,7 +66,7 @@ managed via `bot_trigger` (`list`, `show`, `test`, `create`, `update`, `pause`, 
 bot's page on the web and iPhone. Each trigger binds one event source to a bot:
 
 - `schedule` — fires on a recurring interval or local clock schedule (`every`, `at`, `days`, `dayOfMonth`, `month`).
-- `mail` — polls a Gmail search query at `everyMinutes` using connected read-only Gmail access.
+- `mail` — polls a Gmail search query at `everyMinutes` using connected read-only Gmail access. Optionally pins a named Google `account` (rejected if it conflicts with the bot's pinned `googleAccount`; otherwise uses the bot's `googleAccount`, then the default account). When an unpinned bot runs a mail trigger with `source.account`, the triggered turn binds its Gmail/Drive tools and prompt to that same account.
 - `command` — runs a local read/polling shell script at `everyMinutes` (empty stdout means no events; output must be valid JSON — an array, `{ "items": [...] }`, or a single object with `key`; plain stdout lines are rejected).
 - `mcp` — polls an enabled MCP server's tool listed in `readOnly` in `mcp.json` at `everyMinutes`.
 - `webhook` — exposes `POST /api/hooks/<id>` authenticated via `Authorization: Bearer <secret>` or `X-Milo-Hook-Secret: <secret>` (SHA-256 hashed at rest and shown once on creation or rotation).

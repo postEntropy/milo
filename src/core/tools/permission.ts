@@ -611,12 +611,18 @@ export function summarizeToolCall(args: unknown, tool?: string): string {
       const to = typeof record.to === 'string' ? record.to.trim() : ''
       const subject = typeof record.subject === 'string' ? record.subject.trim() : ''
       const body = typeof record.body === 'string' ? (tool === 'gmail_send' ? record.body : preview(record.body)) : ''
+      const account = typeof record.__googleAccount === 'string' && record.__googleAccount.trim()
+        ? record.__googleAccount.trim()
+        : ''
       const verb = tool === 'gmail_draft' ? 'Draft mail to' : 'Send mail to'
-      return [`${verb} ${to}`, subject ? `Subject: ${subject}` : '', body].filter(Boolean).join('\n')
+      return [`${verb} ${to}`, account ? `Account: ${account}` : '', subject ? `Subject: ${subject}` : '', body].filter(Boolean).join('\n')
     }
     if (tool === 'gmail_modify' && typeof record.op === 'string' && typeof record.id === 'string') {
       const verb: Record<string, string> = { archive: 'Archive', read: 'Mark read', unread: 'Mark unread', trash: 'Move to the bin' }
-      return `${verb[record.op] ?? record.op} message ${record.id}`
+      const account = typeof record.__googleAccount === 'string' && record.__googleAccount.trim()
+        ? ` (account: ${record.__googleAccount.trim()})`
+        : ''
+      return `${verb[record.op] ?? record.op} message ${record.id}${account}`
     }
     if (typeof record.command === 'string') {
       const cwd = typeof record.cwd === 'string' ? record.cwd.trim() : ''

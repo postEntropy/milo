@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { errorMessage } from '../../util/errors.js'
-import type { TokenSource } from '../google/access.js'
+import { resolveMailTokenSource, type TokenSource } from '../google/access.js'
 import { read, search } from '../google/gmail.js'
 import type { McpServers } from '../mcp/servers.js'
 import { nextRunAt } from '../routines.js'
@@ -62,7 +62,12 @@ export async function probeMail(
   },
 ): Promise<SensorOutcome> {
   if (!options.getTokens) {
-    return { ok: false, error: 'Google is not configured for mail triggers.' }
+    return {
+      ok: false,
+      error: source.account
+        ? `Google account "${source.account}" is not connected for mail triggers. Run \`milo google connect --account ${source.account}\`.`
+        : 'Google is not configured for mail triggers.',
+    }
   }
   const tokens = await options.getTokens()
   if (!tokens.ok) return { ok: false, error: tokens.error }
@@ -434,7 +439,9 @@ export async function testTriggerSource(
     cwd: string
     signal?: AbortSignal
     maxEvents?: number
+    account?: string
     getGoogleTokens?: TokenSource
+    getGoogleTokensFor?: (account?: string) => TokenSource | undefined
     mcp?: Pick<McpServers, 'isReadOnlyTool' | 'callReadOnlyTool'> | null
     now?: number
   },
@@ -444,10 +451,12 @@ export async function testTriggerSource(
   const maxEvents = options.maxEvents ?? 5
 
   if (source.kind === 'mail') {
+    const account = source.account ?? options.account
+    const getTokens = resolveMailTokenSource(account, options)
     return probeMail(
-      source,
+      account !== undefined ? { ...source, account } : source,
       { watermark: now, seenKeys: [] },
-      { getTokens: options.getGoogleTokens, signal, maxEvents, dryRun: true, now },
+      { getTokens, signal, maxEvents, dryRun: true, now },
     )
   }
   if (source.kind === 'command') {

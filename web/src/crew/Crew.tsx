@@ -79,6 +79,7 @@ interface EnvDraft {
   model: string
   reasoningEffort: string
   browserProfile: string
+  googleAccount: string
   memory: BotMemoryMode
   project: string
   toolsMode: 'all' | 'allow' | 'deny'
@@ -95,6 +96,7 @@ function envDraftFrom(env?: BotEnvironment): EnvDraft {
     model: env?.model ?? '',
     reasoningEffort: env?.reasoningEffort ?? '',
     browserProfile: env?.browserProfile ?? '',
+    googleAccount: env?.googleAccount ?? '',
     memory: env?.memory ?? 'shared',
     project: env?.project ?? '',
     toolsMode: env?.tools?.mode ?? 'all',
@@ -124,12 +126,14 @@ function buildEnvironmentPatch(initialEnv: BotEnvironment | undefined, draft: En
   const model = draft.model.trim()
   const reasoningEffort = draft.reasoningEffort.trim()
   const browserProfile = draft.browserProfile.trim()
+  const googleAccount = draft.googleAccount.trim()
   const project = draft.project.trim()
 
   const initProvider = initialEnv?.provider ?? ''
   const initModel = initialEnv?.model ?? ''
   const initEffort = initialEnv?.reasoningEffort ?? ''
   const initBrowser = initialEnv?.browserProfile ?? ''
+  const initGoogle = initialEnv?.googleAccount ?? ''
   const initMemory: BotMemoryMode = initialEnv?.memory ?? 'shared'
   const initProject = initialEnv?.project ?? ''
 
@@ -153,6 +157,9 @@ function buildEnvironmentPatch(initialEnv: BotEnvironment | undefined, draft: En
   }
   if (browserProfile !== initBrowser) {
     patch.browserProfile = browserProfile || null
+  }
+  if (googleAccount !== initGoogle) {
+    patch.googleAccount = googleAccount || null
   }
   if (draft.memory !== initMemory) {
     patch.memory = draft.memory === 'shared' ? null : draft.memory
@@ -196,6 +203,10 @@ function envSummaryItems(env: BotEnvironment | undefined, options: CrewEnvironme
   }
   if (env.browserProfile) {
     items.push({ label: 'Browser', value: env.browserProfile })
+  }
+  if (env.googleAccount) {
+    const matched = options?.googleAccounts?.find((account) => account.name === env.googleAccount)
+    items.push({ label: 'Google', value: matched?.email ?? env.googleAccount })
   }
   if (env.memory && env.memory !== 'shared') {
     items.push({ label: 'Memory', value: formatMemoryLabel(env.memory) })
@@ -302,6 +313,7 @@ export function Crew({
   const [triggerEvery, setTriggerEvery] = useState('15m')
   const [triggerAt, setTriggerAt] = useState('08:00')
   const [triggerQuery, setTriggerQuery] = useState('')
+  const [triggerAccount, setTriggerAccount] = useState('')
   const [triggerCommand, setTriggerCommand] = useState('')
   const [triggerCommandCwd, setTriggerCommandCwd] = useState('')
   const [triggerMcpServer, setTriggerMcpServer] = useState('')
@@ -448,9 +460,10 @@ export function Crew({
           <span className="crew-bot-card-model">
             {entry.handle && entry.archivedAt === undefined ? `@${entry.handle}` : SHAPE_LABELS[avatar.shape]}
           </span>
-          {(entry.environment?.browserProfile || (entry.environment?.memory && entry.environment.memory !== 'shared')) && (
+          {(entry.environment?.browserProfile || entry.environment?.googleAccount || (entry.environment?.memory && entry.environment.memory !== 'shared')) && (
             <div className="crew-env-meta">
               {entry.environment.browserProfile && <span className="crew-env-meta-pill">{entry.environment.browserProfile}</span>}
+              {entry.environment.googleAccount && <span className="crew-env-meta-pill">{entry.environment.googleAccount}</span>}
               {entry.environment.memory && entry.environment.memory !== 'shared' && <span className="crew-env-meta-pill">{formatMemoryLabel(entry.environment.memory)}</span>}
             </div>
           )}
@@ -634,6 +647,7 @@ export function Crew({
     setTriggerEvery('15m')
     setTriggerAt('08:00')
     setTriggerQuery('')
+    setTriggerAccount('')
     setTriggerCommand('')
     setTriggerCommandCwd('')
     setTriggerMcpServer('')
@@ -664,7 +678,12 @@ export function Crew({
       }
     }
     if (triggerSourceKind === 'mail') {
-      return { sourceKind: 'mail', query: triggerQuery.trim(), everyMinutes }
+      return {
+        sourceKind: 'mail',
+        query: triggerQuery.trim(),
+        ...(triggerAccount.trim() ? { account: triggerAccount.trim() } : {}),
+        everyMinutes,
+      }
     }
     if (triggerSourceKind === 'command') {
       return {
@@ -696,7 +715,10 @@ export function Crew({
   async function testNewTrigger() {
     setTriggerTesting(true)
     try {
-      const outcome = await api<SensorOutcome>('bot-trigger-test', buildTriggerSourcePayload())
+      const outcome = await api<SensorOutcome>('bot-trigger-test', {
+        ...(bot ? { botId: bot.id } : {}),
+        ...buildTriggerSourcePayload(),
+      })
       setTriggerTestResult(outcome)
       setError(null)
     } catch (cause) {
@@ -1107,6 +1129,20 @@ export function Crew({
           <Field label="Gmail query">
             <input value={triggerQuery} onChange={(event) => setTriggerQuery(event.target.value)} placeholder="from:alerts@example.com" />
           </Field>
+          <Field label="Google account">
+            <Select
+              label="Google account"
+              value={triggerAccount}
+              onChange={(value) => setTriggerAccount(value)}
+              choices={[
+                { value: '', label: 'Default (bot or Milo)' },
+                ...(envOptions?.googleAccounts ?? []).map((account) => ({
+                  value: account.name,
+                  label: account.email ? `${account.name} (${account.email})` : account.name,
+                })),
+              ]}
+            />
+          </Field>
           <Field label="Check every (minutes)">
             <input type="number" min={1} max={1440} value={triggerEveryMinutes} onChange={(event) => setTriggerEveryMinutes(event.target.value)} />
           </Field>
@@ -1504,6 +1540,23 @@ function BotEnvironmentCard({
           value={draft.project}
           onChange={(value) => onChange({ ...draft, project: value })}
           choices={projectChoices}
+        />
+      </Field>
+      <Field label="Google account">
+        <Select
+          label="Google account"
+          value={draft.googleAccount}
+          onChange={(value) => onChange({ ...draft, googleAccount: value })}
+          choices={[
+            { value: '', label: 'Default' },
+            ...(options?.googleAccounts ?? []).map((account) => ({
+              value: account.name,
+              label: account.email ? `${account.name} (${account.email})` : account.name,
+            })),
+            ...(draft.googleAccount && !(options?.googleAccounts ?? []).some((account) => account.name === draft.googleAccount)
+              ? [{ value: draft.googleAccount, label: `${draft.googleAccount} (not connected)` }]
+              : []),
+          ]}
         />
       </Field>
     </div>

@@ -20,7 +20,9 @@ import {
   type ComputerFacts,
   type ComputerManager,
 } from './computer/index.js'
-import type { GoogleState } from './google/state.js'
+import type { Classifier } from './classifier/index.js'
+import type { GoogleAccount } from './config/schema.js'
+import { googleStateForAccount, isGoogleEnabled, type GoogleState } from './google/state.js'
 import type { SearchState } from './search/state.js'
 import type { CredentialStatus } from './config/credentials.js'
 import type { McpFacts } from './mcp/servers.js'
@@ -278,7 +280,7 @@ export interface SessionOptions {
   triggers?: TriggerStore
   testTriggerSource?: (
     source: TriggerSource | NewTriggerSource,
-    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal },
+    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal; account?: string },
   ) => Promise<SensorOutcome>
   backgroundTasks?: BackgroundTaskStore
   onBackgroundTaskQueued?: () => void
@@ -352,6 +354,12 @@ export interface SessionOptions {
   /** Web search configuration state as this run sees it. Absent when built without it. */
   search?: SearchState | null
   google?: GoogleState | null
+  /** Optional named Google account pinned for this Session. */
+  googleAccount?: string
+  /** Resolves the default or a named Google account for bot turns. */
+  resolveGoogleAccount?: (name?: string) => GoogleAccount | null
+  /** Shared classifier passed when re-registering `mail_labels` for a named Google account. */
+  classifier?: Classifier | null
   /** Credential readiness for all configured capabilities as this run sees it. */
   credentials?: readonly CredentialStatus[] | null
   /**
@@ -1324,6 +1332,33 @@ export class Session {
       : [{ role: 'user', content: [{ type: 'text', text: input }, ...(opts?.images ?? []), ...(opts?.audio ?? []), ...(opts?.documents ?? [])] }]
     yield* this.compactIfNeeded(prompt, signal, provider, chosenProvider, model, incoming, turnId)
 
+    let sessionGoogleState: GoogleState | null = this.options.google ?? null
+    if (targetBots.length === 0 && this.options.googleAccount !== undefined) {
+      const resolvedSessionGoogle = resolveBotEnvironment({
+        overrides: { googleAccount: this.options.googleAccount },
+        session: { cwd, project: turnProject, confineTo: sessionConfineTo },
+        runtime: {
+          provider: this.options.provider,
+          model: this.options.model,
+          cwd: this.options.cwd,
+          googleEnabled: isGoogleEnabled(this.options.google),
+          resolveGoogleAccount: this.options.resolveGoogleAccount,
+        },
+      })
+      if (!resolvedSessionGoogle.ok) {
+        yield { type: 'error', message: resolvedSessionGoogle.error }
+        return
+      }
+      if (resolvedSessionGoogle.value.googleAccountDetails) {
+        sessionGoogleState = googleStateForAccount(true, resolvedSessionGoogle.value.googleAccountDetails)
+      }
+      const sessionGoogleCtx = buildBotExecutionContext({
+        baseRegistry: registry,
+        resolved: resolvedSessionGoogle.value,
+        classifier: this.options.classifier,
+      })
+      registry = sessionGoogleCtx.registry
+    }
     const promptParts = buildSystemPromptParts({
       ...prompt,
       summary: this.summary,
@@ -1331,7 +1366,7 @@ export class Session {
       computer: computerAllowed ? this.computerFacts(turnId) : null,
       mcp: this.mcpFacts(),
       search: this.options.search ?? null,
-      google: this.options.google ?? null,
+      google: sessionGoogleState,
       credentials: this.options.credentials ?? null,
     })
     // An instruction a turn is given rather than said — a notice with no message
@@ -1569,6 +1604,7 @@ export class Session {
         instructions: ProjectInstructions | undefined
         browserProfile: string | undefined
         browserExtensionAllowed: boolean
+        googleAccount: string | undefined
         skills: SkillSummary[] | undefined
         skillsRestricted: boolean
         skillLibrary: Pick<SkillLibrary, 'list' | 'find'> | undefined
@@ -1594,6 +1630,7 @@ export class Session {
         instructions: turnInstructions,
         browserProfile: this.browserProfile,
         browserExtensionAllowed,
+        googleAccount: this.options.googleAccount,
         skills,
         skillsRestricted: sessionAllowedSkillSet !== undefined,
         skillLibrary: baseSkillLibrary,
@@ -1622,6 +1659,7 @@ export class Session {
         messages: runMessages,
         context: {
           cwd: exec.cwd,
+          googleAccount: exec.googleAccount,
           signal: abort,
           // A project's folder is the boundary for writes: the session was pointed
           // at it, so changing something outside it is not this turn's business.
@@ -1641,6 +1679,7 @@ export class Session {
           resolveBot: crew ? (id) => crew.get(id) : undefined,
           triggers: botTriggerAllowed && exec.allowCrewTools ? this.options.triggers : undefined,
           testTriggerSource: botTriggerAllowed && exec.allowCrewTools ? this.options.testTriggerSource : undefined,
+          resolveGoogleAccount: this.options.resolveGoogleAccount,
           projectId: exec.project?.ok ? exec.project.project.id : undefined,
           resolveProjectPath: this.options.resolveFolder
             ? (id) => {
@@ -1742,6 +1781,7 @@ export class Session {
                 hasExplicitProvider: this.options.hasExplicitProvider,
                 hasExplicitModel: Boolean(opts?.model || this.options.hasExplicitModel),
                 browserProfile: exec.browserProfile,
+                googleAccount: exec.googleAccount,
                 project: exec.project,
                 cwd: exec.cwd,
                 confineTo: exec.confineTo,
@@ -1754,6 +1794,8 @@ export class Session {
                 providerFor: this.options.providerFor,
                 providerForBot: this.options.providerForBot,
                 browserProfiles: this.options.browserProfiles,
+                googleEnabled: isGoogleEnabled(this.options.google),
+                resolveGoogleAccount: this.options.resolveGoogleAccount,
                 project: this.options.projectLookup,
               },
               ceilings: {
@@ -1817,6 +1859,7 @@ export class Session {
                 description: input.description.trim(),
                 prompt: input.prompt.trim(),
                 ...(trimmedBotId ? { botId: trimmedBotId } : {}),
+                ...(taskEnv.googleAccount ? { googleAccount: taskEnv.googleAccount } : {}),
                 ...(input.model?.trim() ? { model: taskEnv.model } : {}),
                 ...(input.provider?.trim() ? { provider: input.provider.trim() } : {}),
                 allow: requestedAllow,
@@ -1839,6 +1882,7 @@ export class Session {
               baseRegistry: exec.registry,
               resolved: taskEnv,
               browserProfiles: this.options.browserProfiles,
+              classifier: this.options.classifier,
               skills: exec.skillLibrary,
               mcpFacts: exec.mcpFacts,
               allowedToolNames: parentToolNames,
@@ -1957,7 +2001,9 @@ export class Session {
               browser: this.browserFacts(false, turnId, taskEnv.browserProfile),
               mcp: subExecCtx.mcpFacts,
               search: this.options.search ?? null,
-              google: this.options.google ?? null,
+              google: taskEnv.googleAccountDetails
+                ? googleStateForAccount(true, taskEnv.googleAccountDetails)
+                : (this.options.google ?? null),
               credentials: this.options.credentials ?? null,
               signal: botSignal,
               steering: botSteering,
@@ -2069,6 +2115,7 @@ export class Session {
         let runAborted = false
         let runExplicitlyReviewed = false
         let runPrivateHistory = defaultRunConfig.memoryMode !== 'shared'
+        let botGoogleState: GoogleState | null = this.options.google ?? null
         this.wroteThisTurn = false
         if (botAuthor) {
           yield { type: 'bot-start', bot: botAuthor }
@@ -2084,6 +2131,7 @@ export class Session {
                 hasExplicitProvider: this.options.hasExplicitProvider,
                 hasExplicitModel: this.options.hasExplicitModel,
                 browserProfile: this.browserProfile,
+                googleAccount: this.options.googleAccount,
                 project: turnProject,
                 cwd,
                 confineTo: sessionConfineTo,
@@ -2096,6 +2144,8 @@ export class Session {
                 providerFor: this.options.providerFor,
                 providerForBot: this.options.providerForBot,
                 browserProfiles: this.options.browserProfiles,
+                googleEnabled: isGoogleEnabled(this.options.google),
+                resolveGoogleAccount: this.options.resolveGoogleAccount,
                 project: this.options.projectLookup,
               },
               ceilings: {
@@ -2108,10 +2158,14 @@ export class Session {
               throw new Error(resolvedBotEnv.error)
             }
             const botEnv = resolvedBotEnv.value
+            if (botEnv.googleAccountDetails) {
+              botGoogleState = googleStateForAccount(true, botEnv.googleAccountDetails)
+            }
             const botExecCtx = buildBotExecutionContext({
               baseRegistry,
               resolved: botEnv,
               browserProfiles: this.options.browserProfiles,
+              classifier: this.options.classifier,
               skills: baseSkillLibrary,
               mcpFacts: this.mcpFacts(),
               allowedToolNames: sessionAllowedToolSet,
@@ -2174,6 +2228,7 @@ export class Session {
               instructions: botInstructions,
               browserProfile: botEnv.browserProfile,
               browserExtensionAllowed: botEnv.browserExtensionAllowed,
+              googleAccount: botEnv.googleAccount,
               skills: botSkills,
               skillsRestricted: sessionAllowedSkillSet !== undefined || botEnv.skills.mode !== 'all',
               skillLibrary: botExecCtx.skillLibrary,
@@ -2219,7 +2274,7 @@ export class Session {
                 browser: this.browserFacts(runExec.browserExtensionAllowed, turnId, runExec.browserProfile),
                 mcp: runExec.mcpFacts,
                 search: this.options.search ?? null,
-                google: this.options.google ?? null,
+                google: botGoogleState,
                 credentials: this.options.credentials ?? null,
               })
             : promptParts

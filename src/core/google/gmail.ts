@@ -21,13 +21,20 @@ const API = 'https://gmail.googleapis.com/gmail/v1/users/me'
  * the policy lives at the single point of decision rather than being re-derived
  * by every caller.
  */
-function allowed(access: GoogleAccess, needed: 'modify' | 'compose' | 'send'): GoogleOutcome<never> | null {
+function allowed(
+  access: GoogleAccess,
+  needed: 'modify' | 'compose' | 'send',
+  accountName?: string,
+): GoogleOutcome<never> | null {
   if (tierAtLeast(access, needed)) return null
+  const reconnect = accountName
+    ? `milo google connect --account ${accountName} --access ${needed}`
+    : `milo google connect --access ${needed}`
   return {
     ok: false,
     error:
       `Milo's Google grant is ${accessLabel(access)} — this needs ${accessLabel(needed)}. ` +
-      `Reconnect with \`milo google connect --access ${needed}\`.`,
+      `Reconnect with \`${reconnect}\`.`,
   }
 }
 
@@ -471,8 +478,9 @@ export async function modifyMessage(
   access: GoogleAccess,
   id: string,
   change: { add?: string[]; remove?: string[] },
+  accountName?: string,
 ): Promise<GoogleOutcome<{ id: string }>> {
-  const denied = allowed(access, 'modify')
+  const denied = allowed(access, 'modify', accountName)
   if (denied) return denied
 
   const changed = await authorizedJson(tokens, endpoint(`messages/${encodeURIComponent(id)}/modify`), {
@@ -482,14 +490,14 @@ export async function modifyMessage(
       ...(change.add && change.add.length > 0 ? { addLabelIds: change.add } : {}),
       ...(change.remove && change.remove.length > 0 ? { removeLabelIds: change.remove } : {}),
     }),
-  })
+  }, accountName)
   if (!changed.ok) return changed
   return { ok: true, value: { id } }
 }
 
 /** Out of the inbox, kept — `INBOX` is a label like any other. */
-export function archive(tokens: GoogleTokens, access: GoogleAccess, id: string): Promise<GoogleOutcome<{ id: string }>> {
-  return modifyMessage(tokens, access, id, { remove: ['INBOX'] })
+export function archive(tokens: GoogleTokens, access: GoogleAccess, id: string, accountName?: string): Promise<GoogleOutcome<{ id: string }>> {
+  return modifyMessage(tokens, access, id, { remove: ['INBOX'] }, accountName)
 }
 
 /** Read or unread: `UNREAD` present means unread. */
@@ -498,8 +506,9 @@ export function setRead(
   access: GoogleAccess,
   id: string,
   read: boolean,
+  accountName?: string,
 ): Promise<GoogleOutcome<{ id: string }>> {
-  return modifyMessage(tokens, access, id, read ? { remove: ['UNREAD'] } : { add: ['UNREAD'] })
+  return modifyMessage(tokens, access, id, read ? { remove: ['UNREAD'] } : { add: ['UNREAD'] }, accountName)
 }
 
 /**
@@ -512,13 +521,14 @@ export async function trashMessage(
   tokens: GoogleTokens,
   access: GoogleAccess,
   id: string,
+  accountName?: string,
 ): Promise<GoogleOutcome<{ id: string }>> {
-  const denied = allowed(access, 'modify')
+  const denied = allowed(access, 'modify', accountName)
   if (denied) return denied
 
   const trashed = await authorizedJson(tokens, endpoint(`messages/${encodeURIComponent(id)}/trash`), {
     method: 'POST',
-  })
+  }, accountName)
   if (!trashed.ok) return trashed
   return { ok: true, value: { id } }
 }
@@ -553,13 +563,14 @@ export async function applyMailOperation(
   access: GoogleAccess,
   id: string,
   op: MailOperation,
+  accountName?: string,
 ): Promise<GoogleOutcome<string>> {
   const done =
     op === 'archive'
-      ? await archive(tokens, access, id)
+      ? await archive(tokens, access, id, accountName)
       : op === 'trash'
-        ? await trashMessage(tokens, access, id)
-        : await setRead(tokens, access, id, op === 'read')
+        ? await trashMessage(tokens, access, id, accountName)
+        : await setRead(tokens, access, id, op === 'read', accountName)
   if (!done.ok) return done
   return { ok: true, value: MAIL_OPERATION_WORDS[op](id) }
 }
@@ -604,8 +615,9 @@ export async function createDraft(
   tokens: GoogleTokens,
   access: GoogleAccess,
   draft: DraftInput,
+  accountName?: string,
 ): Promise<GoogleOutcome<{ id: string }>> {
-  const denied = allowed(access, 'compose')
+  const denied = allowed(access, 'compose', accountName)
   if (denied) return denied
 
   const created = await authorizedJson(tokens, endpoint('drafts'), {
@@ -614,7 +626,7 @@ export async function createDraft(
     body: JSON.stringify({
       message: { raw: rawMessage(draft), ...(draft.threadId ? { threadId: draft.threadId } : {}) },
     }),
-  })
+  }, accountName)
   if (!created.ok) return created
   const id = asString((created.value as { id?: unknown }).id)
   return id
@@ -627,8 +639,9 @@ export async function sendMessage(
   tokens: GoogleTokens,
   access: GoogleAccess,
   mail: { to: string; subject: string; body: string; threadId?: string },
+  accountName?: string,
 ): Promise<GoogleOutcome<{ id: string }>> {
-  const denied = allowed(access, 'send')
+  const denied = allowed(access, 'send', accountName)
   if (denied) return denied
 
   const sent = await authorizedJson(tokens, endpoint('messages/send'), {
@@ -637,7 +650,7 @@ export async function sendMessage(
     // The thread id is what Gmail threads on: a reply sent without it starts a
     // conversation of its own instead of landing under the one it answers.
     body: JSON.stringify({ raw: rawMessage(mail), ...(mail.threadId ? { threadId: mail.threadId } : {}) }),
-  })
+  }, accountName)
   if (!sent.ok) return sent
   const id = asString((sent.value as { id?: unknown }).id)
   return id

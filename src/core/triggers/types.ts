@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { botMemoryModeSchema } from '../crew.js'
+import { isGoogleAccountName } from '../google/accounts.js'
 import type { RoutineTarget, RoutineWhen } from '../routines.js'
 
 export const MAX_TRIGGERS = 100
@@ -43,6 +44,12 @@ const mailSourceSchema = z.object({
   kind: z.literal('mail'),
   query: z.string().trim().min(1).max(500),
   everyMinutes: z.number().finite().min(1).max(1440),
+  account: z
+    .string()
+    .trim()
+    .min(1)
+    .refine(isGoogleAccountName, 'Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default").')
+    .optional(),
 })
 
 const commandSourceSchema = z.object({
@@ -145,7 +152,7 @@ export interface TriggerEvent {
 
 export type NewTriggerSource =
   | { kind: 'schedule'; when: RoutineWhen }
-  | { kind: 'mail'; query: string; everyMinutes: number }
+  | { kind: 'mail'; query: string; everyMinutes: number; account?: string }
   | { kind: 'command'; command: string; cwd?: string; everyMinutes: number; timeoutMs?: number }
   | {
       kind: 'mcp'
@@ -188,7 +195,7 @@ export interface TriggerPatch {
 
 export type PublicTriggerSource =
   | { kind: 'schedule'; when: RoutineWhen }
-  | { kind: 'mail'; query: string; everyMinutes: number }
+  | { kind: 'mail'; query: string; everyMinutes: number; account?: string }
   | { kind: 'command'; command: string; cwd?: string; everyMinutes: number; timeoutMs?: number }
   | {
       kind: 'mcp'

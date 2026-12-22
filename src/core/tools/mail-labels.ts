@@ -73,6 +73,7 @@ export type MailLabelArgs = z.infer<typeof schema>
 
 export interface MailLabelToolOptions {
   account: GoogleAccount | null
+  accountName?: string
   /** The decision model that sorts mail; without it, `messages` cannot match. */
   classifier: Labeler | null
 }
@@ -89,7 +90,7 @@ function formatHit(message: LabeledMessage): string {
 }
 
 export function createMailLabelTools(options: MailLabelToolOptions): Tool<unknown>[] {
-  const token = tokenSource(options.account)
+  const token = tokenSource(options.account, options.accountName)
   const { classifier } = options
 
   const tool: Tool<MailLabelArgs> = {
@@ -101,7 +102,13 @@ export function createMailLabelTools(options: MailLabelToolOptions): Tool<unknow
     requiresConfirmation: (args) => args.action !== 'list',
     allowStandingConfirmation: true,
     async execute(args, ctx): Promise<ToolResult> {
-      if (!options.account?.refreshToken) return { content: 'Milo is not connected to Google — `milo google connect` has to be run in a terminal first.', isError: true }
+      if (!options.account?.refreshToken) {
+        const cmd = options.accountName
+          ? `milo google connect --account ${options.accountName}`
+          : 'milo google connect'
+        const label = options.accountName ? `Google account "${options.accountName}"` : 'Milo'
+        return { content: `${label} is not connected to Google — \`${cmd}\` has to be run in a terminal first.`, isError: true }
+      }
       switch (args.action) {
         case 'list':
           return list()

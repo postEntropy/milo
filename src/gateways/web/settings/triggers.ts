@@ -1,4 +1,5 @@
 import { validateTriggerForBot, validateTriggerSensorForBot } from '../../../core/bot-environment.js'
+import { isGoogleAccountName } from '../../../core/google/accounts.js'
 import type { AgentRuntime } from '../../../core/runtime.js'
 import { parseWhen, ROUTINE_GATEWAYS, type RoutineGateway, type RoutineTarget } from '../../../core/routines.js'
 import { GRANTABLE_ROUTINE_TOOLS, unknownGrantableTools } from '../../../core/tools/index.js'
@@ -45,6 +46,8 @@ export class WebTriggerSettings {
       {
         registry: this.runtime.registry,
         resolveProjectPath: (id) => this.runtime.resolveProjectPath(id),
+        googleEnabled: this.runtime.googleEnabled,
+        resolveGoogleAccount: (name) => this.runtime.resolveGoogleAccount(name),
       },
     )
     if (!botCheck.ok) throw new Error(botCheck.error)
@@ -78,8 +81,29 @@ export class WebTriggerSettings {
     if (name !== undefined && (!name.trim() || /[\r\n]/.test(name))) {
       throw new Error('Trigger name must fit on one line.')
     }
+    const existing = store.get(id)
     const hasSource = body.sourceKind !== undefined
-    const source = hasSource ? parseSource(body) : undefined
+    let source: NewTriggerSource | undefined
+    if (hasSource) {
+      source = parseSource(body)
+    } else if (body.account !== undefined) {
+      if (!existing || existing.source.kind !== 'mail') {
+        throw new Error('Google account can only be updated on a mail trigger.')
+      }
+      const rawAccount = body.account === null ? '' : typeof body.account === 'string' ? body.account.trim() : undefined
+      if (rawAccount === undefined) {
+        throw new Error('Google account must be a string or null.')
+      }
+      if (rawAccount && !isGoogleAccountName(rawAccount)) {
+        throw new Error(`Invalid Google account "${rawAccount}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default" or reserved names).`)
+      }
+      source = {
+        kind: 'mail',
+        query: existing.source.query,
+        everyMinutes: existing.source.everyMinutes,
+        ...(rawAccount ? { account: rawAccount } : {}),
+      }
+    }
     const allow = body.allow === undefined ? undefined : parseAllow(body.allow)
     const target = body.target === undefined ? undefined : parseTarget(body.target)
     const prompt = body.prompt === null ? null : typeof body.prompt === 'string' ? body.prompt : undefined
@@ -92,9 +116,11 @@ export class WebTriggerSettings {
         ? undefined
         : parseMaxEvents(body.maxEventsPerTick)
 
-    const existing = store.get(id)
     if (existing) {
       const bot = this.runtime.crew?.get(existing.botId)
+      if (this.runtime.crew && !bot) {
+        throw new Error('The Crew bot owning this trigger no longer exists.')
+      }
       const nextSource = source ?? (existing.source as TriggerSource)
       const nextAllow = allow ?? existing.allow
       if (source !== undefined || allow !== undefined || enabled === true) {
@@ -104,6 +130,8 @@ export class WebTriggerSettings {
           {
             registry: this.runtime.registry,
             resolveProjectPath: (projectId) => this.runtime.resolveProjectPath(projectId),
+            googleEnabled: this.runtime.googleEnabled,
+            resolveGoogleAccount: (name) => this.runtime.resolveGoogleAccount(name),
           },
         )
         if (!botCheck.ok) throw new Error(botCheck.error)
@@ -137,12 +165,17 @@ export class WebTriggerSettings {
       const existing = store.get(id)
       if (existing) {
         const bot = this.runtime.crew?.get(existing.botId)
+        if (this.runtime.crew && !bot) {
+          throw new Error('The Crew bot owning this trigger no longer exists.')
+        }
         const botCheck = validateTriggerForBot(
           bot,
           { source: existing.source as TriggerSource, allow: existing.allow, project: existing.project },
           {
             registry: this.runtime.registry,
             resolveProjectPath: (projectId) => this.runtime.resolveProjectPath(projectId),
+            googleEnabled: this.runtime.googleEnabled,
+            resolveGoogleAccount: (name) => this.runtime.resolveGoogleAccount(name),
           },
         )
         if (!botCheck.ok) throw new Error(botCheck.error)
@@ -159,10 +192,15 @@ export class WebTriggerSettings {
       const existing = store.get(id)
       if (!existing) throw new Error('No trigger has that id.')
       const bot = this.runtime.crew?.get(existing.botId)
+      if (this.runtime.crew && !bot) {
+        throw new Error('The Crew bot owning this trigger no longer exists.')
+      }
       const sensorCheck = validateTriggerSensorForBot(bot, existing.source as TriggerSource, {
         project: existing.project,
         resolveProjectPath: (projectId) => this.runtime.resolveProjectPath(projectId),
         registry: this.runtime.registry,
+        googleEnabled: this.runtime.googleEnabled,
+        resolveGoogleAccount: (name) => this.runtime.resolveGoogleAccount(name),
       })
       if (!sensorCheck.ok) throw new Error(sensorCheck.error)
       const testSource = existing.source.kind === 'command' && sensorCheck.value.cwd
@@ -170,22 +208,30 @@ export class WebTriggerSettings {
         : (existing.source as TriggerSource)
       return this.runtime.testTriggerSource(testSource, {
         cwd: sensorCheck.value.cwd ?? this.cwd,
+        account: sensorCheck.value.googleAccount,
         maxEvents: 5,
       })
     }
     const source = parseSource(body)
     const botId = optionalText(body.botId)
     const bot = botId ? this.runtime.crew?.get(botId) : undefined
+    if (botId && this.runtime.crew && !bot) {
+      throw new Error('No bot has that id.')
+    }
     const project = optionalText(body.project)
     let testCwd = this.cwd
+    let testAccount: string | undefined
     let testSource: NewTriggerSource = source
-    if (bot || source.kind === 'command') {
+    if (bot || source.kind === 'command' || source.kind === 'mail') {
       const sensorCheck = validateTriggerSensorForBot(bot, source, {
         project,
         resolveProjectPath: (projectId) => this.runtime.resolveProjectPath(projectId),
         registry: this.runtime.registry,
+        googleEnabled: this.runtime.googleEnabled,
+        resolveGoogleAccount: (name) => this.runtime.resolveGoogleAccount(name),
       })
       if (!sensorCheck.ok) throw new Error(sensorCheck.error)
+      testAccount = sensorCheck.value.googleAccount
       if (sensorCheck.value.cwd) {
         testCwd = sensorCheck.value.cwd
         if (source.kind === 'command') {
@@ -195,6 +241,7 @@ export class WebTriggerSettings {
     }
     return this.runtime.testTriggerSource(testSource, {
       cwd: testCwd,
+      account: testAccount,
       maxEvents: 5,
     })
   }
@@ -303,7 +350,11 @@ function parseSource(body: Record<string, unknown>): NewTriggerSource {
   if (kind === 'mail') {
     const query = optionalText(body.query)
     if (!query) throw new Error('Enter a Gmail search query.')
-    return { kind: 'mail', query, everyMinutes: parseEveryMinutes(body) }
+    const account = optionalText(body.account)
+    if (account !== undefined && !isGoogleAccountName(account)) {
+      throw new Error(`Invalid Google account "${account}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default").`)
+    }
+    return { kind: 'mail', query, everyMinutes: parseEveryMinutes(body), ...(account ? { account } : {}) }
   }
   if (kind === 'command') {
     const command = optionalText(body.command)

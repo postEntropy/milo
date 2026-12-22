@@ -303,7 +303,7 @@ export interface BuildCommandContextOptions {
 /** Shared Crew and bot trigger handlers reused by gateway and CLI command contexts. */
 export function crewCommandHandlers(
   runtime: Pick<AgentRuntime, 'crew'> &
-    Partial<Pick<AgentRuntime, 'removeCrewBot' | 'triggers' | 'testTriggerSource' | 'resolveProjectPath' | 'crewEnvironmentOptions' | 'registry'>>,
+    Partial<Pick<AgentRuntime, 'removeCrewBot' | 'triggers' | 'testTriggerSource' | 'resolveProjectPath' | 'resolveGoogleAccount' | 'crewEnvironmentOptions' | 'registry'>>,
 ): Pick<
   CommandContext,
   | 'crew'
@@ -357,12 +357,16 @@ export function crewCommandHandlers(
             const existing = runtime.triggers!.get(id)
             if (existing) {
               const bot = runtime.crew?.get(existing.botId)
+              if (runtime.crew && !bot) {
+                throw new Error('The Crew bot owning this trigger no longer exists.')
+              }
               const botCheck = validateTriggerForBot(
                 bot,
                 { source: existing.source, allow: existing.allow, project: existing.project },
                 {
                   registry: runtime.registry,
                   resolveProjectPath: runtime.resolveProjectPath ? (projectId) => runtime.resolveProjectPath!(projectId) : undefined,
+                  resolveGoogleAccount: runtime.resolveGoogleAccount ? (name) => runtime.resolveGoogleAccount!(name) : undefined,
                 },
               )
               if (!botCheck.ok) throw new Error(botCheck.error)
@@ -377,16 +381,24 @@ export function crewCommandHandlers(
             const trigger = runtime.triggers!.get(id)
             if (!trigger) throw new Error(`No trigger has the id "${id}".`)
             const bot = runtime.crew?.get(trigger.botId)
+            if (runtime.crew && !bot) {
+              return { ok: false, error: 'The Crew bot owning this trigger no longer exists.' }
+            }
             const sensorCheck = validateTriggerSensorForBot(bot, trigger.source, {
               project: trigger.project,
               resolveProjectPath: runtime.resolveProjectPath ? (projectId) => runtime.resolveProjectPath!(projectId) : undefined,
               registry: runtime.registry,
+              resolveGoogleAccount: runtime.resolveGoogleAccount ? (name) => runtime.resolveGoogleAccount!(name) : undefined,
             })
             if (!sensorCheck.ok) return { ok: false, error: sensorCheck.error }
             const testSource = trigger.source.kind === 'command' && sensorCheck.value.cwd
               ? { ...trigger.source, cwd: sensorCheck.value.cwd }
               : trigger.source
-            return runtime.testTriggerSource!(testSource, { cwd: sensorCheck.value.cwd, maxEvents: 5 })
+            return runtime.testTriggerSource!(testSource, {
+              cwd: sensorCheck.value.cwd,
+              account: sensorCheck.value.googleAccount,
+              maxEvents: 5,
+            })
           }
         : undefined,
     removeTrigger: runtime.triggers
@@ -959,7 +971,7 @@ export async function handleCommand(
           if (!botId) {
             return {
               handled: true,
-              reply: 'Usage: /crew env <id> [clear | provider=<id|none> model=<id|none> effort=<low|medium|high|none> browser=<profile|none> project=<id|none> memory=<shared|private|off|none> mcp=<a,b|none|all> skills=<all|none|only:a,b> tools=<all|allow:a,b|deny:a,b>].',
+              reply: 'Usage: /crew env <id> [clear | provider=<id|none> model=<id|none> effort=<low|medium|high|none> browser=<profile|none> google=<account|none> project=<id|none> memory=<shared|private|off|none> mcp=<a,b|none|all> skills=<all|none|only:a,b> tools=<all|allow:a,b|deny:a,b>].',
             }
           }
           const bots = context.crew()
@@ -973,6 +985,7 @@ export async function handleCommand(
             if (env.provider || env.model) lines.push(`- model: ${env.provider ? `${env.provider}/` : ''}${env.model ?? '(default)'}`)
             if (env.reasoningEffort) lines.push(`- effort: ${env.reasoningEffort}`)
             if (env.browserProfile) lines.push(`- browser: ${env.browserProfile}`)
+            if (env.googleAccount) lines.push(`- google: ${env.googleAccount}`)
             if (env.project) lines.push(`- project: ${env.project}`)
             if (env.memory) lines.push(`- memory: ${env.memory}`)
             if (env.tools) lines.push(`- tools: ${env.tools.mode}${env.tools.mode === 'all' ? '' : ` (${env.tools.names.join(', ') || 'none'})`}`)
@@ -986,7 +999,7 @@ export async function handleCommand(
             await context.updateCrewProfile(bot.id, { environment: null })
             return { handled: true, reply: `Cleared environment overrides for ${bot.name}.` }
           }
-          const validKeys = ['provider', 'model', 'effort', 'browser', 'project', 'memory', 'mcp', 'skills', 'tools']
+          const validKeys = ['provider', 'model', 'effort', 'browser', 'google', 'project', 'memory', 'mcp', 'skills', 'tools']
           const patch: BotEnvironmentPatch = {}
           for (const token of rest) {
             const eq = token.indexOf('=')
@@ -1002,6 +1015,7 @@ export async function handleCommand(
               else if ((REASONING_EFFORTS as readonly string[]).includes(val)) patch.reasoningEffort = val as ReasoningEffort
               else return { handled: true, reply: `Invalid effort "${val}". Valid values: ${REASONING_EFFORTS.join(', ')}, none.` }
             } else if (key === 'browser') patch.browserProfile = val === 'none' ? null : val
+            else if (key === 'google') patch.googleAccount = val === 'none' ? null : val
             else if (key === 'project') patch.project = val === 'none' ? null : val
             else if (key === 'memory') {
               if (val === 'none') patch.memory = null

@@ -55,8 +55,8 @@ export type GmailModifyArgs = z.infer<typeof modifySchema>
 export type GmailDraftArgs = z.infer<typeof draftSchema>
 export type GmailSendArgs = z.infer<typeof sendSchema>
 
-export function createGmailWriteTools(account: GoogleAccount | null): Tool<unknown>[] {
-  const token = tokenSource(account)
+export function createGmailWriteTools(account: GoogleAccount | null, accountName?: string): Tool<unknown>[] {
+  const token = tokenSource(account, accountName)
   const access = accessOf(account)
 
   const modify: Tool<GmailModifyArgs> = {
@@ -73,7 +73,7 @@ export function createGmailWriteTools(account: GoogleAccount | null): Tool<unkno
       const id = args.id.trim()
       if (!id) return { content: 'Name the message by its id.', isError: true }
 
-      const done = await applyMailOperation(got.value, access, id, args.op)
+      const done = await applyMailOperation(got.value, access, id, args.op, accountName)
       // The core's refusal already names the level to reconnect at; passed through.
       if (!done.ok) return { content: done.error, isError: true }
       return { content: done.value }
@@ -103,7 +103,7 @@ export function createGmailWriteTools(account: GoogleAccount | null): Tool<unkno
         subject,
         body: args.body,
         ...(threadId ? { threadId } : {}),
-      })
+      }, accountName)
       // The core's refusal already names the level to reconnect at; passed through.
       if (!created.ok) return { content: created.error, isError: true }
       return {
@@ -135,7 +135,7 @@ export function createGmailWriteTools(account: GoogleAccount | null): Tool<unkno
         subject,
         body: args.body,
         ...(threadId ? { threadId } : {}),
-      })
+      }, accountName)
       // The core's refusal already names the level to reconnect at; passed through.
       if (!sent.ok) return { content: sent.error, isError: true }
       return { content: `Sent${subject ? ` "${subject}"` : ''} to ${to}.` }

@@ -984,6 +984,16 @@ async function executeCall(
         __folder: folder,
       }
     }
+  } else if (
+    (call.name === 'gmail_send' || call.name === 'gmail_draft' || call.name === 'gmail_modify') &&
+    call.args &&
+    typeof call.args === 'object' &&
+    context.googleAccount
+  ) {
+    approvalArgs = {
+      ...(call.args as Record<string, unknown>),
+      __googleAccount: context.googleAccount,
+    }
   } else if (call.name === 'crew' && call.args && typeof call.args === 'object' && context.crew) {
     const args = call.args as Record<string, unknown>
     if (args.action === 'remove' && typeof args.id === 'string') {

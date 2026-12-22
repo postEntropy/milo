@@ -30,8 +30,8 @@ function formatFile(file: DriveFile): string {
   return `${file.id} · ${file.name}\n    ${file.mimeType}${when}${size}`
 }
 
-export function createDriveTools(account: GoogleAccount | null): Tool<unknown>[] {
-  const token = tokenSource(account)
+export function createDriveTools(account: GoogleAccount | null, accountName?: string): Tool<unknown>[] {
+  const token = tokenSource(account, accountName)
 
   const search: Tool<z.infer<typeof searchSchema>> = {
     name: 'drive_search',

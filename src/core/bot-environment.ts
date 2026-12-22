@@ -1,5 +1,7 @@
 import { createBrowserTools } from './browser/tools.js'
 import { isBrowserProfileName, type BrowserProfiles } from './browser-profiles.js'
+import type { Classifier } from './classifier/index.js'
+import type { GoogleAccount } from './config/schema.js'
 import {
   BOT_MEMORY_MODES,
   botEnvironmentPatchSchema,
@@ -10,10 +12,15 @@ import {
   type BotToolsPolicy,
   type CrewBot,
 } from './crew.js'
+import { isGoogleAccountName, type NamedGoogleAccountSummary } from './google/accounts.js'
 import type { McpFacts } from './mcp/servers.js'
 import type { ProjectLookup, ProjectPlacement } from './projects.js'
 import { REASONING_EFFORTS, type Provider, type ReasoningEffort, type ToolSpec } from './providers/types.js'
 import type { Skill, SkillLibrary } from './skills/index.js'
+import { createDriveTools } from './tools/drive.js'
+import { createGmailTools } from './tools/gmail.js'
+import { createGmailWriteTools } from './tools/mail-actions.js'
+import { createMailLabelTools } from './tools/mail-labels.js'
 import { createReadSkillTool } from './tools/read-skill.js'
 import { ToolRegistry } from './tools/registry.js'
 import type { Tool } from './tools/types.js'
@@ -28,6 +35,8 @@ export interface ResolvedBotEnvironment {
   reasoningEffort?: ReasoningEffort
   browserProfile?: string
   browserExtensionAllowed: boolean
+  googleAccount?: string
+  googleAccountDetails?: GoogleAccount
   cwd: string
   project?: ProjectPlacement
   confineTo?: string
@@ -58,6 +67,7 @@ export interface ResolveBotEnvironmentInput {
     model?: string
     reasoningEffort?: ReasoningEffort
     browserProfile?: string
+    googleAccount?: string
     project?: string
   }
   session?: {
@@ -66,6 +76,7 @@ export interface ResolveBotEnvironmentInput {
     hasExplicitProvider?: boolean
     hasExplicitModel?: boolean
     browserProfile?: string
+    googleAccount?: string
     project?: ProjectPlacement
     cwd: string
     confineTo?: string
@@ -78,6 +89,8 @@ export interface ResolveBotEnvironmentInput {
     providerFor?: (model: string) => Provider
     providerForBot?: (provider: string, model: string) => Provider | undefined
     browserProfiles?: BrowserProfiles | null
+    googleEnabled?: boolean
+    resolveGoogleAccount?: (name?: string) => GoogleAccount | null
     project?: ProjectLookup
   }
   ceilings?: {
@@ -150,8 +163,59 @@ export function validateTriggerSensorForBot(
     resolveProjectPath?: (id: string) => string | undefined
     registry?: Pick<ToolRegistry, 'list'>
     resolveMcpToolName?: (server: string, tool: string) => string | undefined
+    googleEnabled?: boolean
+    resolveGoogleAccount?: (name?: string) => GoogleAccount | null
   },
-): Outcome<{ cwd?: string }> {
+): Outcome<{ cwd?: string; googleAccount?: string }> {
+  if (source.kind === 'mail') {
+    if (!isToolAllowedByBot('gmail_search', bot?.environment)) {
+      return {
+        ok: false,
+        error: `Mail trigger requires gmail_search, which is excluded by bot "${bot?.name ?? 'bot'}".`,
+      }
+    }
+    if (!isToolAllowedByBot('gmail_read', bot?.environment)) {
+      return {
+        ok: false,
+        error: `Mail trigger requires gmail_read, which is excluded by bot "${bot?.name ?? 'bot'}".`,
+      }
+    }
+    if (options?.googleEnabled === false) {
+      return {
+        ok: false,
+        error: 'Mail trigger requires Google, but Google is disabled in config. Enable Google and restart Milo.',
+      }
+    }
+    if (source.account && bot?.environment?.googleAccount && source.account !== bot.environment.googleAccount) {
+      return {
+        ok: false,
+        error: `Mail trigger account "${source.account}" conflicts with bot "${bot.name}" pinned Google account "${bot.environment.googleAccount}".`,
+      }
+    }
+    const effectiveAccount = source.account ?? bot?.environment?.googleAccount
+    if (effectiveAccount !== undefined && !isGoogleAccountName(effectiveAccount)) {
+      return {
+        ok: false,
+        error: `Invalid Google account "${effectiveAccount}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default" or reserved names).`,
+      }
+    }
+    if (options?.resolveGoogleAccount) {
+      const account = options.resolveGoogleAccount(effectiveAccount)
+      if (!account?.refreshToken) {
+        return {
+          ok: false,
+          error: effectiveAccount
+            ? `Google account "${effectiveAccount}" is not connected. Run \`milo google connect --account ${effectiveAccount}\`.`
+            : 'Google is not connected. Run `milo google connect`.',
+        }
+      }
+    }
+    return {
+      ok: true,
+      value: effectiveAccount !== undefined ? { googleAccount: effectiveAccount } : {},
+    }
+  }
+
   if (source.kind === 'command') {
     if (!isToolAllowedByBot('shell_command', bot?.environment)) {
       return {
@@ -230,8 +294,10 @@ export function validateTriggerForBot(
     registry?: Pick<ToolRegistry, 'get' | 'list'>
     resolveProjectPath?: (id: string) => string | undefined
     resolveMcpToolName?: (server: string, tool: string) => string | undefined
+    googleEnabled?: boolean
+    resolveGoogleAccount?: (name?: string) => GoogleAccount | null
   },
-): Outcome<{ cwd?: string }> {
+): Outcome<{ cwd?: string; googleAccount?: string }> {
   const allow = trigger.allow ?? []
   if (allow.includes('gmail_send')) {
     return {
@@ -263,6 +329,8 @@ export function validateTriggerForBot(
       resolveProjectPath: options?.resolveProjectPath,
       registry: options?.registry,
       resolveMcpToolName: options?.resolveMcpToolName,
+      googleEnabled: options?.googleEnabled,
+      resolveGoogleAccount: options?.resolveGoogleAccount,
     })
   }
   return { ok: true, value: {} }
@@ -359,6 +427,32 @@ export function resolveBotEnvironment(input: ResolveBotEnvironmentInput): Outcom
     ? false
     : (input.ceilings?.browserExtensionAllowed ?? false)
 
+  // 3b. Named Google account: explicit run override -> bot -> session -> default.
+  const googleAccount = overrides?.googleAccount ?? env?.googleAccount ?? session?.googleAccount
+  let googleAccountDetails: GoogleAccount | undefined
+  if (googleAccount !== undefined) {
+    if (!isGoogleAccountName(googleAccount)) {
+      return {
+        ok: false,
+        error: `Invalid Google account "${googleAccount}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default").`,
+      }
+    }
+    if (runtime.googleEnabled === false) {
+      return {
+        ok: false,
+        error: `Google account "${googleAccount}" is required, but Google is disabled in config. Enable Google and restart Milo.`,
+      }
+    }
+    const resolvedAccount = runtime.resolveGoogleAccount?.(googleAccount) ?? null
+    if (!resolvedAccount?.refreshToken) {
+      return {
+        ok: false,
+        error: `Google account "${googleAccount}" is not connected. Run \`milo google connect --account ${googleAccount}\` in a terminal.`,
+      }
+    }
+    googleAccountDetails = { ...resolvedAccount }
+  }
+
   // 4. Folder / project: parent confinement -> explicit run override -> session folder -> bot project -> runtime default.
   let cwd = session?.cwd ?? runtime.cwd
   let project: ProjectPlacement | undefined = session?.project
@@ -440,6 +534,8 @@ export function resolveBotEnvironment(input: ResolveBotEnvironmentInput): Outcom
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       ...(browserProfile !== undefined ? { browserProfile } : {}),
       browserExtensionAllowed,
+      ...(googleAccount !== undefined ? { googleAccount } : {}),
+      ...(googleAccountDetails !== undefined ? { googleAccountDetails } : {}),
       cwd,
       ...(project ? { project } : {}),
       ...(confineTo !== undefined ? { confineTo } : {}),
@@ -489,6 +585,7 @@ export interface BuildBotExecutionContextInput {
   baseRegistry: ToolRegistry
   resolved: ResolvedBotEnvironment
   browserProfiles?: BrowserProfiles | null
+  classifier?: Classifier | null
   skills?: Pick<SkillLibrary, 'list' | 'find'>
   mcpFacts?: McpFacts | null
   allowedToolNames?: ReadonlySet<string>
@@ -515,7 +612,7 @@ function shouldIncludeTool(
 }
 
 export function buildBotExecutionContext(input: BuildBotExecutionContextInput): BotExecutionContext {
-  const { baseRegistry, resolved, browserProfiles, skills, mcpFacts, allowedToolNames } = input
+  const { baseRegistry, resolved, browserProfiles, classifier, skills, mcpFacts, allowedToolNames } = input
   const registry = new ToolRegistry()
 
   for (const tool of baseRegistry.list()) {
@@ -530,6 +627,26 @@ export function buildBotExecutionContext(input: BuildBotExecutionContextInput): 
     for (const browserTool of createBrowserTools(profileSession)) {
       if (registry.has(browserTool.name)) {
         registry.register(browserTool)
+      }
+    }
+  }
+
+  // Replace Google tool implementations with the bot's named account when active,
+  // only for Google tools that survived the policy filter.
+  if (resolved.googleAccount !== undefined && resolved.googleAccountDetails) {
+    const accountTools: Tool<unknown>[] = [
+      ...createGmailTools(resolved.googleAccountDetails, resolved.googleAccount),
+      ...createDriveTools(resolved.googleAccountDetails, resolved.googleAccount),
+      ...createMailLabelTools({
+        account: resolved.googleAccountDetails,
+        accountName: resolved.googleAccount,
+        classifier: classifier ?? null,
+      }),
+      ...createGmailWriteTools(resolved.googleAccountDetails, resolved.googleAccount),
+    ]
+    for (const googleTool of accountTools) {
+      if (registry.has(googleTool.name)) {
+        registry.register(googleTool)
       }
     }
   }
@@ -564,6 +681,7 @@ export interface CrewEnvironmentOptions {
   mcpServers: string[]
   skills: string[]
   browserProfiles: string[]
+  googleAccounts: NamedGoogleAccountSummary[]
   projects: Array<{ id: string; name: string; path: string; error?: string }>
   providers: Array<{ id: string; name: string; configured: boolean; models?: string[] }>
   reasoningEfforts: readonly ReasoningEffort[]
@@ -577,6 +695,7 @@ export function validateBotEnvironmentAgainstOptions(
     mcpServers?: readonly string[]
     skills?: readonly string[]
     browserProfiles?: readonly string[]
+    googleAccounts?: readonly { name: string }[]
     projects?: readonly { id: string; error?: string }[]
     providers?: readonly { id: string }[]
   },
@@ -599,6 +718,22 @@ export function validateBotEnvironmentAgainstOptions(
   if (env.browserProfile !== undefined) {
     if (!isBrowserProfileName(env.browserProfile)) {
       return { ok: false, error: `Invalid browser profile "${env.browserProfile}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter.` }
+    }
+  }
+  if (env.googleAccount !== undefined) {
+    if (!isGoogleAccountName(env.googleAccount)) {
+      return { ok: false, error: `Invalid Google account "${env.googleAccount}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default").` }
+    }
+    if (options.googleAccounts !== undefined) {
+      const valid = options.googleAccounts.map((account) => account.name)
+      if (!valid.includes(env.googleAccount)) {
+        return {
+          ok: false,
+          error: valid.length
+            ? `Unknown Google account "${env.googleAccount}". Connected named accounts: ${valid.join(', ')}.`
+            : `Google account "${env.googleAccount}" is not connected. Run \`milo google connect --account ${env.googleAccount}\`.`,
+        }
+      }
     }
   }
   if (env.project !== undefined && options.projects !== undefined) {
@@ -668,6 +803,7 @@ export function prepareBotEnvironmentUpdate(
     mcpServers?: readonly string[]
     skills?: readonly string[]
     browserProfiles?: readonly string[]
+    googleAccounts?: readonly { name: string }[]
     projects?: readonly { id: string; error?: string }[]
     providers?: readonly { id: string }[]
   },
@@ -685,7 +821,7 @@ export function prepareBotEnvironmentUpdate(
   }
   const merged: Record<string, unknown> = { ...(current ?? {}) }
   const changed: Record<string, unknown> = {}
-  for (const key of ['provider', 'model', 'reasoningEffort', 'browserProfile', 'tools', 'mcpServers', 'skills', 'project', 'memory'] as const) {
+  for (const key of ['provider', 'model', 'reasoningEffort', 'browserProfile', 'googleAccount', 'tools', 'mcpServers', 'skills', 'project', 'memory'] as const) {
     if (!(key in parsedPatch.data)) continue
     const value = parsedPatch.data[key]
     if (value === null) {

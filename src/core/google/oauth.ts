@@ -175,7 +175,7 @@ export async function awaitCode(request: {
 }
 
 /** The one place a token request is made, so the shape of the body lives once. */
-async function tokenRequest(body: Record<string, string>): Promise<GoogleOutcome<GoogleTokens>> {
+async function tokenRequest(body: Record<string, string>, accountName?: string): Promise<GoogleOutcome<GoogleTokens>> {
   let response: Response
   try {
     response = await fetch(TOKEN_ENDPOINT, {
@@ -195,7 +195,7 @@ async function tokenRequest(body: Record<string, string>): Promise<GoogleOutcome
     return { ok: false, error: `Google answered something that is not a token: ${text.slice(0, 200)}` }
   }
 
-  if (!response.ok) return { ok: false, error: tokenFailure(payload, response.status) }
+  if (!response.ok) return { ok: false, error: tokenFailure(payload, response.status, accountName) }
 
   const accessToken = typeof payload.access_token === 'string' ? payload.access_token : ''
   if (!accessToken) return { ok: false, error: 'Google answered without an access token.' }
@@ -224,7 +224,11 @@ async function tokenRequest(body: Record<string, string>): Promise<GoogleOutcome
  * fixes the symptom; publishing the app is what fixes the cause, and saying only
  * "reconnect" would have someone doing it every week without knowing why.
  */
-function tokenFailure(payload: Record<string, unknown>, status: number): string {
+function connectCommand(accountName?: string): string {
+  return accountName ? `milo google connect --account ${accountName}` : 'milo google connect'
+}
+
+function tokenFailure(payload: Record<string, unknown>, status: number, accountName?: string): string {
   const code = typeof payload.error === 'string' ? payload.error : ''
   const detail = typeof payload.error_description === 'string' ? payload.error_description : ''
   const where = 'https://console.cloud.google.com/apis/credentials'
@@ -232,7 +236,7 @@ function tokenFailure(payload: Record<string, unknown>, status: number): string 
   if (code === 'invalid_grant') {
     return (
       'the Google grant is gone (revoked, unused for six months — or, if the Cloud app is still in "Testing", ' +
-      `expired after seven days). Run \`milo google connect\` again; to stop it happening weekly, publish the app ` +
+      `expired after seven days). Run \`${connectCommand(accountName)}\` again; to stop it happening weekly, publish the app ` +
       `in the OAuth consent screen at ${where}. ` +
       (detail ? `Google said: ${detail}` : '')
     ).trim()
@@ -261,16 +265,16 @@ export async function exchangeCode(request: {
 }
 
 /** A fresh access token from the grant on disk. */
-export async function refreshAccessToken(account: GoogleAccount): Promise<GoogleOutcome<GoogleTokens>> {
+export async function refreshAccessToken(account: GoogleAccount, accountName?: string): Promise<GoogleOutcome<GoogleTokens>> {
   if (!account.refreshToken) {
-    return { ok: false, error: 'not connected to Google — run `milo google connect`' }
+    return { ok: false, error: `not connected to Google — run \`${connectCommand(accountName)}\`` }
   }
   return tokenRequest({
     grant_type: 'refresh_token',
     refresh_token: account.refreshToken,
     client_id: account.clientId,
     client_secret: account.clientSecret,
-  })
+  }, accountName)
 }
 
 /**
@@ -281,7 +285,7 @@ export async function refreshAccessToken(account: GoogleAccount): Promise<Google
  * the grant has expired is written once — the same 401 answers Gmail and Drive,
  * and only the URL differs between them.
  */
-async function request(tokens: GoogleTokens, url: URL, init: RequestInit = {}): Promise<GoogleOutcome<Response>> {
+async function request(tokens: GoogleTokens, url: URL, init: RequestInit = {}, accountName?: string): Promise<GoogleOutcome<Response>> {
   // The token is set last, so a caller's own header can never displace it.
   const headers = new Headers(init.headers)
   headers.set('authorization', `Bearer ${tokens.accessToken}`)
@@ -296,7 +300,7 @@ async function request(tokens: GoogleTokens, url: URL, init: RequestInit = {}): 
   if (response.status === 401) {
     return {
       ok: false,
-      error: 'Google refused the access token — run `milo google connect` again.',
+      error: `Google refused the access token — run \`${connectCommand(accountName)}\` again.`,
     }
   }
   if (!response.ok) {
@@ -311,8 +315,9 @@ export async function authorizedJson(
   tokens: GoogleTokens,
   url: URL,
   init: RequestInit = {},
+  accountName?: string,
 ): Promise<GoogleOutcome<unknown>> {
-  const response = await request(tokens, url, init)
+  const response = await request(tokens, url, init, accountName)
   if (!response.ok) return response
   const text = await response.value.text()
   try {

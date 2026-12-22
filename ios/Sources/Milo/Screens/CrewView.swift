@@ -117,6 +117,7 @@ private struct BotEnvironment: Decodable, Equatable {
     let model: String?
     let reasoningEffort: String?
     let browserProfile: String?
+    let googleAccount: String?
     let tools: BotToolsPolicy?
     let mcpServers: [String]?
     let skills: BotSkillsPolicy?
@@ -124,11 +125,19 @@ private struct BotEnvironment: Decodable, Equatable {
     let memory: String?
 }
 
+private struct CrewGoogleAccountOption: Decodable, Identifiable {
+    let name: String
+    let email: String?
+    let access: String
+    var id: String { name }
+}
+
 private struct CrewEnvironmentOptions: Decodable {
     let tools: [String]
     let mcpServers: [String]
     let skills: [String]
     let browserProfiles: [String]
+    let googleAccounts: [CrewGoogleAccountOption]?
     let projects: [ProjectOption]
     let providers: [ProviderOption]
     let reasoningEfforts: [String]
@@ -216,6 +225,7 @@ private struct TriggerStateView: Decodable {
 private struct PublicTriggerSource: Decodable {
     let kind: String
     let path: String?
+    let account: String?
 }
 
 private struct BotTriggerView: Decodable, Identifiable {
@@ -834,7 +844,7 @@ struct CrewView: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
-                    if !botTriggers.isEmpty || bot.environment?.browserProfile != nil || (bot.environment?.memory != nil && bot.environment?.memory != "shared") {
+                    if !botTriggers.isEmpty || bot.environment?.browserProfile != nil || bot.environment?.googleAccount != nil || (bot.environment?.memory != nil && bot.environment?.memory != "shared") {
                         HStack(spacing: MiloTheme.Space.two) {
                             if !botTriggers.isEmpty {
                                 HStack(spacing: MiloTheme.Space.one + 2) {
@@ -850,6 +860,12 @@ struct CrewView: View {
                             }
                             if let profile = bot.environment?.browserProfile, !profile.isEmpty {
                                 Text(profile)
+                                    .font(MiloTheme.Text.meta)
+                                    .foregroundStyle(MiloTheme.muted)
+                                    .lineLimit(1)
+                            }
+                            if let google = bot.environment?.googleAccount, !google.isEmpty {
+                                Text(google)
                                     .font(MiloTheme.Text.meta)
                                     .foregroundStyle(MiloTheme.muted)
                                     .lineLimit(1)
@@ -1591,6 +1607,10 @@ struct CrewView: View {
         if let profile = env.browserProfile {
             items.append(("Browser", profile))
         }
+        if let google = env.googleAccount {
+            let label = envOptions?.googleAccounts?.first(where: { $0.name == google })?.email ?? google
+            items.append(("Google", label))
+        }
         if let mem = env.memory, mem != "shared" {
             items.append(("Memory", mem == "private" ? "Private" : "Off"))
         }
@@ -2017,6 +2037,7 @@ private struct BotEnvironmentEditorSheet: View {
     @State private var model: String
     @State private var reasoningEffort: String
     @State private var browserProfile: String
+    @State private var googleAccount: String
     @State private var memory: String
     @State private var project: String
     @State private var toolsMode: String
@@ -2053,6 +2074,7 @@ private struct BotEnvironmentEditorSheet: View {
         _model = State(initialValue: env?.model ?? "")
         _reasoningEffort = State(initialValue: env?.reasoningEffort ?? "")
         _browserProfile = State(initialValue: env?.browserProfile ?? "")
+        _googleAccount = State(initialValue: env?.googleAccount ?? "")
         _memory = State(initialValue: env?.memory ?? "shared")
         _project = State(initialValue: env?.project ?? "")
         _toolsMode = State(initialValue: env?.tools?.mode ?? "all")
@@ -2136,6 +2158,11 @@ private struct BotEnvironmentEditorSheet: View {
         let profile = browserProfile.trimmingCharacters(in: .whitespacesAndNewlines)
         if profile != (initial?.browserProfile ?? "") {
             patch["browserProfile"] = profile.isEmpty ? NSNull() : profile
+        }
+
+        let google = googleAccount.trimmingCharacters(in: .whitespacesAndNewlines)
+        if google != (initial?.googleAccount ?? "") {
+            patch["googleAccount"] = google.isEmpty ? NSNull() : google
         }
 
         let initMemory = initial?.memory ?? "shared"
@@ -2359,6 +2386,28 @@ private struct BotEnvironmentEditorSheet: View {
                                     envChip(profile, selected: selected, monospaced: true) {
                                         browserProfile = selected ? "" : profile
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        Text("Google account")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.muted)
+                        EnvFlowLayout(spacing: MiloTheme.Space.two) {
+                            envChip("Default", selected: googleAccount.isEmpty) {
+                                googleAccount = ""
+                            }
+                            ForEach(options?.googleAccounts ?? []) { account in
+                                let label = account.email.map { "\(account.name) (\($0))" } ?? account.name
+                                envChip(label, selected: googleAccount == account.name) {
+                                    googleAccount = googleAccount == account.name ? "" : account.name
+                                }
+                            }
+                            if !googleAccount.isEmpty && !(options?.googleAccounts ?? []).contains(where: { $0.name == googleAccount }) {
+                                envChip("\(googleAccount) (not connected)", selected: true) {
+                                    googleAccount = ""
                                 }
                             }
                         }

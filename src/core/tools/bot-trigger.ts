@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { errorMessage } from '../../util/errors.js'
 import { validateTriggerForBot, validateTriggerSensorForBot } from '../bot-environment.js'
+import { isGoogleAccountName } from '../google/accounts.js'
 import { parseWhen, ROUTINE_GATEWAYS, type RoutineGateway, type RoutineTarget } from '../routines.js'
 import {
   describeTriggerSource,
@@ -17,6 +18,7 @@ const schema = z.object({
   name: z.string().max(120).optional().describe('Short one-line trigger name, e.g. "New ML claims".'),
   sourceKind: z.enum(['mail', 'command', 'mcp', 'webhook', 'schedule']).optional().describe('How the trigger detects events.'),
   query: z.string().max(500).optional().describe('For mail: Gmail search query (same syntax as gmail_search).'),
+  account: z.string().max(32).optional().describe('For mail: optional named Google account slug (omit to use the bot or default account).'),
   everyMinutes: z.number().finite().min(1).max(1440).optional().describe('For mail, command, or mcp: polling interval in minutes (1–1440, default 5).'),
   command: z.string().max(2000).optional().describe('For command: shell command printing empty stdout or JSON { "items": [{ "key": "...", "summary": "...", "payload": ... }] }.'),
   cwd: z.string().max(500).optional().describe('For command: optional working directory.'),
@@ -63,6 +65,13 @@ function buildSource(args: BotTriggerArgs): { ok: true; source: NewTriggerSource
   if (args.sourceKind === 'mail') {
     const query = args.query?.trim()
     if (!query) return { ok: false, error: 'A mail trigger requires a non-empty query.' }
+    const account = args.account?.trim() || undefined
+    if (account !== undefined && !isGoogleAccountName(account)) {
+      return {
+        ok: false,
+        error: `Invalid Google account "${account}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default").`,
+      }
+    }
     let everyMinutes = args.everyMinutes
     if (everyMinutes === undefined && args.every) {
       const parsed = parseWhen({ every: args.every })
@@ -72,7 +81,15 @@ function buildSource(args: BotTriggerArgs): { ok: true; source: NewTriggerSource
     if (everyMinutes < 1 || everyMinutes > 1440) {
       return { ok: false, error: 'Mail polling interval must be between 1 and 1440 minutes.' }
     }
-    return { ok: true, source: { kind: 'mail', query, everyMinutes } }
+    return {
+      ok: true,
+      source: {
+        kind: 'mail',
+        query,
+        everyMinutes,
+        ...(account ? { account } : {}),
+      },
+    }
   }
   if (args.sourceKind === 'command') {
     const command = args.command?.trim()
@@ -153,6 +170,7 @@ function hasSourceFields(args: BotTriggerArgs): boolean {
   return (
     args.sourceKind !== undefined ||
     args.query !== undefined ||
+    args.account !== undefined ||
     args.command !== undefined ||
     args.server !== undefined ||
     args.tool !== undefined ||
@@ -239,10 +257,14 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
             return { content: 'Testing trigger sources is not available in this session.', isError: true }
           }
           const bot = ctx.crew?.get(existing.botId)
+          if (ctx.crew && !bot) {
+            return { content: 'The Crew bot owning this trigger no longer exists.', isError: true }
+          }
           const sensorCheck = validateTriggerSensorForBot(bot, existing.source as TriggerSource, {
             project: existing.project,
             resolveProjectPath: ctx.resolveProjectPath,
             resolveMcpToolName: ctx.resolveMcpToolName,
+            resolveGoogleAccount: ctx.resolveGoogleAccount,
           })
           if (!sensorCheck.ok) {
             return { content: `Trigger test failed: ${sensorCheck.error}`, isError: true }
@@ -252,6 +274,7 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
             : (existing.source as TriggerSource)
           const outcome = await ctx.testTriggerSource(testSource, {
             cwd: sensorCheck.value.cwd ?? ctx.cwd,
+            account: sensorCheck.value.googleAccount,
             signal: ctx.signal,
             maxEvents: 5,
           })
@@ -269,16 +292,19 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
           return { content: 'No Crew bot has that id. Use crew list or create first.', isError: true }
         }
         let testCwd = ctx.cwd
+        let testAccount: string | undefined
         let testSource: NewTriggerSource = built.source
-        if (bot || built.source.kind === 'command') {
+        if (bot || built.source.kind === 'command' || built.source.kind === 'mail') {
           const sensorCheck = validateTriggerSensorForBot(bot, built.source, {
             project: ctx.projectId,
             resolveProjectPath: ctx.resolveProjectPath,
             resolveMcpToolName: ctx.resolveMcpToolName,
+            resolveGoogleAccount: ctx.resolveGoogleAccount,
           })
           if (!sensorCheck.ok) {
             return { content: `Trigger test failed: ${sensorCheck.error}`, isError: true }
           }
+          testAccount = sensorCheck.value.googleAccount
           if (sensorCheck.value.cwd) {
             testCwd = sensorCheck.value.cwd
             if (built.source.kind === 'command') {
@@ -288,6 +314,7 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
         }
         const outcome = await ctx.testTriggerSource(testSource, {
           cwd: testCwd,
+          account: testAccount,
           signal: ctx.signal,
           maxEvents: 5,
         })
@@ -316,7 +343,7 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
         const botCheck = validateTriggerForBot(
           bot,
           { source: built.source, allow: args.allow ?? [], project: ctx.projectId },
-          { resolveProjectPath: ctx.resolveProjectPath, resolveMcpToolName: ctx.resolveMcpToolName },
+          { resolveProjectPath: ctx.resolveProjectPath, resolveMcpToolName: ctx.resolveMcpToolName, resolveGoogleAccount: ctx.resolveGoogleAccount },
         )
         if (!botCheck.ok) {
           return { content: botCheck.error, isError: true }
@@ -377,10 +404,13 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
           const existing = ctx.triggers.get(id)
           if (existing) {
             const bot = ctx.crew?.get(existing.botId)
+            if (ctx.crew && !bot) {
+              return { content: `Cannot resume trigger "${existing.name}": The Crew bot owning this trigger no longer exists.`, isError: true }
+            }
             const botCheck = validateTriggerForBot(
               bot,
               { source: existing.source as TriggerSource, allow: existing.allow, project: existing.project },
-              { resolveProjectPath: ctx.resolveProjectPath, resolveMcpToolName: ctx.resolveMcpToolName },
+              { resolveProjectPath: ctx.resolveProjectPath, resolveMcpToolName: ctx.resolveMcpToolName, resolveGoogleAccount: ctx.resolveGoogleAccount },
             )
             if (!botCheck.ok) {
               return { content: `Cannot resume trigger "${existing.name}": ${botCheck.error}`, isError: true }
@@ -425,22 +455,41 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
       if (unknown.length > 0) {
         return { content: `Unknown tools: ${unknown.join(', ')}. Available tools: ${ctx.availableTools!.join(', ')}.`, isError: true }
       }
+      const existing = ctx.triggers.get(id)
       let nextSource: NewTriggerSource | undefined
       if (hasSourceFields(args)) {
-        const built = buildSource(args)
-        if (!built.ok) return { content: built.error, isError: true }
-        nextSource = built.source
+        if (args.sourceKind === undefined && args.account !== undefined && existing?.source.kind === 'mail' && args.query === undefined && args.command === undefined && args.server === undefined && args.tool === undefined && args.every === undefined && args.at === undefined) {
+          const account = args.account.trim()
+          if (account && !isGoogleAccountName(account)) {
+            return {
+              content: `Invalid Google account "${account}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default" or reserved names).`,
+              isError: true,
+            }
+          }
+          nextSource = {
+            kind: 'mail',
+            query: existing.source.query,
+            everyMinutes: args.everyMinutes ?? existing.source.everyMinutes,
+            ...(account ? { account } : {}),
+          }
+        } else {
+          const built = buildSource(args)
+          if (!built.ok) return { content: built.error, isError: true }
+          nextSource = built.source
+        }
       }
-      const existing = ctx.triggers.get(id)
       if (existing) {
         const bot = ctx.crew?.get(existing.botId)
+        if (ctx.crew && !bot) {
+          return { content: 'The Crew bot owning this trigger no longer exists.', isError: true }
+        }
         const nextAllow = args.allow ?? existing.allow
         const sourceToCheck = (nextSource ?? existing.source) as TriggerSource | NewTriggerSource
         if (args.allow !== undefined || nextSource !== undefined || args.enabled === true) {
           const botCheck = validateTriggerForBot(
             bot,
             { source: sourceToCheck, allow: nextAllow, project: existing.project },
-            { resolveProjectPath: ctx.resolveProjectPath, resolveMcpToolName: ctx.resolveMcpToolName },
+            { resolveProjectPath: ctx.resolveProjectPath, resolveMcpToolName: ctx.resolveMcpToolName, resolveGoogleAccount: ctx.resolveGoogleAccount },
           )
           if (!botCheck.ok) {
             return { content: botCheck.error, isError: true }

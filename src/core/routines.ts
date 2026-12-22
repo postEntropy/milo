@@ -709,6 +709,7 @@ export async function runRoutineOnce(
     maxMemoryMode?: BotMemoryMode
     confineTo?: string
     botId?: string
+    googleAccount?: string
     model?: string
     provider?: string
     scopeChatId?: string
@@ -735,6 +736,7 @@ export async function runRoutineOnce(
       project: options?.project,
       strictProject: options?.strictProject,
       botId: options?.botId,
+      googleAccount: options?.googleAccount,
       model: options?.model,
       provider: options?.provider,
       deliverTo: routine.target.gateway === 'none'

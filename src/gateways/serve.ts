@@ -8,7 +8,7 @@ import type { OutgoingMessage } from '../core/outgoing.js'
 import { readRoutines, RoutineScheduler } from '../core/routines.js'
 import { BackgroundTaskRunner } from '../core/background-tasks.js'
 import { TriggerRunner } from '../core/triggers/index.js'
-import { tokenSource } from '../core/google/access.js'
+import { GoogleTokenPool, tokenSource } from '../core/google/access.js'
 import { formatInstallVersion, readInstallVersion } from '../core/version.js'
 import type { Gateway } from './types.js'
 
@@ -152,11 +152,13 @@ export async function runServe(options: ServeOptions = {}): Promise<void> {
   }) : undefined
   runtime.setKickBackgroundTasks(bgTasks ? () => bgTasks.kick() : undefined)
 
+  const googlePool = loaded.config.google.enabled ? new GoogleTokenPool(readAuth) : null
   triggerRunner = runtime.triggers ? new TriggerRunner({
     store: runtime.triggers,
     runtime,
     cwd: DEFAULT_WORKING_DIRECTORY,
     getGoogleTokens: loaded.config.google.enabled ? tokenSource(auth.google ?? null) : undefined,
+    getGoogleTokensFor: googlePool ? (account) => googlePool.forAccount(account) : undefined,
     mcp: runtime.mcp,
     deliver: async (trigger, _bot, message) => {
       if (trigger.target.gateway === 'none') return

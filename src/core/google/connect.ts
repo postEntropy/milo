@@ -10,6 +10,7 @@
  */
 import { readConfig, saveConfig, updateAuth } from '../config/load.js'
 import type { GoogleAccount } from '../config/schema.js'
+import { isGoogleAccountName } from './accounts.js'
 import { profile } from './gmail.js'
 import { awaitCode, exchangeCode, newVerifier, scopesFor, type GoogleOutcome } from './oauth.js'
 import type { GoogleAccess } from './tiers.js'
@@ -23,6 +24,8 @@ export interface ConnectResult {
 }
 
 export async function connectGoogle(request: {
+  /** Optional named account slug (`auth.googleAccounts[accountName]`). Omit for the default account. */
+  accountName?: string
   clientId: string
   clientSecret: string
   /**
@@ -38,6 +41,12 @@ export async function connectGoogle(request: {
   onUrl(url: string): void
   timeoutMs?: number
 }): Promise<GoogleOutcome<ConnectResult>> {
+  if (request.accountName !== undefined && !isGoogleAccountName(request.accountName)) {
+    return {
+      ok: false,
+      error: `Invalid Google account name "${request.accountName}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default").`,
+    }
+  }
   const verifier = newVerifier()
   const answered = await awaitCode({
     clientId: request.clientId,
@@ -93,7 +102,14 @@ export async function connectGoogle(request: {
     access: request.access,
   }
   await updateAuth((auth) => {
-    auth.google = account
+    if (request.accountName !== undefined) {
+      auth.googleAccounts = {
+        ...(auth.googleAccounts ?? {}),
+        [request.accountName]: account,
+      }
+    } else {
+      auth.google = account
+    }
   })
 
   // Wanted is what registers the tools, so connecting without turning it on would

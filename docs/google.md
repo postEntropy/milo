@@ -1,16 +1,19 @@
 # Google (Gmail & Drive)
 
 Off until it is turned on, and connected to an OAuth app of **your own** — Milo ships no Google
-identity. `milo google connect` walks it (and accepts `--access`, `--client-id`, `--client-secret` and
+identity. `milo google connect` walks it (and accepts `--account <name>`, `--access`, `--client-id`, `--client-secret` and
 `--credentials` for non-interactive setup): an OAuth client of the type **Desktop app**, from a Cloud
 project of yours with the Gmail and Drive APIs enabled, then the browser consent, which has to happen
 at the machine that runs Milo. While a Google Cloud OAuth app stays in **Testing** mode, refresh tokens
 expire after seven days and require reconnecting. It **asks how much access to allow** — `none` (read), `modify` (archive,
 mark read), `compose` (drafts) or `send` — and there is no default: a run with no terminal to ask on
 stops and lists the levels rather than picking one. Google grants access one level at a time and
-cannot widen it later, so more access means reconnecting. `milo google status` says what is connected
-and at which level, and `milo google forget` deletes the stored `auth.google` entry (both the grant and
-the app identity). The same
+cannot widen it later, so more access means reconnecting. Passing `--account <name>` connects a named
+account under `auth.googleAccounts.<name>` (reusing the OAuth client id and secret from an existing
+account when omitted); named accounts can be pinned on Crew bots and mail triggers without changing the
+default account. `milo google status [--account <name>]` says what is connected (default and named accounts, or one named account)
+and at which level, and `milo google forget [--account <name>]` deletes the stored `auth.google` or
+`auth.googleAccounts.<name>` entry (both the grant and the app identity). The same
 flow is `milo setup` → **Tools** → **Google**, and Settings → Tools → Google in the web UI.
 
 ```yaml

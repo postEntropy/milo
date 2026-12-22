@@ -70,11 +70,13 @@ function normalizeTriggerSource(
     return { source: { kind: 'schedule', when: triggerWhenSchema.parse(input.when) } }
   }
   if (input.kind === 'mail') {
+    const account = input.account?.trim()
     return {
       source: {
         kind: 'mail',
         query: input.query.trim(),
         everyMinutes: input.everyMinutes,
+        ...(account ? { account } : {}),
       },
     }
   }

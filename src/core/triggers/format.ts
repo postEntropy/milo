@@ -22,7 +22,7 @@ export function describeTriggerSource(
     case 'schedule':
       return describeWhen(source.when)
     case 'mail':
-      return `${capitalizeEvery(source.everyMinutes)} · Gmail: ${source.query}`
+      return `${capitalizeEvery(source.everyMinutes)} · Gmail${source.account ? ` [${source.account}]` : ''}: ${source.query}`
     case 'command':
       return `${capitalizeEvery(source.everyMinutes)} · Command`
     case 'mcp':

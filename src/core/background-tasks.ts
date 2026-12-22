@@ -41,6 +41,7 @@ const backgroundTaskSchema = z.object({
   description: z.string().trim().min(1),
   prompt: z.string().trim().min(1),
   botId: z.string().optional(),
+  googleAccount: z.string().optional(),
   model: z.string().optional(),
   provider: z.string().optional(),
   allow: z.array(z.string()),
@@ -73,6 +74,7 @@ export interface NewBackgroundTask {
   description: string
   prompt: string
   botId?: string
+  googleAccount?: string
   model?: string
   provider?: string
   allow: string[]
@@ -170,6 +172,7 @@ export class BackgroundTaskStore {
         description: input.description.trim(),
         prompt: input.prompt.trim(),
         ...(input.botId ? { botId: input.botId } : {}),
+        ...(input.googleAccount ? { googleAccount: input.googleAccount } : {}),
         ...(input.model ? { model: input.model } : {}),
         ...(input.provider ? { provider: input.provider } : {}),
         allow: [...input.allow],
@@ -433,6 +436,7 @@ export class BackgroundTaskRunner {
         overrides: {
           provider: task.provider,
           model: task.model,
+          googleAccount: task.googleAccount,
           project: task.project,
         },
         confineTo: task.confineTo,
@@ -574,6 +578,7 @@ export class BackgroundTaskRunner {
         maxMemoryMode: task.maxMemoryMode,
         confineTo: task.confineTo,
         botId: entry?.bot.id,
+        googleAccount: task.googleAccount,
         model: task.model,
         provider: task.provider,
         scopeChatId: `bg-task:${task.id}`,

@@ -7,7 +7,9 @@ import type { BrowserProfiles } from './browser-profiles.js'
 import type { ComputerManager } from './computer/index.js'
 import type { JobManager } from './jobs/index.js'
 import type { Classifier } from './classifier/index.js'
-import type { GoogleState } from './google/state.js'
+import type { GoogleAccount } from './config/schema.js'
+import { listNamedGoogleAccounts, resolveGoogleAccount } from './google/accounts.js'
+import { isGoogleEnabled, type GoogleState } from './google/state.js'
 import type { SearchState } from './search/state.js'
 import type { CredentialStatus } from './config/credentials.js'
 import { resolveBotEnvironment, type CrewEnvironmentOptions, type Outcome, type ResolvedBotEnvironment } from './bot-environment.js'
@@ -54,7 +56,7 @@ import { errorMessage } from '../util/errors.js'
 import { logWarn } from '../util/log.js'
 import { browserDir, browserExtensionStateFile } from './config/paths.js'
 import { findPreset } from './config/presets.js'
-import { listProviders, setProvider as persistProvider } from './config/load.js'
+import { listProviders, readAuth, setProvider as persistProvider } from './config/load.js'
 
 export interface RuntimeOptions {
   provider: Provider
@@ -150,7 +152,7 @@ export interface RuntimeOptions {
   triggers?: TriggerStore
   testTriggerSource?: (
     source: TriggerSource | NewTriggerSource,
-    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal },
+    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal; account?: string },
   ) => Promise<SensorOutcome>
   fireTriggerNow?: (
     id: string,
@@ -197,6 +199,8 @@ export interface RuntimeOptions {
    */
   search?: SearchState | null
   google?: GoogleState | null
+  /** Resolves the default or a named Google account from current auth. */
+  resolveGoogleAccount?: (name?: string) => GoogleAccount | null
   /** Credential readiness for all configured capabilities as this run sees it. */
   credentials?: readonly CredentialStatus[] | null
   /** How many page snapshots a request may carry; from the browser's config. */
@@ -211,6 +215,8 @@ const DEFAULT_MAX_CACHED_SESSIONS = 16
 /** What a caller may pin on a fresh session, beyond the scope it talks to. */
 export interface NewSessionOptions {
   browserProfile?: string
+  /** Optional named Google account pinned for this Session. */
+  googleAccount?: string
   /** Tools the run may use with nobody to ask — a routine's standing grants. */
   grantedTools?: string[]
   strictGrants?: boolean
@@ -619,6 +625,7 @@ export class AgentRuntime {
       .map((skill) => skill.name)
       .sort((a, b) => a.localeCompare(b))
     const browserProfiles = this.options.browserProfiles?.names() ?? []
+    const googleAccounts = listNamedGoogleAccounts(readAuth())
     const projects = projectViews().map(({ id, name, path, error }) => ({
       id,
       name,
@@ -635,6 +642,7 @@ export class AgentRuntime {
       mcpServers,
       skills,
       browserProfiles,
+      googleAccounts,
       projects,
       providers,
       reasoningEfforts: REASONING_EFFORTS,
@@ -712,10 +720,21 @@ export class AgentRuntime {
     return placement?.ok ? placement.project.path : undefined
   }
 
+  /** Resolves a Google account by name (or default when omitted) from current auth. */
+  resolveGoogleAccount(name?: string): GoogleAccount | null {
+    if (this.options.resolveGoogleAccount) return this.options.resolveGoogleAccount(name)
+    return resolveGoogleAccount(readAuth(), name)
+  }
+
+  /** Whether Google tools are enabled in this runtime. */
+  get googleEnabled(): boolean {
+    return isGoogleEnabled(this.options.google)
+  }
+
   /** Resolves a bot's effective runtime environment using this runtime's real providers, browser profiles, and projects. */
   resolveBotRuntimeEnvironment(input: {
     bot?: CrewBot
-    overrides?: { provider?: string; model?: string; project?: string }
+    overrides?: { provider?: string; model?: string; googleAccount?: string; project?: string }
     confineTo?: string
     allowedSkills?: readonly string[]
     maxMemoryMode?: BotMemoryMode
@@ -735,6 +754,8 @@ export class AgentRuntime {
         providerFor: this.options.providerFor,
         providerForBot: this.options.providerForBot,
         browserProfiles: this.options.browserProfiles,
+        googleEnabled: this.googleEnabled,
+        resolveGoogleAccount: (name) => this.resolveGoogleAccount(name),
         project: this.options.project,
       },
       ceilings: {
@@ -751,13 +772,14 @@ export class AgentRuntime {
 
   async testTriggerSource(
     source: TriggerSource | NewTriggerSource,
-    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal },
+    options?: { cwd?: string; maxEvents?: number; signal?: AbortSignal; account?: string },
   ): Promise<SensorOutcome> {
     if (this.options.testTriggerSource) {
       return this.options.testTriggerSource(source, options)
     }
     return probeTriggerSource(source, {
       cwd: options?.cwd || this.options.cwd,
+      account: options?.account,
       maxEvents: options?.maxEvents,
       signal: options?.signal,
       mcp: this.options.mcp,
@@ -1138,6 +1160,9 @@ export class AgentRuntime {
       // one needs a restart for its tools to appear, and this says the same.
       search: this.options.search ?? null,
       google: this.options.google ?? null,
+      googleAccount: options?.googleAccount,
+      resolveGoogleAccount: (name) => this.resolveGoogleAccount(name),
+      classifier: this.options.classifier ?? null,
       credentials: this.options.credentials ?? null,
       // The manager, not its facts: a session reads the live state per turn, and
       // hands it to `shell_command` so a turn may leave a command running.

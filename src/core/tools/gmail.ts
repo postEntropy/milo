@@ -49,8 +49,8 @@ function formatHit(message: MailSummary): string {
   return lines.join('\n')
 }
 
-export function createGmailTools(account: GoogleAccount | null): Tool<unknown>[] {
-  const token = tokenSource(account)
+export function createGmailTools(account: GoogleAccount | null, accountName?: string): Tool<unknown>[] {
+  const token = tokenSource(account, accountName)
 
   const search: Tool<z.infer<typeof searchSchema>> = {
     name: 'gmail_search',

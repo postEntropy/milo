@@ -24,6 +24,7 @@ import {
 } from './crew-avatars.js'
 import { crewFile } from './config/paths.js'
 import { isBrowserProfileName } from './browser-profiles.js'
+import { isGoogleAccountName } from './google/accounts.js'
 import { REASONING_EFFORTS, type BotAuthor } from './providers/types.js'
 
 export {
@@ -210,6 +211,12 @@ const browserProfileSchema = z
   .min(1)
   .refine(isBrowserProfileName, 'Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default").')
 
+const googleAccountNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine(isGoogleAccountName, 'Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default").')
+
 export const BOT_MEMORY_MODES = ['shared', 'private', 'off'] as const
 export const botMemoryModeSchema = z.enum(BOT_MEMORY_MODES)
 export type BotMemoryMode = z.infer<typeof botMemoryModeSchema>
@@ -220,6 +227,7 @@ export const botEnvironmentSchema = z
     model: z.string().trim().min(1).optional(),
     reasoningEffort: z.enum(REASONING_EFFORTS).optional(),
     browserProfile: browserProfileSchema.optional(),
+    googleAccount: googleAccountNameSchema.optional(),
     tools: botToolsPolicySchema.optional(),
     mcpServers: z.array(z.string()).transform(cleanStringList).optional(),
     skills: botSkillsPolicySchema.optional(),
@@ -255,6 +263,7 @@ export const botEnvironmentPatchSchema = z
     model: z.string().trim().min(1).nullable().optional(),
     reasoningEffort: z.enum(REASONING_EFFORTS).nullable().optional(),
     browserProfile: browserProfileSchema.nullable().optional(),
+    googleAccount: googleAccountNameSchema.nullable().optional(),
     tools: rawBotToolsPolicySchema.nullable().optional(),
     mcpServers: z.array(z.string()).nullable().optional(),
     skills: rawBotSkillsPolicySchema.nullable().optional(),
@@ -286,7 +295,7 @@ function applyBotEnvironmentPatch(
 ): BotEnvironment | undefined {
   if (patch === null) return undefined
   const next: Record<string, unknown> = { ...(current ?? {}) }
-  for (const key of ['provider', 'model', 'reasoningEffort', 'browserProfile', 'tools', 'mcpServers', 'skills', 'project', 'memory'] as const) {
+  for (const key of ['provider', 'model', 'reasoningEffort', 'browserProfile', 'googleAccount', 'tools', 'mcpServers', 'skills', 'project', 'memory'] as const) {
     if (!(key in patch)) continue
     const value = patch[key]
     if (value === null) {

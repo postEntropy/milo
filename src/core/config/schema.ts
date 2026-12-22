@@ -1,5 +1,7 @@
 import { z } from 'zod'
+import { logWarn } from '../../util/log.js'
 import { REASONING_EFFORTS, DEFAULT_REASONING_EFFORT } from '../providers/types.js'
+import { isGoogleAccountName } from '../google/accounts.js'
 import { GoogleAccessSchema } from '../google/tiers.js'
 import {
   COLOR_PALETTE_IDS,
@@ -554,6 +556,28 @@ export const ProviderKeyAccountSchema = z.object({
 })
 export type ProviderKeyAccount = z.infer<typeof ProviderKeyAccountSchema>
 
+function parseGoogleAccountsRecord(value: unknown): Record<string, GoogleAccount> | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    logWarn('auth.json googleAccounts must be an object; ignoring malformed value.')
+    return undefined
+  }
+  const result: Record<string, GoogleAccount> = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (!isGoogleAccountName(key)) {
+      logWarn(`Ignoring invalid Google account name "${key}" in auth.json.`)
+      continue
+    }
+    const parsed = GoogleAccountSchema.safeParse(entry)
+    if (!parsed.success) {
+      logWarn(`Ignoring malformed Google account entry "${key}" in auth.json.`)
+      continue
+    }
+    result[key] = parsed.data
+  }
+  return Object.keys(result).length > 0 ? result : undefined
+}
+
 export const AuthSchema = z.object({
   providers: z.record(z.string(), z.string()).default({}),
   /** Named API-key accounts per provider id. */
@@ -572,6 +596,8 @@ export const AuthSchema = z.object({
   search: z.record(z.string(), z.string()).catch({}).default({}),
   /** The Google grant, when one has been made: `milo google connect` writes it. */
   google: GoogleAccountSchema.optional(),
+  /** Named Google grants, keyed by account slug: `milo google connect --account <name>` writes them. */
+  googleAccounts: z.preprocess(parseGoogleAccountsRecord, z.record(z.string(), GoogleAccountSchema).optional()),
   /**
    * The active ChatGPT sign-in, kept in sync with `chatgptActiveAccountId` for
    * backwards compatibility with older readers and backups.

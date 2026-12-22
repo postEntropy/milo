@@ -7,9 +7,10 @@
  */
 import process from 'node:process'
 import { readFileSync } from 'node:fs'
-import { readAuth, readConfig, saveAuth } from '../core/config/load.js'
+import { readAuth, readConfig, updateAuth } from '../core/config/load.js'
+import { isGoogleAccountName, listGoogleAccounts, resolveGoogleAccount } from '../core/google/accounts.js'
 import { connectGoogle } from '../core/google/connect.js'
-import { googleState } from '../core/google/state.js'
+import { googleState, googleStateForAccount } from '../core/google/state.js'
 import {
   GOOGLE_TIERS,
   GoogleAccessSchema,
@@ -26,9 +27,9 @@ const CLOUD = 'https://console.cloud.google.com/apis/credentials'
 
 const USAGE = [
   'Usage:',
-  '  milo google connect [--access <level>] [--client-id <id>] [--client-secret <secret>] [--credentials <file>]',
-  '  milo google status         what is connected, or what is missing',
-  '  milo google forget         drop the grant, keeping the app identity',
+  '  milo google connect [--account <name>] [--access <level>] [--client-id <id>] [--client-secret <secret>] [--credentials <file>]',
+  '  milo google status [--account <name>]   what is connected, or what is missing',
+  '  milo google forget [--account <name>]   drop a grant',
   '',
   '`connect` needs an OAuth client of the type "Desktop app" from a Cloud project',
   'of your own, with the Gmail and Drive APIs enabled — run it without arguments',
@@ -44,6 +45,9 @@ const USAGE = [
   'While that Cloud app is in "Testing", Google kills its refresh token every seven',
   'days; publishing it (no review needed for one person) is what stops that.',
 ].join('\n')
+
+const CONNECT_FLAGS = new Set(['--account', '--access', '--client-id', '--client-secret', '--credentials'])
+const ACCOUNT_ONLY_FLAGS = new Set(['--account'])
 
 export interface GoogleIo {
   out(line: string): void
@@ -67,9 +71,9 @@ export async function runGoogle(argv: string[], io: Partial<GoogleIo> = {}): Pro
       case 'connect':
         return await connect(rest, { out, err, ask, askHidden })
       case 'status':
-        return status(out)
+        return status(rest, out, err)
       case 'forget':
-        return forget(out)
+        return await forget(rest, out, err)
       case 'help':
       case '--help':
       case '-h':
@@ -87,50 +91,160 @@ export async function runGoogle(argv: string[], io: Partial<GoogleIo> = {}): Pro
   }
 }
 
-function flag(argv: string[], name: string): string | undefined {
-  const at = argv.indexOf(name)
-  const value = at >= 0 ? argv[at + 1] : undefined
-  return value && !value.startsWith('--') ? value : undefined
+function parseOptions(
+  argv: string[],
+  allowedFlags: ReadonlySet<string>,
+): { ok: true; flags: Map<string, string> } | { ok: false; error: string } {
+  const flags = new Map<string, string>()
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!
+    if (!token.startsWith('--')) {
+      return { ok: false, error: `Unexpected argument: ${token}` }
+    }
+    const eq = token.indexOf('=')
+    const name = eq >= 0 ? token.slice(0, eq) : token
+    if (!allowedFlags.has(name)) {
+      const valid = [...allowedFlags].join(', ')
+      return { ok: false, error: `Unknown flag: ${name}. Valid flags: ${valid}.` }
+    }
+    if (flags.has(name)) {
+      return { ok: false, error: `Duplicate flag: ${name}.` }
+    }
+    let value: string
+    if (eq >= 0) {
+      value = token.slice(eq + 1)
+    } else {
+      const next = argv[i + 1]
+      if (next === undefined || next.startsWith('--')) {
+        return { ok: false, error: `Missing value for ${name}.` }
+      }
+      value = next
+      i += 1
+    }
+    if (!value.trim()) {
+      return { ok: false, error: `Missing value for ${name}.` }
+    }
+    flags.set(name, value)
+  }
+  return { ok: true, flags }
 }
 
 /**
  * Three states, and they are different things: off in the config, wanted but not
  * granted, and connected. Saying only two of them hides the one the person is in.
  */
-function status(out: GoogleIo['out']): number {
-  const auth = readAuth()
-  const state = googleState(readConfig(), auth)
+function status(argv: string[], out: GoogleIo['out'], err: GoogleIo['err']): number {
+  const parsed = parseOptions(argv, ACCOUNT_ONLY_FLAGS)
+  if (!parsed.ok) {
+    err(parsed.error)
+    err(USAGE)
+    return 1
+  }
+  const accountName = parsed.flags.get('--account')
+  if (accountName !== undefined && !isGoogleAccountName(accountName)) {
+    err(`Invalid account name "${accountName}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default" or reserved names).`)
+    return 1
+  }
 
-  if (state.kind === 'off') {
+  const auth = readAuth()
+  const config = readConfig()
+  if (accountName !== undefined) {
+    const account = resolveGoogleAccount(auth, accountName)
+    const state = googleStateForAccount(config?.google.enabled ?? false, account)
+    if (state.kind !== 'connected') {
+      err(`Google account "${accountName}" is not connected — run \`milo google connect --account ${accountName}\`.`)
+      return 1
+    }
+    const who = state.email ? ` as ${state.email}` : ''
+    const when = state.connectedAt ? ` since ${state.connectedAt.slice(0, 10)}` : ''
+    out(`Account "${accountName}": connected${who}${when}. Access: ${accessLabel(state.access)} — ${describeAccess(state.access)}`)
+    const tools = googleToolNames(account)
+    const writeTools = googleWriteToolNames(account)
+    out(`  Reading tools: ${tools.join(', ')}.`)
+    out(`  Tools that act on mail or its labels: ${writeTools.join(', ')}.`)
+    if (!state.enabled) out('…but the config says `google.enabled: false`, so the tools are not registered.')
+    return 0
+  }
+
+  const state = googleState(config, auth)
+  const accounts = listGoogleAccounts(auth)
+
+  if (state.kind === 'off' && accounts.length === 0) {
     out('Google is off. Turn it on with `milo google connect`, or in the config.')
     return 0
   }
-  if (state.kind === 'wanted') {
+  if (state.kind === 'wanted' && accounts.length === 0) {
     out('Google is on in the config, but no account is connected — run `milo google connect`.')
     return 0
   }
-  const who = state.email ? ` as ${state.email}` : ''
-  const when = state.connectedAt ? ` since ${state.connectedAt.slice(0, 10)}` : ''
-  out(`Connected${who}${when}. Access: ${accessLabel(state.access)} — ${describeAccess(state.access)}`)
-  // The tool names come off the factories that will actually answer, so this line
-  // cannot go on naming one service after the grant has grown another.
-  const tools = googleToolNames(auth.google ?? null)
-  const writeTools = googleWriteToolNames(auth.google ?? null)
-  out(`  Reading tools: ${tools.join(', ')}.`)
-  out(`  Tools that act on mail or its labels: ${writeTools.join(', ')}.`)
-  if (!state.enabled) out('…but the config says `google.enabled: false`, so the tools are not registered.')
+  if (state.kind === 'connected') {
+    const who = state.email ? ` as ${state.email}` : ''
+    const when = state.connectedAt ? ` since ${state.connectedAt.slice(0, 10)}` : ''
+    out(`Connected${who}${when}. Access: ${accessLabel(state.access)} — ${describeAccess(state.access)}`)
+    // The tool names come off the factories that will actually answer, so this line
+    // cannot go on naming one service after the grant has grown another.
+    const tools = googleToolNames(auth.google ?? null)
+    const writeTools = googleWriteToolNames(auth.google ?? null)
+    out(`  Reading tools: ${tools.join(', ')}.`)
+    out(`  Tools that act on mail or its labels: ${writeTools.join(', ')}.`)
+    if (!state.enabled) out('…but the config says `google.enabled: false`, so the tools are not registered.')
+  } else {
+    out('Default Google account is not connected — run `milo google connect`.')
+  }
+
+  const named = accounts.filter((account) => !account.isDefault)
+  if (named.length > 0) {
+    out('')
+    out('Named accounts:')
+    for (const account of named) {
+      const who = account.email ? ` (${account.email})` : ''
+      const when = account.connectedAt ? ` since ${account.connectedAt.slice(0, 10)}` : ''
+      out(`  - ${account.name}${who}${when} — ${accessLabel(account.access)}`)
+    }
+  }
   return 0
 }
 
-function forget(out: GoogleIo['out']): number {
-  const auth = readAuth()
-  if (!auth.google) {
-    out('Nothing to forget — no Google grant is stored.')
+async function forget(argv: string[], out: GoogleIo['out'], err: GoogleIo['err']): Promise<number> {
+  const parsed = parseOptions(argv, ACCOUNT_ONLY_FLAGS)
+  if (!parsed.ok) {
+    err(parsed.error)
+    err(USAGE)
+    return 1
+  }
+  const accountName = parsed.flags.get('--account')
+  if (accountName !== undefined && !isGoogleAccountName(accountName)) {
+    err(`Invalid account name "${accountName}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default" or reserved names).`)
+    return 1
+  }
+  let dropped = false
+  await updateAuth((auth) => {
+    if (accountName !== undefined) {
+      if (!auth.googleAccounts || !Object.hasOwn(auth.googleAccounts, accountName)) return
+      delete auth.googleAccounts[accountName]
+      if (Object.keys(auth.googleAccounts).length === 0) {
+        delete auth.googleAccounts
+      }
+      dropped = true
+      return
+    }
+    if (!auth.google) return
+    delete auth.google
+    dropped = true
+  })
+  if (accountName !== undefined) {
+    out(
+      dropped
+        ? `Grant dropped for account "${accountName}".`
+        : `Nothing to forget — no Google grant is stored for account "${accountName}".`,
+    )
     return 0
   }
-  delete auth.google
-  saveAuth(auth)
-  out('Grant dropped. The tools will answer that Milo is not connected.')
+  out(
+    dropped
+      ? 'Grant dropped. The tools will answer that Milo is not connected.'
+      : 'Nothing to forget — no Google grant is stored.',
+  )
   return 0
 }
 
@@ -150,8 +264,24 @@ export function clientFromCredentials(file: string): { clientId: string; clientS
 }
 
 async function connect(argv: string[], io: Required<GoogleIo>): Promise<number> {
-  const existing = readAuth().google
-  const file = flag(argv, '--credentials')
+  const parsed = parseOptions(argv, CONNECT_FLAGS)
+  if (!parsed.ok) {
+    io.err(parsed.error)
+    io.err(USAGE)
+    return 1
+  }
+  const flags = parsed.flags
+  const accountName = flags.get('--account')
+  if (accountName !== undefined && !isGoogleAccountName(accountName)) {
+    io.err(`Invalid account name "${accountName}". Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default" or reserved names).`)
+    return 1
+  }
+  const auth = readAuth()
+  const existing = resolveGoogleAccount(auth, accountName)
+  // Reuse the Cloud OAuth app credentials from the target account, default account,
+  // or any other stored account so additional Gmail accounts need no re-entry.
+  const fallbackApp = existing ?? auth.google ?? Object.values(auth.googleAccounts ?? {})[0]
+  const file = flags.get('--credentials')
   let fromFile: { clientId: string; clientSecret: string } | null = null
   if (file) {
     try {
@@ -164,7 +294,7 @@ async function connect(argv: string[], io: Required<GoogleIo>): Promise<number> 
 
   // The walkthrough only when there is nothing yet: someone reconnecting does not
   // need the console explained again.
-  if (!existing?.clientId && !file && !flag(argv, '--client-id')) {
+  if (!fallbackApp?.clientId && !file && !flags.get('--client-id')) {
     io.out('Google needs an OAuth client of your own. Once, at this machine:')
     io.out('')
     for (const line of googleStepsInWords()) io.out(line.startsWith('     http') ? `     ${hyperlink(line.trim())}` : line)
@@ -174,15 +304,15 @@ async function connect(argv: string[], io: Required<GoogleIo>): Promise<number> 
   }
 
   const clientId = (
-    flag(argv, '--client-id') ??
+    flags.get('--client-id') ??
     fromFile?.clientId ??
-    existing?.clientId ??
+    fallbackApp?.clientId ??
     (await io.ask('OAuth client id: '))
   ).trim()
   const clientSecret = (
-    flag(argv, '--client-secret') ??
+    flags.get('--client-secret') ??
     fromFile?.clientSecret ??
-    existing?.clientSecret ??
+    fallbackApp?.clientSecret ??
     (await io.askHidden('OAuth client secret (not echoed): '))
   ).trim()
 
@@ -194,10 +324,11 @@ async function connect(argv: string[], io: Required<GoogleIo>): Promise<number> 
 
   // Asked, never assumed: the level is a decision and there is no default. A run
   // with no terminal answers nothing, and that stops rather than choosing.
-  const access = await chooseAccess(argv, existing?.access, io)
+  const access = await chooseAccess(flags.get('--access'), existing?.access, io)
   if (!access) return 1
 
   const connected = await connectGoogle({
+    ...(accountName !== undefined ? { accountName } : {}),
     clientId,
     clientSecret,
     access,
@@ -215,7 +346,8 @@ async function connect(argv: string[], io: Required<GoogleIo>): Promise<number> 
   if (connected.value.enabledInConfig) io.out('Turned `google.enabled` on in the config.')
 
   const who = connected.value.account.email
-  io.out(`Connected${who ? ` as ${who}` : ''} — access: ${accessLabel(access)}.`)
+  const label = accountName ? ` (${accountName})` : ''
+  io.out(`Connected${label}${who ? ` as ${who}` : ''} — access: ${accessLabel(access)}.`)
   io.out(`  ${describeAccess(access)}`)
   io.out('  gmail_search/gmail_read for mail, drive_search/drive_read for files.')
   io.out(
@@ -231,11 +363,10 @@ async function connect(argv: string[], io: Required<GoogleIo>): Promise<number> 
  * default picked silently here would be a grant nobody chose.
  */
 async function chooseAccess(
-  argv: string[],
+  given: string | undefined,
   current: GoogleAccess | undefined,
   io: Required<GoogleIo>,
 ): Promise<GoogleAccess | null> {
-  const given = flag(argv, '--access')
   if (given !== undefined) {
     const parsed = GoogleAccessSchema.safeParse(given)
     if (parsed.success) return parsed.data
