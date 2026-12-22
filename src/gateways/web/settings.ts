@@ -53,6 +53,8 @@ import {
   setReasoningEffort,
 } from '../../core/config/load.js'
 import { browserChromeDir, browserProfilesDir, embedEngineDir, memoryDir, skillsDir } from '../../core/config/paths.js'
+import { type BotEnvironment, type BotEnvironmentPatch } from '../../core/crew.js'
+import { prepareBotEnvironmentUpdate } from '../../core/bot-environment.js'
 import { mcpFacts } from '../../core/mcp/servers.js'
 import { toolDisplayName } from '../tool-line.js'
 import { modelNote, shortModel } from '../model-label.js'
@@ -232,6 +234,9 @@ export class WebSettings {
         if (!this.runtime.crew) throw new Error('Crew is not available.')
         return this.runtime.crew.list({ includeArchived: body.includeArchived === true })
       }
+      case 'crew-options': {
+        return this.runtime.crewEnvironmentOptions()
+      }
       case 'crew-create': {
         if (typeof body.name !== 'string' || !body.name.trim()) throw new Error('Enter a bot name.')
         if (/[\r\n]/.test(body.name)) throw new Error('A bot name must fit on one line.')
@@ -240,12 +245,19 @@ export class WebSettings {
         if (body.avatar !== undefined && (typeof body.avatar !== 'object' || body.avatar === null || Array.isArray(body.avatar))) {
           throw new Error('Invalid bot avatar.')
         }
+        let environment: BotEnvironment | undefined
+        if (body.environment !== undefined && body.environment !== null) {
+          const prepared = prepareBotEnvironmentUpdate(undefined, body.environment, this.runtime.crewEnvironmentOptions())
+          if (!prepared.ok) throw new Error(prepared.error)
+          environment = prepared.value ?? undefined
+        }
         if (!this.runtime.crew) throw new Error('Crew is not available.')
         const bot = await this.runtime.crew.create({
           name: body.name,
           handle: typeof body.handle === 'string' ? body.handle : undefined,
           instructions: typeof body.instructions === 'string' ? body.instructions : undefined,
           ...(body.avatar ? { avatar: body.avatar as Record<string, unknown> } : {}),
+          ...(environment ? { environment } : {}),
         })
         this.files?.crewChanged?.()
         return bot
@@ -256,15 +268,27 @@ export class WebSettings {
           throw new Error('A bot name must fit on one line.')
         }
         if (body.handle !== undefined && typeof body.handle !== 'string') throw new Error('Invalid bot handle.')
-        if (body.instructions !== undefined && typeof body.instructions !== 'string') throw new Error('Invalid bot instructions.')
-        if (body.name === undefined && body.handle === undefined && body.instructions === undefined) {
-          throw new Error('Provide name, handle, or instructions to update.')
+        if (body.instructions !== undefined && body.instructions !== null && typeof body.instructions !== 'string') throw new Error('Invalid bot instructions.')
+        if (body.environment !== undefined && body.environment !== null && (typeof body.environment !== 'object' || Array.isArray(body.environment))) {
+          throw new Error('Invalid bot environment.')
+        }
+        if (body.name === undefined && body.handle === undefined && body.instructions === undefined && body.environment === undefined) {
+          throw new Error('Provide name, handle, instructions, or environment to update.')
         }
         if (!this.runtime.crew) throw new Error('Crew is not available.')
+        let nextEnvironment: BotEnvironmentPatch | null | undefined
+        if (body.environment !== undefined) {
+          const existing = this.runtime.crew.get(body.id)
+          if (!existing) throw new Error('No bot has that id.')
+          const prepared = prepareBotEnvironmentUpdate(existing.environment, body.environment, this.runtime.crewEnvironmentOptions())
+          if (!prepared.ok) throw new Error(prepared.error)
+          nextEnvironment = body.environment === null || prepared.value === null ? null : (body.environment as BotEnvironmentPatch)
+        }
         const bot = await this.runtime.crew.updateProfile(body.id, {
           ...(typeof body.name === 'string' ? { name: body.name } : {}),
           ...(typeof body.handle === 'string' ? { handle: body.handle } : {}),
-          ...(typeof body.instructions === 'string' ? { instructions: body.instructions } : {}),
+          ...(body.instructions === null ? { instructions: null } : typeof body.instructions === 'string' ? { instructions: body.instructions } : {}),
+          ...(nextEnvironment !== undefined ? { environment: nextEnvironment } : {}),
         })
         this.files?.crewChanged?.()
         this.files?.sessionsChanged?.()
@@ -325,12 +349,15 @@ export class WebSettings {
       case 'crew-remove': {
         if (typeof body.id !== 'string' || !body.id.trim()) throw new Error('Enter a bot id.')
         if (!this.runtime.crew) throw new Error('Crew is not available.')
-        await this.runtime.crew.remove(body.id)
-        await this.runtime.triggers?.removeForBot(body.id)
+        const { deletedMemories, retainedBrowserProfile } = await this.runtime.removeCrewBot(body.id)
         this.files?.crewChanged?.()
         this.files?.triggersChanged?.()
         this.files?.sessionsChanged?.()
-        return { removed: true }
+        return {
+          removed: true,
+          deletedMemories,
+          ...(retainedBrowserProfile ? { retainedBrowserProfile } : {}),
+        }
       }
       case 'bot-triggers': return this.triggers.listTriggers(body)
       case 'bot-trigger-create': {

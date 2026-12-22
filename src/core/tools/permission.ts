@@ -64,8 +64,8 @@ export type PermissionAsker = (request: PermissionRequest) => Promise<Permission
  * false negative leaves someone looking at what was there before.
  */
 export function actsOnSomething(tool: Tool<unknown>, args: unknown): boolean {
-  if (tool.readOnly || tool.internal) return false
-  if (tool.delegates) return Boolean(tool.asksWhen?.(args))
+  if (tool.readOnly) return false
+  if (tool.internal || tool.delegates) return Boolean(tool.asksWhen?.(args))
   return !tool.asksWhen || tool.asksWhen(args)
 }
 
@@ -673,6 +673,14 @@ export function summarizeToolCall(args: unknown, tool?: string): string {
     // shape says a session is being dropped — both carry `action: "remove"` and an
     // id — so the tool's own name is what tells the two apart, and a prompt about a
     // session must not read as one about a routine.
+    if (tool === 'crew' && (record.action === 'create' || record.action === 'update') && record.environment !== undefined) {
+      const id = typeof record.id === 'string' ? record.id.trim() : ''
+      const name = typeof record.name === 'string' ? record.name.trim() : ''
+      const verb = record.action === 'create' ? 'Create bot' : 'Update bot environment'
+      const target = name && id ? `${name} (${id})` : name || id
+      const envSummary = record.environment === null ? 'clear' : JSON.stringify(record.environment)
+      return `${verb}${target ? `: ${target}` : ''}\nEnvironment: ${preview(envSummary)}`
+    }
     if (record.action === 'remove') {
       const id = typeof record.id === 'string' ? record.id : ''
       if (tool === 'crew') {

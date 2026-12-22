@@ -8,6 +8,7 @@ import { ensurePrivateDir, writePrivateFile } from '../../util/fs.js'
 import { logWarn } from '../../util/log.js'
 import { processIdentity, processIsGone } from '../../util/process-identity.js'
 import { triggersFile } from '../config/paths.js'
+import type { BotMemoryMode } from '../crew.js'
 import { nextRunAt } from '../routines.js'
 import { generateNickname } from '../sessions/nickname.js'
 import {
@@ -501,6 +502,8 @@ export class TriggerStore {
       result: 'completed' | 'silent' | 'failed' | 'interrupted' | 'cancelled'
       report?: string
       failure?: string
+      memoryMode?: BotMemoryMode
+      memoryOwnerId?: string
       now: number
     },
   ): Promise<BotTrigger> {
@@ -514,6 +517,8 @@ export class TriggerStore {
       if (outcome.sessionId) run.sessionId = outcome.sessionId
       if (outcome.report !== undefined && outcome.report !== '') run.report = outcome.report
       if (outcome.failure) run.failure = outcome.failure
+      if (outcome.memoryMode) run.memoryMode = outcome.memoryMode
+      if (outcome.memoryOwnerId) run.memoryOwnerId = outcome.memoryOwnerId
       run.result = outcome.result
       return { result: trigger, write: true }
     })

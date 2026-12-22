@@ -102,6 +102,58 @@ private struct CrewAssignment: Decodable, Identifiable {
     let guidance: [CrewGuidance]?
 }
 
+private struct BotToolsPolicy: Decodable, Equatable {
+    let mode: String
+    let names: [String]?
+}
+
+private struct BotSkillsPolicy: Decodable, Equatable {
+    let mode: String
+    let names: [String]?
+}
+
+private struct BotEnvironment: Decodable, Equatable {
+    let provider: String?
+    let model: String?
+    let reasoningEffort: String?
+    let browserProfile: String?
+    let tools: BotToolsPolicy?
+    let mcpServers: [String]?
+    let skills: BotSkillsPolicy?
+    let project: String?
+    let memory: String?
+}
+
+private struct CrewEnvironmentOptions: Decodable {
+    let tools: [String]
+    let mcpServers: [String]
+    let skills: [String]
+    let browserProfiles: [String]
+    let projects: [ProjectOption]
+    let providers: [ProviderOption]
+    let reasoningEfforts: [String]
+    let memoryModes: [String]
+
+    struct ProjectOption: Decodable, Identifiable {
+        let id: String
+        let name: String
+        let path: String
+        let error: String?
+    }
+
+    struct ProviderOption: Decodable, Identifiable {
+        let id: String
+        let name: String
+        let configured: Bool
+        let models: [String]?
+    }
+}
+
+private struct CrewRemoveResult: Decodable {
+    let removed: Bool
+    let retainedBrowserProfile: String?
+}
+
 private struct CrewBot: Decodable, Identifiable {
     let id: String
     let name: String
@@ -111,6 +163,7 @@ private struct CrewBot: Decodable, Identifiable {
     let ephemeral: Bool?
     let archivedAt: Double?
     let avatar: CrewAvatarModel?
+    let environment: BotEnvironment?
     let assignments: [CrewAssignment]
 
     var isArchived: Bool {
@@ -477,15 +530,19 @@ struct CrewView: View {
     @Environment(AppModel.self) private var model
     @State private var bots: [CrewBot] = []
     @State private var triggers: [BotTriggerView] = []
+    @State private var envOptions: CrewEnvironmentOptions?
+    @State private var optionsError: String?
     @State private var localPath = NavigationPath()
     @State private var activeBotPageId: String?
     @State private var error: String?
+    @State private var notice: String?
     @State private var refreshError: String?
     @State private var refreshErrorIsConnection = false
     @State private var loading = true
     @State private var busy = false
     @State private var refreshGeneration = 0
     @State private var customizingBot: IdentifiableBotId?
+    @State private var editingEnvBot: CrewBot?
     @State private var expandedMissions: Set<String> = []
     @State private var expandedTriggers: Set<String> = []
     @State private var creatingBot = false
@@ -556,7 +613,7 @@ struct CrewView: View {
             Button("Cancel", role: .cancel) {}
         }
         .confirmationDialog(
-            "Remove bot “\(removingBot?.name ?? "")” and its assignment history?",
+            "Remove bot “\(removingBot?.name ?? "")”?",
             isPresented: Binding(get: { removingBot != nil }, set: { if !$0 { removingBot = nil } }),
             titleVisibility: .visible
         ) {
@@ -566,6 +623,8 @@ struct CrewView: View {
                     Task { await remove(bot.id) }
                 }
             }
+        } message: {
+            Text("This also deletes its assignment history, triggers, and private saved memories. Any named browser profile is kept on disk.")
         }
         .confirmationDialog(
             "Remove trigger “\(removingTrigger?.name ?? "")”?",
@@ -637,6 +696,32 @@ struct CrewView: View {
                 }
             }
         }
+        .sheet(item: $editingEnvBot) { bot in
+            BotEnvironmentEditorSheet(
+                bot: bot,
+                options: envOptions,
+                optionsError: optionsError,
+                busy: busy,
+                error: error,
+                onRetryOptions: {
+                    Task { await refresh() }
+                },
+                onSave: { patch in
+                    Task {
+                        if await saveEnvironment(bot.id, patch: patch) {
+                            editingEnvBot = nil
+                        }
+                    }
+                },
+                onReset: {
+                    Task {
+                        if await resetEnvironment(bot.id) {
+                            editingEnvBot = nil
+                        }
+                    }
+                }
+            )
+        }
     }
 
     private var crewContent: some View {
@@ -645,8 +730,10 @@ struct CrewView: View {
             bots: sortedBots,
             loading: loading,
             error: error ?? visibleRefreshError,
+            notice: notice,
             isTab: externalPath == nil,
             onDismissError: { error = nil; refreshError = nil; refreshErrorIsConnection = false },
+            onDismissNotice: { notice = nil },
             onNewBot: {
                 error = nil
                 newBotName = ""
@@ -747,16 +834,31 @@ struct CrewView: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
 
-                    if !botTriggers.isEmpty {
-                        HStack(spacing: MiloTheme.Space.one + 2) {
-                            Circle()
-                                .fill(erroredTriggers > 0 ? MiloTheme.danger : activeTriggers > 0 ? MiloTheme.success : MiloTheme.muted)
-                                .frame(width: 7, height: 7)
-                            Text(erroredTriggers > 0
-                                 ? "\(erroredTriggers) trigger error"
-                                 : "\(activeTriggers)/\(botTriggers.count) \(botTriggers.count == 1 ? "trigger" : "triggers")")
-                                .font(MiloTheme.Text.meta)
-                                .foregroundStyle(erroredTriggers > 0 ? MiloTheme.danger : MiloTheme.muted)
+                    if !botTriggers.isEmpty || bot.environment?.browserProfile != nil || (bot.environment?.memory != nil && bot.environment?.memory != "shared") {
+                        HStack(spacing: MiloTheme.Space.two) {
+                            if !botTriggers.isEmpty {
+                                HStack(spacing: MiloTheme.Space.one + 2) {
+                                    Circle()
+                                        .fill(erroredTriggers > 0 ? MiloTheme.danger : activeTriggers > 0 ? MiloTheme.success : MiloTheme.muted)
+                                        .frame(width: 7, height: 7)
+                                    Text(erroredTriggers > 0
+                                         ? "\(erroredTriggers) trigger error"
+                                         : "\(activeTriggers)/\(botTriggers.count) \(botTriggers.count == 1 ? "trigger" : "triggers")")
+                                        .font(MiloTheme.Text.meta)
+                                        .foregroundStyle(erroredTriggers > 0 ? MiloTheme.danger : MiloTheme.muted)
+                                }
+                            }
+                            if let profile = bot.environment?.browserProfile, !profile.isEmpty {
+                                Text(profile)
+                                    .font(MiloTheme.Text.meta)
+                                    .foregroundStyle(MiloTheme.muted)
+                                    .lineLimit(1)
+                            }
+                            if let mem = bot.environment?.memory, mem != "shared" {
+                                Text(mem == "private" ? "Private" : "Off")
+                                    .font(MiloTheme.Text.meta)
+                                    .foregroundStyle(MiloTheme.muted)
+                            }
                         }
                     }
                 }
@@ -912,6 +1014,8 @@ struct CrewView: View {
                 .padding(MiloTheme.Space.four)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .miloGlassCard(radius: MiloTheme.Radius.xl)
+
+                botEnvironmentSection(bot)
 
                 // Live Guidance & Stop Bar (when running)
                 if let current, current.state == "running" {
@@ -1273,10 +1377,22 @@ struct CrewView: View {
         do {
             async let nextBots = MiloApi.call("crew", ["includeArchived": true], account: account, as: [CrewBot].self)
             async let nextTriggers = MiloApi.call("bot-triggers", account: account, as: [BotTriggerView].self)
+            async let nextOptions = MiloApi.call("crew-options", account: account, as: CrewEnvironmentOptions.self)
             let (fetchedBots, fetchedTriggers) = try await (nextBots, nextTriggers)
             guard mine == refreshGeneration else { return }
             bots = fetchedBots
             triggers = fetchedTriggers
+            do {
+                let fetchedOptions = try await nextOptions
+                guard mine == refreshGeneration else { return }
+                envOptions = fetchedOptions
+                optionsError = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard mine == refreshGeneration else { return }
+                optionsError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            }
             refreshError = nil
             refreshErrorIsConnection = false
         } catch is CancellationError {
@@ -1396,10 +1512,48 @@ struct CrewView: View {
         } catch { self.error = error.localizedDescription }
     }
 
+    @MainActor private func saveEnvironment(_ id: String, patch: [String: Any]) async -> Bool {
+        busy = true; defer { busy = false }
+        do {
+            let body: [String: Any] = [
+                "id": id,
+                "environment": patch,
+            ]
+            let updated = try await MiloApi.call("crew-update", body, account: account, as: CrewBot.self)
+            refreshGeneration += 1
+            bots = bots.map { $0.id == updated.id ? updated : $0 }
+            error = nil
+            await model.refreshCrewBots()
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
+    @MainActor private func resetEnvironment(_ id: String) async -> Bool {
+        busy = true; defer { busy = false }
+        do {
+            let body: [String: Any] = [
+                "id": id,
+                "environment": NSNull(),
+            ]
+            let updated = try await MiloApi.call("crew-update", body, account: account, as: CrewBot.self)
+            refreshGeneration += 1
+            bots = bots.map { $0.id == updated.id ? updated : $0 }
+            error = nil
+            await model.refreshCrewBots()
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
+    }
+
     @MainActor private func remove(_ id: String) async {
         busy = true; defer { busy = false }
         do {
-            _ = try await MiloApi.call("crew-remove", ["id": id], account: account, as: MiloApi.Ack.self)
+            let result = try await MiloApi.call("crew-remove", ["id": id], account: account, as: CrewRemoveResult.self)
             refreshGeneration += 1
             bots.removeAll { $0.id == id }
             if activeBotPageId == id {
@@ -1411,7 +1565,125 @@ struct CrewView: View {
                 }
             }
             error = nil
+            if let retained = result.retainedBrowserProfile, !retained.isEmpty {
+                notice = "Browser profile \"\(retained)\" was kept on disk."
+            }
         } catch { self.error = error.localizedDescription }
+    }
+
+    // MARK: - Environment
+
+    private func botEnvironmentSummary(_ env: BotEnvironment?) -> [(label: String, value: String)] {
+        guard let env else { return [] }
+        var items: [(String, String)] = []
+        if env.provider != nil || env.model != nil {
+            let modelText: String
+            if let p = env.provider, let m = env.model {
+                modelText = "\(p)/\(m)"
+            } else {
+                modelText = env.model ?? env.provider ?? ""
+            }
+            items.append(("Model", modelText))
+        }
+        if let effort = env.reasoningEffort {
+            items.append(("Effort", effort))
+        }
+        if let profile = env.browserProfile {
+            items.append(("Browser", profile))
+        }
+        if let mem = env.memory, mem != "shared" {
+            items.append(("Memory", mem == "private" ? "Private" : "Off"))
+        }
+        if let projectId = env.project {
+            let name = envOptions?.projects.first(where: { $0.id == projectId })?.name ?? projectId
+            items.append(("Folder", name))
+        }
+        if let tools = env.tools, tools.mode != "all" {
+            let names = tools.names ?? []
+            let prefix = tools.mode == "allow" ? "Allow" : "Deny"
+            let value = names.count <= 2 && !names.isEmpty
+                ? "\(prefix) \(names.joined(separator: ", "))"
+                : "\(prefix) \(names.count)"
+            items.append(("Tools", value))
+        }
+        if let mcp = env.mcpServers {
+            items.append(("MCP", mcp.isEmpty ? "None" : mcp.joined(separator: ", ")))
+        }
+        if let skills = env.skills, skills.mode != "all" {
+            let names = skills.names ?? []
+            items.append(("Skills", skills.mode == "none" ? "None" : "\(names.count) selected"))
+        }
+        return items
+    }
+
+    private func botEnvironmentSection(_ bot: CrewBot) -> some View {
+        let items = botEnvironmentSummary(bot.environment)
+        return VStack(alignment: .leading, spacing: MiloTheme.Space.three) {
+            HStack(alignment: .center) {
+                Text("Environment")
+                    .font(MiloTheme.Text.meta.weight(.semibold))
+                    .foregroundStyle(MiloTheme.muted)
+                Spacer()
+                Button {
+                    error = nil
+                    editingEnvBot = bot
+                } label: {
+                    Label("Edit", systemImage: "pencil")
+                        .font(MiloTheme.Text.meta.weight(.semibold))
+                        .foregroundStyle(MiloTheme.foreground)
+                        .padding(.horizontal, MiloTheme.Space.three)
+                        .frame(minHeight: 32)
+                        .background(MiloTheme.surfaceWarm, in: Capsule())
+                }
+                .buttonStyle(PressableStyle())
+                .disabled(busy)
+            }
+
+            if let optionsError {
+                HStack(alignment: .center, spacing: MiloTheme.Space.two) {
+                    Text(optionsError)
+                        .font(MiloTheme.Text.meta)
+                        .foregroundStyle(MiloTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: MiloTheme.Space.two)
+                    Button("Retry") {
+                        Task { await refresh() }
+                    }
+                    .font(MiloTheme.Text.meta.weight(.semibold))
+                    .foregroundStyle(MiloTheme.foreground)
+                    .padding(.horizontal, MiloTheme.Space.three)
+                    .padding(.vertical, MiloTheme.Space.one + 1)
+                    .background(MiloTheme.surfaceWarm, in: Capsule())
+                    .buttonStyle(PressableStyle())
+                }
+            }
+
+            if items.isEmpty {
+                Text("Inherits Milo defaults.")
+                    .font(MiloTheme.Text.small)
+                    .foregroundStyle(MiloTheme.muted)
+            } else {
+                EnvFlowLayout(spacing: MiloTheme.Space.two) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                        HStack(spacing: MiloTheme.Space.one + 2) {
+                            Text(item.label)
+                                .font(MiloTheme.Text.meta)
+                                .foregroundStyle(MiloTheme.muted)
+                            Text(item.value)
+                                .font(MiloTheme.Text.meta.weight(.semibold))
+                                .foregroundStyle(MiloTheme.foreground)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, MiloTheme.Space.three)
+                        .padding(.vertical, MiloTheme.Space.one + 2)
+                        .background(MiloTheme.surfaceWarm, in: Capsule())
+                    }
+                }
+            }
+        }
+        .padding(MiloTheme.Space.four)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .miloGlassCard(radius: MiloTheme.Radius.xl)
     }
 
     // MARK: - Triggers
@@ -1675,6 +1947,579 @@ struct CrewView: View {
             expandedTriggers.remove(id)
             error = nil
         } catch { self.error = error.localizedDescription }
+    }
+}
+
+// MARK: - Bot Environment Editor Sheet
+
+private struct EnvFlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    private func measuredSize(of view: LayoutSubview, maxWidth: CGFloat) -> CGSize {
+        let proposal = maxWidth.isFinite ? ProposedViewSize(width: maxWidth, height: nil) : .unspecified
+        let size = view.sizeThatFits(proposal)
+        let width = maxWidth.isFinite ? min(size.width, maxWidth) : size.width
+        return CGSize(width: width, height: size.height)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for view in subviews {
+            let size = measuredSize(of: view, maxWidth: maxWidth)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: maxWidth.isFinite ? maxWidth : x, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width.isFinite ? bounds.width : (proposal.width ?? .infinity)
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for view in subviews {
+            let size = measuredSize(of: view, maxWidth: maxWidth)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: size.width, height: size.height))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+private struct BotEnvironmentEditorSheet: View {
+    let bot: CrewBot
+    let options: CrewEnvironmentOptions?
+    let optionsError: String?
+    let busy: Bool
+    let error: String?
+    let onRetryOptions: () -> Void
+    let onSave: ([String: Any]) -> Void
+    let onReset: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    private let initialEnvironment: BotEnvironment?
+    @State private var provider: String
+    @State private var model: String
+    @State private var reasoningEffort: String
+    @State private var browserProfile: String
+    @State private var memory: String
+    @State private var project: String
+    @State private var toolsMode: String
+    @State private var toolNames: Set<String>
+    @State private var toolFilter = ""
+    @State private var mcpMode: String
+    @State private var mcpNames: Set<String>
+    @State private var skillsMode: String
+    @State private var skillNames: Set<String>
+    @State private var localError: String?
+
+    init(
+        bot: CrewBot,
+        options: CrewEnvironmentOptions?,
+        optionsError: String?,
+        busy: Bool,
+        error: String?,
+        onRetryOptions: @escaping () -> Void,
+        onSave: @escaping ([String: Any]) -> Void,
+        onReset: @escaping () -> Void
+    ) {
+        self.bot = bot
+        self.options = options
+        self.optionsError = optionsError
+        self.busy = busy
+        self.error = error
+        self.onRetryOptions = onRetryOptions
+        self.onSave = onSave
+        self.onReset = onReset
+
+        let env = bot.environment
+        self.initialEnvironment = env
+        _provider = State(initialValue: env?.provider ?? "")
+        _model = State(initialValue: env?.model ?? "")
+        _reasoningEffort = State(initialValue: env?.reasoningEffort ?? "")
+        _browserProfile = State(initialValue: env?.browserProfile ?? "")
+        _memory = State(initialValue: env?.memory ?? "shared")
+        _project = State(initialValue: env?.project ?? "")
+        _toolsMode = State(initialValue: env?.tools?.mode ?? "all")
+        _toolNames = State(initialValue: Set(env?.tools?.names ?? []))
+        if let mcp = env?.mcpServers {
+            _mcpMode = State(initialValue: mcp.isEmpty ? "none" : "only")
+            _mcpNames = State(initialValue: Set(mcp))
+        } else {
+            _mcpMode = State(initialValue: "all")
+            _mcpNames = State(initialValue: [])
+        }
+        _skillsMode = State(initialValue: env?.skills?.mode ?? "all")
+        _skillNames = State(initialValue: Set(env?.skills?.names ?? []))
+    }
+
+    private var allTools: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for name in (options?.tools ?? []) + Array(toolNames).sorted() where !name.isEmpty && seen.insert(name).inserted {
+            out.append(name)
+        }
+        return out
+    }
+
+    private var visibleTools: [String] {
+        let needle = toolFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return allTools }
+        return allTools.filter { $0.lowercased().contains(needle) }
+    }
+
+    private var allMcpServers: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for name in (options?.mcpServers ?? []) + Array(mcpNames).sorted() where !name.isEmpty && seen.insert(name).inserted {
+            out.append(name)
+        }
+        return out
+    }
+
+    private var allSkills: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for name in (options?.skills ?? []) + Array(skillNames).sorted() where !name.isEmpty && seen.insert(name).inserted {
+            out.append(name)
+        }
+        return out
+    }
+
+    private func normalizedList(_ names: [String]) -> [String] {
+        Array(Set(names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
+    }
+
+    private func computePatch() -> [String: Any] {
+        let initial = initialEnvironment
+        let p = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initP = initial?.provider ?? ""
+        let initM = initial?.model ?? ""
+
+        var patch: [String: Any] = [:]
+        if p != initP {
+            patch["provider"] = p.isEmpty ? NSNull() : p
+        }
+        if m != initM {
+            patch["model"] = m.isEmpty ? NSNull() : m
+        }
+        if (patch["provider"] != nil || patch["model"] != nil) && !p.isEmpty && !m.isEmpty {
+            if patch["provider"] != nil && patch["model"] == nil && initM.isEmpty {
+                patch["model"] = m
+            }
+            if patch["model"] != nil && patch["provider"] == nil && initP.isEmpty {
+                patch["provider"] = p
+            }
+        }
+
+        let effort = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if effort != (initial?.reasoningEffort ?? "") {
+            patch["reasoningEffort"] = effort.isEmpty ? NSNull() : effort
+        }
+
+        let profile = browserProfile.trimmingCharacters(in: .whitespacesAndNewlines)
+        if profile != (initial?.browserProfile ?? "") {
+            patch["browserProfile"] = profile.isEmpty ? NSNull() : profile
+        }
+
+        let initMemory = initial?.memory ?? "shared"
+        if memory != initMemory {
+            patch["memory"] = memory == "shared" ? NSNull() : memory
+        }
+
+        let proj = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        if proj != (initial?.project ?? "") {
+            patch["project"] = proj.isEmpty ? NSNull() : proj
+        }
+
+        let initToolsMode = initial?.tools?.mode ?? "all"
+        let initToolNames = (initial?.tools != nil && initToolsMode != "all") ? normalizedList(initial?.tools?.names ?? []) : []
+        let draftToolNames = toolsMode == "all" ? [] : normalizedList(Array(toolNames))
+        if toolsMode != initToolsMode || draftToolNames != initToolNames {
+            if toolsMode == "all" {
+                patch["tools"] = NSNull()
+            } else {
+                patch["tools"] = ["mode": toolsMode, "names": draftToolNames]
+            }
+        }
+
+        let initMcpMode: String
+        let initMcpNames: [String]
+        if let initMcp = initial?.mcpServers {
+            initMcpMode = initMcp.isEmpty ? "none" : "only"
+            initMcpNames = normalizedList(initMcp)
+        } else {
+            initMcpMode = "all"
+            initMcpNames = []
+        }
+        let draftMcpNames = mcpMode == "only" ? normalizedList(Array(mcpNames)) : []
+        if mcpMode != initMcpMode || draftMcpNames != initMcpNames {
+            if mcpMode == "all" {
+                patch["mcpServers"] = NSNull()
+            } else if mcpMode == "none" {
+                patch["mcpServers"] = [String]()
+            } else {
+                patch["mcpServers"] = draftMcpNames
+            }
+        }
+
+        let initSkillsMode = initial?.skills?.mode ?? "all"
+        let initSkillNames = initSkillsMode == "only" ? normalizedList(initial?.skills?.names ?? []) : []
+        let draftSkillNames = skillsMode == "only" ? normalizedList(Array(skillNames)) : []
+        if skillsMode != initSkillsMode || draftSkillNames != initSkillNames {
+            if skillsMode == "all" {
+                patch["skills"] = NSNull()
+            } else if skillsMode == "none" {
+                patch["skills"] = ["mode": "none"]
+            } else {
+                patch["skills"] = ["mode": "only", "names": draftSkillNames]
+            }
+        }
+
+        return patch
+    }
+
+    private func buildPatch() -> [String: Any]? {
+        let p = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !p.isEmpty && m.isEmpty {
+            localError = "Enter a model id for the selected provider."
+            return nil
+        }
+        localError = nil
+        return computePatch()
+    }
+
+    private func envChip(_ label: String, selected: Bool, monospaced: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(monospaced ? MiloTheme.Text.meta.monospaced().weight(selected ? .semibold : .regular) : MiloTheme.Text.meta.weight(selected ? .semibold : .medium))
+                .foregroundStyle(selected ? MiloTheme.accent : MiloTheme.foreground)
+                .padding(.horizontal, MiloTheme.Space.three)
+                .padding(.vertical, MiloTheme.Space.two)
+                .background(MiloTheme.surfaceWarm, in: Capsule())
+        }
+        .buttonStyle(PressableStyle())
+    }
+
+    var body: some View {
+        let efforts = options?.reasoningEfforts ?? ["low", "medium", "high"]
+        let memoryModes = options?.memoryModes ?? ["shared", "private", "off"]
+        let showMcp = !allMcpServers.isEmpty || bot.environment?.mcpServers != nil
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: MiloTheme.Space.five) {
+                HStack(alignment: .top, spacing: MiloTheme.Space.three) {
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.one) {
+                        Text("Environment")
+                            .font(MiloTheme.Text.title)
+                            .foregroundStyle(MiloTheme.foreground)
+                        Text("Overrides for \(bot.name). Empty fields inherit Milo defaults.")
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.muted)
+                    }
+                    Spacer()
+                    MiloIconButton(systemName: "xmark", size: 15, span: 36, glass: true, action: { dismiss() })
+                        .accessibilityLabel("Close")
+                }
+
+                if let msg = localError ?? error {
+                    MiloErrorPill(text: msg)
+                }
+
+                if let optionsError {
+                    HStack(alignment: .center, spacing: MiloTheme.Space.two) {
+                        Text(optionsError)
+                            .font(MiloTheme.Text.meta)
+                            .foregroundStyle(MiloTheme.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: MiloTheme.Space.two)
+                        Button("Retry", action: onRetryOptions)
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.foreground)
+                            .padding(.horizontal, MiloTheme.Space.three)
+                            .padding(.vertical, MiloTheme.Space.one + 1)
+                            .background(MiloTheme.surfaceWarm, in: Capsule())
+                            .buttonStyle(PressableStyle())
+                    }
+                    .padding(MiloTheme.Space.three)
+                    .background(MiloTheme.surface, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                }
+
+                VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        Text("Provider")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.muted)
+                        Picker("Provider", selection: $provider) {
+                            Text("Default").tag("")
+                            ForEach(options?.providers ?? []) { item in
+                                Text(item.configured ? item.name : "\(item.name) (unconfigured)").tag(item.id)
+                            }
+                            if !provider.isEmpty && !(options?.providers.contains(where: { $0.id == provider }) ?? false) {
+                                Text(provider).tag(provider)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .padding(.horizontal, MiloTheme.Space.three)
+                        .padding(.vertical, MiloTheme.Space.two)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                    }
+
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        Text("Model")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.muted)
+                        TextField(provider.isEmpty ? "Default model" : "Required for selected provider", text: $model)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(MiloTheme.Text.body)
+                            .foregroundStyle(MiloTheme.foreground)
+                            .padding(.horizontal, MiloTheme.Space.four)
+                            .padding(.vertical, MiloTheme.Space.three)
+                            .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                    }
+
+                    HStack(spacing: MiloTheme.Space.three) {
+                        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                            Text("Reasoning effort")
+                                .font(MiloTheme.Text.meta.weight(.semibold))
+                                .foregroundStyle(MiloTheme.muted)
+                            Picker("Effort", selection: $reasoningEffort) {
+                                Text("Default").tag("")
+                                ForEach(efforts, id: \.self) { effort in
+                                    Text(effort.capitalized).tag(effort)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .padding(.horizontal, MiloTheme.Space.three)
+                            .padding(.vertical, MiloTheme.Space.two)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                        }
+
+                        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                            Text("Folder")
+                                .font(MiloTheme.Text.meta.weight(.semibold))
+                                .foregroundStyle(MiloTheme.muted)
+                            Picker("Folder", selection: $project) {
+                                Text("Default").tag("")
+                                ForEach(options?.projects ?? []) { proj in
+                                    let unavailable = proj.error != nil
+                                    let label = unavailable ? "\(proj.name) (unavailable)" : proj.name
+                                    Text(label)
+                                        .tag(proj.id)
+                                        .disabled(unavailable && proj.id != initialEnvironment?.project)
+                                }
+                                if !project.isEmpty && !(options?.projects.contains(where: { $0.id == project }) ?? false) {
+                                    Text(project).tag(project)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .padding(.horizontal, MiloTheme.Space.three)
+                            .padding(.vertical, MiloTheme.Space.two)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        Text("Browser profile")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.muted)
+                        TextField("e.g. ml-store-1", text: $browserProfile)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(MiloTheme.Text.body.monospaced())
+                            .foregroundStyle(MiloTheme.foreground)
+                            .padding(.horizontal, MiloTheme.Space.four)
+                            .padding(.vertical, MiloTheme.Space.three)
+                            .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                        if let profiles = options?.browserProfiles, !profiles.isEmpty {
+                            EnvFlowLayout(spacing: MiloTheme.Space.two) {
+                                ForEach(profiles, id: \.self) { profile in
+                                    let selected = browserProfile.trimmingCharacters(in: .whitespacesAndNewlines) == profile
+                                    envChip(profile, selected: selected, monospaced: true) {
+                                        browserProfile = selected ? "" : profile
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        Text("Memory")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.muted)
+                        EnvFlowLayout(spacing: MiloTheme.Space.two) {
+                            ForEach(memoryModes, id: \.self) { mode in
+                                let label = mode == "private" ? "Private" : mode == "off" ? "Off" : "Shared"
+                                envChip(label, selected: memory == mode) {
+                                    memory = mode
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(MiloTheme.Space.four)
+                .miloGlassCard(radius: MiloTheme.Radius.xl)
+
+                VStack(alignment: .leading, spacing: MiloTheme.Space.four) {
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        Text("Tools")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.muted)
+                        EnvFlowLayout(spacing: MiloTheme.Space.two) {
+                            envChip("All", selected: toolsMode == "all") { toolsMode = "all" }
+                            envChip("Allow only", selected: toolsMode == "allow") { toolsMode = "allow" }
+                            envChip("Deny", selected: toolsMode == "deny") { toolsMode = "deny" }
+                        }
+                        if toolsMode != "all" {
+                            TextField("Filter tools…", text: $toolFilter)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .font(MiloTheme.Text.small)
+                                .padding(.horizontal, MiloTheme.Space.three)
+                                .padding(.vertical, MiloTheme.Space.two)
+                                .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                            if visibleTools.isEmpty {
+                                Text(allTools.isEmpty ? "No tools listed." : "No tools match.")
+                                    .font(MiloTheme.Text.meta)
+                                    .foregroundStyle(MiloTheme.muted)
+                            } else {
+                                EnvFlowLayout(spacing: MiloTheme.Space.two) {
+                                    ForEach(visibleTools, id: \.self) { tool in
+                                        let selected = toolNames.contains(tool)
+                                        envChip(tool, selected: selected, monospaced: true) {
+                                            if selected { toolNames.remove(tool) } else { toolNames.insert(tool) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if showMcp {
+                        VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                            Text("MCP servers")
+                                .font(MiloTheme.Text.meta.weight(.semibold))
+                                .foregroundStyle(MiloTheme.muted)
+                            EnvFlowLayout(spacing: MiloTheme.Space.two) {
+                                envChip("All", selected: mcpMode == "all") { mcpMode = "all" }
+                                envChip("Selected", selected: mcpMode == "only") { mcpMode = "only" }
+                                envChip("None", selected: mcpMode == "none") { mcpMode = "none" }
+                            }
+                            if mcpMode == "only" {
+                                if allMcpServers.isEmpty {
+                                    Text("No MCP servers configured.")
+                                        .font(MiloTheme.Text.meta)
+                                        .foregroundStyle(MiloTheme.muted)
+                                } else {
+                                    EnvFlowLayout(spacing: MiloTheme.Space.two) {
+                                        ForEach(allMcpServers, id: \.self) { server in
+                                            let selected = mcpNames.contains(server)
+                                            envChip(server, selected: selected, monospaced: true) {
+                                                if selected { mcpNames.remove(server) } else { mcpNames.insert(server) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: MiloTheme.Space.two) {
+                        Text("Skills")
+                            .font(MiloTheme.Text.meta.weight(.semibold))
+                            .foregroundStyle(MiloTheme.muted)
+                        EnvFlowLayout(spacing: MiloTheme.Space.two) {
+                            envChip("All", selected: skillsMode == "all") { skillsMode = "all" }
+                            envChip("Selected", selected: skillsMode == "only") { skillsMode = "only" }
+                            envChip("None", selected: skillsMode == "none") { skillsMode = "none" }
+                        }
+                        if skillsMode == "only" {
+                            if allSkills.isEmpty {
+                                Text("No skills installed.")
+                                    .font(MiloTheme.Text.meta)
+                                    .foregroundStyle(MiloTheme.muted)
+                            } else {
+                                EnvFlowLayout(spacing: MiloTheme.Space.two) {
+                                    ForEach(allSkills, id: \.self) { skill in
+                                        let selected = skillNames.contains(skill)
+                                        envChip(skill, selected: selected, monospaced: true) {
+                                            if selected { skillNames.remove(skill) } else { skillNames.insert(skill) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(MiloTheme.Space.four)
+                .miloGlassCard(radius: MiloTheme.Radius.xl)
+            }
+            .padding(.horizontal, MiloTheme.margin)
+            .padding(.top, MiloTheme.Space.six)
+            .padding(.bottom, MiloTheme.Space.six)
+            .frame(maxWidth: 620)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .miloWallpaperBackground()
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            let hasChanges = !computePatch().isEmpty
+            VStack(spacing: MiloTheme.Space.two) {
+                MiloWideButton(
+                    title: busy ? "Saving…" : "Save environment",
+                    systemImage: nil,
+                    primary: true,
+                    busy: busy
+                ) {
+                    if let patch = buildPatch() {
+                        if patch.isEmpty {
+                            dismiss()
+                        } else {
+                            onSave(patch)
+                        }
+                    }
+                }
+                .disabled(busy || !hasChanges)
+
+                if bot.environment != nil {
+                    MiloWideButton(
+                        title: "Reset to defaults",
+                        systemImage: nil,
+                        primary: false,
+                        busy: false,
+                        action: onReset
+                    )
+                    .disabled(busy)
+                }
+            }
+            .padding(.horizontal, MiloTheme.margin)
+            .padding(.top, MiloTheme.Space.two)
+            .padding(.bottom, MiloTheme.Space.two)
+        }
+        .presentationDetents([.fraction(0.9), .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(MiloTheme.background)
     }
 }
 
@@ -2141,10 +2986,12 @@ private struct CrewHome<BotCardView: View>: View {
     let bots: [CrewBot]
     let loading: Bool
     let error: String?
+    let notice: String?
     /// Whether this page is the tab itself, with no navigation bar above it. It keeps the
     /// row the other tabs reserve for their buttons, so every header starts at one height.
     let isTab: Bool
     let onDismissError: () -> Void
+    let onDismissNotice: () -> Void
     let onNewBot: () -> Void
     let onRefresh: () async -> Void
     @ViewBuilder let botCard: (CrewBot) -> BotCardView
@@ -2219,6 +3066,19 @@ private struct CrewHome<BotCardView: View>: View {
                 .padding(.horizontal, MiloTheme.Space.two)
 
                 if let error { HStack { MiloErrorPill(text: error); Button("Dismiss", action: onDismissError) } }
+                if let notice {
+                    HStack(spacing: MiloTheme.Space.two) {
+                        Text(notice)
+                            .font(MiloTheme.Text.small)
+                            .foregroundStyle(MiloTheme.foreground2)
+                        Spacer()
+                        Button("Dismiss", action: onDismissNotice)
+                            .font(MiloTheme.Text.small.weight(.semibold))
+                    }
+                    .padding(.horizontal, MiloTheme.Space.four)
+                    .padding(.vertical, MiloTheme.Space.three)
+                    .background(MiloTheme.surfaceWarm, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                }
 
                 if loading && bots.isEmpty {
                     HStack { Spacer(); ProgressView(); Spacer() }

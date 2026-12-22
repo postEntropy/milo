@@ -497,7 +497,7 @@ describe('web Settings sessions', () => {
     await expect(settings.handle('crew-remove', { id: bot.id })).rejects.toThrow('still working')
 
     await crew.finish(bot.id, assignment.id, 'completed', 'Done')
-    expect(await settings.handle('crew-remove', { id: bot.id })).toEqual({ removed: true })
+    expect(await settings.handle('crew-remove', { id: bot.id })).toEqual({ removed: true, deletedMemories: 0 })
     expect(notifications).toEqual(['crew'])
     expect(crew.list()).toEqual([])
     await expect(settings.handle('crew-remove', { id: bot.id })).rejects.toThrow('No bot has that id.')

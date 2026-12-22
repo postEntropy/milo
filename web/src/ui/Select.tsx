@@ -9,6 +9,8 @@ export type Choice = {
   badge?: string
   /** Compact details for choices such as model input capabilities. */
   meta?: ReactNode
+  /** Shown inert and skipped on selection when unavailable. */
+  disabled?: boolean
 }
 
 /**
@@ -141,6 +143,8 @@ export function Select({
   }
 
   function pick(next: string): void {
+    const choice = choices.find((item) => item.value === next)
+    if (choice?.disabled) return
     onChange(next)
     close()
     trigger.current?.focus()
@@ -167,7 +171,7 @@ export function Select({
       setHighlight(Math.max(shown.length - 1, 0))
       return
     }
-    if (event.key === 'Enter' && shown[highlight]) {
+    if (event.key === 'Enter' && shown[highlight] && !shown[highlight].disabled) {
       event.preventDefault()
       pick(shown[highlight].value)
     }
@@ -235,8 +239,10 @@ export function Select({
               type="button"
               role="option"
               aria-selected={choice.value === value}
+              aria-disabled={choice.disabled || undefined}
+              disabled={choice.disabled}
               className={`select-option ${index === highlight ? 'active' : ''} ${choice.value === value ? 'chosen' : ''}`}
-              onMouseEnter={() => setHighlight(index)}
+              onMouseEnter={() => { if (!choice.disabled) setHighlight(index) }}
               onClick={() => pick(choice.value)}
             >
               <span className="select-option-label">{choice.label}</span>

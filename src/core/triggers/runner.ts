@@ -1,5 +1,6 @@
 import { errorMessage } from '../../util/errors.js'
-import { formatPriorReports, type CrewBot } from '../crew.js'
+import { validateTriggerForBot, validateTriggerSensorForBot } from '../bot-environment.js'
+import { filterPriorReports, formatPriorReports, type BotMemoryMode, type CrewBot } from '../crew.js'
 import type { TokenSource } from '../google/access.js'
 import type { McpServers } from '../mcp/servers.js'
 import type { OutgoingMessage } from '../outgoing.js'
@@ -269,14 +270,36 @@ export class TriggerRunner {
           now,
         })
       } else if (trigger.source.kind === 'command') {
-        const projectPath = trigger.project ? this.options.runtime.resolveProjectPath(trigger.project) : undefined
-        outcome = await probeCommand(trigger.source, {
-          cwd: projectPath ?? this.options.cwd,
+        const bot = this.options.runtime.crew?.get(trigger.botId)
+        const sensorCheck = validateTriggerSensorForBot(bot, trigger.source, {
+          project: trigger.project,
+          resolveProjectPath: (id) => this.options.runtime.resolveProjectPath(id),
+          registry: this.options.runtime.registry,
+        })
+        if (!sensorCheck.ok) {
+          await this.recordSensorError(trigger, sensorCheck.error, now, nextCheckAt)
+          return
+        }
+        const resolvedSource = sensorCheck.value.cwd
+          ? { ...trigger.source, cwd: sensorCheck.value.cwd }
+          : trigger.source
+        outcome = await probeCommand(resolvedSource, {
+          cwd: sensorCheck.value.cwd ?? this.options.cwd,
           signal: controller.signal,
           maxEvents,
           now,
         })
       } else if (trigger.source.kind === 'mcp') {
+        const bot = this.options.runtime.crew?.get(trigger.botId)
+        const sensorCheck = validateTriggerSensorForBot(bot, trigger.source, {
+          project: trigger.project,
+          resolveProjectPath: (id) => this.options.runtime.resolveProjectPath(id),
+          registry: this.options.runtime.registry,
+        })
+        if (!sensorCheck.ok) {
+          await this.recordSensorError(trigger, sensorCheck.error, now, nextCheckAt)
+          return
+        }
         outcome = await probeMcp(trigger.source, {
           mcp: this.options.mcp,
           signal: controller.signal,
@@ -413,6 +436,35 @@ export class TriggerRunner {
       return { answer: '', failure, files: [] }
     }
 
+    const triggerCheck = validateTriggerForBot(
+      bot,
+      { source: trigger.source, allow: trigger.allow, project: trigger.project },
+      {
+        registry: this.options.runtime.registry,
+        resolveProjectPath: (id) => this.options.runtime.resolveProjectPath(id),
+      },
+    )
+    if (!triggerCheck.ok) {
+      const failure = triggerCheck.error
+      await this.options.store.finishRun(trigger.id, run.id, {
+        result: 'failed',
+        failure,
+        now: this.now(),
+      }).catch(() => undefined)
+      await this.options.store.recordPollResult(trigger.id, {
+        checkedAt: this.now(),
+        error: failure,
+        autoPausedReason: failure,
+      }).catch(() => undefined)
+      if (trigger.target.gateway !== 'none') {
+        await this.options.deliver(trigger, bot, {
+          text: failure,
+          routine: { name: `${bot.name} · ${trigger.name}`, at: this.now(), failed: true },
+        }).catch(() => undefined)
+      }
+      return { answer: '', failure, files: [] }
+    }
+
     const controller = new AbortController()
     this.controllers.set(trigger.id, controller)
     let cancelled = false
@@ -433,10 +485,14 @@ export class TriggerRunner {
     }, 500)
     monitor.unref?.()
 
+    const runMemoryMode: BotMemoryMode = bot.environment?.memory ?? 'shared'
+    const runMemoryOwnerId = runMemoryMode === 'private' ? bot.id : undefined
     const prior = formatPriorReports(
-      trigger.runs
-        .filter((entry) => entry.id !== run.id && entry.result === 'completed')
-        .map((entry) => entry.report),
+      filterPriorReports(
+        trigger.runs.filter((entry) => entry.id !== run.id && entry.result === 'completed'),
+        runMemoryMode,
+        runMemoryOwnerId,
+      ),
       'Previous reports from this trigger:',
     )
     const prompt = formatTriggerPrompt(trigger, events, prior)
@@ -489,6 +545,8 @@ export class TriggerRunner {
         result: runStatus,
         report: result.answer,
         failure: result.failure ?? undefined,
+        memoryMode: runMemoryMode,
+        ...(runMemoryOwnerId ? { memoryOwnerId: runMemoryOwnerId } : {}),
         now: this.now(),
       })
     } catch (error) {

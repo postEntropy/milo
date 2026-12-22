@@ -16,6 +16,8 @@ export interface HistoryEntry {
   /** The session's name (`calm-otter-7`), and the address it came from. */
   session: string
   projectId?: string
+  /** True when the entry belongs to a bot running with `private` or `off` memory. */
+  privateMemory?: boolean
   scope: string
   kind: 'user' | 'assistant' | 'tool'
   text?: string
@@ -109,6 +111,7 @@ export function searchHistory(query: string, options: HistorySearchOptions = {})
         continue
       }
       if (options.session && entry.session !== options.session) continue
+      if (entry.privateMemory === true) continue
       if (!matches(entry, terms)) continue
       hits.push(entry)
       if (hits.length >= limit) return hits

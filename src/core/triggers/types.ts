@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { botMemoryModeSchema } from '../crew.js'
 import type { RoutineTarget, RoutineWhen } from '../routines.js'
 
 export const MAX_TRIGGERS = 100
@@ -95,6 +96,8 @@ export const triggerRunSchema = z.object({
   processId: z.number().int().positive().optional(),
   instanceId: z.string().optional(),
   processIdentity: z.string().optional(),
+  memoryMode: botMemoryModeSchema.optional(),
+  memoryOwnerId: z.string().optional(),
 })
 
 export const triggerStateSchema = z.object({

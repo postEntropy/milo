@@ -217,7 +217,12 @@ describe('tool permission gating', () => {
           tools: registry.specs(),
           registry,
           messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }],
-          context: { cwd: process.cwd(), signal: new AbortController().signal, crew: store },
+          context: {
+            cwd: process.cwd(),
+            signal: new AbortController().signal,
+            crew: store,
+            removeCrewBot: async (id) => ({ bot: await store.remove(id), deletedMemories: 0 }),
+          },
           maxSteps: 1,
           permission,
         })) {

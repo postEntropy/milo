@@ -297,6 +297,7 @@ export class TurnIndex implements TurnSource {
         continue
       }
       if (entry.kind !== 'user') continue
+      if (entry.privateMemory === true) continue
       const rawText = entry.text?.trim()
       if (!rawText) continue
       const text = redactSecrets(rawText).text

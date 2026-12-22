@@ -23,7 +23,8 @@ import {
   type CrewAvatarShape,
 } from './crew-avatars.js'
 import { crewFile } from './config/paths.js'
-import type { BotAuthor } from './providers/types.js'
+import { isBrowserProfileName } from './browser-profiles.js'
+import { REASONING_EFFORTS, type BotAuthor } from './providers/types.js'
 
 export {
   CREW_AVATAR_ACCESSORIES,
@@ -140,6 +141,23 @@ export function toBotAuthor(bot: Pick<CrewBot, 'id' | 'name' | 'handle' | 'avata
   }
 }
 
+/** Filters prior assignment or trigger reports according to the current run's memory mode. */
+export function filterPriorReports<T extends { report?: string; memoryMode?: BotMemoryMode; memoryOwnerId?: string }>(
+  entries: readonly T[],
+  mode: BotMemoryMode,
+  ownerId?: string,
+): Array<string | undefined> {
+  if (mode === 'off') return []
+  return entries
+    .filter((entry) => {
+      if (mode === 'shared') {
+        return entry.memoryMode === undefined || entry.memoryMode === 'shared'
+      }
+      return entry.memoryMode === 'private' && ownerId !== undefined && entry.memoryOwnerId === ownerId
+    })
+    .map((entry) => entry.report)
+}
+
 /** Bounds prior assignment/work reports before injecting them into a prompt. */
 export function formatPriorReports(reports: ReadonlyArray<string | undefined>, header: string): string {
   const usable = reports.map((text) => text?.trim() ?? '').filter(Boolean)
@@ -162,6 +180,125 @@ function randomBotAvatar(current?: CrewAvatar): CrewAvatar {
   return shuffleBotAvatar(current, (length) => randomInt(length))
 }
 
+function cleanStringList(names: string[]): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const raw of names) {
+    const trimmed = raw.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  return result
+}
+
+export const botToolsPolicySchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('all') }).strict(),
+  z.object({ mode: z.literal('allow'), names: z.array(z.string()).transform(cleanStringList) }).strict(),
+  z.object({ mode: z.literal('deny'), names: z.array(z.string()).transform(cleanStringList) }).strict(),
+])
+
+export const botSkillsPolicySchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('all') }).strict(),
+  z.object({ mode: z.literal('only'), names: z.array(z.string()).transform(cleanStringList) }).strict(),
+  z.object({ mode: z.literal('none') }).strict(),
+])
+
+const browserProfileSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine(isBrowserProfileName, 'Use 1–32 lowercase letters, digits or hyphens, starting with a letter (not "default").')
+
+export const BOT_MEMORY_MODES = ['shared', 'private', 'off'] as const
+export const botMemoryModeSchema = z.enum(BOT_MEMORY_MODES)
+export type BotMemoryMode = z.infer<typeof botMemoryModeSchema>
+
+export const botEnvironmentSchema = z
+  .object({
+    provider: z.string().trim().min(1).optional(),
+    model: z.string().trim().min(1).optional(),
+    reasoningEffort: z.enum(REASONING_EFFORTS).optional(),
+    browserProfile: browserProfileSchema.optional(),
+    tools: botToolsPolicySchema.optional(),
+    mcpServers: z.array(z.string()).transform(cleanStringList).optional(),
+    skills: botSkillsPolicySchema.optional(),
+    project: z.string().trim().min(1).optional(),
+    memory: botMemoryModeSchema.optional(),
+  })
+  .strict()
+  .superRefine((env, ctx) => {
+    if (env.provider !== undefined && env.model === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['model'],
+        message: 'Setting a provider requires setting a model id too.',
+      })
+    }
+  })
+
+const rawBotToolsPolicySchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('all') }).strict(),
+  z.object({ mode: z.literal('allow'), names: z.array(z.string()) }).strict(),
+  z.object({ mode: z.literal('deny'), names: z.array(z.string()) }).strict(),
+])
+
+const rawBotSkillsPolicySchema = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('all') }).strict(),
+  z.object({ mode: z.literal('only'), names: z.array(z.string()) }).strict(),
+  z.object({ mode: z.literal('none') }).strict(),
+])
+
+export const botEnvironmentPatchSchema = z
+  .object({
+    provider: z.string().trim().min(1).nullable().optional(),
+    model: z.string().trim().min(1).nullable().optional(),
+    reasoningEffort: z.enum(REASONING_EFFORTS).nullable().optional(),
+    browserProfile: browserProfileSchema.nullable().optional(),
+    tools: rawBotToolsPolicySchema.nullable().optional(),
+    mcpServers: z.array(z.string()).nullable().optional(),
+    skills: rawBotSkillsPolicySchema.nullable().optional(),
+    project: z.string().trim().min(1).nullable().optional(),
+    memory: botMemoryModeSchema.nullable().optional(),
+  })
+  .strict()
+
+export type BotToolsPolicy = z.infer<typeof botToolsPolicySchema>
+export type BotSkillsPolicy = z.infer<typeof botSkillsPolicySchema>
+export type BotEnvironment = z.infer<typeof botEnvironmentSchema>
+export type BotEnvironmentPatch = z.infer<typeof botEnvironmentPatchSchema>
+
+function normalizeBotEnvironment(raw: unknown): BotEnvironment | undefined {
+  if (raw === undefined || raw === null) return undefined
+  const parsed = botEnvironmentSchema.safeParse(raw)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    const field = issue?.path.length ? `${issue.path.join('.')}: ` : ''
+    throw new Error(`Invalid bot environment — ${field}${issue?.message ?? parsed.error.message}`)
+  }
+  const value = parsed.data
+  return Object.keys(value).length > 0 ? value : undefined
+}
+
+function applyBotEnvironmentPatch(
+  current: BotEnvironment | undefined,
+  patch: BotEnvironmentPatch | null,
+): BotEnvironment | undefined {
+  if (patch === null) return undefined
+  const next: Record<string, unknown> = { ...(current ?? {}) }
+  for (const key of ['provider', 'model', 'reasoningEffort', 'browserProfile', 'tools', 'mcpServers', 'skills', 'project', 'memory'] as const) {
+    if (!(key in patch)) continue
+    const value = patch[key]
+    if (value === null) {
+      delete next[key]
+    } else if (value !== undefined) {
+      next[key] = value
+    }
+  }
+  if (Object.keys(next).length === 0) return undefined
+  return normalizeBotEnvironment(next)
+}
+
 const assignmentSchema = z.object({
   id: z.string(), sessionId: z.string(), mission: z.string(), model: z.string(),
   provider: z.string().optional(),
@@ -171,6 +308,8 @@ const assignmentSchema = z.object({
   instanceId: z.string().optional(),
   processIdentity: z.string().optional(),
   stopRequestedAt: z.number().optional(),
+  memoryMode: botMemoryModeSchema.optional(),
+  memoryOwnerId: z.string().optional(),
   guidance: z.array(z.object({ id: z.string(), text: z.string(), at: z.number(), appliedAt: z.number().optional() })).optional(),
 })
 const botSchema = z.object({
@@ -182,10 +321,17 @@ const botSchema = z.object({
   ephemeral: z.boolean().optional(),
   archivedAt: z.number().optional(),
   avatar: crewAvatarSchema.optional(),
+  environment: botEnvironmentSchema.optional(),
   assignments: z.array(assignmentSchema),
 })
 export type CrewAssignment = z.infer<typeof assignmentSchema>
 export type CrewBot = z.infer<typeof botSchema>
+
+export interface RemoveCrewBotResult {
+  bot: CrewBot
+  deletedMemories: number
+  retainedBrowserProfile?: string
+}
 
 function isDeadPid(pid: number, instanceId: string | undefined, identity: string | undefined, forStartupRecover: boolean): boolean {
   if (forStartupRecover && instanceId && pid === process.pid && instanceId !== PROCESS_INSTANCE_ID) {
@@ -318,7 +464,16 @@ export class CrewStore {
     }
   }
 
-  async start(input: { name: string; mission: string; model: string; provider?: string; sessionId: string; botId?: string }): Promise<{ bot: CrewBot; assignment: CrewAssignment }> {
+  async start(input: {
+    name: string
+    mission: string
+    model: string
+    provider?: string
+    sessionId: string
+    botId?: string
+    memoryMode?: BotMemoryMode
+    memoryOwnerId?: string
+  }): Promise<{ bot: CrewBot; assignment: CrewAssignment }> {
     return this.change((bots) => {
       const name = cleanBotName(input.name)
       if (!name || !input.mission.trim()) throw new Error('A bot needs a name and a mission.')
@@ -340,6 +495,8 @@ export class CrewStore {
       const assignment: CrewAssignment = {
         id: randomUUID(), sessionId: input.sessionId, mission: input.mission,
         model: input.model, provider: input.provider, state: 'running', startedAt: Date.now(), processId: process.pid, instanceId: PROCESS_INSTANCE_ID, processIdentity: PROCESS_IDENTITY,
+        ...(input.memoryMode ? { memoryMode: input.memoryMode } : {}),
+        ...(input.memoryOwnerId ? { memoryOwnerId: input.memoryOwnerId } : {}),
       }
       bot.assignments.push(assignment)
       if (bot.assignments.length > MAX_BOT_ASSIGNMENTS) {
@@ -397,6 +554,7 @@ export class CrewStore {
     handle?: string
     instructions?: string
     avatar?: Partial<CrewAvatar>
+    environment?: BotEnvironment
   }): Promise<CrewBot> {
     return this.change((bots) => {
       const name = cleanBotName(input.name)
@@ -407,6 +565,7 @@ export class CrewStore {
         ? validateExplicitHandle(input.handle, taken)
         : nextUniqueHandle(name, taken)
       const instructions = cleanBotInstructions(input.instructions)
+      const environment = normalizeBotEnvironment(input.environment)
       const id = randomUUID()
       const baseAvatar = defaultBotAvatar(id, name)
       let avatar = baseAvatar
@@ -424,6 +583,7 @@ export class CrewStore {
         name,
         handle,
         ...(instructions ? { instructions } : {}),
+        ...(environment ? { environment } : {}),
         createdAt: Date.now(),
         avatar,
         assignments: [],
@@ -435,7 +595,7 @@ export class CrewStore {
 
   async updateProfile(
     id: string,
-    patch: { name?: string; handle?: string; instructions?: string | null },
+    patch: { name?: string; handle?: string; instructions?: string | null; environment?: BotEnvironmentPatch | null },
   ): Promise<CrewBot> {
     return this.change((bots) => {
       const bot = bots.find((entry) => entry.id === id)
@@ -459,6 +619,11 @@ export class CrewStore {
         const instructions = cleanBotInstructions(patch.instructions)
         if (instructions) bot.instructions = instructions
         else delete bot.instructions
+      }
+      if (patch.environment !== undefined) {
+        const nextEnv = applyBotEnvironmentPatch(bot.environment, patch.environment)
+        if (nextEnv) bot.environment = nextEnv
+        else delete bot.environment
       }
       return bot
     })

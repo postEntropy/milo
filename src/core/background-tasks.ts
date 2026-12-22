@@ -8,7 +8,8 @@ import { ensurePrivateDir, writePrivateFile } from '../util/fs.js'
 import { logWarn } from '../util/log.js'
 import { processIdentity, processIsGone } from '../util/process-identity.js'
 import { backgroundTasksFile } from './config/paths.js'
-import { formatPriorReports } from './crew.js'
+import { validateTriggerForBot } from './bot-environment.js'
+import { botMemoryModeSchema, filterPriorReports, formatPriorReports, type BotMemoryMode } from './crew.js'
 import type { OutgoingMessage } from './outgoing.js'
 import { runRoutineOnce, type Routine, type RoutineRunResult, type RoutineTarget } from './routines.js'
 import type { AgentRuntime } from './runtime.js'
@@ -43,6 +44,10 @@ const backgroundTaskSchema = z.object({
   model: z.string().optional(),
   provider: z.string().optional(),
   allow: z.array(z.string()),
+  allowedTools: z.array(z.string()).optional(),
+  allowedSkills: z.array(z.string()).optional(),
+  maxMemoryMode: botMemoryModeSchema.optional(),
+  confineTo: z.string().optional(),
   target: targetSchema,
   project: z.string().optional(),
   originSessionId: z.string(),
@@ -71,6 +76,10 @@ export interface NewBackgroundTask {
   model?: string
   provider?: string
   allow: string[]
+  allowedTools?: string[]
+  allowedSkills?: string[]
+  maxMemoryMode?: BotMemoryMode
+  confineTo?: string
   target: RoutineTarget
   project?: string
   originSessionId: string
@@ -164,6 +173,10 @@ export class BackgroundTaskStore {
         ...(input.model ? { model: input.model } : {}),
         ...(input.provider ? { provider: input.provider } : {}),
         allow: [...input.allow],
+        ...(input.allowedTools ? { allowedTools: [...input.allowedTools] } : {}),
+        ...(input.allowedSkills ? { allowedSkills: [...input.allowedSkills] } : {}),
+        ...(input.maxMemoryMode ? { maxMemoryMode: input.maxMemoryMode } : {}),
+        ...(input.confineTo ? { confineTo: input.confineTo } : {}),
         target: input.target,
         ...(input.project ? { project: input.project } : {}),
         originSessionId: input.originSessionId,
@@ -342,7 +355,9 @@ export class BackgroundTaskRunner {
             claimed.id,
             { report: '', failure: 'The runner stopped before starting this background subagent.' },
             this.now(),
-          ).catch(() => undefined)
+          ).catch((error) => {
+            this.options.log(`Could not record stop failure for background subagent ${claimed.id}: ${errorMessage(error)}`)
+          })
           break
         }
         this.running.add(claimed.id)
@@ -369,31 +384,71 @@ export class BackgroundTaskRunner {
         task.id,
         { report: '', failure: 'The background subagent was cancelled before starting.' },
         this.now(),
-      ).catch(() => undefined)
+      ).catch((error) => {
+        this.options.log(`Could not record cancellation for background subagent ${task.id}: ${errorMessage(error)}`)
+      })
       return
     }
 
     const crew = this.options.runtime.crew
-    let entry: Awaited<ReturnType<NonNullable<AgentRuntime['crew']>['start']>> | undefined
-    if (crew) {
-      try {
-        entry = await crew.start({
-          name: task.name,
-          mission: task.prompt,
-          model: task.model ?? this.options.runtime.model,
-          provider: task.provider ?? this.options.runtime.provider.id,
-          sessionId: task.originSessionId,
-          botId: task.botId,
+    const bot = task.botId ? crew?.get(task.botId) : undefined
+    const triggerCheck = validateTriggerForBot(
+      bot,
+      { allow: task.allow, project: task.project },
+      {
+        registry: this.options.runtime.registry,
+        resolveProjectPath: (id) => this.options.runtime.resolveProjectPath(id),
+      },
+    )
+    if (!triggerCheck.ok) {
+      const failure = triggerCheck.error
+      const completed = await this.options.store.finish(
+        task.id,
+        { report: '', failure },
+        this.now(),
+      ).catch((error) => {
+        this.options.log(`Could not record validation failure for background subagent ${task.id}: ${errorMessage(error)}`)
+        return undefined
+      })
+      if (completed && completed.state !== 'cancelled' && task.target.gateway !== 'none') {
+        await this.options.deliver(completed, {
+          text: `${task.name} failed: ${failure}`,
+          routine: { name: task.name, at: this.now(), failed: true },
+        }).catch((deliverError) => {
+          const message = errorMessage(deliverError)
+          this.options.log(`Could not deliver background subagent ${task.id}: ${message}`)
+          void this.options.store.deliveryFailed(task.id, message).catch((recordError) => {
+            this.options.log(`Could not record delivery failure for background subagent ${task.id}: ${errorMessage(recordError)}`)
+          })
         })
-        await this.options.store.attachCrew(task.id, entry.bot.id, entry.assignment.id).catch(() => undefined)
-        this.options.onChanged?.()
-      } catch (error) {
-        const failure = errorMessage(error)
+      }
+      return
+    }
+    let assignmentModel = task.model ?? bot?.environment?.model ?? this.options.runtime.model
+    let assignmentProvider = task.provider ?? bot?.environment?.provider ?? this.options.runtime.provider.id
+    let assignmentMemoryMode: BotMemoryMode = task.maxMemoryMode ?? bot?.environment?.memory ?? 'shared'
+    if (typeof this.options.runtime.resolveBotRuntimeEnvironment === 'function') {
+      const resolvedEnv = this.options.runtime.resolveBotRuntimeEnvironment({
+        bot,
+        overrides: {
+          provider: task.provider,
+          model: task.model,
+          project: task.project,
+        },
+        confineTo: task.confineTo,
+        allowedSkills: task.allowedSkills,
+        maxMemoryMode: task.maxMemoryMode,
+      })
+      if (!resolvedEnv.ok) {
+        const failure = resolvedEnv.error
         const completed = await this.options.store.finish(
           task.id,
           { report: '', failure },
           this.now(),
-        ).catch(() => undefined)
+        ).catch((error) => {
+          this.options.log(`Could not record environment failure for background subagent ${task.id}: ${errorMessage(error)}`)
+          return undefined
+        })
         if (completed && completed.state !== 'cancelled' && task.target.gateway !== 'none') {
           await this.options.deliver(completed, {
             text: `${task.name} failed: ${failure}`,
@@ -401,7 +456,55 @@ export class BackgroundTaskRunner {
           }).catch((deliverError) => {
             const message = errorMessage(deliverError)
             this.options.log(`Could not deliver background subagent ${task.id}: ${message}`)
-            void this.options.store.deliveryFailed(task.id, message).catch(() => undefined)
+            void this.options.store.deliveryFailed(task.id, message).catch((recordError) => {
+              this.options.log(`Could not record delivery failure for background subagent ${task.id}: ${errorMessage(recordError)}`)
+            })
+          })
+        }
+        return
+      }
+      assignmentModel = resolvedEnv.value.model
+      assignmentProvider = resolvedEnv.value.provider.id
+      assignmentMemoryMode = resolvedEnv.value.memory
+    }
+    const assignmentMemoryOwnerId = assignmentMemoryMode === 'private' ? task.botId : undefined
+    let entry: Awaited<ReturnType<NonNullable<AgentRuntime['crew']>['start']>> | undefined
+    if (crew) {
+      try {
+        entry = await crew.start({
+          name: task.name,
+          mission: task.prompt,
+          model: assignmentModel,
+          provider: assignmentProvider,
+          sessionId: task.originSessionId,
+          botId: task.botId,
+          memoryMode: assignmentMemoryMode,
+          ...(assignmentMemoryOwnerId ? { memoryOwnerId: assignmentMemoryOwnerId } : {}),
+        })
+        await this.options.store.attachCrew(task.id, entry.bot.id, entry.assignment.id).catch((error) => {
+          this.options.log(`Could not attach Crew assignment for background subagent ${task.id}: ${errorMessage(error)}`)
+        })
+        this.options.onChanged?.()
+      } catch (error) {
+        const failure = errorMessage(error)
+        const completed = await this.options.store.finish(
+          task.id,
+          { report: '', failure },
+          this.now(),
+        ).catch((finishError) => {
+          this.options.log(`Could not record Crew start failure for background subagent ${task.id}: ${errorMessage(finishError)}`)
+          return undefined
+        })
+        if (completed && completed.state !== 'cancelled' && task.target.gateway !== 'none') {
+          await this.options.deliver(completed, {
+            text: `${task.name} failed: ${failure}`,
+            routine: { name: task.name, at: this.now(), failed: true },
+          }).catch((deliverError) => {
+            const message = errorMessage(deliverError)
+            this.options.log(`Could not deliver background subagent ${task.id}: ${message}`)
+            void this.options.store.deliveryFailed(task.id, message).catch((recordError) => {
+              this.options.log(`Could not record delivery failure for background subagent ${task.id}: ${errorMessage(recordError)}`)
+            })
           })
         }
         return
@@ -444,7 +547,7 @@ export class BackgroundTaskRunner {
 
     const prior = entry && task.botId
       ? formatPriorReports(
-          entry.bot.assignments.slice(0, -1).map((item) => item.report),
+          filterPriorReports(entry.bot.assignments.slice(0, -1), assignmentMemoryMode, assignmentMemoryOwnerId),
           'Previous reports from this bot:',
         )
       : ''
@@ -466,6 +569,10 @@ export class BackgroundTaskRunner {
         project: task.project,
         strictGrants: true,
         strictProject: Boolean(task.project),
+        allowedTools: task.allowedTools,
+        allowedSkills: task.allowedSkills,
+        maxMemoryMode: task.maxMemoryMode,
+        confineTo: task.confineTo,
         botId: entry?.bot.id,
         model: task.model,
         provider: task.provider,

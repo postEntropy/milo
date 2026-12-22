@@ -200,13 +200,14 @@ describe('Crew', () => {
       guidance: [{ text: 'Focus on tests' }],
     })
 
-    expect((await crewTool.execute({ action: 'remove', id: bot.id }, { ...ctx, crew })).isError).toBe(true)
+    const removeCrewBot = async (id: string) => ({ bot: await crew.remove(id), deletedMemories: 0 })
+    expect((await crewTool.execute({ action: 'remove', id: bot.id }, { ...ctx, crew, removeCrewBot })).isError).toBe(true)
     await crew.finish(bot.id, assignment.id, 'interrupted', 'Stopped')
-    expect(await crewTool.execute({ action: 'remove', id: bot.id }, { ...ctx, crew })).toEqual({
+    expect(await crewTool.execute({ action: 'remove', id: bot.id }, { ...ctx, crew, removeCrewBot })).toEqual({
       content: `Removed bot Sage (${bot.id}).`,
     })
     expect(crew.list()).toEqual([])
-    expect((await crewTool.execute({ action: 'remove', id: 'missing' }, { ...ctx, crew })).isError).toBe(true)
+    expect((await crewTool.execute({ action: 'remove', id: 'missing' }, { ...ctx, crew, removeCrewBot })).isError).toBe(true)
   })
 
   it('removes an idle or dead-PID bot and refuses removing a running or unknown bot', async () => {

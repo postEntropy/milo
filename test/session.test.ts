@@ -642,7 +642,7 @@ describe('Session', () => {
         event.type === 'tool-end' && event.name === 'write_file',
     )
     expect(write).toMatchObject({ isError: true })
-    expect(write?.result).toContain('denied by the permission policy')
+    expect(write?.result).toContain('Unknown tool: write_file')
     expect(existsSync(path.join(dir, 'x.txt'))).toBe(false)
   })
 

@@ -9,7 +9,8 @@ import type { AttachmentPart, ImageMime, ImagePart } from '../providers/types.js
 import type { NewRoutine, Routine } from '../routines.js'
 import type { SessionSummary } from '../sessions/types.js'
 import type { TodoItem } from '../todos.js'
-import type { CrewStore } from '../crew.js'
+import type { CrewEnvironmentOptions } from '../bot-environment.js'
+import type { CrewStore, RemoveCrewBotResult } from '../crew.js'
 import type { ComputerManager } from '../computer/session.js'
 import type { NewTriggerSource, SensorOutcome, TriggerSource, TriggerStore } from '../triggers/index.js'
 
@@ -146,6 +147,10 @@ export interface ToolContext {
   /** Absent on a context that cannot delegate (a subagent's own, a bare test one). */
   task?: TaskFn
   crew?: CrewStore
+  /** Shared core removal helper (removes bot, triggers, and isolated memory; keeps browser profile). */
+  removeCrewBot?: (id: string) => Promise<RemoveCrewBotResult>
+  /** Read-only bot lookup used for approval summaries even when mutating `crew` is withheld. */
+  resolveBot?: (id: string) => import('../crew.js').CrewBot | undefined
   triggers?: TriggerStore
   testTriggerSource?: (
     source: TriggerSource | NewTriggerSource,
@@ -156,6 +161,12 @@ export interface ToolContext {
   /** Tools explicitly approved for an unattended run. */
   standingGrants?: string[]
   availableTools?: string[]
+  /** Live environment option listings for validating Crew bot environments. */
+  crewEnvironmentOptions?: () => CrewEnvironmentOptions
+  /** Checks tool names against a bot's environment policy (tools + mcpServers). */
+  findExcludedBotTools?: (botId: string, toolNames: readonly string[]) => string[]
+  /** Resolves the registered wire name for an MCP server + tool pair. */
+  resolveMcpToolName?: (server: string, tool: string) => string | undefined
   /**
    * The address this turn is speaking to: the session it came from, or the
    * destination the surface pinned for it. It is where a routine created here
@@ -302,6 +313,10 @@ export interface Tool<A = unknown> {
   parameters?: Record<string, unknown>
   /** Read-only tools never need confirmation; anything with side effects does by default. */
   readOnly?: boolean
+  /** Name of the MCP server that registered this tool, when it comes from MCP. */
+  mcpServer?: string
+  /** Original server-side tool name, when this tool comes from MCP. */
+  mcpTool?: string
   /**
    * Whether a run of calls to this tool may overlap with each other. Off by
    * default: two reads of different files are independent, but two calls into

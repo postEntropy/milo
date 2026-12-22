@@ -6,6 +6,7 @@ import { closeParagraph } from '../util/format.js'
 import { writePrivateFile } from '../util/fs.js'
 import { logWarn } from '../util/log.js'
 import { isBrowserProfileName } from './browser-profiles.js'
+import type { BotMemoryMode } from './crew.js'
 import { routinesFile } from './config/paths.js'
 import type { OutgoingFile, OutgoingMessage } from './outgoing.js'
 import { isProjectIcon, type ProjectIcon } from './project-icons.js'
@@ -703,6 +704,10 @@ export async function runRoutineOnce(
     project?: string
     strictGrants?: boolean
     strictProject?: boolean
+    allowedTools?: string[]
+    allowedSkills?: string[]
+    maxMemoryMode?: BotMemoryMode
+    confineTo?: string
     botId?: string
     model?: string
     provider?: string
@@ -723,6 +728,10 @@ export async function runRoutineOnce(
       browserProfile: routine.browserProfile,
       grantedTools: routine.allow,
       strictGrants: options?.strictGrants ?? true,
+      allowedTools: options?.allowedTools,
+      allowedSkills: options?.allowedSkills,
+      maxMemoryMode: options?.maxMemoryMode,
+      confineTo: options?.confineTo,
       project: options?.project,
       strictProject: options?.strictProject,
       botId: options?.botId,

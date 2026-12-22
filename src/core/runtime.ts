@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs'
+import path from 'node:path'
 import { resolveToolPath } from './tools/walk.js'
 import type { MediaModelsConfig, SessionsConfig } from './config/schema.js'
 import { BrowserExtensionBridge, type BrowserSession } from './browser/index.js'
@@ -8,17 +10,19 @@ import type { Classifier } from './classifier/index.js'
 import type { GoogleState } from './google/state.js'
 import type { SearchState } from './search/state.js'
 import type { CredentialStatus } from './config/credentials.js'
+import { resolveBotEnvironment, type CrewEnvironmentOptions, type Outcome, type ResolvedBotEnvironment } from './bot-environment.js'
 import { mcpFacts, type McpServers } from './mcp/servers.js'
 import type { HistoryWriter } from './history.js'
 import type { TraceWriter } from './traces.js'
 import type { Memory, MemoryScope } from './memory/index.js'
 import { scopeKey } from './memory/index.js'
-import { DEFAULT_REASONING_EFFORT, type Provider, type ReasoningEffort } from './providers/types.js'
+import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS, type Provider, type ReasoningEffort } from './providers/types.js'
 import type { ModelProfile } from './providers/profile.js'
 import type { Skill, SkillLibrary } from './skills/index.js'
 import type { PermissionPolicy } from './tools/index.js'
 import type { RoutineStore, ToolRegistry } from './tools/index.js'
-import { type CrewStore, toBotAuthor } from './crew.js'
+import { type BotMemoryMode, type CrewBot, type CrewStore, type RemoveCrewBotResult, toBotAuthor } from './crew.js'
+import { BOT_MEMORY_MODES } from './crew.js'
 import type { BackgroundTaskStore } from './background-tasks.js'
 import {
   testTriggerSource as probeTriggerSource,
@@ -28,7 +32,7 @@ import {
   type TriggerStore,
 } from './triggers/index.js'
 import { ROUTINE_GATEWAY } from './routines.js'
-import { addProject, placeProject, withProjectPlacement as lockProjectPlacement, type Project, type ProjectLookup, type ProjectPlacement } from './projects.js'
+import { addProject, placeProject, projectViews, withProjectPlacement as lockProjectPlacement, type Project, type ProjectLookup, type ProjectPlacement } from './projects.js'
 import type { VerificationResult } from './verification.js'
 import type { ProjectInstructions } from './agent/instructions.js'
 import { Session } from './session.js'
@@ -48,9 +52,9 @@ import {
 } from './sessions/index.js'
 import { errorMessage } from '../util/errors.js'
 import { logWarn } from '../util/log.js'
-import { browserExtensionStateFile } from './config/paths.js'
+import { browserDir, browserExtensionStateFile } from './config/paths.js'
 import { findPreset } from './config/presets.js'
-import { setProvider as persistProvider } from './config/load.js'
+import { listProviders, setProvider as persistProvider } from './config/load.js'
 
 export interface RuntimeOptions {
   provider: Provider
@@ -75,6 +79,10 @@ export interface RuntimeOptions {
   system: string
   registry: ToolRegistry
   memory: Memory
+  /** Builds a scoped memory wrapper (with or without global turn history). */
+  memoryForScope?: (scope: MemoryScope, options?: { includeTurns?: boolean }) => Memory
+  /** Deletes all notes stored under a scope (used when removing a Crew bot). */
+  deleteMemoryScope?: (scope: MemoryScope) => Promise<number>
   cwd: string
   /**
    * How a session's project is found: the folder it works in, or why it cannot be
@@ -206,6 +214,14 @@ export interface NewSessionOptions {
   /** Tools the run may use with nobody to ask — a routine's standing grants. */
   grantedTools?: string[]
   strictGrants?: boolean
+  /** Optional capability ceiling persisted by a parent caller (e.g. background task). */
+  allowedTools?: string[]
+  /** Optional skill ceiling persisted by a parent caller (e.g. background task). */
+  allowedSkills?: string[]
+  /** Optional memory privacy ceiling persisted by a parent caller (e.g. background task). */
+  maxMemoryMode?: BotMemoryMode
+  /** Optional folder confinement boundary persisted by a parent caller (e.g. background task). */
+  confineTo?: string
   /** Fails opening a session when its requested project folder is missing or invalid. */
   strictProject?: boolean
   /** The chat its turns may send files to — a routine's own target. */
@@ -585,6 +601,47 @@ export class AgentRuntime {
     return this.options.mcp ?? null
   }
 
+  /** The runtime's tool registry, for option listings and validation. */
+  get registry(): ToolRegistry {
+    return this.options.registry
+  }
+
+  /** Canonical environment option listings shared by Crew tool, CLI, and Web/iOS APIs. */
+  crewEnvironmentOptions(): CrewEnvironmentOptions {
+    const tools = this.options.registry
+      .list()
+      .map((tool) => tool.name)
+      .sort((a, b) => a.localeCompare(b))
+    const mcpServers = (this.options.mcp?.status() ?? [])
+      .map((server) => server.name)
+      .sort((a, b) => a.localeCompare(b))
+    const skills = (this.options.skills?.list() ?? [])
+      .map((skill) => skill.name)
+      .sort((a, b) => a.localeCompare(b))
+    const browserProfiles = this.options.browserProfiles?.names() ?? []
+    const projects = projectViews().map(({ id, name, path, error }) => ({
+      id,
+      name,
+      path,
+      ...(error ? { error } : {}),
+    }))
+    const providers = listProviders().map((provider) => ({
+      id: provider.id,
+      name: provider.name,
+      configured: true,
+    }))
+    return {
+      tools,
+      mcpServers,
+      skills,
+      browserProfiles,
+      projects,
+      providers,
+      reasoningEfforts: REASONING_EFFORTS,
+      memoryModes: BOT_MEMORY_MODES,
+    }
+  }
+
   /** The browser Milo drives, when one is configured. */
   get routineStore(): RoutineStore | undefined {
     return this.options.routine
@@ -616,6 +673,36 @@ export class AgentRuntime {
     return this.options.crew
   }
 
+  /** Removes a Crew bot, its triggers, and its isolated SQLite memory while keeping browser profiles intact. */
+  async removeCrewBot(id: string): Promise<RemoveCrewBotResult> {
+    if (!this.options.crew) throw new Error('Crew is not available.')
+    const existing = this.options.crew.get(id)
+    if (!existing) throw new Error('No bot has that id.')
+    if (existing.assignments.some((entry) => entry.state === 'running')) {
+      throw new Error('This bot is still working — stop it before removing.')
+    }
+    await this.options.triggers?.removeForBot(existing.id)
+    const botScope: MemoryScope = { gateway: 'bot', chatId: existing.id }
+    const deletedMemories = await (
+      this.options.deleteMemoryScope
+        ? this.options.deleteMemoryScope(botScope)
+        : this.options.memory.deleteScope?.(botScope) ?? Promise.resolve(0)
+    )
+    const bot = await this.options.crew.remove(existing.id)
+    const profileName = bot.environment?.browserProfile
+    const retainedBrowserProfile =
+      profileName &&
+      (this.options.browserProfiles?.names().includes(profileName) ||
+        existsSync(path.join(browserDir(), 'accounts', profileName)))
+        ? profileName
+        : undefined
+    return {
+      bot,
+      deletedMemories,
+      ...(retainedBrowserProfile ? { retainedBrowserProfile } : {}),
+    }
+  }
+
   get triggers(): TriggerStore | undefined {
     return this.options.triggers
   }
@@ -623,6 +710,39 @@ export class AgentRuntime {
   resolveProjectPath(id: string): string | undefined {
     const placement = this.options.project?.(id)
     return placement?.ok ? placement.project.path : undefined
+  }
+
+  /** Resolves a bot's effective runtime environment using this runtime's real providers, browser profiles, and projects. */
+  resolveBotRuntimeEnvironment(input: {
+    bot?: CrewBot
+    overrides?: { provider?: string; model?: string; project?: string }
+    confineTo?: string
+    allowedSkills?: readonly string[]
+    maxMemoryMode?: BotMemoryMode
+  }): Outcome<ResolvedBotEnvironment> {
+    return resolveBotEnvironment({
+      bot: input.bot,
+      overrides: input.overrides,
+      session: {
+        cwd: input.confineTo ?? this.options.cwd,
+        ...(input.confineTo ? { confineTo: input.confineTo } : {}),
+      },
+      runtime: {
+        provider: this.options.provider,
+        model: this.options.model,
+        cwd: this.options.cwd,
+        reasoningEffort: this.options.reasoningEffort,
+        providerFor: this.options.providerFor,
+        providerForBot: this.options.providerForBot,
+        browserProfiles: this.options.browserProfiles,
+        project: this.options.project,
+      },
+      ceilings: {
+        browserExtensionAllowed: false,
+        ...(input.allowedSkills !== undefined ? { allowedSkillNames: new Set(input.allowedSkills) } : {}),
+        ...(input.maxMemoryMode !== undefined ? { maxMemoryMode: input.maxMemoryMode } : {}),
+      },
+    })
   }
 
   setFireTriggerNow(handler: RuntimeOptions['fireTriggerNow']): void {
@@ -898,11 +1018,15 @@ export class AgentRuntime {
       providerForBot: this.options.providerForBot,
       mediaModels: this.options.mediaModels,
       model: sessionModel,
+      hasExplicitModel: options?.model !== undefined,
+      hasExplicitProvider: options?.provider !== undefined,
       system: this.options.system,
       registry: this.options.registry,
       memory: this.options.memory,
+      memoryForScope: this.options.memoryForScope,
       cwd: placement?.ok ? placement.project.path : this.options.cwd,
       project: placement,
+      projectLookup: this.options.project ?? placeProject,
       resolveFolder: (id) => {
         const current = id ? (this.options.project ?? placeProject)(id) : undefined
         return {
@@ -925,6 +1049,8 @@ export class AgentRuntime {
       // A getter, not the list: the system prompt is built per turn, and a skill
       // installed since the last one belongs in it.
       skills: this.options.skills ? () => this.options.skills!.list() : undefined,
+      skillLibrary: this.options.skills,
+      crewEnvironmentOptions: () => this.crewEnvironmentOptions(),
       maxSteps: this.options.maxSteps,
       maxTokens: this.options.maxTokens,
       temperature: this.options.temperature,
@@ -933,6 +1059,10 @@ export class AgentRuntime {
       permissionPolicy: this.options.permissionPolicy,
       grantedTools: options?.grantedTools,
       strictGrants: options?.strictGrants,
+      allowedTools: options?.allowedTools,
+      allowedSkills: options?.allowedSkills,
+      maxMemoryMode: options?.maxMemoryMode,
+      confineTo: options?.confineTo,
       deliverTo: options?.deliverTo,
       record,
       store: this.store,
@@ -942,6 +1072,7 @@ export class AgentRuntime {
       traces: this.options.traces,
       routine: this.options.routine,
       crew: this.options.crew,
+      removeCrewBot: (id) => this.removeCrewBot(id),
       triggers: this.options.triggers,
       testTriggerSource: (source, opts) => this.testTriggerSource(source, opts),
       backgroundTasks: this.options.backgroundTasks,
@@ -950,7 +1081,20 @@ export class AgentRuntime {
       // of the install's sessions cannot drift from the person's: one
       // implementation per behaviour. `listSessions` already hides routine runs,
       // and `removeSession` takes the recap and the cache entry with the record.
-      sessionAdmin: { list: () => this.listSessions(), remove: (id) => this.removeSession(id) },
+      sessionAdmin: {
+        list: async () => {
+          const all = await this.listSessions()
+          return all.filter((entry) => {
+            if (entry.privateMemory === true) return false
+            if (entry.botId) {
+              const bound = this.options.crew?.get(entry.botId)
+              if (bound && (bound.environment?.memory ?? 'shared') !== 'shared') return false
+            }
+            return true
+          })
+        },
+        remove: (id) => this.removeSession(id),
+      },
       providerAdmin: {
         use: (id, model) => {
           this.setProvider(id, model)

@@ -461,6 +461,7 @@ export class FileSessionStore implements SessionStore {
         ...(source.project ? { project: source.project } : {}),
       ...(source.browserProfile ? { browserProfile: source.browserProfile } : {}),
         ...(source.botId ? { botId: source.botId } : {}),
+        ...(source.privateMemory ? { privateMemory: true } : {}),
       }
       // Nothing to write yet, so it lives in memory like a minted session does.
       if (record.messages.length === 0) {
@@ -643,6 +644,7 @@ function parseRecord(value: unknown): SessionRecord | null {
     project: typeof raw.project === 'string' && raw.project.length > 0 ? raw.project : undefined,
     ...(raw.browserProfile !== undefined ? { browserProfile: raw.browserProfile } : {}),
     ...(typeof raw.botId === 'string' && raw.botId.length > 0 ? { botId: raw.botId } : {}),
+    ...(raw.privateMemory === true ? { privateMemory: true } : {}),
     ...(typeof raw.surface === 'string' && SESSION_SURFACES.includes(raw.surface as SessionSurface)
       ? { surface: raw.surface as SessionSurface }
       : {}),

@@ -100,6 +100,7 @@ create trigger if not exists memories_au after update on memories begin
 end;
 
 create table if not exists meta (key text primary key, value text not null);
+create table if not exists deleted_scopes (scope text primary key, deleted_at integer not null);
 `
 
 export const sqliteMemoryFile = (dir: string): string => path.join(dir, DB_FILE)
@@ -330,7 +331,10 @@ export class SqliteMemory implements Memory {
     if (entries.length === 0) return
 
     const key = scopeKey(scope)
-    const written = this.transaction(() => this.write(key, entries))
+    const written = this.transaction(() => {
+      if (this.db.prepare('select 1 from deleted_scopes where scope = ?').get(key)) return []
+      return this.write(key, entries)
+    })
 
     if (this.debug) console.error(`[memory] remember ${key}: +${entries.length}`)
     // After the write, never inside it: an embedding is a request, and holding
@@ -811,6 +815,16 @@ export class SqliteMemory implements Memory {
     return counts
   }
 
+  async deleteScope(scope: MemoryScope): Promise<number> {
+    const key = scopeKey(scope)
+    return this.transaction(() => {
+      this.db.prepare('insert or replace into deleted_scopes (scope, deleted_at) values (?, ?)').run(key, Date.now())
+      const removed = Number(this.db.prepare('delete from memories where scope = ?').run(key).changes ?? 0)
+      if (this.debug && removed > 0) console.error(`[memory] deleted scope ${key}: -${removed}`)
+      return removed
+    })
+  }
+
   /** For tests and shutdown: nothing else needs the handle. */
   close(): void {
     if (this.closed) return
@@ -1006,10 +1020,12 @@ export class SqliteMemory implements Memory {
       // the same sentence collide the moment they share one — and the collapse
       // would fail on the unique index rather than lose a note. One row survives
       // each note: the install scope's if it has one already, then the oldest.
+      // Bot-private scopes (`bot:*`) are never merged into the install scope.
       this.db
         .prepare(
           `delete from memories
             where scope <> ?
+              and scope not like 'bot:%'
               and id in (
                 select id from (
                   select id,
@@ -1018,6 +1034,7 @@ export class SqliteMemory implements Memory {
                            order by (scope = ?) desc, id asc
                          ) as rank
                      from memories
+                    where scope not like 'bot:%'
                 )
                 where rank > 1
               )`,
@@ -1025,7 +1042,7 @@ export class SqliteMemory implements Memory {
         .run(key, key)
 
       const changes = Number(
-        this.db.prepare('update memories set scope = ? where scope <> ?').run(key, key).changes,
+        this.db.prepare("update memories set scope = ? where scope <> ? and scope not like 'bot:%'").run(key, key).changes,
       )
       this.db
         .prepare('insert or replace into meta (key, value) values (?, ?)')

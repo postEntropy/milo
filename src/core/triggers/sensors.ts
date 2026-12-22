@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import path from 'node:path'
 import { errorMessage } from '../../util/errors.js'
 import type { TokenSource } from '../google/access.js'
 import { read, search } from '../google/gmail.js'
@@ -153,7 +154,7 @@ export async function probeCommand(
 ): Promise<SensorOutcome> {
   const now = options.now ?? Date.now()
   const timeoutMs = source.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS
-  const cwd = source.cwd?.trim() || options.cwd
+  const cwd = source.cwd?.trim() ? path.resolve(options.cwd, source.cwd.trim()) : options.cwd
   const spec = process.platform === 'win32'
     ? windowsShellSpec(source.command)
     : { file: '/bin/sh', args: ['-c', source.command] }

@@ -28,10 +28,19 @@ import type { HistoryEntry, HistoryWriter } from './history.js'
 import { MAX_BATCH_CHARS, MAX_BATCH_TURNS, MEMORY_IDLE_MS, memoryTiming } from './memory/frequency.js'
 import { deriveFacts, reviewRememberDuplicates } from './memory/derive.js'
 import { scopeKey, DEFAULT_RECALL_LIMIT, type EvidenceStatus, type NotePage, type Memory, type MemoryInput, type MemoryItem, type MemoryScope } from './memory/index.js'
-import type { SkillSummary } from './skills/index.js'
+import type { SkillLibrary, SkillSummary } from './skills/index.js'
+import {
+  buildBotExecutionContext,
+  clampMemoryMode,
+  type CrewEnvironmentOptions,
+  findToolsExcludedByBot,
+  resolveBotEnvironment,
+  resolveEffectiveBrowserProfile,
+  resolveRegisteredMcpToolName,
+} from './bot-environment.js'
 import { ROUTINE_GATEWAY, ROUTINE_GATEWAYS, type RoutineGateway, type RoutineTarget } from './routines.js'
 import { describeOutgoing, type OutgoingFile, type RoutineDelivery } from './outgoing.js'
-import { type BotAuthor, DEFAULT_REASONING_EFFORT, type Message, type Provider, type ReasoningEffort } from './providers/types.js'
+import { type BotAuthor, DEFAULT_REASONING_EFFORT, type Message, type Provider, type ReasoningEffort, type ToolSpec } from './providers/types.js'
 import type { ModelProfile } from './providers/profile.js'
 import type { PermissionAsker, PermissionPolicy, ProviderAdmin, RoutineStore, SendFileFn, SessionAdmin, SettingsAdmin, ToolEffect } from './tools/index.js'
 import type { JobManager } from './jobs/index.js'
@@ -44,7 +53,7 @@ import { SECRET_REDACTED_INSTRUCTION, SECRET_REDACTED_NOTICE, redactSecrets } fr
 import type { TraceWriter } from './traces.js'
 import { withTraceContext } from './trace-context.js'
 import { runSubagent } from './agent/subagent.js'
-import { formatPriorReports, toBotAuthor, type CrewBot, type CrewStore } from './crew.js'
+import { filterPriorReports, formatPriorReports, toBotAuthor, type BotMemoryMode, type CrewBot, type CrewStore, type RemoveCrewBotResult } from './crew.js'
 import {
   type ExplicitMentionRef,
   projectMessagesForModel,
@@ -55,7 +64,7 @@ import {
 import type { BackgroundTaskStore } from './background-tasks.js'
 import type { NewTriggerSource, SensorOutcome, TriggerSource, TriggerStore } from './triggers/index.js'
 import { buildSystemPrompt, buildSystemPromptParts, liveStateSection, type PanelFacts, type SurfaceKind, type SystemPromptInput } from './agent/system.js'
-import type { Project, ProjectPlacement } from './projects.js'
+import type { Project, ProjectLookup, ProjectPlacement } from './projects.js'
 import { verificationText, type VerificationResult } from './verification.js'
 import { readProjectInstructions, type ProjectInstructions } from './agent/instructions.js'
 import type { ClientKind } from './client.js'
@@ -110,6 +119,9 @@ interface MemoryTurn {
   observedAt: number
   turnId: string
   scope: MemoryScope
+  memory: Memory
+  botId?: string
+  memoryOwnerBotId?: string
   projectId?: string
   provider: Provider
   model: string
@@ -185,15 +197,21 @@ export interface SessionOptions {
   providerForBot?: (provider: string, model: string) => Provider | undefined
   mediaModels?: MediaModelsConfig
   model: string
+  hasExplicitModel?: boolean
+  hasExplicitProvider?: boolean
   system: string
   registry: ToolRegistry
   memory: Memory
+  /** Builds a scoped memory wrapper (with or without global turn history). */
+  memoryForScope?: (scope: MemoryScope, options?: { includeTurns?: boolean }) => Memory
   cwd: string
   /**
    * The project this session works in: where it is, or why the one on its record
    * cannot be found. Absent on a session with no project.
    */
   project?: ProjectPlacement
+  /** Lookup for resolving a bot's configured project id. */
+  projectLookup?: ProjectLookup
   /** Refreshes directory context when another surface changes the saved folder. */
   resolveFolder?: (id?: string) => Pick<SessionOptions, 'cwd' | 'project' | 'instructions'>
   /**
@@ -225,6 +243,8 @@ export interface SessionOptions {
    * is running is indexed on the next turn.
    */
   skills?: () => SkillSummary[]
+  /** Live skill library wrapped per bot to enforce `read_skill` policies. */
+  skillLibrary?: Pick<SkillLibrary, 'list' | 'find'>
   maxSteps?: number
   maxTokens?: number
   temperature?: number
@@ -253,6 +273,8 @@ export interface SessionOptions {
    */
   routine?: RoutineStore
   crew?: CrewStore
+  removeCrewBot?: (id: string) => Promise<RemoveCrewBotResult>
+  crewEnvironmentOptions?: () => CrewEnvironmentOptions
   triggers?: TriggerStore
   testTriggerSource?: (
     source: TriggerSource | NewTriggerSource,
@@ -291,6 +313,14 @@ export interface SessionOptions {
    */
   grantedTools?: string[]
   strictGrants?: boolean
+  /** Optional capability ceiling persisted by a parent caller (e.g. background task). */
+  allowedTools?: string[]
+  /** Optional skill ceiling persisted by a parent caller (e.g. background task). */
+  allowedSkills?: string[]
+  /** Optional memory privacy ceiling persisted by a parent caller (e.g. background task). */
+  maxMemoryMode?: BotMemoryMode
+  /** Optional folder confinement boundary persisted by a parent caller (e.g. background task). */
+  confineTo?: string
   /**
    * What is known about a model: its window, output ceiling and whether it
    * reasons. Swapped in tests, so a test never has to reach the network to know
@@ -718,12 +748,13 @@ export class Session {
    * the budget that measures it. Two different answers there would mean a budget
    * saying a request fits while the request is bigger.
    */
-  private browserFacts(allowExtension = false, turnId?: string): BrowserFacts | null {
-    const facts = this.browserProfile !== undefined
-      ? this.options.browserProfiles?.get(this.browserProfile).facts() ?? null
+  private browserFacts(allowExtension = false, turnId?: string, overrideProfile?: string): BrowserFacts | null {
+    const activeProfile = overrideProfile !== undefined ? overrideProfile : this.browserProfile
+    const facts = activeProfile !== undefined
+      ? this.options.browserProfiles?.get(activeProfile).facts() ?? null
       : this.options.browser?.() ?? null
     if (!facts) return null
-    if (!allowExtension) return facts
+    if (!allowExtension || activeProfile !== undefined) return facts
     const ext = this.options.browserExtension
     const turnUsedExtensionBrowser = ext?.turnBrowser(turnId) ?? undefined
     const withTurnUse = (base: BrowserFacts): BrowserFacts =>
@@ -768,6 +799,12 @@ export class Session {
 
   get browserProfile(): string | undefined {
     return this.record.browserProfile
+  }
+
+  /** Effective browser profile for this session, falling back to its bound bot's environment. */
+  get effectiveBrowserProfile(): string | undefined {
+    const boundBot = this.record.botId ? this.options.crew?.get(this.record.botId) : undefined
+    return resolveEffectiveBrowserProfile(this.record.browserProfile, boundBot)
   }
 
   async setBrowserProfile(name?: string): Promise<void> {
@@ -1009,17 +1046,36 @@ export class Session {
     } = this.options
     // Keep dynamic MCP tools and the normal permission path. Only replace the four
     // browser implementations for this turn, including any delegated work.
+    // Also apply any caller-persisted capability ceiling (e.g. background tasks).
+    const sessionAllowedToolSet = this.options.allowedTools !== undefined
+      ? new Set(this.options.allowedTools)
+      : undefined
     let registry = baseRegistry
+    if (sessionAllowedToolSet !== undefined) {
+      registry = new ToolRegistry(baseRegistry.list().filter((tool) => sessionAllowedToolSet.has(tool.name)))
+    }
     if (this.browserProfile !== undefined && this.options.browserProfiles) {
-      registry = new ToolRegistry(baseRegistry.list())
+      if (registry === baseRegistry) registry = new ToolRegistry(baseRegistry.list())
       for (const tool of createBrowserTools(this.options.browserProfiles.get(this.browserProfile))) {
         if (registry.has(tool.name)) registry.register(tool)
       }
     }
+    const sessionAllowedSkillSet = this.options.allowedSkills !== undefined
+      ? new Set(this.options.allowedSkills)
+      : undefined
+    const baseSkillLibrary: Pick<SkillLibrary, 'list' | 'find'> | undefined = this.options.skillLibrary
+      ? sessionAllowedSkillSet !== undefined
+        ? {
+            list: () => this.options.skillLibrary!.list().filter((skill) => sessionAllowedSkillSet.has(skill.name)),
+            find: (name) => (sessionAllowedSkillSet.has(name) ? this.options.skillLibrary!.find(name) : undefined),
+          }
+        : this.options.skillLibrary
+      : undefined
     const crew = opts?.sessionsAllowed === false ? undefined : this.options.crew
-    const resolveBots = !this.record.botId && crew !== undefined && this.scope.gateway !== ROUTINE_GATEWAY
+    const resolveMentionsAllowed = this.scope.gateway !== ROUTINE_GATEWAY
+    const resolveBots = resolveMentionsAllowed && !this.record.botId && crew !== undefined
     const resolvedMentions =
-      !opts?.notice && (input.includes('@') || Boolean(opts?.mentions?.length))
+      resolveMentionsAllowed && !opts?.notice && (input.includes('@') || Boolean(opts?.mentions?.length))
         ? resolveMessageMentions(input, resolveBots ? crew : undefined, {
             ignoreHandles: opts?.ignoreMentions,
             explicitMentions: opts?.mentions,
@@ -1109,9 +1165,9 @@ export class Session {
       this.options.settingsAdmin && this.scope.gateway !== ROUTINE_GATEWAY && (opts?.sessionsAllowed ?? true)
         ? this.options.settingsAdmin
         : undefined
-    // A shared chat or an unattended routine/background run must not expose bots
-    // across sessions via the `crew` tool, while `task` still records to crew.
-    const crewToolAllowed = crew !== undefined && this.scope.gateway !== ROUTINE_GATEWAY
+    // A shared chat, an unattended routine/background run, or a bot-bound session
+    // must not expose `crew` or `bot_trigger` so bots cannot mutate policies.
+    const crewToolAllowed = !this.record.botId && crew !== undefined && this.scope.gateway !== ROUTINE_GATEWAY
     const botTriggerAllowed = this.options.triggers !== undefined && crewToolAllowed
     // Desktop and lent browser tab access stay unavailable in Plan mode, routines, unattended delegation, shared chats, and headless runs.
     const computerAllowed =
@@ -1141,32 +1197,81 @@ export class Session {
       targetBots = resolvedMentions.bots
     }
 
+    if (targetBots.length > 1) {
+      const hasShared = targetBots.some((bot) => clampMemoryMode(bot.environment?.memory ?? 'shared', this.options.maxMemoryMode) === 'shared')
+      const hasRestricted = targetBots.some((bot) => clampMemoryMode(bot.environment?.memory ?? 'shared', this.options.maxMemoryMode) !== 'shared')
+      if (hasShared && hasRestricted) {
+        yield {
+          type: 'error',
+          message: 'Cannot mix private or memory-off bots with shared-memory bots in the same turn. Mention them in separate turns.',
+        }
+        return
+      }
+    }
+
     const inProject = turnProject?.ok === true
-    const skills = this.options.skills?.()
-    const tools = registry.specs().filter((tool) => tool.name !== 'send_file' || canSendFiles)
-      .filter((tool) => tool.name !== 'read_skill' || (skills?.length ?? 0) > 0)
-      .filter((tool) => tool.name !== 'panel' || canPanel(surface))
-      .filter((tool) => tool.name !== 'read_attachment' || Boolean(this.record.attachments?.length || opts?.documents?.length || opts?.images?.some((image) => !image.derivedFromDocument)))
-      .filter((tool) => tool.name !== 'sessions' || sessionAdmin !== undefined)
-      .filter((tool) => tool.name !== 'providers' || providerAdmin !== undefined)
-      .filter((tool) => tool.name !== 'settings' || settingsAdmin !== undefined)
-      .filter((tool) => tool.name !== 'crew' || crewToolAllowed)
-      .filter((tool) => tool.name !== 'bot_trigger' || botTriggerAllowed)
-      .filter((tool) => !isComputerToolName(tool.name) || computerAllowed)
-      // A planning turn may read, keep Milo's own state, or delegate; it may not
-      // write, run a command, commit, send a file, or prune the install's sessions.
-      .filter((tool) => !plan || isPlanTool(registry.get(tool.name)))
-      .map((tool) => (tool.name === 'task' ? { ...tool, description: taskDescription(inProject) } : tool))
+    const sessionConfineTo = this.options.confineTo ?? (turnProject?.ok ? turnProject.project.path : undefined)
+    const skills = baseSkillLibrary ? baseSkillLibrary.list() : this.options.skills?.()
+    // Enforce Plan mode at the executable ToolRegistry level, not only via permission policy.
+    if (plan) {
+      registry = new ToolRegistry(registry.list().filter((tool) => isPlanTool(tool)))
+    }
+    const filterToolsForTurn = (
+      specs: ToolSpec[],
+      targetRegistry: ToolRegistry,
+      skillCount: number,
+      allowInProject: boolean,
+      allowCrewTools: boolean,
+      runMemoryMode: BotMemoryMode = baseMemoryMode,
+    ): ToolSpec[] =>
+      specs
+        .filter((tool) => tool.name !== 'send_file' || canSendFiles)
+        .filter((tool) => tool.name !== 'read_skill' || skillCount > 0)
+        .filter((tool) => tool.name !== 'panel' || canPanel(surface))
+        .filter((tool) => tool.name !== 'read_attachment' || Boolean(this.record.attachments?.length || opts?.documents?.length || opts?.images?.some((image) => !image.derivedFromDocument)))
+        .filter((tool) => tool.name !== 'sessions' || (sessionAdmin !== undefined && runMemoryMode === 'shared'))
+        .filter((tool) => tool.name !== 'recall' || runMemoryMode === 'shared')
+        .filter((tool) => tool.name !== 'routine' || runMemoryMode === 'shared')
+        .filter((tool) => tool.name !== 'providers' || providerAdmin !== undefined)
+        .filter((tool) => tool.name !== 'settings' || settingsAdmin !== undefined)
+        .filter((tool) => tool.name !== 'crew' || allowCrewTools)
+        .filter((tool) => tool.name !== 'bot_trigger' || (botTriggerAllowed && allowCrewTools))
+        .filter((tool) => !isComputerToolName(tool.name) || computerAllowed)
+        // A planning turn may read, keep Milo's own state, or delegate; it may not
+        // write, run a command, commit, send a file, or prune the install's sessions.
+        .filter((tool) => !plan || isPlanTool(targetRegistry.get(tool.name)))
+        .map((tool) => (tool.name === 'task' ? { ...tool, description: taskDescription(allowInProject) } : tool))
+    const baseMemoryMode: BotMemoryMode = this.options.maxMemoryMode ?? 'shared'
+    const turnHasPrivateBot = targetBots.length > 0
+      ? targetBots.some((bot) => clampMemoryMode(bot.environment?.memory ?? 'shared', this.options.maxMemoryMode) !== 'shared')
+      : baseMemoryMode !== 'shared'
+    if (turnHasPrivateBot) {
+      this.record.privateMemory = true
+    }
+    const tools = filterToolsForTurn(registry.specs(), registry, skills?.length ?? 0, inProject, crewToolAllowed, baseMemoryMode)
     // An instruction-only turn has nothing of the person's to recall against.
+    // Bot turns recall inside the per-bot loop using each bot's own memory scope and project.
+    if (!opts?.notice && targetBots.length === 0 && baseMemoryMode === 'private' && !this.options.memoryForScope) {
+      yield {
+        type: 'error',
+        message: 'Private bot memory requires scoped memory support in this runtime.',
+      }
+      return
+    }
     let memoryEvidence: EvidenceStatus | undefined
-    const recalled = opts?.notice
+    const recalled = opts?.notice || targetBots.length > 0 || baseMemoryMode === 'off'
       ? []
       : (
-          await withTraceContext({ turn: turnId, session: this.id, surface: this.scope.gateway }, () => memory.recall(this.scope, input, {
-            onEvidence: status => { memoryEvidence = status },
-            projectId: memoryProject,
-            limit: this.options.recallLimit ?? DEFAULT_RECALL_LIMIT,
-          }))
+          await withTraceContext({ turn: turnId, session: this.id, surface: this.scope.gateway }, () => {
+            const recallStore = baseMemoryMode === 'private'
+              ? this.options.memoryForScope!(this.scope, { includeTurns: false })
+              : memory
+            return recallStore.recall(this.scope, input, {
+              onEvidence: status => { memoryEvidence = status },
+              projectId: memoryProject,
+              limit: this.options.recallLimit ?? DEFAULT_RECALL_LIMIT,
+            })
+          })
         )
     const prompt = {
       base: system,
@@ -1252,7 +1357,7 @@ export class Session {
         const attachments = this.record.attachments
         if (!attachments.some((part) => part.path === document.path && part.name === document.name)) attachments.push(document)
       }
-      note({ kind: 'user', text: input })
+      note({ kind: 'user', text: input, ...(turnHasPrivateBot ? { privateMemory: true } : {}) })
       if (secretRedacted) {
         yield { type: 'text-delta', delta: `⚠ ${SECRET_REDACTED_NOTICE}\n\n` }
       }
@@ -1276,79 +1381,143 @@ export class Session {
     // a tool from a source that filtered nothing. The grant is layered first so a
     // standing grant cannot widen a planning turn.
     const basePolicy = permissionPolicy ?? (this.options.strictGrants ? new DefaultPermissionPolicy() : undefined)
-    const granted = basePolicy
-      ? this.options.strictGrants
-        ? withDelegatedGrants(basePolicy, this.options.grantedTools ?? [], cwd)
-        : withGrants(basePolicy, this.options.grantedTools ?? [], cwd)
-      : undefined
-    const shaped = granted ? (plan ? withPlan(granted) : granted) : undefined
-    // What this conversation already said "Always" to, and what it says during
-    // this turn: the answer is added after the surface replies, so the next call
-    // with the same key does not ask again.
-    const policy = shaped ? withApprovals(shaped, this.approved, cwd) : undefined
     const asker = opts?.ask
-    const ask: PermissionAsker | undefined = asker
-      ? async (request) => {
-          const key = approvalKey(request.tool, request.args, cwd)
-          const result = await asker({ ...request, approvalScope: approvalScope(key) })
-          if (result.allowed && result.remember) {
-            if (key) this.approved.add(key)
+    const buildPermissionForCwd = (targetCwd: string) => {
+      const granted = basePolicy
+        ? this.options.strictGrants
+          ? withDelegatedGrants(basePolicy, this.options.grantedTools ?? [], targetCwd)
+          : withGrants(basePolicy, this.options.grantedTools ?? [], targetCwd)
+        : undefined
+      const shaped = granted ? (plan ? withPlan(granted) : granted) : undefined
+      // What this conversation already said "Always" to, and what it says during
+      // this turn: the answer is added after the surface replies, so the next call
+      // with the same key does not ask again.
+      const policy = shaped ? withApprovals(shaped, this.approved, targetCwd) : undefined
+      const ask: PermissionAsker | undefined = asker
+        ? async (request) => {
+            const key = approvalKey(request.tool, request.args, targetCwd)
+            const result = await asker({ ...request, approvalScope: approvalScope(key) })
+            if (result.allowed && result.remember) {
+              if (key) this.approved.add(key)
+            }
+            return result
           }
-          return result
-        }
-      : undefined
-    const permission = policy ? { policy, ask, cwd } : undefined
+        : undefined
+      return policy ? { policy, ask, cwd: targetCwd } : undefined
+    }
     // One watcher for both jobs: the surface that re-reads the folder, and the
     // mark that says this turn wrote, which is what the gate acts on.
     const sideEffect = (effect: ToolEffect): void => {
       if (VERIFICATION_WRITES.has(effect.tool)) this.wroteThisTurn = true
       this.options.onSideEffect?.()
     }
-    // Read through `this.scope` at call time: a gateway can rebind the session
-    // to another conversation while it is running.
-    let explicitlyReviewed = false
-    const remember = async (items: MemoryInput[]) => {
-      try {
-        for (const item of items) {
-          if (item.tags?.includes('project') || item.category === 'procedural') {
-            if (!memoryProject) return { ok: false as const, error: 'Choose a Session folder before saving a project convention.' }
-            item.projectId = memoryProject
-            item.category = 'procedural'
-          }
+    const buildMemoryAccess = (params: {
+      mode: BotMemoryMode
+      targetScope: MemoryScope | null
+      projectId?: string
+      provider: Provider
+      model: string
+      person: string
+      botId?: string
+      memoryOwnerBotId?: string
+      markReviewed?: () => void
+    }) => {
+      if (params.mode === 'off' || !params.targetScope) {
+        return {
+          memory: null as Memory | null,
+          scope: null as MemoryScope | null,
+          remember: undefined,
+          memories: undefined,
+          recall: undefined,
         }
-        // Drain any earlier idle batch before reading existing notes so an
-        // explicit save sees prior facts and never lands out of chronological order.
-        await this.drainMemory(abort)
-        if (abort.aborted) return { ok: false as const, error: 'Cancelled.' }
-        const existing = await this.relatedMemories(items.map(item => item.text), memoryProject)
-        const unique = await reviewRememberDuplicates({ provider, model, person: input, projectId: memoryProject, messages: [], signal: abort }, items, existing)
-        if (unique === null) return { ok: false as const, error: 'Could not check the notes for duplicates. Try again.' }
-        if (unique.length) await memory.remember(this.scope, unique.map((item) => ({ ...item, observedAt: startedAt, source: { session: this.id, quote: input }, preserveDistinct: true })))
-        explicitlyReviewed = true
-        return { ok: true as const, processed: unique.length, duplicates: items.length - unique.length }
-      } catch (error) {
-        return { ok: false as const, error: `Could not save the notes: ${errorMessage(error)}` }
+      }
+      if (params.mode === 'private' && !this.options.memoryForScope) {
+        throw new Error('Private bot memory requires scoped memory support in this runtime.')
+      }
+      const targetMemory = params.mode === 'private'
+        ? this.options.memoryForScope!(params.targetScope, { includeTurns: false })
+        : memory
+      const targetScope = params.targetScope
+      const ownerBotId = params.memoryOwnerBotId ?? (params.mode === 'private' ? params.botId : undefined)
+      const rememberFn = async (items: MemoryInput[]) => {
+        try {
+          if (params.mode === 'private' && ownerBotId && crew && !crew.get(ownerBotId)) {
+            return { ok: false as const, error: 'Bot no longer exists.' }
+          }
+          for (const item of items) {
+            if (item.tags?.includes('project') || item.category === 'procedural') {
+              if (!params.projectId) return { ok: false as const, error: 'Choose a Session folder before saving a project convention.' }
+              item.projectId = params.projectId
+              item.category = 'procedural'
+            }
+          }
+          // Drain any earlier idle batch before reading existing notes so an
+          // explicit save sees prior facts and never lands out of chronological order.
+          await this.drainMemory(abort)
+          if (abort.aborted) return { ok: false as const, error: 'Cancelled.' }
+          if (params.mode === 'private' && ownerBotId && crew && !crew.get(ownerBotId)) {
+            return { ok: false as const, error: 'Bot no longer exists.' }
+          }
+          const existing = await this.relatedMemories(items.map((item) => item.text), params.projectId, targetScope, targetMemory)
+          const unique = await reviewRememberDuplicates(
+            { provider: params.provider, model: params.model, person: params.person, projectId: params.projectId, messages: [], signal: abort },
+            items,
+            existing,
+          )
+          if (unique === null) return { ok: false as const, error: 'Could not check the notes for duplicates. Try again.' }
+          if (params.mode === 'private' && ownerBotId && crew && !crew.get(ownerBotId)) {
+            return { ok: false as const, error: 'Bot no longer exists.' }
+          }
+          if (unique.length) {
+            await targetMemory.remember(
+              targetScope,
+              unique.map((item) => ({ ...item, observedAt: startedAt, source: { session: this.id, quote: params.person }, preserveDistinct: true })),
+            )
+          }
+          params.markReviewed?.()
+          return { ok: true as const, processed: unique.length, duplicates: items.length - unique.length }
+        } catch (error) {
+          return { ok: false as const, error: `Could not save the notes: ${errorMessage(error)}` }
+        }
+      }
+      const recallFn = params.mode === 'shared'
+        ? (query: string, options?: { limit?: number }) => this.recallSessions(query, options)
+        : undefined
+      // What the `memories` tool reads and drops: the list `/memory` shows, and the
+      // mirror of `remember`. The ids are the fronts the prompt shows, and the ones
+      // that matched nothing come back so the tool can say so rather than claim a
+      // deletion that never happened.
+      const memoriesAdmin = {
+        list: (opts?: NotePage) => targetMemory.list(targetScope, { ...opts, projectId: params.projectId ?? null }),
+        update: (id: string, text: string) => targetMemory.update(targetScope, id, text),
+        forget: async (ids: string[]) => {
+          const forgotten: string[] = []
+          const unknown: string[] = []
+          for (const id of ids) {
+            if (await targetMemory.forget(targetScope, id)) forgotten.push(id)
+            else unknown.push(id)
+          }
+          return { forgotten, unknown }
+        },
+      }
+      return {
+        memory: targetMemory,
+        scope: targetScope,
+        remember: rememberFn,
+        memories: memoriesAdmin,
+        recall: recallFn,
       }
     }
-    const recall = (query: string, options?: { limit?: number }) =>
-      this.recallSessions(query, options)
-    // What the `memories` tool reads and drops: the list `/memory` shows, and the
-    // mirror of `remember`. The ids are the fronts the prompt shows, and the ones
-    // that matched nothing come back so the tool can say so rather than claim a
-    // deletion that never happened.
-    const memories = {
-      list: (opts?: NotePage) => memory.list(this.scope, { ...opts, projectId: memoryProject ?? null }),
-      update: (id: string, text: string) => memory.update(this.scope, id, text),
-      forget: async (ids: string[]) => {
-        const forgotten: string[] = []
-        const unknown: string[] = []
-        for (const id of ids) {
-          if (await memory.forget(this.scope, id)) forgotten.push(id)
-          else unknown.push(id)
-        }
-        return { forgotten, unknown }
-      },
-    }
+    let explicitlyReviewed = false
+    const defaultMemoryAccess = buildMemoryAccess({
+      mode: baseMemoryMode,
+      targetScope: baseMemoryMode === 'off' ? null : this.scope,
+      projectId: memoryProject,
+      provider,
+      model,
+      person: input,
+      markReviewed: () => { explicitlyReviewed = true },
+    })
     // A routine's own run is the one conversation that must not touch routines:
     // without this, a routine could add, change or drop routines every time it
     // fires.
@@ -1385,33 +1554,94 @@ export class Session {
       // caller's event loop.
       await this.persist()
       const baseMessages = targetBots.length > 0 ? [...this.messages] : undefined
-      const runAgentWith = (runProvider: Provider, runSystem: { stable: string; dynamic?: string | (() => string | undefined) }, runMessages: Message[]) => runAgent({
-        provider: runProvider,
+      interface RunExecutionConfig {
+        registry: ToolRegistry
+        tools: ToolSpec[]
+        model: string
+        chosenProvider: Provider
+        profile: ModelProfile | undefined
+        cannotSee: boolean
+        effort: ReasoningEffort | undefined
+        maxTokens: number | undefined
+        cwd: string
+        project: ProjectPlacement | undefined
+        confineTo: string | undefined
+        instructions: ProjectInstructions | undefined
+        browserProfile: string | undefined
+        browserExtensionAllowed: boolean
+        skills: SkillSummary[] | undefined
+        skillsRestricted: boolean
+        skillLibrary: Pick<SkillLibrary, 'list' | 'find'> | undefined
+        mcpFacts: McpFacts | null
+        allowCrewTools: boolean
+        memoryMode: BotMemoryMode
+        memoryScope: MemoryScope | null
+        memoryProject: string | undefined
+        memoryAccess: ReturnType<typeof buildMemoryAccess>
+      }
+      const defaultRunConfig: RunExecutionConfig = {
+        registry,
+        tools,
         model,
+        chosenProvider,
+        profile,
+        cannotSee,
+        effort,
+        maxTokens,
+        cwd,
+        project: turnProject,
+        confineTo: sessionConfineTo,
+        instructions: turnInstructions,
+        browserProfile: this.browserProfile,
+        browserExtensionAllowed,
+        skills,
+        skillsRestricted: sessionAllowedSkillSet !== undefined,
+        skillLibrary: baseSkillLibrary,
+        mcpFacts: this.mcpFacts(),
+        allowCrewTools: crewToolAllowed,
+        memoryMode: baseMemoryMode,
+        memoryScope: defaultMemoryAccess.scope,
+        memoryProject,
+        memoryAccess: defaultMemoryAccess,
+      }
+      const runAgentWith = (
+        runProvider: Provider,
+        runSystem: { stable: string; dynamic?: string | (() => string | undefined) },
+        runMessages: Message[],
+        exec: RunExecutionConfig,
+      ) => {
+        const execPermission = buildPermissionForCwd(exec.cwd)
+        return runAgent({
+        provider: runProvider,
+        model: exec.model,
         system: runSystem.stable,
         systemDynamic: runSystem.dynamic,
         cacheKey: this.id,
-        tools,
-        registry,
+        tools: exec.tools,
+        registry: exec.registry,
         messages: runMessages,
         context: {
-          cwd,
+          cwd: exec.cwd,
           signal: abort,
           // A project's folder is the boundary for writes: the session was pointed
           // at it, so changing something outside it is not this turn's business.
-          confineTo: turnProject?.ok ? turnProject.project.path : undefined,
+          confineTo: exec.confineTo,
           sandbox: this.options.sandbox,
           attachments: () => this.record.attachments ?? [],
-          inspectAttachmentImage,
-          remember,
-          memories,
-          recall,
+          inspectAttachmentImage: exec.model === model && exec.cannotSee === cannotSee
+            ? inspectAttachmentImage
+            : this.createAttachmentInspector(exec.model, exec.cannotSee, abort),
+          remember: exec.memoryAccess.remember,
+          memories: exec.memoryAccess.memories,
+          recall: exec.memoryAccess.recall,
           origin,
           sessionId: this.id,
-          crew: crewToolAllowed ? crew : undefined,
-          triggers: botTriggerAllowed ? this.options.triggers : undefined,
-          testTriggerSource: botTriggerAllowed ? this.options.testTriggerSource : undefined,
-          projectId: turnProject?.ok ? turnProject.project.id : undefined,
+          crew: exec.allowCrewTools ? crew : undefined,
+          removeCrewBot: exec.allowCrewTools ? this.options.removeCrewBot : undefined,
+          resolveBot: crew ? (id) => crew.get(id) : undefined,
+          triggers: botTriggerAllowed && exec.allowCrewTools ? this.options.triggers : undefined,
+          testTriggerSource: botTriggerAllowed && exec.allowCrewTools ? this.options.testTriggerSource : undefined,
+          projectId: exec.project?.ok ? exec.project.project.id : undefined,
           resolveProjectPath: this.options.resolveFolder
             ? (id) => {
                 const resolved = this.options.resolveFolder!(id)
@@ -1419,19 +1649,26 @@ export class Session {
               }
             : undefined,
           standingGrants: this.scope.gateway === ROUTINE_GATEWAY ? this.options.grantedTools : undefined,
-          availableTools: registry.specs().map((tool) => tool.name),
-          routine,
-          sessionAdmin,
+          availableTools: exec.registry.specs().map((tool) => tool.name),
+          crewEnvironmentOptions: exec.allowCrewTools ? this.options.crewEnvironmentOptions : undefined,
+          findExcludedBotTools: botTriggerAllowed && exec.allowCrewTools && crew
+            ? (botId, toolNames) => findToolsExcludedByBot(toolNames, crew.get(botId), baseRegistry)
+            : undefined,
+          resolveMcpToolName: botTriggerAllowed && exec.allowCrewTools
+            ? (server, tool) => resolveRegisteredMcpToolName(server, tool, baseRegistry)
+            : undefined,
+          routine: exec.memoryMode === 'shared' ? routine : undefined,
+          sessionAdmin: exec.memoryMode === 'shared' ? sessionAdmin : undefined,
           providerAdmin,
           settingsAdmin,
           sendFile,
           jobs: this.options.jobs ?? undefined,
           turnId,
           askPermission: asker ? (request) => asker({ ...request, approvalScope: request.approvalScope ?? null }) : undefined,
-          visionConfirmed: profile?.vision === true,
+          visionConfirmed: exec.profile?.vision === true,
           computerAllowed,
-          browserExtensionAllowed,
-          browserExtension: browserExtensionAllowed ? (this.options.browserExtension ?? undefined) : undefined,
+          browserExtensionAllowed: exec.browserExtensionAllowed,
+          browserExtension: exec.browserExtensionAllowed ? (this.options.browserExtension ?? undefined) : undefined,
           computer: computerAllowed ? (this.options.computer ?? undefined) : undefined,
           runComputerTask:
             computerAllowed && this.options.computer
@@ -1443,15 +1680,15 @@ export class Session {
                       isError: true,
                     }
                   }
-                  const targetModel = fastId && this.options.providerFor ? fastId : model
+                  const targetModel = fastId && this.options.providerFor ? fastId : exec.model
                   const rawFastProvider =
-                    targetModel !== model && this.options.providerFor
+                    targetModel !== exec.model && this.options.providerFor
                       ? this.options.providerFor(targetModel)
-                      : chosenProvider
+                      : exec.chosenProvider
                   const fastProfile =
-                    targetModel !== model
+                    targetModel !== exec.model
                       ? await this.options.modelProfile?.(targetModel, rawFastProvider.id)
-                      : profile
+                      : exec.profile
                   const { provider: wrappedFastProvider } = this.wrapProviderForModel(
                     rawFastProvider,
                     targetModel,
@@ -1489,18 +1726,46 @@ export class Session {
             if (input.botId !== undefined && !trimmedBotId) {
               return { content: 'No bot has that id.', isError: true }
             }
-            if (trimmedBotId && crew && !crew.get(trimmedBotId)) {
+            const targetTaskBot = trimmedBotId ? crew?.get(trimmedBotId) : undefined
+            if (trimmedBotId && crew && !targetTaskBot) {
               return { content: 'No bot has that id.', isError: true }
             }
-            const botModel = input.model?.trim() || model
-            if (input.provider && !input.model?.trim()) return { content: 'Choose a model id for the requested provider.', isError: true }
-            if (!input.provider && botModel !== model && !this.options.providerFor) {
-              return { content: 'A different model is not available in this session.', isError: true }
+            const resolvedTaskEnv = resolveBotEnvironment({
+              bot: targetTaskBot,
+              overrides: {
+                provider: input.provider?.trim() || undefined,
+                model: input.model?.trim() || undefined,
+              },
+              session: {
+                provider: exec.chosenProvider.id,
+                model: exec.model,
+                hasExplicitProvider: this.options.hasExplicitProvider,
+                hasExplicitModel: Boolean(opts?.model || this.options.hasExplicitModel),
+                browserProfile: exec.browserProfile,
+                project: exec.project,
+                cwd: exec.cwd,
+                confineTo: exec.confineTo,
+              },
+              runtime: {
+                provider: exec.chosenProvider,
+                model: this.options.model,
+                cwd: this.options.cwd,
+                reasoningEffort: exec.effort,
+                providerFor: this.options.providerFor,
+                providerForBot: this.options.providerForBot,
+                browserProfiles: this.options.browserProfiles,
+                project: this.options.projectLookup,
+              },
+              ceilings: {
+                browserExtensionAllowed: false,
+                ...(exec.skillsRestricted ? { allowedSkillNames: new Set((exec.skills ?? []).map((skill) => skill.name)) } : {}),
+                maxMemoryMode: exec.memoryMode,
+              },
+            })
+            if (!resolvedTaskEnv.ok) {
+              return { content: resolvedTaskEnv.error, isError: true }
             }
-            const rawBotProvider = input.provider
-              ? this.options.providerForBot?.(input.provider, botModel)
-              : botModel === model ? chosenProvider : this.options.providerFor!(botModel)
-            if (!rawBotProvider) return { content: `Provider "${input.provider}" is not configured.`, isError: true }
+            const taskEnv = resolvedTaskEnv.value
 
             if (input.background === true) {
               if (plan) {
@@ -1519,11 +1784,18 @@ export class Session {
                   isError: true,
                 }
               }
-              const availableTools = registry.specs().map((tool) => tool.name)
-              const unknown = requestedAllow.filter((name) => !availableTools.includes(name))
+              const parentAvailableTools = exec.registry.specs().map((tool) => tool.name)
+              const unknown = requestedAllow.filter((name) => !parentAvailableTools.includes(name))
               if (unknown.length > 0) {
                 return {
-                  content: `Unknown tools: ${unknown.join(', ')}. Available tools: ${availableTools.join(', ')}.`,
+                  content: `Unknown tools: ${unknown.join(', ')}. Available tools: ${parentAvailableTools.join(', ')}.`,
+                  isError: true,
+                }
+              }
+              const excludedByBot = findToolsExcludedByBot(requestedAllow, targetTaskBot, exec.registry)
+              if (excludedByBot.length > 0) {
+                return {
+                  content: `Bot "${targetTaskBot!.name}" excludes requested tools: ${excludedByBot.join(', ')}. Update the bot's environment or remove them from allow.`,
                   isError: true,
                 }
               }
@@ -1531,16 +1803,29 @@ export class Session {
                 origin && (ROUTINE_GATEWAYS as readonly string[]).includes(origin.gateway)
                   ? { gateway: origin.gateway as RoutineGateway, chatId: origin.chatId }
                   : { gateway: 'none' }
+              const effectiveTaskProject = taskEnv.project?.ok ? taskEnv.project.project.id : this.record.project
+              const effectiveTaskConfineTo = taskEnv.confineTo
+              const effectiveAllowedSkills = taskEnv.skills.mode === 'none'
+                ? []
+                : taskEnv.skills.mode === 'only'
+                  ? [...taskEnv.skills.names]
+                  : exec.skillsRestricted
+                    ? (exec.skills ?? []).map((skill) => skill.name)
+                    : undefined
               const queued = await this.options.backgroundTasks.enqueue({
                 name: input.name?.trim() || input.description.trim(),
                 description: input.description.trim(),
                 prompt: input.prompt.trim(),
                 ...(trimmedBotId ? { botId: trimmedBotId } : {}),
-                ...(input.model?.trim() ? { model: botModel } : {}),
+                ...(input.model?.trim() ? { model: taskEnv.model } : {}),
                 ...(input.provider?.trim() ? { provider: input.provider.trim() } : {}),
                 allow: requestedAllow,
+                allowedTools: parentAvailableTools,
+                ...(effectiveAllowedSkills !== undefined ? { allowedSkills: effectiveAllowedSkills } : {}),
+                ...(taskEnv.memory !== 'shared' ? { maxMemoryMode: taskEnv.memory } : {}),
+                ...(effectiveTaskConfineTo ? { confineTo: effectiveTaskConfineTo } : {}),
                 target: taskTarget,
-                ...(this.record.project ? { project: this.record.project } : {}),
+                ...(effectiveTaskProject ? { project: effectiveTaskProject } : {}),
                 originSessionId: this.id,
               })
               this.options.onBackgroundTaskQueued?.()
@@ -1549,16 +1834,61 @@ export class Session {
               }
             }
 
-            const botProfile = botModel === model && (!input.provider || rawBotProvider.id === chosenProvider.id)
-              ? profile
+            const parentToolNames = new Set(exec.registry.specs().map((tool) => tool.name))
+            const subExecCtx = buildBotExecutionContext({
+              baseRegistry: exec.registry,
+              resolved: taskEnv,
+              browserProfiles: this.options.browserProfiles,
+              skills: exec.skillLibrary,
+              mcpFacts: exec.mcpFacts,
+              allowedToolNames: parentToolNames,
+            })
+            const botModel = taskEnv.model
+            const rawBotProvider = taskEnv.provider
+            const botProfile = botModel === exec.model && rawBotProvider.id === exec.chosenProvider.id
+              ? exec.profile
               : await this.options.modelProfile?.(botModel, input.provider ?? rawBotProvider.id)
             const { provider: botProvider, cannotSee: botCannotSee } = this.wrapProviderForModel(rawBotProvider, botModel, botProfile, displayOnly)
             const botMaxTokens = botProfile?.maxOutput ?? this.options.maxTokens
             const botEffort = botProfile?.reasoning === false
               ? undefined
-              : this.options.reasoningEffort?.() ?? DEFAULT_REASONING_EFFORT
+              : taskEnv.reasoningEffort ?? DEFAULT_REASONING_EFFORT
+            const subMemoryOwnerBotId =
+              taskEnv.memory === 'private'
+                ? (trimmedBotId ?? (exec.memoryScope?.gateway === 'bot' ? exec.memoryScope.chatId : undefined))
+                : undefined
+            const subMemoryScope: MemoryScope | null =
+              taskEnv.memory === 'off'
+                ? null
+                : taskEnv.memory === 'private'
+                  ? (trimmedBotId ? { gateway: 'bot', chatId: trimmedBotId } : exec.memoryScope)
+                  : this.scope
+            const subMemoryProject = taskEnv.project?.ok
+              ? (taskEnv.project.project.incarnation ?? taskEnv.project.project.id)
+              : exec.memoryProject
+            // Validate scoped memory before starting a Crew assignment so missing
+            // scoped memory fails cleanly without leaving an orphaned running assignment.
+            const subMemoryAccess = buildMemoryAccess({
+              mode: taskEnv.memory,
+              targetScope: subMemoryScope,
+              projectId: subMemoryProject,
+              provider: botProvider,
+              model: botModel,
+              person: input.prompt,
+              botId: trimmedBotId,
+              memoryOwnerBotId: subMemoryOwnerBotId,
+            })
             const entry = crew
-              ? await crew.start({ name: input.name?.trim() || input.description, mission: input.prompt, model: botModel, provider: botProvider.id, sessionId: this.id, botId: input.botId })
+              ? await crew.start({
+                  name: input.name?.trim() || input.description,
+                  mission: input.prompt,
+                  model: botModel,
+                  provider: botProvider.id,
+                  sessionId: this.id,
+                  botId: input.botId,
+                  memoryMode: taskEnv.memory,
+                  ...(subMemoryOwnerBotId ? { memoryOwnerId: subMemoryOwnerBotId } : {}),
+                })
               : undefined
             const botStop = new AbortController()
             const botSteering: string[] = []
@@ -1585,29 +1915,35 @@ export class Session {
             watch?.unref?.()
             const botSignal = AbortSignal.any([abort, botStop.signal])
             const botPrior = entry && input.botId
-              ? formatPriorReports(entry.bot.assignments.slice(0, -1).map((item) => item.report), 'Previous reports from this bot:')
+              ? formatPriorReports(
+                  filterPriorReports(entry.bot.assignments.slice(0, -1), taskEnv.memory, subMemoryOwnerBotId),
+                  'Previous reports from this bot:',
+                )
               : ''
             const botPrompt = botPrior ? `${input.prompt}\n\n${botPrior}` : input.prompt
             const botInspectImage = this.createAttachmentInspector(botModel, botCannotSee, botSignal)
+            const subInstructions = taskEnv.project !== exec.project && taskEnv.project
+              ? readProjectInstructions(taskEnv.project)
+              : exec.instructions
             let result: Awaited<ReturnType<typeof runSubagent>>
             try {
               result = await runSubagent({
               provider: botProvider,
               model: botModel,
-              registry,
-              cwd,
-              skills: this.options.skills?.(),
+              registry: subExecCtx.registry,
+              cwd: taskEnv.cwd,
+              skills: subExecCtx.skills ?? exec.skills,
               // The same rules the parent's prompt carries: a delegated task works in
               // the same folder, and must follow the same conventions it keeps.
-              instructions: turnInstructions,
+              instructions: subInstructions,
               ownInstructions: this.options.ownInstructions?.(),
               sessionUserMessages: extractSessionUserDirectives(this.messages, opts?.aside),
               // The same boundary and the same box: a delegated write lands in the
               // same folder, and its commands are contained the same way.
-              confineTo: turnProject?.ok ? turnProject.project.path : undefined,
+              confineTo: taskEnv.confineTo,
               sandbox: this.options.sandbox,
               // The same project, so a delegated task carries the same code brief.
-              project: turnProject,
+              project: taskEnv.project,
               bot: entry
                 ? {
                     id: entry.bot.id,
@@ -1618,8 +1954,8 @@ export class Session {
                 : undefined,
               // The same live state the parent's prompt carries, so a delegated
               // task can answer about the browser, the servers and Google too.
-              browser: this.browserFacts(),
-              mcp: this.mcpFacts(),
+              browser: this.browserFacts(false, turnId, taskEnv.browserProfile),
+              mcp: subExecCtx.mcpFacts,
               search: this.options.search ?? null,
               google: this.options.google ?? null,
               credentials: this.options.credentials ?? null,
@@ -1629,7 +1965,7 @@ export class Session {
               // The subtask is planning too: its catalog drops the writes, and the
               // permission it inherits refuses one that is still called.
               plan,
-              permission,
+              permission: buildPermissionForCwd(taskEnv.cwd),
               // A delegated write lands in the same folder this session works in, so it is
               // announced the same way: the subtask is not a second, silent writer.
               onSideEffect: sideEffect,
@@ -1638,7 +1974,17 @@ export class Session {
               temperature,
               reasoningEffort: botEffort,
               input: { ...input, prompt: botPrompt },
-              context: { remember, memories, recall, origin, routine, sendFile, standingGrants: this.scope.gateway === ROUTINE_GATEWAY ? this.options.grantedTools : undefined, attachments: () => this.record.attachments ?? [], inspectAttachmentImage: botInspectImage },
+              context: {
+                remember: subMemoryAccess.remember,
+                memories: subMemoryAccess.memories,
+                recall: subMemoryAccess.recall,
+                origin,
+                routine: taskEnv.memory === 'shared' ? routine : undefined,
+                sendFile,
+                standingGrants: this.scope.gateway === ROUTINE_GATEWAY ? this.options.grantedTools : undefined,
+                attachments: () => this.record.attachments ?? [],
+                inspectAttachmentImage: botInspectImage,
+              },
               trace: this.runTrace('task', turnId),
               })
             } catch (error) {
@@ -1682,7 +2028,7 @@ export class Session {
           },
         },
         maxSteps,
-        maxTokens,
+        maxTokens: exec.maxTokens,
         temperature,
         signal,
         steering,
@@ -1693,12 +2039,13 @@ export class Session {
         // Read at call time, so `/effort` takes effect on the next turn instead
         // of needing the runtime rebuilt. Never absent: a session built without
         // one still asks for Milo's default.
-        reasoningEffort: effort,
-        permission,
+        reasoningEffort: exec.effort,
+        permission: execPermission,
         keepSnapshots: this.options.keepSnapshots,
         genui: draws,
         trace: this.runTrace('chat', turnId),
       })
+      }
       const runs: Array<CrewBot | undefined> = targetBots.length > 0 ? targetBots : [undefined]
       let succeededBots = 0
       let abortedTurn = false
@@ -1708,37 +2055,9 @@ export class Session {
           break
         }
         const botAuthor = targetBot ? toBotAuthor(targetBot) : undefined
-        const runProvider = targetBot
-          ? this.wrapProviderForModel(chosenProvider, model, profile, displayOnly, targetBot.id).provider
-          : provider
-        const botParts = targetBot
-          ? buildSystemPromptParts({
-              ...prompt,
-              bot: {
-                id: targetBot.id,
-                name: targetBot.name,
-                handle: targetBot.handle,
-                instructions: targetBot.instructions,
-              },
-              summary: this.summary,
-              browser: this.browserFacts(browserExtensionAllowed, turnId),
-              mcp: this.mcpFacts(),
-              search: this.options.search ?? null,
-              google: this.options.google ?? null,
-              credentials: this.options.credentials ?? null,
-            })
-          : promptParts
-        const botDynamicTail = [botParts.dynamicTail, instruction].filter(Boolean).join('\n\n') || undefined
-        const botDynamic = () => {
-          const live = liveStateSection({
-            browser: this.browserFacts(browserExtensionAllowed, turnId),
-            computer: computerAllowed ? this.computerFacts(turnId) : null,
-            panel: prompt.panel,
-            jobs: prompt.jobs,
-          })
-          return [live, botDynamicTail].filter(Boolean).join('\n\n') || undefined
-        }
-        const runSystem = { stable: botParts.stable, dynamic: botDynamic }
+        let runExec: RunExecutionConfig = defaultRunConfig
+        let runProvider: Provider = provider
+        let runSystem: { stable: string; dynamic?: string | (() => string | undefined) }
         const runMessages = targetBot ? [...baseMessages!] : this.messages
         const runStartIndex = targetBot ? runMessages.length : firstNew
         let runAnswer = ''
@@ -1748,13 +2067,176 @@ export class Session {
         let runStopped = false
         let runErrorText: string | undefined
         let runAborted = false
+        let runExplicitlyReviewed = false
+        let runPrivateHistory = defaultRunConfig.memoryMode !== 'shared'
         this.wroteThisTurn = false
         if (botAuthor) {
           yield { type: 'bot-start', bot: botAuthor }
         }
         try {
+          if (targetBot) {
+            const resolvedBotEnv = resolveBotEnvironment({
+              bot: targetBot,
+              overrides: opts?.model ? { model: opts.model } : undefined,
+              session: {
+                provider: this.options.provider.id,
+                model: this.options.model,
+                hasExplicitProvider: this.options.hasExplicitProvider,
+                hasExplicitModel: this.options.hasExplicitModel,
+                browserProfile: this.browserProfile,
+                project: turnProject,
+                cwd,
+                confineTo: sessionConfineTo,
+              },
+              runtime: {
+                provider: this.options.provider,
+                model: this.options.model,
+                cwd: this.options.cwd,
+                reasoningEffort: this.options.reasoningEffort?.(),
+                providerFor: this.options.providerFor,
+                providerForBot: this.options.providerForBot,
+                browserProfiles: this.options.browserProfiles,
+                project: this.options.projectLookup,
+              },
+              ceilings: {
+                browserExtensionAllowed,
+                ...(sessionAllowedSkillSet !== undefined ? { allowedSkillNames: sessionAllowedSkillSet } : {}),
+                ...(this.options.maxMemoryMode !== undefined ? { maxMemoryMode: this.options.maxMemoryMode } : {}),
+              },
+            })
+            if (!resolvedBotEnv.ok) {
+              throw new Error(resolvedBotEnv.error)
+            }
+            const botEnv = resolvedBotEnv.value
+            const botExecCtx = buildBotExecutionContext({
+              baseRegistry,
+              resolved: botEnv,
+              browserProfiles: this.options.browserProfiles,
+              skills: baseSkillLibrary,
+              mcpFacts: this.mcpFacts(),
+              allowedToolNames: sessionAllowedToolSet,
+            })
+            const botRegistry = plan
+              ? new ToolRegistry(botExecCtx.registry.list().filter((tool) => isPlanTool(tool)))
+              : botExecCtx.registry
+            const botProfile = botEnv.model === model && botEnv.provider.id === chosenProvider.id
+              ? profile
+              : await this.options.modelProfile?.(botEnv.model, botEnv.provider.id)
+            const wrappedBot = this.wrapProviderForModel(botEnv.provider, botEnv.model, botProfile, displayOnly, targetBot.id)
+            const botEffort = botProfile?.reasoning === false
+              ? undefined
+              : botEnv.reasoningEffort ?? DEFAULT_REASONING_EFFORT
+            const botMaxTokens = botProfile?.maxOutput ?? this.options.maxTokens
+            const botSkills = botExecCtx.skills ?? skills
+            const botInstructions = botEnv.project && botEnv.project !== turnProject
+              ? readProjectInstructions(botEnv.project)
+              : turnInstructions
+            const runCrewAllowed = crewToolAllowed && !targetBot.environment
+            const botTools = filterToolsForTurn(
+              botRegistry.specs(),
+              botRegistry,
+              botSkills?.length ?? 0,
+              botEnv.project?.ok === true,
+              runCrewAllowed,
+              botEnv.memory,
+            )
+            const botMemoryProject = botEnv.project?.ok
+              ? (botEnv.project.project.incarnation ?? botEnv.project.project.id)
+              : memoryProject
+            const botMemoryScope: MemoryScope | null =
+              botEnv.memory === 'off'
+                ? null
+                : botEnv.memory === 'private'
+                  ? { gateway: 'bot', chatId: targetBot.id }
+                  : this.scope
+            const botMemoryAccess = buildMemoryAccess({
+              mode: botEnv.memory,
+              targetScope: botMemoryScope,
+              projectId: botMemoryProject,
+              provider: wrappedBot.provider,
+              model: botEnv.model,
+              person: input,
+              botId: targetBot.id,
+              markReviewed: () => { runExplicitlyReviewed = true },
+            })
+            runExec = {
+              registry: botRegistry,
+              tools: botTools,
+              model: botEnv.model,
+              chosenProvider: botEnv.provider,
+              profile: botProfile,
+              cannotSee: wrappedBot.cannotSee,
+              effort: botEffort,
+              maxTokens: botMaxTokens,
+              cwd: botEnv.cwd,
+              project: botEnv.project,
+              confineTo: botEnv.confineTo,
+              instructions: botInstructions,
+              browserProfile: botEnv.browserProfile,
+              browserExtensionAllowed: botEnv.browserExtensionAllowed,
+              skills: botSkills,
+              skillsRestricted: sessionAllowedSkillSet !== undefined || botEnv.skills.mode !== 'all',
+              skillLibrary: botExecCtx.skillLibrary,
+              mcpFacts: botExecCtx.mcpFacts,
+              allowCrewTools: runCrewAllowed,
+              memoryMode: botEnv.memory,
+              memoryScope: botMemoryAccess.scope,
+              memoryProject: botMemoryProject,
+              memoryAccess: botMemoryAccess,
+            }
+            runProvider = wrappedBot.provider
+          }
+          runPrivateHistory = runExec.memoryMode !== 'shared'
+          let botMemoryEvidence: EvidenceStatus | undefined
+          const botRecalled = targetBot && !opts?.notice && runExec.memoryMode !== 'off' && runExec.memoryAccess.memory && runExec.memoryAccess.scope
+            ? await withTraceContext({ turn: turnId, session: this.id, surface: this.scope.gateway }, () =>
+                runExec.memoryAccess.memory!.recall(runExec.memoryAccess.scope!, input, {
+                  onEvidence: (status) => { botMemoryEvidence = status },
+                  projectId: runExec.memoryProject,
+                  limit: this.options.recallLimit ?? DEFAULT_RECALL_LIMIT,
+                }),
+              )
+            : []
+          const botParts = targetBot
+            ? buildSystemPromptParts({
+                ...prompt,
+                provider: runExec.chosenProvider.id,
+                model: runExec.model,
+                cwd: runExec.cwd,
+                project: runExec.project,
+                instructions: runExec.instructions,
+                tools: runExec.tools,
+                skills: runExec.skills,
+                memories: botRecalled,
+                memoryEvidence: botMemoryEvidence,
+                bot: {
+                  id: targetBot.id,
+                  name: targetBot.name,
+                  handle: targetBot.handle,
+                  instructions: targetBot.instructions,
+                },
+                summary: this.summary,
+                browser: this.browserFacts(runExec.browserExtensionAllowed, turnId, runExec.browserProfile),
+                mcp: runExec.mcpFacts,
+                search: this.options.search ?? null,
+                google: this.options.google ?? null,
+                credentials: this.options.credentials ?? null,
+              })
+            : promptParts
+          const botDynamicTail = [botParts.dynamicTail, instruction].filter(Boolean).join('\n\n') || undefined
+          const botDynamic = () => {
+            const live = liveStateSection({
+              browser: this.browserFacts(runExec.browserExtensionAllowed, turnId, runExec.browserProfile),
+              computer: computerAllowed ? this.computerFacts(turnId) : null,
+              panel: prompt.panel,
+              jobs: prompt.jobs,
+            })
+            return [live, botDynamicTail].filter(Boolean).join('\n\n') || undefined
+          }
+          runSystem = { stable: botParts.stable, dynamic: botDynamic }
+          const runMemoryProject = runExec.project?.ok ? runExec.project.project.incarnation ?? runExec.project.project.id : memoryProject
           for (let attempt = 0; attempt < 2; attempt += 1) {
-            for await (const event of runAgentWith(runProvider, runSystem, runMessages)) {
+            for await (const event of runAgentWith(runProvider, runSystem, runMessages, runExec)) {
               runWaitState = reduceTurnWaitState(runWaitState, event)
               if (event.type === 'error') {
                 runErrored = true
@@ -1778,12 +2260,17 @@ export class Session {
               } else if (event.type === 'job-waiting') {
                 runAnswer = closeParagraph(runAnswer)
               } else if (event.type === 'steer') {
-                note({ kind: 'user', text: event.text })
+                note({ kind: 'user', text: event.text, ...(runPrivateHistory ? { privateMemory: true } : {}) })
                 // For the same reason the opening message is written down before the
                 // answer comes: a crash mid-turn must not lose what the user said.
                 if (!targetBot) await this.persist()
               } else if (event.type === 'tool-end') {
-                note({
+                entries.push({
+                  at: new Date().toISOString(),
+                  session: this.id,
+                  scope: scopeKey(this.scope),
+                  ...(runMemoryProject && { projectId: runMemoryProject }),
+                  ...(runPrivateHistory ? { privateMemory: true } : {}),
                   kind: 'tool',
                   tool: {
                     name: event.name,
@@ -1803,10 +2290,10 @@ export class Session {
               !runErrored &&
               !abort.aborted &&
               this.wroteThisTurn &&
-              turnProject?.ok &&
+              runExec.project?.ok &&
               this.options.verify
             ) {
-              const project = turnProject.project
+              const project = runExec.project.project
               const startedVerification = Date.now()
               let result: VerificationResult
               try {
@@ -1905,7 +2392,35 @@ export class Session {
             answer = answer ? `${answer}\n\n${runAnswer}` : runAnswer
           }
           if (runAnswer || runReasoning) {
-            note({ kind: 'assistant', text: runAnswer, reasoning: runReasoning })
+            note({ kind: 'assistant', text: runAnswer, reasoning: runReasoning, ...(runPrivateHistory ? { privateMemory: true } : {}) })
+          }
+          if (
+            this.options.derive &&
+            !opts?.notice &&
+            !runErrored &&
+            !runAborted &&
+            !abort.aborted &&
+            !runExplicitlyReviewed &&
+            runAnswer.trim() &&
+            runExec.memoryMode !== 'off' &&
+            runExec.memoryAccess.memory &&
+            runExec.memoryAccess.scope
+          ) {
+            this.queueMemory({
+              input,
+              answer: runAnswer.slice(0, 1200),
+              observedAt: startedAt,
+              turnId,
+              scope: runExec.memoryAccess.scope,
+              memory: runExec.memoryAccess.memory,
+              botId: targetBot?.id,
+              memoryOwnerBotId: runExec.memoryMode === 'private'
+                ? (targetBot?.id ?? (runExec.memoryScope?.gateway === 'bot' ? runExec.memoryScope.chatId : undefined))
+                : undefined,
+              projectId: runExec.memoryProject,
+              provider: runExec.chosenProvider,
+              model: runExec.model,
+            })
           }
           try {
             await this.persist()
@@ -2004,11 +2519,28 @@ export class Session {
 
     // Keep the full user message for grounding. The assistant reply only
     // supplies context, so a long answer need not fill the extraction request.
-    if (this.options.derive && !opts?.notice && !errored && !abort.aborted &&
-      !explicitlyReviewed && answer.trim()) {
+    if (
+      targetBots.length === 0 &&
+      this.options.derive &&
+      !opts?.notice &&
+      !errored &&
+      !abort.aborted &&
+      !explicitlyReviewed &&
+      answer.trim() &&
+      baseMemoryMode !== 'off' &&
+      defaultMemoryAccess.memory &&
+      defaultMemoryAccess.scope
+    ) {
       this.queueMemory({
-        input, answer: answer.slice(0, 1200), observedAt: startedAt, turnId,
-        scope: this.scope, projectId: memoryProject, provider: this.options.provider, model: this.options.model,
+        input,
+        answer: answer.slice(0, 1200),
+        observedAt: startedAt,
+        turnId,
+        scope: defaultMemoryAccess.scope,
+        memory: defaultMemoryAccess.memory,
+        projectId: memoryProject,
+        provider: this.options.provider,
+        model: this.options.model,
       })
     }
 
@@ -2079,7 +2611,8 @@ export class Session {
     const chars = this.pendingMemory.reduce((sum, item) => sum + item.input.length + item.answer.length,
       turn.input.length + turn.answer.length)
     if (first && (first.projectId !== turn.projectId || first.provider !== turn.provider ||
-      first.model !== turn.model || scopeKey(first.scope) !== scopeKey(turn.scope) || chars > MAX_BATCH_CHARS)) {
+      first.model !== turn.model || first.botId !== turn.botId || first.memoryOwnerBotId !== turn.memoryOwnerBotId || first.memory !== turn.memory ||
+      scopeKey(first.scope) !== scopeKey(turn.scope) || chars > MAX_BATCH_CHARS)) {
       this.flushMemory()
     }
     this.pendingMemory.push(turn)
@@ -2133,18 +2666,22 @@ export class Session {
 
   private async extract(turns: MemoryTurn[], context: MemoryTurn): Promise<void> {
     try {
-      const { provider, model, projectId, scope } = context
+      const { provider, model, projectId, scope, memory: targetMemory, botId, memoryOwnerBotId } = context
+      const ownerId = memoryOwnerBotId ?? botId
+      if (ownerId && this.options.crew && !this.options.crew.get(ownerId)) return
       const facts = await deriveFacts({
         provider, model, projectId,
         person: turns.map(({ input, observedAt }) => ({ text: input, observedAt })),
-        existing: texts => this.relatedMemories(texts, projectId, scope),
+        existing: texts => this.relatedMemories(texts, projectId, scope, targetMemory),
         messages: turns.flatMap<Message>(({ input, answer }) => [
           { role: 'user', content: [{ type: 'text', text: input }] },
           { role: 'assistant', content: [{ type: 'text', text: answer }] },
         ]),
       })
       if (facts.length === 0) return
-      await this.options.memory.remember(
+      // Re-check existence after async derivation so removing a bot mid-flight never recreates its scope.
+      if (ownerId && this.options.crew && !this.options.crew.get(ownerId)) return
+      await targetMemory.remember(
         scope,
         facts.map(({ quote, ...fact }) => ({ ...fact, preserveDistinct: true, tags: ['derived'], ...(quote ? { source: { session: this.id, quote } } : {}) })),
       )
@@ -2153,9 +2690,13 @@ export class Session {
     }
   }
 
-  private async relatedMemories(texts: string[], projectId?: string, scope = this.scope): Promise<MemoryItem[]> {
-    const { memory } = this.options
-    return memory.related?.(scope, texts, projectId) ?? memory.list(scope, { limit: 32, projectId: projectId ?? null })
+  private async relatedMemories(
+    texts: string[],
+    projectId?: string,
+    scope = this.scope,
+    targetMemory = this.options.memory,
+  ): Promise<MemoryItem[]> {
+    return targetMemory.related?.(scope, texts, projectId) ?? targetMemory.list(scope, { limit: 32, projectId: projectId ?? null })
   }
 
   /** Waits for the background model calls still in flight. No turn ever waits on one. */
@@ -2202,6 +2743,7 @@ export class Session {
       this.approved.clear()
     }
     this.summary = latest.summary
+    if (latest.privateMemory) this.record.privateMemory = true
     this.record.title = latest.title ?? this.record.title
     this.record.droppedTokens = latest.droppedTokens
     this.record.attachments = latest.attachments ?? latest.messages.flatMap((message) => message.content.filter(isAttachmentPart))
@@ -2380,22 +2922,60 @@ export class Session {
    * conversation — while `search_history` is the territory: the exact turns.
    */
   async recallSessions(query: string, opts?: { limit?: number }): Promise<SessionSummary[]> {
-    const sessions = await withRecaps(await this.store.list(), this.recaps)
+    const visible = (await this.store.list()).filter((entry) => {
+      if (entry.privateMemory === true) return false
+      if (entry.botId) {
+        const bound = this.options.crew?.get(entry.botId)
+        if (bound && (bound.environment?.memory ?? 'shared') !== 'shared') return false
+      }
+      return true
+    })
+    const sessions = await withRecaps(visible, this.recaps)
     return rankSessions(sessions, query, opts?.limit ?? 5)
+  }
+
+  private resolveDirectMemoryAccess():
+    | { ok: true; memory: Memory; scope: MemoryScope }
+    | { ok: false; mode: BotMemoryMode; error: string } {
+    if (!this.record.botId) {
+      return { ok: true, memory: this.options.memory, scope: this.scope }
+    }
+    const bound = this.options.crew?.get(this.record.botId)
+    if (!bound && this.record.privateMemory) {
+      return { ok: false, mode: 'off', error: "This Session's Crew bot no longer exists." }
+    }
+    const effectiveMode = clampMemoryMode(bound?.environment?.memory ?? 'shared', this.options.maxMemoryMode)
+    if (effectiveMode === 'off') {
+      return { ok: false, mode: 'off', error: 'Memory is disabled for this bot.' }
+    }
+    if (effectiveMode === 'private') {
+      if (!this.options.memoryForScope) {
+        return { ok: false, mode: 'private', error: 'Private bot memory requires scoped memory support in this runtime.' }
+      }
+      const botScope: MemoryScope = { gateway: 'bot', chatId: this.record.botId }
+      return { ok: true, memory: this.options.memoryForScope(botScope, { includeTurns: false }), scope: botScope }
+    }
+    return { ok: true, memory: this.options.memory, scope: this.scope }
   }
 
   /** What this install keeps, newest first with facts ahead of turns. */
   async memories(limit?: number, query?: string, offset?: number): Promise<MemoryItem[]> {
-    return this.options.memory.list(this.scope, { limit, query, offset })
+    const target = this.resolveDirectMemoryAccess()
+    if (!target.ok) return []
+    return target.memory.list(target.scope, { limit, query, offset })
   }
 
   async updateMemory(id: string, text: string) {
-    return this.options.memory.update(this.scope, id, text)
+    const target = this.resolveDirectMemoryAccess()
+    if (!target.ok) return { ok: false as const, error: target.error }
+    return target.memory.update(target.scope, id, text)
   }
 
   /** Drops one note by id, or by the front of one. False when nothing matched. */
   async forget(id: string): Promise<boolean> {
-    return this.options.memory.forget(this.scope, id)
+    const target = this.resolveDirectMemoryAccess()
+    if (!target.ok) return false
+    return target.memory.forget(target.scope, id)
   }
 
   /**

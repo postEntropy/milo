@@ -897,14 +897,21 @@ async function executeCall(
     const botId = typeof args.botId === 'string' ? args.botId.trim() : ''
     let missingBot = false
     let botName: string | undefined
+    let folder = context.cwd
     if (botId) {
-      if (!context.crew) {
+      const lookupBot = context.resolveBot ?? (context.crew ? (id: string) => context.crew!.get(id) : undefined)
+      if (!lookupBot) {
         missingBot = true
       } else {
         try {
-          const bot = context.crew.get(botId)
+          const bot = lookupBot(botId)
           if (!bot) missingBot = true
-          else botName = bot.name
+          else {
+            botName = bot.name
+            if (!context.projectId && bot.environment?.project) {
+              folder = context.resolveProjectPath?.(bot.environment.project) ?? bot.environment.project
+            }
+          }
         } catch {
           missingBot = true
         }
@@ -920,12 +927,18 @@ async function executeCall(
       ...args,
       ...(botName ? { __botName: botName } : {}),
       __destination: destination,
-      __folder: context.cwd,
+      __folder: folder,
     }
   } else if (call.name === 'bot_trigger' && call.args && typeof call.args === 'object' && context.triggers) {
     const args = call.args as Record<string, unknown>
     if (args.action === 'create') {
-      const bot = typeof args.botId === 'string' ? context.crew?.get(args.botId.trim()) : undefined
+      const lookupBot = context.resolveBot ?? (context.crew ? (id: string) => context.crew!.get(id) : undefined)
+      const bot = typeof args.botId === 'string' ? lookupBot?.(args.botId.trim()) : undefined
+      const folder = context.projectId
+        ? (context.resolveProjectPath?.(context.projectId) ?? context.cwd)
+        : bot?.environment?.project
+          ? (context.resolveProjectPath?.(bot.environment.project) ?? bot.environment.project)
+          : context.cwd
       const destination = args.gateway === 'none'
         ? 'none'
         : typeof args.gateway === 'string' && typeof args.chatId === 'string'
@@ -937,7 +950,7 @@ async function executeCall(
         ...args,
         ...(bot ? { __botName: bot.name } : {}),
         __destination: destination,
-        __folder: context.cwd,
+        __folder: folder,
       }
     } else if (
       (args.action === 'update' ||
@@ -956,8 +969,10 @@ async function executeCall(
       if (!existing) {
         return registry.execute(call.name, call.args, context)
       }
-      const bot = context.crew?.get(existing.botId)
-      const folder = existing.project ? (context.resolveProjectPath?.(existing.project) ?? existing.project) : 'default directory'
+      const lookupBot = context.resolveBot ?? (context.crew ? (id: string) => context.crew!.get(id) : undefined)
+      const bot = lookupBot?.(existing.botId)
+      const effectiveProject = existing.project ?? bot?.environment?.project
+      const folder = effectiveProject ? (context.resolveProjectPath?.(effectiveProject) ?? effectiveProject) : 'default directory'
       approvalArgs = {
         ...args,
         __triggerName: existing.name,

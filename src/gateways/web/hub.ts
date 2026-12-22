@@ -495,11 +495,11 @@ export class WebHub {
     }
 
     if (frame.type === 'panel-input') {
-      if (frame.browserProfile !== chat.session.browserProfile) {
+      if (frame.browserProfile !== chat.session.effectiveBrowserProfile) {
         client.send({ type: 'error', message: 'Browser profile changed. Reopen the live view.' })
         return
       }
-      void this.browserInput(frame.input, chat.session.browserProfile).catch((error: unknown) => {
+      void this.browserInput(frame.input, chat.session.effectiveBrowserProfile).catch((error: unknown) => {
         client.send({ type: 'error', message: errorMessage(error) })
       })
       return
@@ -619,8 +619,12 @@ export class WebHub {
 
   crewChanged(): void {
     const frame: ServerFrame = { type: 'crew-changed' }
-    for (const chat of this.chats.values()) {
+    for (const [id, chat] of this.chats) {
       for (const client of chat.clients) client.send(frame)
+      if (this.hasBrowserTab(chat)) {
+        const view = this.panelView(chat)
+        this.broadcast(id, { type: 'panel', panel: view })
+      }
     }
   }
 
@@ -827,12 +831,12 @@ export class WebHub {
       return
     }
     const baseDir = this.sessionBaseDir(chat)
-    const state = this.resolvePanel(request, baseDir, chat.session.browserProfile)
+    const state = this.resolvePanel(request, baseDir, chat.session.effectiveBrowserProfile)
     if (!state) return
     const tabs = chat.panel?.requests ?? []
     const key = panelKeyOf(state)
     const existing = tabs.findIndex((one) => {
-      const resolved = this.resolvePanel(one, baseDir, chat.session.browserProfile)
+      const resolved = this.resolvePanel(one, baseDir, chat.session.effectiveBrowserProfile)
       return resolved ? panelKeyOf(resolved) === key : false
     })
     chat.panel = existing >= 0
@@ -854,7 +858,7 @@ export class WebHub {
     const kept: PanelRequest[] = []
     let active = 0
     panel.requests.forEach((request, index) => {
-      const state = this.resolvePanel(request, baseDir, chat.session.browserProfile)
+      const state = this.resolvePanel(request, baseDir, chat.session.effectiveBrowserProfile)
       if (!state) return
       if (index === panel.active) active = tabs.length
       kept.push(request)
@@ -935,7 +939,7 @@ export class WebHub {
     if (this.urlWatches.has(browser)) return
     this.urlWatches.set(browser, browser.onNavigate(() => {
       for (const [id, chat] of this.chats) {
-        if (this.hasBrowserTab(chat) && this.panelBrowser(chat.session.browserProfile) === browser) {
+        if (this.hasBrowserTab(chat) && this.panelBrowser(chat.session.effectiveBrowserProfile) === browser) {
           this.broadcast(id, { type: 'panel', panel: this.panelView(chat) })
         }
       }
@@ -986,7 +990,7 @@ export class WebHub {
    */
   async watchBrowser(onFrame: (frame: Buffer) => void, profile?: string): Promise<() => void> {
     if (profile !== undefined && ![...this.chats.values()].some(chat =>
-      chat.session.browserProfile === profile && this.hasBrowserTab(chat))) {
+      chat.session.effectiveBrowserProfile === profile && this.hasBrowserTab(chat))) {
       throw new Error('Open this profile in the live panel first.')
     }
     const browser = this.panelBrowser(profile)

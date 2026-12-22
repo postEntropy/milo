@@ -193,6 +193,7 @@ export function installMemory(
     forget: (_conversation, id) => memory.forget(scope, id),
     update: (_conversation, id, text) => memory.update(scope, id, text),
     prune: () => memory.prune(scope),
+    ...(memory.deleteScope ? { deleteScope: (target: MemoryScope) => memory.deleteScope!(target) } : {}),
   }
 }
 

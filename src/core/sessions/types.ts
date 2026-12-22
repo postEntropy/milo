@@ -39,6 +39,8 @@ export interface SessionRecord {
   browserProfile?: string
   /** Crew bot bound to a direct conversation Session, by stable bot id. */
   botId?: string
+  /** True when this session ran a bot with `private` or `off` memory. */
+  privateMemory?: boolean
   /** The surface that asked for this session; see `SessionSurface`. */
   surface?: SessionSurface
   /**
@@ -75,6 +77,8 @@ export interface SessionSummary {
   surface?: SessionSurface
   /** Crew bot id if this is a direct bot conversation. */
   botId?: string
+  /** True when this session ran a bot with `private` or `off` memory. */
+  privateMemory?: boolean
   /** Current Crew bot identity resolved from `botId` when available. */
   bot?: BotAuthor
   /**
@@ -315,5 +319,6 @@ export function toSummary(record: SessionRecord): SessionSummary {
     project: record.project,
     ...(record.surface ? { surface: record.surface } : {}),
     ...(record.botId ? { botId: record.botId } : {}),
+    ...(record.privateMemory ? { privateMemory: true } : {}),
   }
 }

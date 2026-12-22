@@ -88,7 +88,7 @@ describe('/crew', () => {
       crew: () => [],
       removeCrewBot: async (id) => {
         removed.push(id)
-        return { id, name: 'Scout', createdAt: 1, assignments: [] }
+        return { bot: { id, name: 'Scout', createdAt: 1, assignments: [] }, deletedMemories: 0 }
       },
     })
     expect(removed).toEqual(['bot-1'])

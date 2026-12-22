@@ -8,7 +8,8 @@ import { formatWhen } from '../core/time.js'
 import type { CompactResult, SessionStats, SessionSummary } from '../core/sessions/index.js'
 import { formatSkillList, type SkillSummary } from '../core/skills/index.js'
 import { jobSummary, type JobInfo } from '../core/jobs/index.js'
-import { formatBotAvatarBadge, resolveBotAvatar, type CrewAvatar, type CrewBot } from '../core/crew.js'
+import { BOT_MEMORY_MODES, formatBotAvatarBadge, resolveBotAvatar, type BotEnvironmentPatch, type BotMemoryMode, type CrewAvatar, type CrewBot, type RemoveCrewBotResult } from '../core/crew.js'
+import { prepareBotEnvironmentUpdate, validateTriggerForBot, validateTriggerSensorForBot } from '../core/bot-environment.js'
 import { toTriggerView, type SensorOutcome, type TriggerView } from '../core/triggers/index.js'
 import { DEFAULT_DISPLAY, type DisplayConfig } from '../core/config/schema.js'
 import {
@@ -100,13 +101,13 @@ export interface CommandContext {
   killJob?: (id: string) => boolean
   crew?: (options?: { includeArchived?: boolean }) => CrewBot[]
   createCrewBot?: (input: { name: string; handle?: string; instructions?: string }) => Promise<CrewBot>
-  updateCrewProfile?: (id: string, patch: { name?: string; handle?: string; instructions?: string }) => Promise<CrewBot>
+  updateCrewProfile?: (id: string, patch: { name?: string; handle?: string; instructions?: string | null; environment?: BotEnvironmentPatch | null }) => Promise<CrewBot>
   renameCrewBot?: (id: string, name: string) => Promise<CrewBot>
   updateCrewAvatar?: (id: string, patch: Partial<CrewAvatar> | 'shuffle') => Promise<CrewBot>
   stopCrewBot?: (id: string) => Promise<void>
   guideCrewBot?: (id: string, text: string) => Promise<void>
   keepCrewBot?: (id: string) => Promise<CrewBot>
-  removeCrewBot?: (id: string) => Promise<CrewBot>
+  removeCrewBot?: (id: string) => Promise<RemoveCrewBotResult>
   listTriggers?: (botId?: string) => TriggerView[]
   controlTrigger?: (id: string, action: 'pause' | 'resume') => Promise<TriggerView>
   testTrigger?: (id: string) => Promise<SensorOutcome>
@@ -302,7 +303,7 @@ export interface BuildCommandContextOptions {
 /** Shared Crew and bot trigger handlers reused by gateway and CLI command contexts. */
 export function crewCommandHandlers(
   runtime: Pick<AgentRuntime, 'crew'> &
-    Partial<Pick<AgentRuntime, 'triggers' | 'testTriggerSource' | 'resolveProjectPath'>>,
+    Partial<Pick<AgentRuntime, 'removeCrewBot' | 'triggers' | 'testTriggerSource' | 'resolveProjectPath' | 'crewEnvironmentOptions' | 'registry'>>,
 ): Pick<
   CommandContext,
   | 'crew'
@@ -322,32 +323,70 @@ export function crewCommandHandlers(
   return {
     crew: runtime.crew ? (options) => runtime.crew!.list(options) : undefined,
     createCrewBot: runtime.crew ? (input) => runtime.crew!.create(input) : undefined,
-    updateCrewProfile: runtime.crew ? (id, patch) => runtime.crew!.updateProfile(id, patch) : undefined,
+    updateCrewProfile: runtime.crew
+      ? async (id, patch) => {
+          if (patch.environment !== undefined && runtime.crewEnvironmentOptions) {
+            const existing = runtime.crew!.get(id)
+            if (!existing) throw new Error('No bot has that id.')
+            const prepared = prepareBotEnvironmentUpdate(
+              existing.environment,
+              patch.environment,
+              runtime.crewEnvironmentOptions(),
+            )
+            if (!prepared.ok) throw new Error(prepared.error)
+            return runtime.crew!.updateProfile(id, {
+              ...patch,
+              environment: patch.environment === null || prepared.value === null ? null : patch.environment,
+            })
+          }
+          return runtime.crew!.updateProfile(id, patch)
+        }
+      : undefined,
     renameCrewBot: runtime.crew ? (id, name) => runtime.crew!.rename(id, name) : undefined,
     updateCrewAvatar: runtime.crew ? (id, patch) => runtime.crew!.updateAvatar(id, patch) : undefined,
     stopCrewBot: runtime.crew ? (id) => runtime.crew!.stop(id) : undefined,
     guideCrewBot: runtime.crew ? (id, text) => runtime.crew!.guide(id, text) : undefined,
     keepCrewBot: runtime.crew ? (id) => runtime.crew!.keep(id) : undefined,
-    removeCrewBot: runtime.crew
-      ? async (id) => {
-          const bot = await runtime.crew!.remove(id)
-          await runtime.triggers?.removeForBot(bot.id)
-          return bot
-        }
-      : undefined,
+    removeCrewBot: runtime.removeCrewBot ? (id) => runtime.removeCrewBot!(id) : undefined,
     listTriggers: runtime.triggers
       ? (botId) => runtime.triggers!.list(botId ? { botId } : undefined).map(toTriggerView)
       : undefined,
     controlTrigger: runtime.triggers
-      ? async (id, action) => toTriggerView(await runtime.triggers!.setEnabled(id, action === 'resume'))
+      ? async (id, action) => {
+          if (action === 'resume') {
+            const existing = runtime.triggers!.get(id)
+            if (existing) {
+              const bot = runtime.crew?.get(existing.botId)
+              const botCheck = validateTriggerForBot(
+                bot,
+                { source: existing.source, allow: existing.allow, project: existing.project },
+                {
+                  registry: runtime.registry,
+                  resolveProjectPath: runtime.resolveProjectPath ? (projectId) => runtime.resolveProjectPath!(projectId) : undefined,
+                },
+              )
+              if (!botCheck.ok) throw new Error(botCheck.error)
+            }
+          }
+          return toTriggerView(await runtime.triggers!.setEnabled(id, action === 'resume'))
+        }
       : undefined,
     testTrigger:
       runtime.triggers && runtime.testTriggerSource
         ? async (id) => {
             const trigger = runtime.triggers!.get(id)
             if (!trigger) throw new Error(`No trigger has the id "${id}".`)
-            const cwd = trigger.project ? runtime.resolveProjectPath?.(trigger.project) : undefined
-            return runtime.testTriggerSource!(trigger.source, { cwd, maxEvents: 5 })
+            const bot = runtime.crew?.get(trigger.botId)
+            const sensorCheck = validateTriggerSensorForBot(bot, trigger.source, {
+              project: trigger.project,
+              resolveProjectPath: runtime.resolveProjectPath ? (projectId) => runtime.resolveProjectPath!(projectId) : undefined,
+              registry: runtime.registry,
+            })
+            if (!sensorCheck.ok) return { ok: false, error: sensorCheck.error }
+            const testSource = trigger.source.kind === 'command' && sensorCheck.value.cwd
+              ? { ...trigger.source, cwd: sensorCheck.value.cwd }
+              : trigger.source
+            return runtime.testTriggerSource!(testSource, { cwd: sensorCheck.value.cwd, maxEvents: 5 })
           }
         : undefined,
     removeTrigger: runtime.triggers
@@ -452,8 +491,17 @@ export function browserProfileCommand(runtime: AgentRuntime, session: Session) {
       if (!selected) return `No routine has the id "${id}".`
       return `Routine ${selected.name} · Isolated browser profile: ${selected.browserProfile ?? 'default'}.`
     }
-    if (value) await session.setBrowserProfile(name)
-    const lines = [`Session · Isolated browser profile: ${session.browserProfile ?? 'default'}.`]
+    const boundBot = session.botId ? runtime.crew?.get(session.botId) : undefined
+    const botPinnedProfile = boundBot?.environment?.browserProfile
+    if (value) {
+      if (botPinnedProfile && name !== botPinnedProfile) {
+        return `This Session's bot "${boundBot!.name}" pins browser profile "${botPinnedProfile}". Change it with /crew env ${boundBot!.id} browser=<profile|none>.`
+      }
+      await session.setBrowserProfile(name)
+    }
+    const effective = session.effectiveBrowserProfile ?? 'default'
+    const sourceNote = botPinnedProfile ? ` (pinned by ${boundBot!.name})` : ''
+    const lines = [`Session · Isolated browser profile: ${effective}${sourceNote}.`]
     if (runtime.browserExtension.isAvailable()) lines.push('Browser Bridge is active. Choose Pause in the extension to use this isolated profile.')
     if (!value && profiles) {
       lines.push(`Profiles: ${['default', ...profiles.names()].join(', ')}.`)
@@ -906,6 +954,78 @@ export async function handleCommand(
           const bot = await context.updateCrewAvatar(botId, patch)
           return { handled: true, reply: `Updated avatar for ${bot.name}: ${formatBotAvatarBadge(resolveBotAvatar(bot))}.` }
         }
+        if (sub === 'env') {
+          const botId = tokens[1]
+          if (!botId) {
+            return {
+              handled: true,
+              reply: 'Usage: /crew env <id> [clear | provider=<id|none> model=<id|none> effort=<low|medium|high|none> browser=<profile|none> project=<id|none> memory=<shared|private|off|none> mcp=<a,b|none|all> skills=<all|none|only:a,b> tools=<all|allow:a,b|deny:a,b>].',
+            }
+          }
+          const bots = context.crew()
+          const bot = bots.find((entry) => entry.id === botId || entry.handle === botId.replace(/^@+/, '').toLowerCase())
+          if (!bot) return { handled: true, reply: `No bot matched "${botId}". Use /crew to list bots.` }
+          const rest = tokens.slice(2)
+          if (rest.length === 0) {
+            const env = bot.environment
+            if (!env) return { handled: true, reply: `${bot.name} (${bot.id}) uses the default environment (no overrides).` }
+            const lines = [`Environment for ${bot.name} (${bot.id}):`]
+            if (env.provider || env.model) lines.push(`- model: ${env.provider ? `${env.provider}/` : ''}${env.model ?? '(default)'}`)
+            if (env.reasoningEffort) lines.push(`- effort: ${env.reasoningEffort}`)
+            if (env.browserProfile) lines.push(`- browser: ${env.browserProfile}`)
+            if (env.project) lines.push(`- project: ${env.project}`)
+            if (env.memory) lines.push(`- memory: ${env.memory}`)
+            if (env.tools) lines.push(`- tools: ${env.tools.mode}${env.tools.mode === 'all' ? '' : ` (${env.tools.names.join(', ') || 'none'})`}`)
+            if (env.mcpServers !== undefined) lines.push(`- mcp: ${env.mcpServers.length ? env.mcpServers.join(', ') : 'none'}`)
+            if (env.skills) lines.push(`- skills: ${env.skills.mode}${env.skills.mode === 'only' ? ` (${env.skills.names.join(', ') || 'none'})` : ''}`)
+            return { handled: true, reply: lines.join('\n') }
+          }
+          mutating = true
+          if (!context.updateCrewProfile) return { handled: true, reply: 'Updating bot environment is not available on this surface.' }
+          if (rest.length === 1 && rest[0] === 'clear') {
+            await context.updateCrewProfile(bot.id, { environment: null })
+            return { handled: true, reply: `Cleared environment overrides for ${bot.name}.` }
+          }
+          const validKeys = ['provider', 'model', 'effort', 'browser', 'project', 'memory', 'mcp', 'skills', 'tools']
+          const patch: BotEnvironmentPatch = {}
+          for (const token of rest) {
+            const eq = token.indexOf('=')
+            const key = eq === -1 ? '' : token.slice(0, eq)
+            const val = eq === -1 ? '' : token.slice(eq + 1)
+            if (!val || !validKeys.includes(key)) {
+              return { handled: true, reply: `Unknown environment setting "${token}". Valid keys: ${validKeys.join(', ')}.` }
+            }
+            if (key === 'provider') patch.provider = val === 'none' ? null : val
+            else if (key === 'model') patch.model = val === 'none' ? null : val
+            else if (key === 'effort') {
+              if (val === 'none') patch.reasoningEffort = null
+              else if ((REASONING_EFFORTS as readonly string[]).includes(val)) patch.reasoningEffort = val as ReasoningEffort
+              else return { handled: true, reply: `Invalid effort "${val}". Valid values: ${REASONING_EFFORTS.join(', ')}, none.` }
+            } else if (key === 'browser') patch.browserProfile = val === 'none' ? null : val
+            else if (key === 'project') patch.project = val === 'none' ? null : val
+            else if (key === 'memory') {
+              if (val === 'none') patch.memory = null
+              else if ((BOT_MEMORY_MODES as readonly string[]).includes(val)) patch.memory = val as BotMemoryMode
+              else return { handled: true, reply: `Invalid memory "${val}". Valid values: ${BOT_MEMORY_MODES.join(', ')}, none.` }
+            } else if (key === 'mcp') {
+              if (val === 'all') patch.mcpServers = null
+              else if (val === 'none') patch.mcpServers = []
+              else patch.mcpServers = val.split(',').map((s) => s.trim()).filter(Boolean)
+            } else if (key === 'skills') {
+              if (val === 'all') patch.skills = { mode: 'all' }
+              else if (val === 'none') patch.skills = { mode: 'none' }
+              else if (val.startsWith('only:')) patch.skills = { mode: 'only', names: val.slice(5).split(',').map((s) => s.trim()).filter(Boolean) }
+              else return { handled: true, reply: `Invalid skills value "${val}". Valid values: all, none, only:<a,b>.` }
+            } else if (key === 'tools') {
+              if (val === 'all') patch.tools = { mode: 'all' }
+              else if (val.startsWith('allow:')) patch.tools = { mode: 'allow', names: val.slice(6).split(',').map((s) => s.trim()).filter(Boolean) }
+              else if (val.startsWith('deny:')) patch.tools = { mode: 'deny', names: val.slice(5).split(',').map((s) => s.trim()).filter(Boolean) }
+              else return { handled: true, reply: `Invalid tools value "${val}". Valid values: all, allow:<a,b>, deny:<a,b>.` }
+            }
+          }
+          const updated = await context.updateCrewProfile(bot.id, { environment: patch })
+          return { handled: true, reply: `Updated environment for ${updated.name} (${updated.id}).` }
+        }
         if (sub === 'rename') {
           mutating = true
           const match = /^\S+\s+(\S+)\s+([\s\S]+)$/.exec(id)
@@ -941,8 +1061,11 @@ export async function handleCommand(
           mutating = true
           if (tokens.length !== 2) return { handled: true, reply: 'Usage: /crew remove <id>.' }
           if (!context.removeCrewBot) return { handled: true, reply: 'Removing a bot is not available on this surface.' }
-          const bot = await context.removeCrewBot(tokens[1]!)
-          return { handled: true, reply: `Removed bot ${bot.name} (${bot.id}).` }
+          const { bot, retainedBrowserProfile } = await context.removeCrewBot(tokens[1]!)
+          const profileNote = retainedBrowserProfile
+            ? ` Browser profile "${retainedBrowserProfile}" was kept on disk.`
+            : ''
+          return { handled: true, reply: `Removed bot ${bot.name} (${bot.id}).${profileNote}` }
         }
         if (sub === 'triggers') {
           if (tokens.length > 2) return { handled: true, reply: 'Usage: /crew triggers [botId].' }
@@ -1013,7 +1136,7 @@ export async function handleCommand(
           const trigger = await context.removeTrigger(triggerId)
           return { handled: true, reply: `Removed trigger ${trigger.name} (${trigger.id}).` }
         }
-        if (tokens.length > 1) return { handled: true, reply: 'Usage: /crew [id | archived | create <name> | rename <id> <name> | handle <id> <handle> | instructions <id> <text|none> | chat <id> | avatar <id> [shuffle] | stop <id> | guide <id> <text> | keep <id> | remove <id> | triggers [botId] | trigger pause|resume|test|remove <id>].' }
+        if (tokens.length > 1) return { handled: true, reply: 'Usage: /crew [id | archived | create <name> | rename <id> <name> | handle <id> <handle> | instructions <id> <text|none> | env <id> [...] | chat <id> | avatar <id> [shuffle] | stop <id> | guide <id> <text> | keep <id> | remove <id> | triggers [botId] | trigger pause|resume|test|remove <id>].' }
         const formatBotLine = (bot: CrewBot) => {
           const last = bot.assignments.at(-1)
           const handleTag = bot.handle ? ` @${bot.handle}` : ''

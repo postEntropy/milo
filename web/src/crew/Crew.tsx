@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
-import type { CrewAvatar, CrewBot } from '../../../src/core/crew.js'
+import type { BotEnvironment, BotEnvironmentPatch, BotMemoryMode, CrewAvatar, CrewBot } from '../../../src/core/crew.js'
+import type { CrewEnvironmentOptions } from '../../../src/core/bot-environment.js'
 import type { SensorOutcome, TriggerView } from '../../../src/core/triggers/index.js'
 import { api } from '../lib/api.js'
 import { copyText } from '../lib/clipboard.js'
@@ -67,6 +68,179 @@ function formatTiming(startedAt?: number, finishedAt?: number): string {
   return when
 }
 
+function formatMemoryLabel(mode: BotMemoryMode): string {
+  if (mode === 'private') return 'Private'
+  if (mode === 'off') return 'Off'
+  return 'Shared'
+}
+
+interface EnvDraft {
+  provider: string
+  model: string
+  reasoningEffort: string
+  browserProfile: string
+  memory: BotMemoryMode
+  project: string
+  toolsMode: 'all' | 'allow' | 'deny'
+  toolNames: string[]
+  mcpMode: 'all' | 'only' | 'none'
+  mcpNames: string[]
+  skillsMode: 'all' | 'only' | 'none'
+  skillNames: string[]
+}
+
+function envDraftFrom(env?: BotEnvironment): EnvDraft {
+  return {
+    provider: env?.provider ?? '',
+    model: env?.model ?? '',
+    reasoningEffort: env?.reasoningEffort ?? '',
+    browserProfile: env?.browserProfile ?? '',
+    memory: env?.memory ?? 'shared',
+    project: env?.project ?? '',
+    toolsMode: env?.tools?.mode ?? 'all',
+    toolNames: env?.tools && env.tools.mode !== 'all' ? [...env.tools.names] : [],
+    mcpMode: env?.mcpServers === undefined ? 'all' : env.mcpServers.length === 0 ? 'none' : 'only',
+    mcpNames: env?.mcpServers ? [...env.mcpServers] : [],
+    skillsMode: env?.skills?.mode ?? 'all',
+    skillNames: env?.skills?.mode === 'only' ? [...env.skills.names] : [],
+  }
+}
+
+function normalizeNames(names: readonly string[]): string[] {
+  return [...new Set(names.map((name) => name.trim()).filter(Boolean))].sort()
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function buildEnvironmentPatch(initialEnv: BotEnvironment | undefined, draft: EnvDraft): BotEnvironmentPatch {
+  const patch: BotEnvironmentPatch = {}
+  const provider = draft.provider.trim()
+  const model = draft.model.trim()
+  const reasoningEffort = draft.reasoningEffort.trim()
+  const browserProfile = draft.browserProfile.trim()
+  const project = draft.project.trim()
+
+  const initProvider = initialEnv?.provider ?? ''
+  const initModel = initialEnv?.model ?? ''
+  const initEffort = initialEnv?.reasoningEffort ?? ''
+  const initBrowser = initialEnv?.browserProfile ?? ''
+  const initMemory: BotMemoryMode = initialEnv?.memory ?? 'shared'
+  const initProject = initialEnv?.project ?? ''
+
+  if (provider !== initProvider) {
+    patch.provider = provider || null
+  }
+  if (model !== initModel) {
+    patch.model = model || null
+  }
+  if ((patch.provider !== undefined || patch.model !== undefined) && provider && model) {
+    if (patch.provider !== undefined && patch.model === undefined && !initModel) {
+      patch.model = model
+    }
+    if (patch.model !== undefined && patch.provider === undefined && !initProvider) {
+      patch.provider = provider
+    }
+  }
+
+  if (reasoningEffort !== initEffort) {
+    patch.reasoningEffort = reasoningEffort ? (reasoningEffort as NonNullable<BotEnvironmentPatch['reasoningEffort']>) : null
+  }
+  if (browserProfile !== initBrowser) {
+    patch.browserProfile = browserProfile || null
+  }
+  if (draft.memory !== initMemory) {
+    patch.memory = draft.memory === 'shared' ? null : draft.memory
+  }
+  if (project !== initProject) {
+    patch.project = project || null
+  }
+
+  const initToolsMode = initialEnv?.tools?.mode ?? 'all'
+  const initToolNames = initialEnv?.tools && initialEnv.tools.mode !== 'all' ? normalizeNames(initialEnv.tools.names) : []
+  const draftToolNames = draft.toolsMode === 'all' ? [] : normalizeNames(draft.toolNames)
+  if (draft.toolsMode !== initToolsMode || !sameStringList(draftToolNames, initToolNames)) {
+    patch.tools = draft.toolsMode === 'all' ? null : { mode: draft.toolsMode, names: draftToolNames }
+  }
+
+  const initMcpMode = initialEnv?.mcpServers === undefined ? 'all' : initialEnv.mcpServers.length === 0 ? 'none' : 'only'
+  const initMcpNames = initialEnv?.mcpServers ? normalizeNames(initialEnv.mcpServers) : []
+  const draftMcpNames = draft.mcpMode === 'only' ? normalizeNames(draft.mcpNames) : []
+  if (draft.mcpMode !== initMcpMode || !sameStringList(draftMcpNames, initMcpNames)) {
+    patch.mcpServers = draft.mcpMode === 'all' ? null : draft.mcpMode === 'none' ? [] : draftMcpNames
+  }
+
+  const initSkillsMode = initialEnv?.skills?.mode ?? 'all'
+  const initSkillNames = initialEnv?.skills?.mode === 'only' ? normalizeNames(initialEnv.skills.names) : []
+  const draftSkillNames = draft.skillsMode === 'only' ? normalizeNames(draft.skillNames) : []
+  if (draft.skillsMode !== initSkillsMode || !sameStringList(draftSkillNames, initSkillNames)) {
+    patch.skills = draft.skillsMode === 'all' ? null : draft.skillsMode === 'none' ? { mode: 'none' } : { mode: 'only', names: draftSkillNames }
+  }
+
+  return patch
+}
+
+function envSummaryItems(env: BotEnvironment | undefined, options: CrewEnvironmentOptions | null): Array<{ label: string; value: string }> {
+  if (!env) return []
+  const items: Array<{ label: string; value: string }> = []
+  if (env.provider || env.model) {
+    items.push({ label: 'Model', value: env.provider && env.model ? `${env.provider}/${env.model}` : (env.model ?? env.provider!) })
+  }
+  if (env.reasoningEffort) {
+    items.push({ label: 'Effort', value: env.reasoningEffort })
+  }
+  if (env.browserProfile) {
+    items.push({ label: 'Browser', value: env.browserProfile })
+  }
+  if (env.memory && env.memory !== 'shared') {
+    items.push({ label: 'Memory', value: formatMemoryLabel(env.memory) })
+  }
+  if (env.project) {
+    const projectName = options?.projects.find((p) => p.id === env.project)?.name
+    items.push({ label: 'Folder', value: projectName ?? env.project })
+  }
+  if (env.tools && env.tools.mode !== 'all') {
+    const prefix = env.tools.mode === 'allow' ? 'Allow' : 'Deny'
+    const preview = env.tools.names.length <= 2 && env.tools.names.length > 0
+      ? `${prefix} ${env.tools.names.join(', ')}`
+      : `${prefix} ${env.tools.names.length}`
+    items.push({ label: 'Tools', value: preview })
+  }
+  if (env.mcpServers !== undefined) {
+    items.push({
+      label: 'MCP',
+      value: env.mcpServers.length === 0 ? 'None' : env.mcpServers.join(', '),
+    })
+  }
+  if (env.skills && env.skills.mode !== 'all') {
+    items.push({
+      label: 'Skills',
+      value: env.skills.mode === 'none' ? 'None' : `${env.skills.names.length} selected`,
+    })
+  }
+  return items
+}
+
+function toggleListValue(list: string[], value: string): string[] {
+  return list.includes(value) ? list.filter((item) => item !== value) : [...list, value]
+}
+
+function unionNames(primary: readonly string[], extra: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const name of [...primary, ...extra]) {
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    out.push(name)
+  }
+  return out
+}
+
 export type CrewRoute =
   | { kind: 'bot'; id: string }
   | null
@@ -83,6 +257,7 @@ export function Crew({
   onRoute?: (next: CrewRoute) => void
 }) {
   const [bots, setBots] = useState<CrewBot[] | null>(null)
+  const [envOptions, setEnvOptions] = useState<CrewEnvironmentOptions | null>(null)
   const [localRoute, setLocalRoute] = useState<CrewRoute>(null)
   const route = controlledRoute !== undefined ? controlledRoute : localRoute
   const setRoute = useCallback(
@@ -95,6 +270,11 @@ export function Crew({
   const selected = route?.kind === 'bot' ? route.id : null
   const [customizing, setCustomizing] = useState(false)
   const [editing, setEditing] = useState(false)
+  const [editingEnv, setEditingEnv] = useState(false)
+  const [envDraftBotId, setEnvDraftBotId] = useState<string | null>(null)
+  const [envBaseline, setEnvBaseline] = useState<BotEnvironment | undefined>(undefined)
+  const [envDraft, setEnvDraft] = useState<EnvDraft>(() => envDraftFrom())
+  const [toolFilter, setToolFilter] = useState('')
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
   const [newHandle, setNewHandle] = useState('')
@@ -107,6 +287,7 @@ export function Crew({
   const [transcript, setTranscript] = useState<ChatMessage[] | null>(null)
   const [runError, setRunError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [refreshError, setRefreshError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [showArchived, setShowArchived] = useState(false)
@@ -158,22 +339,29 @@ export function Crew({
     setGuidance('')
     setCustomizing(false)
     setEditing(false)
+    setEditingEnv(false)
+    setEnvDraftBotId(null)
+    setEnvBaseline(undefined)
+    setEnvDraft(envDraftFrom(entry.environment))
+    setToolFilter('')
   }
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const mine = ++generation.current
-    const [botsResult, triggersResult] = await Promise.allSettled([
+    const [botsResult, triggersResult, optionsResult] = await Promise.allSettled([
       api<CrewBot[]>('crew', { includeArchived: true }, signal),
       api<TriggerView[]>('bot-triggers', undefined, signal),
+      api<CrewEnvironmentOptions>('crew-options', undefined, signal),
     ])
     if (mine !== generation.current) return
-    const aborted = [botsResult, triggersResult].some(
+    const aborted = [botsResult, triggersResult, optionsResult].some(
       (result) => result.status === 'rejected' && result.reason instanceof DOMException && result.reason.name === 'AbortError',
     )
     if (aborted) return
     if (botsResult.status === 'fulfilled') setBots(botsResult.value)
     if (triggersResult.status === 'fulfilled') setTriggers(triggersResult.value)
-    const failed = [botsResult, triggersResult].find(
+    if (optionsResult.status === 'fulfilled') setEnvOptions(optionsResult.value)
+    const failed = [botsResult, triggersResult, optionsResult].find(
       (result): result is PromiseRejectedResult => result.status === 'rejected',
     )
     setRefreshError(failed ? message(failed.reason) : null)
@@ -205,6 +393,20 @@ export function Crew({
     void refresh(controller.signal)
     return () => controller.abort()
   }, [refresh, tick])
+
+  const prevSelected = useRef<string | null>(selected)
+  useEffect(() => {
+    if (prevSelected.current === selected) return
+    prevSelected.current = selected
+    setEditingEnv(false)
+    setEnvDraftBotId(null)
+    setEnvBaseline(undefined)
+    setEditing(false)
+    setCustomizing(false)
+    setCreatingTrigger(false)
+    setOpenTriggerRun(null)
+    setToolFilter('')
+  }, [selected])
 
   useEffect(() => {
     if (!openTriggerRun) { setTranscript(null); setRunError(null); return }
@@ -246,6 +448,12 @@ export function Crew({
           <span className="crew-bot-card-model">
             {entry.handle && entry.archivedAt === undefined ? `@${entry.handle}` : SHAPE_LABELS[avatar.shape]}
           </span>
+          {(entry.environment?.browserProfile || (entry.environment?.memory && entry.environment.memory !== 'shared')) && (
+            <div className="crew-env-meta">
+              {entry.environment.browserProfile && <span className="crew-env-meta-pill">{entry.environment.browserProfile}</span>}
+              {entry.environment.memory && entry.environment.memory !== 'shared' && <span className="crew-env-meta-pill">{formatMemoryLabel(entry.environment.memory)}</span>}
+            </div>
+          )}
         </div>
       </div>
       {entry.instructions && !last?.mission && <p className="crew-instructions-preview">{stripMarkdown(entry.instructions)}</p>}
@@ -303,6 +511,60 @@ export function Crew({
     catch (cause) { setError(message(cause)) }
     finally { setSaving(false) }
   }
+  async function saveEnvironment() {
+    if (!bot || envDraftBotId !== bot.id) return
+    const trimmedProvider = envDraft.provider.trim()
+    const trimmedModel = envDraft.model.trim()
+    if (trimmedProvider && !trimmedModel) {
+      setError('Enter a model id for the selected provider.')
+      return
+    }
+    const patch = buildEnvironmentPatch(envBaseline, envDraft)
+    if (Object.keys(patch).length === 0) {
+      setEditingEnv(false)
+      setEnvDraftBotId(null)
+      setEnvBaseline(undefined)
+      setToolFilter('')
+      return
+    }
+    setSaving(true)
+    try {
+      const updated = await api<CrewBot>('crew-update', {
+        id: bot.id,
+        environment: patch,
+      })
+      generation.current += 1
+      setBots((current) => current?.map((item) => (item.id === updated.id ? updated : item)) ?? current)
+      setEnvDraft(envDraftFrom(updated.environment))
+      setEditingEnv(false)
+      setEnvDraftBotId(null)
+      setEnvBaseline(undefined)
+      setToolFilter('')
+      setError(null)
+    }
+    catch (cause) { setError(message(cause)) }
+    finally { setSaving(false) }
+  }
+  async function resetEnvironment() {
+    if (!bot) return
+    setSaving(true)
+    try {
+      const updated = await api<CrewBot>('crew-update', {
+        id: bot.id,
+        environment: null,
+      })
+      generation.current += 1
+      setBots((current) => current?.map((item) => (item.id === updated.id ? updated : item)) ?? current)
+      setEnvDraft(envDraftFrom(updated.environment))
+      setEditingEnv(false)
+      setEnvDraftBotId(null)
+      setEnvBaseline(undefined)
+      setToolFilter('')
+      setError(null)
+    }
+    catch (cause) { setError(message(cause)) }
+    finally { setSaving(false) }
+  }
   async function updateAvatar(patch: Partial<CrewAvatar> | { shuffle: true }) {
     if (!bot) return
     setSaving(true)
@@ -345,19 +607,21 @@ export function Crew({
     if (!bot || botRunning) return
     if (!(await confirm({
       title: 'Remove bot?',
-      message: `Remove bot “${bot.name}” and its assignment history?`,
+      message: `Remove bot “${bot.name}”, its assignment history, triggers, and private saved memories? Any named browser profile will be kept on disk.`,
       confirmLabel: 'Remove',
       tone: 'danger',
     }))) return
     setSaving(true)
     try {
-      await api('crew-remove', { id: bot.id })
+      const removed = await api<{ removed: true; retainedBrowserProfile?: string }>('crew-remove', { id: bot.id })
       generation.current += 1
       setBots((current) => current?.filter((item) => item.id !== bot.id) ?? current)
       setRoute(null)
       setCustomizing(false)
       setEditing(false)
+      setEditingEnv(false)
       setError(null)
+      setNotice(removed.retainedBrowserProfile ? `Browser profile "${removed.retainedBrowserProfile}" was kept on disk.` : null)
     }
     catch (cause) { setError(message(cause)) }
     finally { setSaving(false) }
@@ -604,7 +868,7 @@ export function Crew({
   }
 
   const head = bot
-    ? <PageHeader title={bot.name} description="Bot triggers, assignments, and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false); setEditing(false); setCreatingTrigger(false); setOpenTriggerRun(null) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
+    ? <PageHeader title={bot.name} description="Bot triggers, assignments, and appearance." back={<button className="settings-back" type="button" onClick={() => { setRoute(null); setCustomizing(false); setEditing(false); setEditingEnv(false); setCreatingTrigger(false); setOpenTriggerRun(null) }}><Icon name="arrow-left" /><span>Crew</span></button>} />
     : <PageHeader
         title="Crew"
         description="Bots you can chat with, automate with triggers, or delegate tasks to."
@@ -613,6 +877,7 @@ export function Crew({
 
   return <div className={`crew-page ${bot ? 'is-bot' : 'is-list'}`}><Panel head={head}>
     {((!creating && error) || (refreshError && bots !== null)) && <div className="panel-state" role="alert">{(!creating && error) || refreshError}{!creating && error && <button className="button" type="button" onClick={() => setError(null)}>Dismiss</button>}</div>}
+    {notice && <div className="panel-state" role="status"><span>{notice}</span><button className="button" type="button" onClick={() => setNotice(null)}>Dismiss</button></div>}
     {bots === null
       ? (refreshError
         ? <div className="panel-state" role="alert">
@@ -727,6 +992,33 @@ export function Crew({
           return <button className="button danger" type="button" onClick={() => void stop()} disabled={saving || stopping}>{stopping ? 'Stopping…' : 'Stop bot'}</button>
         })()}
       </div>}
+      <BotEnvironmentCard
+        bot={bot}
+        options={envOptions}
+        editing={editingEnv}
+        baseline={envBaseline}
+        draft={envDraft}
+        toolFilter={toolFilter}
+        saving={saving}
+        onEdit={() => {
+          setEnvDraftBotId(bot.id)
+          setEnvBaseline(bot.environment)
+          setEnvDraft(envDraftFrom(bot.environment))
+          setToolFilter('')
+          setEditingEnv(true)
+        }}
+        onCancel={() => {
+          setEnvDraftBotId(null)
+          setEnvBaseline(undefined)
+          setEnvDraft(envDraftFrom(bot.environment))
+          setToolFilter('')
+          setEditingEnv(false)
+        }}
+        onChange={setEnvDraft}
+        onToolFilterChange={setToolFilter}
+        onSave={() => void saveEnvironment()}
+        onReset={() => void resetEnvironment()}
+      />
       <div className="crew-section-head">
         <h3>Triggers <span className="crew-count">{botTriggers.length}</span></h3>
         <button
@@ -1084,6 +1376,296 @@ export function Crew({
     onSubmit={() => void createBot()}
   />}
   </div>
+}
+
+function BotEnvironmentCard({
+  bot,
+  options,
+  editing,
+  baseline,
+  draft,
+  toolFilter,
+  saving,
+  onEdit,
+  onCancel,
+  onChange,
+  onToolFilterChange,
+  onSave,
+  onReset,
+}: {
+  bot: CrewBot
+  options: CrewEnvironmentOptions | null
+  editing: boolean
+  baseline: BotEnvironment | undefined
+  draft: EnvDraft
+  toolFilter: string
+  saving: boolean
+  onEdit: () => void
+  onCancel: () => void
+  onChange: (next: EnvDraft) => void
+  onToolFilterChange: (value: string) => void
+  onSave: () => void
+  onReset: () => void
+}) {
+  const summary = envSummaryItems(bot.environment, options)
+  const hasChanges = Object.keys(buildEnvironmentPatch(baseline, draft)).length > 0
+  const currentSelectedProject = baseline?.project ?? bot.environment?.project
+  const providerChoices = [
+    { value: '', label: 'Default' },
+    ...(options?.providers ?? []).map((provider) => ({
+      value: provider.id,
+      label: provider.configured ? provider.name : `${provider.name} (unconfigured)`,
+    })),
+  ]
+  if (draft.provider && !providerChoices.some((item) => item.value === draft.provider)) {
+    providerChoices.push({ value: draft.provider, label: draft.provider })
+  }
+  const effortChoices = [
+    { value: '', label: 'Default' },
+    ...(options?.reasoningEfforts ?? ['low', 'medium', 'high']).map((effort) => ({
+      value: effort,
+      label: effort.charAt(0).toUpperCase() + effort.slice(1),
+    })),
+  ]
+  const projectChoices = [
+    { value: '', label: 'Default' },
+    ...(options?.projects ?? []).map((project) => ({
+      value: project.id,
+      label: project.error ? `${project.name} (unavailable)` : project.name,
+      ...(project.error ? { disabled: project.id !== currentSelectedProject } : {}),
+    })),
+  ]
+  if (draft.project && !projectChoices.some((item) => item.value === draft.project)) {
+    projectChoices.push({ value: draft.project, label: draft.project })
+  }
+  const memoryModes: readonly BotMemoryMode[] = options?.memoryModes ?? ['shared', 'private', 'off']
+  const allTools = unionNames(options?.tools ?? [], draft.toolNames)
+  const toolNeedle = toolFilter.trim().toLowerCase()
+  const visibleTools = toolNeedle ? allTools.filter((name) => name.toLowerCase().includes(toolNeedle)) : allTools
+  const allMcpServers = unionNames(options?.mcpServers ?? [], draft.mcpNames)
+  const showMcp = allMcpServers.length > 0 || bot.environment?.mcpServers !== undefined
+  const allSkills = unionNames(options?.skills ?? [], draft.skillNames)
+  const browserProfiles = options?.browserProfiles ?? []
+
+  if (!editing) {
+    return <section className="crew-env-card" aria-label="Bot environment">
+      <div className="crew-env-head">
+        <h3 className="crew-env-title">Environment</h3>
+        <button className="button crew-env-edit-button" type="button" disabled={saving} onClick={onEdit}>
+          <Icon name="edit" size={14} />
+          <span>Edit</span>
+        </button>
+      </div>
+      {summary.length === 0
+        ? <p className="crew-env-empty">Inherits Milo defaults.</p>
+        : <div className="crew-env-summary">
+            {summary.map((item) => (
+              <span className="crew-env-summary-pill" key={item.label}>
+                <span className="crew-env-summary-key">{item.label}</span>
+                <span className="crew-env-summary-value">{item.value}</span>
+              </span>
+            ))}
+          </div>}
+    </section>
+  }
+
+  return <form className="crew-env-card" aria-label="Edit bot environment" onSubmit={(event) => { event.preventDefault(); onSave() }}>
+    <div className="crew-env-head">
+      <h3 className="crew-env-title">Environment</h3>
+    </div>
+
+    <div className="crew-env-grid">
+      <Field label="Provider">
+        <Select
+          label="Provider"
+          value={draft.provider}
+          onChange={(value) => onChange({ ...draft, provider: value })}
+          choices={providerChoices}
+        />
+      </Field>
+      <Field label="Model">
+        <input
+          value={draft.model}
+          onChange={(event) => onChange({ ...draft, model: event.target.value })}
+          placeholder={draft.provider ? 'Required for selected provider' : 'Default model'}
+        />
+      </Field>
+      <Field label="Reasoning effort">
+        <Select
+          label="Reasoning effort"
+          value={draft.reasoningEffort}
+          onChange={(value) => onChange({ ...draft, reasoningEffort: value })}
+          choices={effortChoices}
+        />
+      </Field>
+      <Field label="Folder">
+        <Select
+          label="Folder"
+          value={draft.project}
+          onChange={(value) => onChange({ ...draft, project: value })}
+          choices={projectChoices}
+        />
+      </Field>
+    </div>
+
+    <div className="crew-env-split">
+      <div className="crew-env-group">
+        <Field label="Browser profile">
+          <input
+            value={draft.browserProfile}
+            onChange={(event) => onChange({ ...draft, browserProfile: event.target.value })}
+            placeholder="e.g. ml-store-1"
+          />
+        </Field>
+        {browserProfiles.length > 0 && <div className="crew-env-chips">
+          {browserProfiles.map((profile) => {
+            const active = draft.browserProfile.trim() === profile
+            return <button
+              key={profile}
+              type="button"
+              aria-pressed={active}
+              className={`crew-env-chip ${active ? 'active' : ''}`}
+              onClick={() => onChange({ ...draft, browserProfile: active ? '' : profile })}
+            >
+              {profile}
+            </button>
+          })}
+        </div>}
+      </div>
+
+      <div className="field">
+        <span>Memory</span>
+        <div className="crew-env-chips">
+          {memoryModes.map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={draft.memory === mode}
+              className={`crew-env-chip ${draft.memory === mode ? 'active' : ''}`}
+              onClick={() => onChange({ ...draft, memory: mode })}
+            >
+              {formatMemoryLabel(mode)}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+
+    <div className="crew-env-group">
+      <div className="crew-env-tools-bar">
+        <Field label="Tools">
+          <Select
+            label="Tools"
+            value={draft.toolsMode}
+            onChange={(value) => onChange({ ...draft, toolsMode: value as EnvDraft['toolsMode'] })}
+            choices={[
+              { value: 'all', label: 'All' },
+              { value: 'allow', label: 'Allow only' },
+              { value: 'deny', label: 'Deny' },
+            ]}
+          />
+        </Field>
+        {draft.toolsMode !== 'all' && (
+          <input
+            type="search"
+            className="crew-env-filter"
+            value={toolFilter}
+            onChange={(event) => onToolFilterChange(event.target.value)}
+            placeholder="Filter tools…"
+            aria-label="Filter tools"
+          />
+        )}
+      </div>
+      {draft.toolsMode !== 'all' && (
+        visibleTools.length === 0
+          ? <span className="crew-env-empty">{allTools.length === 0 ? 'No tools listed.' : 'No tools match.'}</span>
+          : <div className="crew-env-chips crew-env-chips-scroll">
+              {visibleTools.map((tool) => {
+                const active = draft.toolNames.includes(tool)
+                return <button
+                  key={tool}
+                  type="button"
+                  aria-pressed={active}
+                  className={`crew-env-chip is-mono ${active ? 'active' : ''}`}
+                  onClick={() => onChange({ ...draft, toolNames: toggleListValue(draft.toolNames, tool) })}
+                >
+                  {tool}
+                </button>
+              })}
+            </div>
+      )}
+    </div>
+
+    <div className="crew-env-split">
+      {showMcp && <div className="crew-env-group">
+        <Field label="MCP servers">
+          <Select
+            label="MCP servers"
+            value={draft.mcpMode}
+            onChange={(value) => onChange({ ...draft, mcpMode: value as EnvDraft['mcpMode'] })}
+            choices={[
+              { value: 'all', label: 'All' },
+              { value: 'only', label: 'Selected' },
+              { value: 'none', label: 'None' },
+            ]}
+          />
+        </Field>
+        {draft.mcpMode === 'only' && (allMcpServers.length === 0
+          ? <span className="crew-env-empty">No MCP servers configured.</span>
+          : <div className="crew-env-chips">
+              {allMcpServers.map((server) => {
+                const active = draft.mcpNames.includes(server)
+                return <button
+                  key={server}
+                  type="button"
+                  aria-pressed={active}
+                  className={`crew-env-chip is-mono ${active ? 'active' : ''}`}
+                  onClick={() => onChange({ ...draft, mcpNames: toggleListValue(draft.mcpNames, server) })}
+                >
+                  {server}
+                </button>
+              })}
+            </div>)}
+      </div>}
+
+      <div className="crew-env-group">
+        <Field label="Skills">
+          <Select
+            label="Skills"
+            value={draft.skillsMode}
+            onChange={(value) => onChange({ ...draft, skillsMode: value as EnvDraft['skillsMode'] })}
+            choices={[
+              { value: 'all', label: 'All' },
+              { value: 'only', label: 'Selected' },
+              { value: 'none', label: 'None' },
+            ]}
+          />
+        </Field>
+        {draft.skillsMode === 'only' && (allSkills.length === 0
+          ? <span className="crew-env-empty">No skills installed.</span>
+          : <div className="crew-env-chips">
+              {allSkills.map((skill) => {
+                const active = draft.skillNames.includes(skill)
+                return <button
+                  key={skill}
+                  type="button"
+                  aria-pressed={active}
+                  className={`crew-env-chip is-mono ${active ? 'active' : ''}`}
+                  onClick={() => onChange({ ...draft, skillNames: toggleListValue(draft.skillNames, skill) })}
+                >
+                  {skill}
+                </button>
+              })}
+            </div>)}
+      </div>
+    </div>
+
+    <div className="crew-env-actions">
+      <button className="button primary" type="submit" disabled={saving || !hasChanges}>Save environment</button>
+      <button className="button" type="button" disabled={saving} onClick={onCancel}>Cancel</button>
+      <button className="button crew-env-reset-button" type="button" disabled={saving || !bot.environment} onClick={onReset}>Reset to defaults</button>
+    </div>
+  </form>
 }
 
 function NewBotDrawer({

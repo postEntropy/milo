@@ -113,6 +113,8 @@ export interface Memory {
    * for its age.
    */
   prune(scope: MemoryScope): Promise<{ dropped: number; folded: number }>
+  /** Deletes all notes stored under a scope (used when removing a Crew bot). */
+  deleteScope?(scope: MemoryScope): Promise<number>
 }
 
 /**

@@ -81,6 +81,8 @@ export function createMcpTools(
     tools.push({
       name,
       description: describe(source.server, definition),
+      mcpServer: source.server,
+      mcpTool: definition.name,
       // The server's schema is what the model is shown. The zod schema below is
       // only Milo's own gate — an MCP tool takes an object, and the server is the
       // authority on everything inside it.

@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { errorMessage } from '../../util/errors.js'
+import { validateTriggerForBot, validateTriggerSensorForBot } from '../bot-environment.js'
 import { parseWhen, ROUTINE_GATEWAYS, type RoutineGateway, type RoutineTarget } from '../routines.js'
 import {
   describeTriggerSource,
@@ -188,6 +189,29 @@ function needsTriggerConfirmation(rawArgs: unknown): boolean {
   return false
 }
 
+function redactTriggerForModel(
+  view: ReturnType<typeof toTriggerView>,
+  botMemory?: string,
+): ReturnType<typeof toTriggerView> {
+  const botRestricted = botMemory === 'private' || botMemory === 'off'
+  const needsRedact =
+    botRestricted ||
+    view.runs.some((run) => run.memoryMode === 'private' || run.memoryMode === 'off')
+  if (!needsRedact) return view
+  return {
+    ...view,
+    runs: view.runs.map((run) => {
+      const restricted = botRestricted || run.memoryMode === 'private' || run.memoryMode === 'off'
+      if (!restricted) return run
+      const { report: _report, ...rest } = run
+      return {
+        ...rest,
+        eventSummary: '[redacted private trigger run]',
+      }
+    }),
+  }
+}
+
 export const botTriggerTool: Tool<BotTriggerArgs> = {
   name: 'bot_trigger',
   description:
@@ -201,7 +225,9 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
     }
     try {
       if (args.action === 'list') {
-        const items = ctx.triggers.list(args.botId ? { botId: args.botId } : undefined).map(toTriggerView)
+        const items = ctx.triggers
+          .list(args.botId ? { botId: args.botId } : undefined)
+          .map((trigger) => redactTriggerForModel(toTriggerView(trigger), ctx.crew?.get(trigger.botId)?.environment?.memory))
         return { content: items.length ? JSON.stringify(items) : 'No bot triggers yet.' }
       }
 
@@ -212,9 +238,20 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
           if (!ctx.testTriggerSource) {
             return { content: 'Testing trigger sources is not available in this session.', isError: true }
           }
-          const projectCwd = existing.project ? ctx.resolveProjectPath?.(existing.project) : undefined
-          const outcome = await ctx.testTriggerSource(existing.source as TriggerSource, {
-            cwd: projectCwd ?? ctx.cwd,
+          const bot = ctx.crew?.get(existing.botId)
+          const sensorCheck = validateTriggerSensorForBot(bot, existing.source as TriggerSource, {
+            project: existing.project,
+            resolveProjectPath: ctx.resolveProjectPath,
+            resolveMcpToolName: ctx.resolveMcpToolName,
+          })
+          if (!sensorCheck.ok) {
+            return { content: `Trigger test failed: ${sensorCheck.error}`, isError: true }
+          }
+          const testSource = existing.source.kind === 'command' && sensorCheck.value.cwd
+            ? { ...existing.source, cwd: sensorCheck.value.cwd }
+            : (existing.source as TriggerSource)
+          const outcome = await ctx.testTriggerSource(testSource, {
+            cwd: sensorCheck.value.cwd ?? ctx.cwd,
             signal: ctx.signal,
             maxEvents: 5,
           })
@@ -227,8 +264,30 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
         if (!ctx.testTriggerSource) {
           return { content: 'Testing trigger sources is not available in this session.', isError: true }
         }
-        const outcome = await ctx.testTriggerSource(built.source, {
-          cwd: ctx.cwd,
+        const bot = args.botId?.trim() ? ctx.crew?.get(args.botId.trim()) : undefined
+        if (args.botId?.trim() && ctx.crew && !bot) {
+          return { content: 'No Crew bot has that id. Use crew list or create first.', isError: true }
+        }
+        let testCwd = ctx.cwd
+        let testSource: NewTriggerSource = built.source
+        if (bot || built.source.kind === 'command') {
+          const sensorCheck = validateTriggerSensorForBot(bot, built.source, {
+            project: ctx.projectId,
+            resolveProjectPath: ctx.resolveProjectPath,
+            resolveMcpToolName: ctx.resolveMcpToolName,
+          })
+          if (!sensorCheck.ok) {
+            return { content: `Trigger test failed: ${sensorCheck.error}`, isError: true }
+          }
+          if (sensorCheck.value.cwd) {
+            testCwd = sensorCheck.value.cwd
+            if (built.source.kind === 'command') {
+              testSource = { ...built.source, cwd: sensorCheck.value.cwd }
+            }
+          }
+        }
+        const outcome = await ctx.testTriggerSource(testSource, {
+          cwd: testCwd,
           signal: ctx.signal,
           maxEvents: 5,
         })
@@ -254,6 +313,21 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
         }
         const built = buildSource(args)
         if (!built.ok) return { content: built.error, isError: true }
+        const botCheck = validateTriggerForBot(
+          bot,
+          { source: built.source, allow: args.allow ?? [], project: ctx.projectId },
+          { resolveProjectPath: ctx.resolveProjectPath, resolveMcpToolName: ctx.resolveMcpToolName },
+        )
+        if (!botCheck.ok) {
+          return { content: botCheck.error, isError: true }
+        }
+        const excludedByBot = ctx.findExcludedBotTools ? ctx.findExcludedBotTools(args.botId.trim(), args.allow ?? []) : []
+        if (excludedByBot.length > 0) {
+          return {
+            content: `Bot "${bot?.name ?? args.botId.trim()}" excludes requested allow tools: ${excludedByBot.join(', ')}. Update the bot's environment or remove them from allow.`,
+            isError: true,
+          }
+        }
         const destination = resolveTarget(args, ctx.origin)
         if (!destination) {
           return { content: 'Provide gateway and chatId together, or use gateway "none".', isError: true }
@@ -294,11 +368,34 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
       if (args.action === 'show') {
         const trigger = ctx.triggers.get(id)
         return trigger
-          ? { content: JSON.stringify(toTriggerView(trigger)) }
+          ? { content: JSON.stringify(redactTriggerForModel(toTriggerView(trigger), ctx.crew?.get(trigger.botId)?.environment?.memory)) }
           : { content: 'No trigger has that id.', isError: true }
       }
 
       if (args.action === 'pause' || args.action === 'resume') {
+        if (args.action === 'resume') {
+          const existing = ctx.triggers.get(id)
+          if (existing) {
+            const bot = ctx.crew?.get(existing.botId)
+            const botCheck = validateTriggerForBot(
+              bot,
+              { source: existing.source as TriggerSource, allow: existing.allow, project: existing.project },
+              { resolveProjectPath: ctx.resolveProjectPath, resolveMcpToolName: ctx.resolveMcpToolName },
+            )
+            if (!botCheck.ok) {
+              return { content: `Cannot resume trigger "${existing.name}": ${botCheck.error}`, isError: true }
+            }
+            if (ctx.findExcludedBotTools && existing.allow.length > 0) {
+              const excludedByBot = ctx.findExcludedBotTools(existing.botId, existing.allow)
+              if (excludedByBot.length > 0) {
+                return {
+                  content: `Cannot resume trigger "${existing.name}": bot "${bot?.name ?? existing.botId}" excludes granted tools: ${excludedByBot.join(', ')}. Update the trigger's allow list or the bot's environment first.`,
+                  isError: true,
+                }
+              }
+            }
+          }
+        }
         const updated = await ctx.triggers.setEnabled(id, args.action === 'resume')
         return {
           content: `${args.action === 'resume' ? 'Resumed' : 'Paused'} trigger "${updated.name}" (${updated.id}).`,
@@ -333,6 +430,31 @@ export const botTriggerTool: Tool<BotTriggerArgs> = {
         const built = buildSource(args)
         if (!built.ok) return { content: built.error, isError: true }
         nextSource = built.source
+      }
+      const existing = ctx.triggers.get(id)
+      if (existing) {
+        const bot = ctx.crew?.get(existing.botId)
+        const nextAllow = args.allow ?? existing.allow
+        const sourceToCheck = (nextSource ?? existing.source) as TriggerSource | NewTriggerSource
+        if (args.allow !== undefined || nextSource !== undefined || args.enabled === true) {
+          const botCheck = validateTriggerForBot(
+            bot,
+            { source: sourceToCheck, allow: nextAllow, project: existing.project },
+            { resolveProjectPath: ctx.resolveProjectPath, resolveMcpToolName: ctx.resolveMcpToolName },
+          )
+          if (!botCheck.ok) {
+            return { content: botCheck.error, isError: true }
+          }
+          if (ctx.findExcludedBotTools && nextAllow.length > 0) {
+            const excludedByBot = ctx.findExcludedBotTools(existing.botId, nextAllow)
+            if (excludedByBot.length > 0) {
+              return {
+                content: `Bot "${bot?.name ?? existing.botId}" excludes requested allow tools: ${excludedByBot.join(', ')}. Update the bot's environment or remove them from allow.`,
+                isError: true,
+              }
+            }
+          }
+        }
       }
       let nextTarget: RoutineTarget | undefined
       if (args.gateway !== undefined || args.chatId !== undefined) {

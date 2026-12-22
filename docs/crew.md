@@ -21,13 +21,31 @@ updates its avatar, `/crew stop <id>` requests a stop, `/crew guide <id> <text>`
 guidance for its next step, `/crew keep <id>` promotes an archived task bot to stay in
 the active Crew list, `/crew triggers [botId]` lists triggers,
 `/crew trigger pause|resume|test|remove <id>` inspects or controls a trigger, and
-`/crew remove <id>` deletes a bot, its triggers, and its history once it is no longer running.
+`/crew remove <id>` deletes a bot, its triggers, its assignment history, and its private saved
+memory once it is no longer running (while keeping any named browser profile on disk).
 Stopping one bot does not stop its parent Session. Renaming a bot changes its name for
 every surface and future assignment. Bots support up to 50 assignments each, names up to 120
 characters, handles up to 40 characters, standing instructions up to 8,000 characters, guidance up
 to 4,000 characters, and carry up to 5 prior reports (8,000 characters) for continuity. The `crew`
 tool supports `list`, `show`, `create`, `update`, `rename`, `avatar`, `stop`, `guide`, `keep`,
 `remove`, `providers` and `models`.
+
+## Bot environment
+
+Each bot can carry an optional `environment` override on its profile. Any field left unset
+inherits Milo's defaults:
+
+- `provider` / `model` / `reasoningEffort` — pin the bot to a configured provider, model id, and effort level (`provider` requires `model`). Explicit Session model overrides take precedence over bot defaults.
+- `browserProfile` — isolate the bot in a named browser profile (1–32 lowercase letters, digits, or hyphens, starting with a letter; `default` is reserved). Removing a bot keeps the profile directory on disk and reports it back to the user.
+- `tools` — restrict tools with `{ mode: 'all' }`, `{ mode: 'allow', names: [...] }`, or `{ mode: 'deny', names: [...] }`.
+- `mcpServers` — restrict MCP servers to a list of names (`[]` disables all MCP servers).
+- `skills` — restrict skills with `{ mode: 'all' }`, `{ mode: 'only', names: [...] }`, or `{ mode: 'none' }`.
+- `project` — bind the bot to a registered folder/project id. Existing folder confinement takes precedence over bot defaults.
+- `memory` — choose `shared` (default), `private`, or `off`. Removing a bot also deletes its private saved memory.
+
+Edit a bot's environment with `/crew env <id> ...` (for example `/crew env <id> browser=work memory=private`
+or `/crew env <id> clear`) on the terminal and chat gateways, via the `crew` tool's `update` action,
+or from the **Environment** card on the bot's page on the web and iPhone.
 
 ## Background subagents
 

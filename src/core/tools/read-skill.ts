@@ -23,7 +23,7 @@ export type SkillArgs = z.infer<typeof schema>
  * `read_file` returns a file's, and a bare noun reads as anything but "call me
  * to see this" — the model reached for `read_file` on the real path instead.
  */
-export function createReadSkillTool(skills: SkillLibrary): Tool<SkillArgs> {
+export function createReadSkillTool(skills: Pick<SkillLibrary, 'list' | 'find'>): Tool<SkillArgs> {
   return {
     name: 'read_skill',
     description:

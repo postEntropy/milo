@@ -158,6 +158,7 @@ export class MemorySessionStore implements SessionStore {
       ...(source.project ? { project: source.project } : {}),
       ...(source.browserProfile ? { browserProfile: source.browserProfile } : {}),
       ...(source.botId ? { botId: source.botId } : {}),
+      ...(source.privateMemory ? { privateMemory: true } : {}),
     }
     this.records.set(id, record)
     return structuredClone(record)

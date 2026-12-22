@@ -1,3 +1,4 @@
+import { validateTriggerForBot, validateTriggerSensorForBot } from '../../../core/bot-environment.js'
 import type { AgentRuntime } from '../../../core/runtime.js'
 import { parseWhen, ROUTINE_GATEWAYS, type RoutineGateway, type RoutineTarget } from '../../../core/routines.js'
 import { GRANTABLE_ROUTINE_TOOLS, unknownGrantableTools } from '../../../core/tools/index.js'
@@ -37,6 +38,16 @@ export class WebTriggerSettings {
     const maxEventsPerTick = parseMaxEvents(body.maxEventsPerTick)
     const enabled = typeof body.enabled === 'boolean' ? body.enabled : true
     const project = optionalText(body.project)
+    const bot = this.runtime.crew?.get(botId)
+    const botCheck = validateTriggerForBot(
+      bot,
+      { source, allow, project },
+      {
+        registry: this.runtime.registry,
+        resolveProjectPath: (id) => this.runtime.resolveProjectPath(id),
+      },
+    )
+    if (!botCheck.ok) throw new Error(botCheck.error)
 
     const created = await store.create({
       botId,
@@ -81,6 +92,24 @@ export class WebTriggerSettings {
         ? undefined
         : parseMaxEvents(body.maxEventsPerTick)
 
+    const existing = store.get(id)
+    if (existing) {
+      const bot = this.runtime.crew?.get(existing.botId)
+      const nextSource = source ?? (existing.source as TriggerSource)
+      const nextAllow = allow ?? existing.allow
+      if (source !== undefined || allow !== undefined || enabled === true) {
+        const botCheck = validateTriggerForBot(
+          bot,
+          { source: nextSource, allow: nextAllow, project: existing.project },
+          {
+            registry: this.runtime.registry,
+            resolveProjectPath: (projectId) => this.runtime.resolveProjectPath(projectId),
+          },
+        )
+        if (!botCheck.ok) throw new Error(botCheck.error)
+      }
+    }
+
     const updated = await store.update(id, {
       ...(name !== undefined ? { name } : {}),
       ...(source !== undefined ? { source } : {}),
@@ -104,6 +133,21 @@ export class WebTriggerSettings {
     if (!id || (body.action !== 'pause' && body.action !== 'resume')) {
       throw new Error('Provide a trigger id and choose pause or resume.')
     }
+    if (body.action === 'resume') {
+      const existing = store.get(id)
+      if (existing) {
+        const bot = this.runtime.crew?.get(existing.botId)
+        const botCheck = validateTriggerForBot(
+          bot,
+          { source: existing.source as TriggerSource, allow: existing.allow, project: existing.project },
+          {
+            registry: this.runtime.registry,
+            resolveProjectPath: (projectId) => this.runtime.resolveProjectPath(projectId),
+          },
+        )
+        if (!botCheck.ok) throw new Error(botCheck.error)
+      }
+    }
     const updated = await store.setEnabled(id, body.action === 'resume')
     return toTriggerView(updated)
   }
@@ -114,15 +158,43 @@ export class WebTriggerSettings {
     if (id && body.sourceKind === undefined) {
       const existing = store.get(id)
       if (!existing) throw new Error('No trigger has that id.')
-      const projectPath = existing.project ? this.runtime.resolveProjectPath(existing.project) : undefined
-      return this.runtime.testTriggerSource(existing.source as TriggerSource, {
-        cwd: projectPath ?? this.cwd,
+      const bot = this.runtime.crew?.get(existing.botId)
+      const sensorCheck = validateTriggerSensorForBot(bot, existing.source as TriggerSource, {
+        project: existing.project,
+        resolveProjectPath: (projectId) => this.runtime.resolveProjectPath(projectId),
+        registry: this.runtime.registry,
+      })
+      if (!sensorCheck.ok) throw new Error(sensorCheck.error)
+      const testSource = existing.source.kind === 'command' && sensorCheck.value.cwd
+        ? { ...existing.source, cwd: sensorCheck.value.cwd }
+        : (existing.source as TriggerSource)
+      return this.runtime.testTriggerSource(testSource, {
+        cwd: sensorCheck.value.cwd ?? this.cwd,
         maxEvents: 5,
       })
     }
     const source = parseSource(body)
-    return this.runtime.testTriggerSource(source, {
-      cwd: this.cwd,
+    const botId = optionalText(body.botId)
+    const bot = botId ? this.runtime.crew?.get(botId) : undefined
+    const project = optionalText(body.project)
+    let testCwd = this.cwd
+    let testSource: NewTriggerSource = source
+    if (bot || source.kind === 'command') {
+      const sensorCheck = validateTriggerSensorForBot(bot, source, {
+        project,
+        resolveProjectPath: (projectId) => this.runtime.resolveProjectPath(projectId),
+        registry: this.runtime.registry,
+      })
+      if (!sensorCheck.ok) throw new Error(sensorCheck.error)
+      if (sensorCheck.value.cwd) {
+        testCwd = sensorCheck.value.cwd
+        if (source.kind === 'command') {
+          testSource = { ...source, cwd: sensorCheck.value.cwd }
+        }
+      }
+    }
+    return this.runtime.testTriggerSource(testSource, {
+      cwd: testCwd,
       maxEvents: 5,
     })
   }

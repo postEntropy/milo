@@ -14,7 +14,7 @@ import { tokenSource } from './google/access.js'
 import { googleState } from './google/state.js'
 import { JobManager } from './jobs/index.js'
 import { createMcpServers } from './mcp/servers.js'
-import { createMemory, embeddingKey, installMemory, INSTALL_SCOPE, TurnIndex } from './memory/index.js'
+import { createMemory, embeddingKey, installMemory, INSTALL_SCOPE, TurnIndex, type MemoryScope } from './memory/index.js'
 import { engineOnDemand } from './memory/provision.js'
 import {
   addRoutine,
@@ -208,16 +208,18 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
   // The facts store, built once: handed to the runtime below and swept on the way
   // in, beside the sessions. The key is only resolved when it is wanted — a key
   // Milo never needs is a file it does not have to read.
-  const memory = installMemory(
-    createMemory(loaded.config.memory, memoryDir(), {
-      traces: traces ?? undefined,
-      apiKey:
-        loaded.config.memory.embedding?.provider === 'openrouter'
-          ? embeddingKey(loaded.config, auth)
-          : undefined,
-    }),
-    turns,
-  )
+  const rawMemory = createMemory(loaded.config.memory, memoryDir(), {
+    traces: traces ?? undefined,
+    apiKey:
+      loaded.config.memory.embedding?.provider === 'openrouter'
+        ? embeddingKey(loaded.config, auth)
+        : undefined,
+  })
+  const memory = installMemory(rawMemory, turns)
+  const memoryForScope = (scope: MemoryScope, options?: { includeTurns?: boolean }) =>
+    installMemory(rawMemory, options?.includeTurns === false ? undefined : turns, scope)
+  const deleteMemoryScope = (scope: MemoryScope) =>
+    rawMemory.deleteScope ? rawMemory.deleteScope(scope) : Promise.resolve(0)
 
   // The sweep that keeps the store honest: a note that is not a fact, and a note
   // that is the same fact in another wording, go. Not waited for, like the session
@@ -279,6 +281,8 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
     jobs,
     keepSnapshots: loaded.config.browser.keepSnapshots,
     memory,
+    memoryForScope,
+    deleteMemoryScope,
     recallLimit: loaded.config.memory.recallLimit,
     derive: loaded.config.memory.derive,
     store,
