@@ -350,7 +350,7 @@ struct ChatView: View {
             accessibleSurface = open ? .panel : .sessionsButton
         }
         .sessionDelete(deleteSession, isPresented: $deleting)
-        .overlay(alignment: .top) { MiloNoteToast(topPadding: topbarHeight + MiloTheme.Space.two) }
+        .overlay(alignment: .top) { MiloNoteToast(edge: .top, padding: topbarHeight + MiloTheme.Space.two) }
         .animation(reduceMotion ? nil : Self.lidMove, value: rest)
         // The panel's own motion, in one place: the control that raises a panel and the layer
         // that dismisses it then cannot animate apart. Opening blooms with a gentle bounce;

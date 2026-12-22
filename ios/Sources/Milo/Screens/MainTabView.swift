@@ -77,6 +77,11 @@ struct MainTabView: View {
                 .padding(.top, -200)
                 .padding(.bottom, showsTabBar ? 0 : -200)
             }
+            .overlay(alignment: .bottom) {
+                if selectedTab != .chat, !settings {
+                    MiloNoteToast(edge: .bottom, padding: showsTabBar ? MiloTheme.Space.two : MiloTheme.Space.four)
+                }
+            }
 
             if showsTabBar {
                 minimalTabBar
@@ -94,11 +99,6 @@ struct MainTabView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             keyboardVisible = false
-        }
-        .overlay(alignment: .top) {
-            if selectedTab != .chat, !settings {
-                MiloNoteToast(topPadding: 52)
-            }
         }
         .sheet(isPresented: $settings) {
             SettingsView(account: account) {

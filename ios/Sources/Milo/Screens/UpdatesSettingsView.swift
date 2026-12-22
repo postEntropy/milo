@@ -8,6 +8,7 @@ import UIKit
  */
 struct UpdatesSettingsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var overview: UpdateOverview?
     @State private var loading = false
     @State private var checking = false
@@ -16,6 +17,7 @@ struct UpdatesSettingsView: View {
     @State private var reconnecting = false
     @State private var reconnectStartedAt: Date?
     @State private var lastPhase: String?
+    @State private var lastNotifiedRunId: String?
     @State private var errorMessage: String?
     @State private var now = Date()
     @State private var progressExpanded = false
@@ -24,6 +26,13 @@ struct UpdatesSettingsView: View {
     @State private var confirmRebuild = false
     @State private var confirmRollback = false
     @State private var pollTask: Task<Void, Never>?
+    @State private var successTrigger = 0
+    @State private var failureTrigger = 0
+    @State private var checkTrigger = 0
+    @State private var completionFlash = false
+    @State private var completionRingScale: CGFloat = 1
+    @State private var completionRingOpacity: Double = 0
+    @State private var runningPulse = false
 
     private let reconnectWindow: TimeInterval = 90
     private let pollInterval: Duration = .milliseconds(750)
@@ -199,6 +208,7 @@ struct UpdatesSettingsView: View {
 
                     if let run, !run.steps.isEmpty {
                         pipelineCard(run)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                     }
 
                     if hasIncoming, !isRunning, let check = overview?.lastCheck, !check.commits.isEmpty {
@@ -209,6 +219,7 @@ struct UpdatesSettingsView: View {
                             fromCommit: check.currentCommit,
                             toCommit: check.remoteCommit
                         )
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     } else if !hasIncoming, isRecentSuccess, let run, !run.commits.isEmpty {
                         commitsCard(
                             title: "INSTALLED CHANGES",
@@ -217,6 +228,7 @@ struct UpdatesSettingsView: View {
                             fromCommit: run.fromCommit,
                             toCommit: run.toCommit
                         )
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
 
                     maintenanceCard
@@ -264,6 +276,12 @@ struct UpdatesSettingsView: View {
             guard !isRunning else { return }
             Task { await fetchStatus(fromPoll: false) }
         }
+        .onChange(of: isRunning) { _, active in
+            updateRunningPulse(active)
+        }
+        .sensoryFeedback(.success, trigger: successTrigger)
+        .sensoryFeedback(.error, trigger: failureTrigger)
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.5), trigger: checkTrigger)
         .confirmationDialog("Rebuild current commit?", isPresented: $confirmRebuild, titleVisibility: .visible) {
             Button("Rebuild") {
                 Task { await startUpdate(force: true) }
@@ -299,17 +317,21 @@ struct UpdatesSettingsView: View {
                         Text(heroTitle)
                             .font(MiloTheme.Text.body.weight(.semibold))
                             .foregroundStyle(MiloTheme.foreground)
+                            .contentTransition(.opacity)
                         if isRunning {
                             Text("\(Int((progressFraction * 100).rounded()))%")
                                 .font(MiloTheme.Text.mono.weight(.semibold))
                                 .foregroundStyle(heroTone.tint)
                                 .monospacedDigit()
+                                .contentTransition(.numericText())
+                                .transition(.opacity)
                         }
                     }
                     Text(heroSubtitle)
                         .font(MiloTheme.Text.small)
                         .foregroundStyle(MiloTheme.muted)
                         .fixedSize(horizontal: false, vertical: true)
+                        .contentTransition(.opacity)
                 }
                 Spacer(minLength: 0)
             }
@@ -318,8 +340,11 @@ struct UpdatesSettingsView: View {
                 UpdateProgressBar(
                     progress: progressFraction,
                     tint: heroTone.tint,
-                    animated: isRunning
+                    animated: isRunning,
+                    completionToken: successTrigger,
+                    reduceMotion: reduceMotion
                 )
+                .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
             }
 
             heroActions
@@ -364,13 +389,30 @@ struct UpdatesSettingsView: View {
     }
 
     private var markShell: some View {
-        ZStack(alignment: .bottomTrailing) {
-            RoundedRectangle(cornerRadius: MiloTheme.Radius.md, style: .continuous)
-                .fill(MiloTheme.surfaceRaised)
-                .frame(width: 50, height: 50)
-                .overlay {
-                    MiloMark(size: 26)
+        let badgeSize: CGFloat = isRecentSuccess ? 20 : 18
+        return ZStack(alignment: .bottomTrailing) {
+            ZStack {
+                if isRunning && !reduceMotion {
+                    RoundedRectangle(cornerRadius: MiloTheme.Radius.md, style: .continuous)
+                        .fill(heroTone.tint.opacity(runningPulse ? 0.0 : 0.22))
+                        .frame(width: 50, height: 50)
+                        .scaleEffect(runningPulse ? 1.32 : 1.0)
                 }
+
+                if completionRingOpacity > 0 && !reduceMotion {
+                    RoundedRectangle(cornerRadius: MiloTheme.Radius.md, style: .continuous)
+                        .fill(MiloTheme.success.opacity(completionRingOpacity * 0.28))
+                        .frame(width: 50, height: 50)
+                        .scaleEffect(completionRingScale)
+                }
+
+                RoundedRectangle(cornerRadius: MiloTheme.Radius.md, style: .continuous)
+                    .fill(MiloTheme.surfaceRaised)
+                    .frame(width: 50, height: 50)
+                    .overlay {
+                        MiloMark(size: 26)
+                    }
+            }
 
             if isRunning {
                 Circle()
@@ -382,18 +424,24 @@ struct UpdatesSettingsView: View {
                             .tint(MiloTheme.accentOn)
                     }
                     .offset(x: 4, y: 4)
+                    .transition(.scale.combined(with: .opacity))
             } else if heroTone == .success || heroTone == .ready || heroTone == .error {
                 let symbol = heroTone == .success ? "checkmark" : heroTone == .ready ? "arrow.down" : "xmark"
                 Circle()
                     .fill(heroTone.tint)
-                    .frame(width: 18, height: 18)
+                    .frame(width: badgeSize, height: badgeSize)
                     .overlay {
                         Image(systemName: symbol)
-                            .font(.system(size: 9, weight: .bold))
+                            .font(.system(size: isRecentSuccess ? 10 : 9, weight: .bold))
                             .foregroundStyle(heroTone == .ready ? MiloTheme.accentOn : Color.white)
+                            .symbolEffect(.bounce, value: heroTone == .success ? successTrigger : failureTrigger)
                     }
                     .offset(x: 4, y: 4)
+                    .transition(.scale.combined(with: .opacity))
             }
+        }
+        .onAppear {
+            updateRunningPulse(isRunning)
         }
     }
 
@@ -428,7 +476,7 @@ struct UpdatesSettingsView: View {
                 .disabled(launching)
             }
 
-            let isPrimaryCheck = !hasIncoming && !isFinishedFailed
+            let isPrimaryCheck = !hasIncoming && !isFinishedFailed && !isRecentSuccess
             Button {
                 Task { await checkNow() }
             } label: {
@@ -561,7 +609,11 @@ struct UpdatesSettingsView: View {
                         }
                     }
                 } label: {
-                    HStack {
+                    HStack(spacing: MiloTheme.Space.two) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(MiloTheme.Text.base)
+                            .foregroundStyle(MiloTheme.success)
+                            .symbolEffect(.bounce, value: successTrigger)
                         Text(run.mode == "rollback" ? "Last rollback" : "Last update")
                             .font(MiloTheme.Text.base.weight(.medium))
                             .foregroundStyle(MiloTheme.foreground)
@@ -969,9 +1021,64 @@ struct UpdatesSettingsView: View {
         switch tone {
         case .neutral, .running: return MiloTheme.surface
         case .ready: return MiloTheme.accent.opacity(0.08)
-        case .success: return MiloTheme.success.opacity(0.08)
+        case .success:
+            if completionFlash { return MiloTheme.success.opacity(0.20) }
+            return isRecentSuccess ? MiloTheme.success.opacity(0.11) : MiloTheme.success.opacity(0.08)
         case .error: return MiloTheme.danger.opacity(0.08)
         case .warn: return MiloTheme.warning.opacity(0.09)
+        }
+    }
+
+    private func updateRunningPulse(_ active: Bool) {
+        guard active && !reduceMotion else {
+            runningPulse = false
+            return
+        }
+        runningPulse = false
+        withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) {
+            runningPulse = true
+        }
+    }
+
+    private func triggerCompletionFeedback(for run: UpdateProgressSnapshot) {
+        guard run.id != lastNotifiedRunId else { return }
+        lastNotifiedRunId = run.id
+
+        if run.phase == "succeeded" {
+            successTrigger += 1
+            let message: String
+            if run.outcome == "up-to-date" {
+                message = "Milo is already up to date."
+            } else {
+                let action = UpdateFormatting.outcomeLabel(run.outcome)
+                if run.restartRequired == true {
+                    message = "\(action) on disk. Restart milo serve to load it."
+                } else if let commit = run.toCommit {
+                    message = "\(action) to \(commit)."
+                } else {
+                    message = "\(action)."
+                }
+            }
+            model.showNote(message, failed: false)
+
+            guard !reduceMotion else { return }
+            completionFlash = true
+            completionRingScale = 1.0
+            completionRingOpacity = 0.85
+            withAnimation(.easeOut(duration: 0.85)) {
+                completionRingScale = 1.55
+                completionRingOpacity = 0
+            }
+            Task {
+                try? await Task.sleep(for: .milliseconds(900))
+                withAnimation(.easeOut(duration: 0.55)) {
+                    completionFlash = false
+                }
+            }
+        } else if run.phase == "failed" {
+            failureTrigger += 1
+            let message = run.mode == "rollback" ? "Rollback failed." : "Update failed."
+            model.showNote(message, failed: true)
         }
     }
 
@@ -1001,15 +1108,31 @@ struct UpdatesSettingsView: View {
     private func fetchStatus(fromPoll: Bool) async -> UpdateOverview? {
         do {
             let next = try await model.loadUpdateStatus()
-            reconnectStartedAt = nil
-            reconnecting = false
-            errorMessage = nil
+            let wasReconnecting = reconnecting
             let prevPhase = lastPhase
             let nextPhase = next.run?.phase
-            lastPhase = nextPhase
-            overview = next
-            if nextPhase == "failed" { logExpanded = true }
-            if (prevPhase == "running" || prevPhase == "restarting") && (nextPhase == "succeeded" || nextPhase == "failed") {
+            let finishedFromActive = (prevPhase == "running" || prevPhase == "restarting" || wasReconnecting)
+                && (nextPhase == "succeeded" || nextPhase == "failed")
+
+            let applyState = {
+                reconnectStartedAt = nil
+                reconnecting = false
+                errorMessage = nil
+                lastPhase = nextPhase
+                overview = next
+                if nextPhase == "failed" { logExpanded = true }
+            }
+
+            if finishedFromActive && !reduceMotion {
+                withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                    applyState()
+                }
+            } else {
+                applyState()
+            }
+
+            if finishedFromActive, let finishedRun = next.run {
+                triggerCompletionFeedback(for: finishedRun)
                 await model.loadSettings()
             }
             return next
@@ -1081,20 +1204,30 @@ struct UpdatesSettingsView: View {
         defer { checking = false }
         do {
             let result = try await model.checkForUpdates()
-            if let current = overview {
-                overview = UpdateOverview(
-                    installed: current.installed,
-                    service: current.service,
-                    canUpdate: current.canUpdate,
-                    disabledReason: current.disabledReason,
-                    canRollback: current.canRollback,
-                    rollbackTarget: current.rollbackTarget,
-                    active: current.active,
-                    run: current.run,
-                    lastCheck: result,
-                    checkIntervalMinutes: current.checkIntervalMinutes
-                )
+            let applyCheck = {
+                if let current = overview {
+                    overview = UpdateOverview(
+                        installed: current.installed,
+                        service: current.service,
+                        canUpdate: current.canUpdate,
+                        disabledReason: current.disabledReason,
+                        canRollback: current.canRollback,
+                        rollbackTarget: current.rollbackTarget,
+                        active: current.active,
+                        run: current.run,
+                        lastCheck: result,
+                        checkIntervalMinutes: current.checkIntervalMinutes
+                    )
+                }
             }
+            if reduceMotion {
+                applyCheck()
+            } else {
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
+                    applyCheck()
+                }
+            }
+            checkTrigger += 1
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
@@ -1161,7 +1294,11 @@ private struct UpdateProgressBar: View {
     let progress: Double
     let tint: Color
     let animated: Bool
+    let completionToken: Int
+    let reduceMotion: Bool
     @State private var shimmerPhase: CGFloat = -1
+    @State private var completionSweepPhase: CGFloat = -1
+    @State private var showCompletionSweep = false
 
     var body: some View {
         GeometryReader { geo in
@@ -1175,7 +1312,7 @@ private struct UpdateProgressBar: View {
                     .fill(tint)
                     .frame(width: max(width, 8), height: 6)
                     .overlay {
-                        if animated {
+                        if animated && !reduceMotion {
                             LinearGradient(
                                 stops: [
                                     .init(color: .clear, location: 0),
@@ -1188,27 +1325,55 @@ private struct UpdateProgressBar: View {
                             .frame(width: max(width * 0.6, 40))
                             .offset(x: shimmerPhase * max(width, 80))
                             .clipShape(Capsule())
+                        } else if showCompletionSweep && !reduceMotion {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0),
+                                    .init(color: .white.opacity(0.65), location: 0.5),
+                                    .init(color: .clear, location: 1),
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(width: max(geo.size.width * 0.45, 56))
+                            .offset(x: completionSweepPhase * max(geo.size.width, 120))
+                            .clipShape(Capsule())
                         }
                     }
-                    .animation(.easeOut(duration: 0.35), value: progress)
+                    .clipShape(Capsule())
+                    .animation(.easeOut(duration: 0.42), value: progress)
+                    .animation(.easeInOut(duration: 0.3), value: tint)
             }
         }
         .frame(height: 6)
         .onAppear {
-            if animated {
+            if animated && !reduceMotion {
                 withAnimation(.linear(duration: 1.5).repeatForever(autoreverses: false)) {
                     shimmerPhase = 1
                 }
             }
         }
         .onChange(of: animated) { _, active in
-            if active {
+            if active && !reduceMotion {
                 shimmerPhase = -1
                 withAnimation(.linear(duration: 1.5).repeatForever(autoreverses: false)) {
                     shimmerPhase = 1
                 }
             } else {
                 shimmerPhase = -1
+            }
+        }
+        .onChange(of: completionToken) { _, newValue in
+            guard newValue > 0, !reduceMotion else { return }
+            showCompletionSweep = true
+            completionSweepPhase = -0.8
+            withAnimation(.easeInOut(duration: 0.72)) {
+                completionSweepPhase = 0.9
+            }
+            Task {
+                try? await Task.sleep(for: .milliseconds(760))
+                showCompletionSweep = false
+                completionSweepPhase = -0.8
             }
         }
     }

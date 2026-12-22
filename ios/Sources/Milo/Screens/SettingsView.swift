@@ -44,8 +44,8 @@ struct SettingsView: View {
                 .tint(MiloTheme.accent)
                 .preferredColorScheme(colorScheme)
                 .presentationBackground(MiloTheme.background)
-                .overlay(alignment: .top) {
-                    MiloNoteToast(topPadding: 52)
+                .overlay(alignment: .bottom) {
+                    MiloNoteToast(edge: .bottom, padding: MiloTheme.Space.four)
                 }
             }
         }
