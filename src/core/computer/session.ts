@@ -322,11 +322,30 @@ const EDITABLE_TEXT_ROLES = new Set([
   'terminal',
 ])
 
-function isEditableTextElement(el: WindowElementRef): boolean {
+export function isEditableTextElement(el: WindowElementRef): boolean {
   if (el.enabled === false) return false
   return EDITABLE_TEXT_ROLES.has(el.role.trim().toLowerCase())
 }
 
+function canTypeWithoutRef(
+  snap: BoundSnapshot | null,
+  deliveryMode: ComputerInputDeliveryMode,
+): boolean {
+  return Boolean(
+    deliveryMode === 'foreground' &&
+    snap &&
+    snap.degraded &&
+    !snap.elementList.some((el) => isEditableTextElement(el)),
+  )
+}
+
+function missingTypeRefError(snap: BoundSnapshot | null, deliveryMode: ComputerInputDeliveryMode): string {
+  const base = 'type requires a current editable element ref from the latest snapshot. Call computer_snapshot and pass ref.'
+  if (snap?.degraded && deliveryMode !== 'foreground' && !snap.elementList.some((el) => isEditableTextElement(el))) {
+    return `${base} When the accessibility tree is degraded with no editable refs, click the field and retry type with delivery_mode: "foreground" (only if the user allows bringing the window forward).`
+  }
+  return base
+}
 function windowLabel(win: Pick<DiscoveredWindow, 'appName' | 'title' | 'pid' | 'windowId'>): string {
   const title = win.title.trim() ? `"${win.title.trim()}"` : '(untitled window)'
   return `${title} (${win.appName}, pid ${win.pid}, id ${win.windowId})`
@@ -854,9 +873,19 @@ export class ComputerManager {
       if (!args.text) return { ok: false, error: 'type requires non-empty text.' }
       const ref = args.ref?.trim() ?? ''
       if (!ref) {
+        if (!canTypeWithoutRef(snap, deliveryMode)) {
+          return {
+            ok: false,
+            error: missingTypeRefError(snap, deliveryMode),
+          }
+        }
+        const mismatch = checkSnapMatchesTarget(snap!)
+        if (mismatch) return mismatch
+        const preview = args.text.length > 60 ? `${args.text.slice(0, 57)}...` : args.text
         return {
-          ok: false,
-          error: 'type requires a current editable element ref from the latest snapshot. Call computer_snapshot and pass ref.',
+          ok: true,
+          check: { captureId: snap!.captureId },
+          shortSummary: `Type "${preview}" into focused field${inTarget}${fgTag}`,
         }
       }
       if (!snap) {
@@ -973,7 +1002,7 @@ export class ComputerManager {
 
   private async maybeFallbackUnicodeType(
     window: DiscoveredWindow,
-    element: WindowElementRef,
+    element: WindowElementRef | undefined,
     text: string,
     outcome: ComputerActionOutcome,
     lease: TurnLease,
@@ -985,7 +1014,7 @@ export class ComputerManager {
       outcome.effect === 'refused' &&
       outcome.completion === 'not_started' &&
       Array.from(text).some((ch) => (ch.codePointAt(0) ?? 0) > 0x7f) &&
-      !isSensitiveElement(element) &&
+      (!element || !isSensitiveElement(element)) &&
       /unsupported_layout|foreground_unsupported_layout|foreground_unavailable/i.test(
         [outcome.errorCode, outcome.error, outcome.summary].join(' '),
       )
@@ -1512,6 +1541,7 @@ export class ComputerManager {
         // `background` (strictly less intrusive than the already-granted `foreground`) works.
         if (
           deliveryMode === 'foreground' &&
+          !(step.action === 'type' && !step.ref?.trim()) &&
           outcome.effect === 'refused' &&
           outcome.completion === 'not_started' &&
           FOREGROUND_PRIMARY_BINDING_RE.test([outcome.errorCode, outcome.error, outcome.summary].filter(Boolean).join(' ')) &&
@@ -2196,12 +2226,16 @@ export class ComputerManager {
         }
       } else if (step.action === 'type') {
         if (!resolvedElement) {
-          return {
-            ok: false,
-            error: 'type requires a current editable element ref from the latest snapshot. Call computer_snapshot and pass ref.',
+          if (!trimmedRef && canTypeWithoutRef(prevSnapshot, deliveryMode)) {
+            const typedOutcome = await this.adapter.typeText(liveWindow, step.text!, signal, { deliveryMode })
+            outcome = await this.maybeFallbackUnicodeType(liveWindow, undefined, step.text!, typedOutcome, lease, signal)
+          } else {
+            return {
+              ok: false,
+              error: missingTypeRefError(prevSnapshot, deliveryMode),
+            }
           }
-        }
-        if (!resolvedElement.elementToken) {
+        } else if (!resolvedElement.elementToken) {
           outcome = {
             effect: 'refused',
             completion: 'not_started',

@@ -500,12 +500,19 @@ extension View {
 
 /// Shared floating notice pill for `AppModel.note` across Chat, Hub, pinned tabs, and Settings.
 struct MiloNoteToast: View {
-    var topPadding: CGFloat = MiloTheme.Space.two
+    var edge: VerticalEdge = .top
+    var padding: CGFloat = MiloTheme.Space.two
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var displayedNote: AppModel.Note?
+    @State private var isVisible = false
+    @State private var dragOffset: CGFloat = 0
+    @State private var clearTask: Task<Void, Never>?
+    @State private var dismissTask: Task<Void, Never>?
 
     var body: some View {
-        Group {
-            if let note = model.note {
+        ZStack {
+            if let note = displayedNote {
                 HStack(spacing: 0) {
                     Spacer(minLength: MiloTheme.margin)
                     HStack(alignment: .center, spacing: MiloTheme.Space.three) {
@@ -531,18 +538,102 @@ struct MiloNoteToast: View {
                     .padding(.horizontal, MiloTheme.Space.four)
                     .padding(.vertical, MiloTheme.Space.three)
                     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.xl))
+                    .compositingGroup()
+                    .scaleEffect(
+                        isVisible ? 1 : (reduceMotion ? 1 : 0.92),
+                        anchor: edge == .top ? .top : .bottom
+                    )
+                    .offset(y: dragOffset + (isVisible || reduceMotion ? 0 : (edge == .top ? -12 : 16)))
+                    .opacity(isVisible ? 1 : 0)
+                    .gesture(dismissDragGesture)
                     Spacer(minLength: MiloTheme.margin)
                 }
-                .padding(.top, topPadding)
-                .transition(.opacity)
-                .task(id: note) {
-                    do { try await Task.sleep(for: .seconds(note.failed ? 9 : 5)) }
-                    catch { return }
-                    guard model.note == note else { return }
-                    model.dismissNote()
-                }
+                .padding(edge == .top ? .top : .bottom, padding)
+                .allowsHitTesting(isVisible)
             }
         }
-        .animation(.smooth(duration: 0.22), value: model.note)
+        .onAppear {
+            if let note = model.note {
+                show(note)
+            }
+        }
+        .onDisappear {
+            clearTask?.cancel()
+            dismissTask?.cancel()
+        }
+        .onChange(of: model.note) { _, next in
+            if let next {
+                show(next)
+            } else {
+                hide()
+            }
+        }
+    }
+
+    private var dismissDragGesture: some Gesture {
+        DragGesture(minimumDistance: 4)
+            .onChanged { value in
+                let delta = value.translation.height
+                let towardsEdge = edge == .top ? delta < 0 : delta > 0
+                dragOffset = towardsEdge ? delta : delta * 0.18
+            }
+            .onEnded { value in
+                let delta = value.translation.height
+                let predicted = value.predictedEndTranslation.height
+                let shouldDismiss = edge == .top
+                    ? (delta < -28 || predicted < -56)
+                    : (delta > 28 || predicted > 56)
+                if shouldDismiss {
+                    model.dismissNote()
+                } else {
+                    withAnimation(reduceMotion ? .easeOut(duration: 0.15) : .spring(response: 0.28, dampingFraction: 0.8)) {
+                        dragOffset = 0
+                    }
+                }
+            }
+    }
+
+    private func show(_ note: AppModel.Note) {
+        clearTask?.cancel()
+        dismissTask?.cancel()
+        let wasHidden = displayedNote == nil || !isVisible
+        displayedNote = note
+        dragOffset = 0
+        if wasHidden {
+            isVisible = false
+            Task { @MainActor in
+                await Task.yield()
+                guard !Task.isCancelled, model.note == note else { return }
+                withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.34, dampingFraction: 0.82)) {
+                    isVisible = true
+                }
+            }
+        } else {
+            withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.34, dampingFraction: 0.82)) {
+                isVisible = true
+            }
+        }
+        dismissTask = Task {
+            do { try await Task.sleep(for: .seconds(note.failed ? 9 : 5)) }
+            catch { return }
+            guard !Task.isCancelled, model.note == note else { return }
+            model.dismissNote()
+        }
+    }
+
+    private func hide() {
+        dismissTask?.cancel()
+        clearTask?.cancel()
+        let exitDuration: Double = reduceMotion ? 0.18 : 0.24
+        withAnimation(reduceMotion ? .easeOut(duration: exitDuration) : .easeIn(duration: exitDuration)) {
+            isVisible = false
+        }
+        clearTask = Task {
+            do { try await Task.sleep(for: .milliseconds(Int((exitDuration * 1000).rounded()) + 30)) }
+            catch { return }
+            guard !Task.isCancelled, model.note == nil else { return }
+            displayedNote = nil
+            dragOffset = 0
+        }
     }
 }

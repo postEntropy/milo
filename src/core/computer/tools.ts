@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { errorMessage } from '../../util/errors.js'
 import type { Tool, ToolContext, ToolResult } from '../tools/types.js'
 import {
+  isEditableTextElement,
   MAX_ACT_BATCH_STEPS,
   type ComputerActInput,
   type ComputerActStepInput,
@@ -72,7 +73,11 @@ export function formatObservation(obs: ComputerObservationResult, includeModelIm
     header.push(`The screenshot was invalid${errDetail}. Use accessibility refs or take a fresh snapshot.`)
   }
   if (snapshot.degraded) {
-    header.push(`Warning: degraded accessibility tree${snapshot.degradedReason ? ` — ${snapshot.degradedReason}` : ''}`)
+    const hasEditable = snapshot.elementList.some((el) => isEditableTextElement(el))
+    const fallbackNote = hasEditable
+      ? ''
+      : ' — in approved foreground mode, click the target field by coordinates, inspect the refreshed screenshot, then call type without ref to type into the focused field (never password or sensitive fields).'
+    header.push(`Warning: degraded accessibility tree${snapshot.degradedReason ? ` — ${snapshot.degradedReason}` : ''}${fallbackNote}`)
   }
   if (snapshot.truncated) {
     const truncNote = snapshot.truncationHint || snapshot.truncationReason
@@ -383,7 +388,7 @@ const verifySchema = z.object({
 
 const actStepFields = {
   action: z.enum(COMPUTER_ACTIONS).describe('The desktop action to perform on the authorized window.'),
-  ref: z.string().optional().describe('Accessibility element ref from the latest snapshot (e.g. "c4"). Required for \'type\' (must be an editable field, even in foreground mode) and preferred over pixel coordinates for \'click\' and \'scroll\'.'),
+  ref: z.string().optional().describe('Accessibility element ref from the latest snapshot (e.g. "c4"). Required for \'type\' (must be an editable field) whenever accessibility provides editable refs, and always in background mode; may be omitted only in foreground mode when the latest snapshot is degraded with no editable refs to type into the focused field. Preferred over pixel coordinates for \'click\' and \'scroll\'.'),
   x: z.number().optional().describe('Window-local X pixel coordinate from the latest exact-window screenshot (only when no accessibility ref is available).'),
   y: z.number().optional().describe('Window-local Y pixel coordinate from the latest exact-window screenshot.'),
   capture_id: z.string().optional().describe('The captureId from the latest snapshot when acting by pixel coordinates.'),

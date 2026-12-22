@@ -7397,4 +7397,213 @@ describe('Computer Use capability', () => {
     expect(res.isError).toBe(false)
     expect(res.content).toContain('Status: completed')
   })
+
+  it('allows type without ref only in foreground on degraded snapshots with no editable refs', async () => {
+    const chromeWin = sampleWindow({ appName: 'google-chrome', title: 'Mensagens - Google Chrome' })
+    const makeDegradedState = (elements: RawWindowState['elements'], degraded = true): RawWindowState => ({
+      windowId: chromeWin.windowId,
+      pid: chromeWin.pid,
+      appName: chromeWin.appName,
+      windowTitle: chromeWin.title,
+      snapshotId: 's-deg',
+      degraded,
+      truncated: false,
+      degradedReason: degraded ? 'only root window exposed' : undefined,
+      elements,
+    })
+
+    const onlyWindow: RawWindowState['elements'] = [
+      { elementIndex: 0n, role: 'window', depth: 0, label: 'Mensagens - Google Chrome', enabled: true },
+    ]
+    const withEditable: RawWindowState['elements'] = [
+      ...onlyWindow,
+      { elementIndex: 1n, role: 'entry', depth: 1, label: 'Address bar', enabled: true, elementToken: 's-deg:1' },
+    ]
+
+    let currentState = makeDegradedState(onlyWindow, true)
+    const typeSpy = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'unverifiable',
+      completion: 'unknown',
+      route: 'global_input',
+      summary: 'Typed into focused field.',
+      uncertain: true,
+    }))
+    const adapter = makeFakeAdapter({
+      listWindows: async () => [chromeWin],
+      getWindowState: async () => currentState,
+      typeText: typeSpy,
+    })
+    const manager = new ComputerManager(adapter)
+
+    const opened = await manager.openWindow({
+      turnId: 't-deg-type',
+      expectedWindow: chromeWin,
+      visionConfirmed: false,
+    })
+    expect(opened.ok).toBe(true)
+
+    // 1. Background mode still refuses type without ref, with foreground hint.
+    const bgPlan = await manager.planAction('t-deg-type', { action: 'type', text: 'Foi reenviado.' })
+    expect(bgPlan.ok).toBe(false)
+    if (!bgPlan.ok) {
+      expect(bgPlan.error).toContain('requires a current editable element ref')
+      expect(bgPlan.error).toContain('delivery_mode: "foreground"')
+    }
+
+    // 2. Foreground mode with degraded tree and zero editable refs is allowed.
+    const fgPlan = await manager.planAction('t-deg-type', {
+      action: 'type',
+      text: 'Foi reenviado.',
+      deliveryMode: 'foreground',
+    })
+    expect(fgPlan.ok).toBe(true)
+    if (fgPlan.ok) {
+      expect(fgPlan.summary).toContain('into focused field')
+    }
+    const fgAct = await manager.act({
+      turnId: 't-deg-type',
+      input: { action: 'type', text: 'Foi reenviado.', deliveryMode: 'foreground' },
+      visionConfirmed: true,
+    })
+    expect(fgAct.ok).toBe(true)
+    expect(typeSpy).toHaveBeenCalledTimes(1)
+    expect(typeSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ windowId: chromeWin.windowId }),
+      'Foi reenviado.',
+      undefined,
+      { deliveryMode: 'foreground' },
+    )
+
+    // 3. Degraded snapshot that still exposes an editable ref refuses type without ref.
+    currentState = makeDegradedState(withEditable, true)
+    await manager.snapshot({ turnId: 't-deg-type', visionConfirmed: true })
+    const editablePlan = await manager.planAction('t-deg-type', {
+      action: 'type',
+      text: 'Foi reenviado.',
+      deliveryMode: 'foreground',
+    })
+    expect(editablePlan.ok).toBe(false)
+    if (!editablePlan.ok) {
+      expect(editablePlan.error).toContain('requires a current editable element ref')
+    }
+
+    // 4. Healthy (non-degraded, non-sparse) snapshot refuses type without ref even with no editable refs.
+    const healthyNonEditable: RawWindowState['elements'] = [
+      ...onlyWindow,
+      { elementIndex: 1n, role: 'push button', depth: 1, label: 'Send', enabled: true, actions: ['click'], elementToken: 's-deg:1' },
+    ]
+    currentState = makeDegradedState(healthyNonEditable, false)
+    const healthyObs = await manager.snapshot({ turnId: 't-deg-type', visionConfirmed: true })
+    expect(healthyObs.ok && healthyObs.observation.snapshot.degraded).toBe(false)
+    const healthyPlan = await manager.planAction('t-deg-type', {
+      action: 'type',
+      text: 'Foi reenviado.',
+      deliveryMode: 'foreground',
+    })
+    expect(healthyPlan.ok).toBe(false)
+  })
+
+  it('uses clipboard paste fallback for non-ASCII foreground type without ref on degraded windows and skips background fallback on seat guard refusal', async () => {
+    const chromeWin = sampleWindow({ appName: 'google-chrome', title: 'Mensagens - Google Chrome' })
+    let clipboard = 'keep-me'
+    const typeSpy = vi.fn(async (_win, _text, _sig, opts?: { deliveryMode?: string }): Promise<ComputerActionOutcome> => {
+      if (opts?.deliveryMode === 'foreground') {
+        return {
+          effect: 'refused',
+          completion: 'not_started',
+          route: 'global_input',
+          summary: 'Foreground typing refused.',
+          errorCode: 'unsupported_layout',
+          error: 'unsupported_layout',
+          uncertain: false,
+        }
+      }
+      throw new Error('background type must not run')
+    })
+    const pressSpy = vi.fn(async (): Promise<ComputerActionOutcome> => ({
+      effect: 'confirmed',
+      completion: 'completed',
+      route: 'global_input',
+      summary: 'Pasted via Ctrl+V.',
+      uncertain: false,
+    }))
+    const adapter = makeFakeAdapter({
+      listWindows: async () => [chromeWin],
+      getWindowState: async () => ({
+        windowId: chromeWin.windowId,
+        pid: chromeWin.pid,
+        appName: chromeWin.appName,
+        windowTitle: chromeWin.title,
+        snapshotId: 's-deg-uni',
+        degraded: true,
+        truncated: false,
+        elements: [{ elementIndex: 0n, role: 'window', depth: 0, label: chromeWin.title, enabled: true }],
+      }),
+      typeText: typeSpy,
+      pressKey: pressSpy,
+    })
+    adapter.clipboardReadText = async () => ({ ok: true, text: clipboard })
+    adapter.clipboardWriteText = async (next) => {
+      clipboard = next
+      return { ok: true }
+    }
+
+    const manager = new ComputerManager(adapter)
+    const opened = await manager.openWindow({
+      turnId: 't-deg-uni',
+      expectedWindow: chromeWin,
+      visionConfirmed: true,
+    })
+    expect(opened.ok).toBe(true)
+
+    const actRes = await manager.act({
+      turnId: 't-deg-uni',
+      input: { action: 'type', text: 'Olá! Foi reenviado.', deliveryMode: 'foreground' },
+      visionConfirmed: true,
+    })
+    expect(actRes.ok).toBe(true)
+    if (actRes.ok) {
+      expect(actRes.result.outcome.effect).toBe('confirmed')
+      expect(actRes.result.outcome.summary).toContain('clipboard paste fallback for non-ASCII text')
+    }
+    expect(clipboard).toBe('keep-me')
+    expect(pressSpy).toHaveBeenCalledWith(expect.anything(), 'v', ['ctrl'], undefined, { deliveryMode: 'foreground' })
+
+    // Seat guard refusal on ref-less type never falls back to background.
+    typeSpy.mockClear()
+    typeSpy.mockResolvedValueOnce({
+      effect: 'refused',
+      completion: 'not_started',
+      route: 'global_input',
+      summary: 'Seat guard refused.',
+      errorCode: 'foreground_primary_binding',
+      error: 'foreground_primary_binding',
+      uncertain: false,
+    })
+    const seatRes = await manager.act({
+      turnId: 't-deg-uni',
+      input: { action: 'type', text: 'plain', deliveryMode: 'foreground' },
+      visionConfirmed: true,
+    })
+    expect(seatRes.ok).toBe(true)
+    expect(typeSpy).toHaveBeenCalledTimes(1)
+    if (seatRes.ok) {
+      expect(seatRes.result.outcome.effect).toBe('refused')
+    }
+  })
+
+  it('forbids bypassing computer_act with shell wtype/ydotool and documents degraded foreground typing', () => {
+    const manager = new ComputerManager(makeFakeAdapter())
+    const prompt = buildSystemPrompt({
+      base: 'Base',
+      cwd: process.cwd(),
+      provider: 'test',
+      model: 'test-model',
+      tools: createComputerTools(manager).map((t) => ({ name: t.name, description: t.description, parameters: {} })),
+      memories: [],
+      computer: manager.facts(),
+    })
+    expect(prompt).toContain('Do not fall back to `shell_command`, Hyprland, `wtype`, or `ydotool`')
+    expect(prompt).toContain('degraded with no editable `ref`s')
+  })
 })

@@ -17,7 +17,7 @@ final class AppModel {
         case chat(Account)
     }
 
-    enum WaitPhase: Equatable {
+    enum WaitPhase: Equatable, Sendable {
         case waitingResponse
         case thinking
         case writing
@@ -27,7 +27,7 @@ final class AppModel {
         case waitingJob
     }
 
-    struct Message: Identifiable, Equatable {
+    struct Message: Identifiable, Equatable, Sendable {
         let id = UUID()
         let isUser: Bool
         var parts: [WirePart]
@@ -1391,9 +1391,9 @@ final class AppModel {
 
     /// A line the app has to say, raised from a screen: a file the daemon could not take is
     /// refused where it was chosen, rather than left to fail later where the person is not
-    /// looking. A failure, like nearly every line the note carries.
-    func showNote(_ text: String) {
-        note = Note(text)
+    /// looking. A failure unless the caller says otherwise, like nearly every line here.
+    func showNote(_ text: String, failed: Bool = true) {
+        note = Note(text, failed: failed)
     }
 
     func rename(_ id: String, to name: String) async {
