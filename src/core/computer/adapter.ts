@@ -470,33 +470,39 @@ function completionForEffect(effect: ComputerActionEffect): ComputerActionComple
   return 'unknown'
 }
 
-export function toOutcome(result: ActionResult): ComputerActionOutcome {
-  const effect = mapEffect(result.effect)
-  const route = mapRoute(result.route)
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim() || undefined : undefined
+}
+
+function normalizeActionOutcome(fields: {
+  effect: ComputerActionEffect
+  route: string
+  summaryText?: string
+  errorCode?: string
+  errorHint?: string
+  topHint?: string
+  deliveryMode?: number | string
+  deliveredCount?: unknown
+  evidence?: unknown
+  escalation?: unknown
+  popupWindowId?: string
+}): ComputerActionOutcome {
+  const { effect, route, summaryText, errorCode, errorHint, topHint, popupWindowId } = fields
   const completion = completionForEffect(effect)
-  const uncertain = completion === 'unknown'
-  const errorCode = result.error?.code?.trim() || undefined
-  const errorHint = result.error?.hint?.trim() || undefined
-  const topHint = result.hint?.trim() || undefined
-  const summaryText = result.summary?.trim() || undefined
   const reason = summaryText ?? errorHint ?? (errorCode ? `Refused (${errorCode}).` : undefined)
   const hint = topHint && topHint !== reason ? topHint : errorHint && errorHint !== reason ? errorHint : undefined
-  const deliveryMode = mapDeliveryMode(result.delivery?.mode)
-  const deliveredCount =
-    typeof result.delivery?.deliveredCount === 'number' && Number.isFinite(result.delivery.deliveredCount)
-      ? result.delivery.deliveredCount
-      : undefined
-  const evidence = mapEvidenceList(result.evidence)
-  const escalation = mapEscalation(result.escalation)
-  const popupWindowId = extractPopupWindowId(null, summaryText)
+  const deliveryMode = mapDeliveryMode(fields.deliveryMode)
+  const deliveredCount = fields.deliveredCount
+  const evidence = mapEvidenceList(fields.evidence)
+  const escalation = mapEscalation(fields.escalation)
   return {
     effect,
     completion,
     route,
     summary: reason ?? (effect === 'refused' ? 'Action refused.' : `Action ${effect} via ${route}.`),
-    uncertain,
+    uncertain: completion === 'unknown',
     ...(deliveryMode ? { deliveryMode } : {}),
-    ...(deliveredCount !== undefined ? { deliveredCount } : {}),
+    ...(typeof deliveredCount === 'number' && Number.isFinite(deliveredCount) ? { deliveredCount } : {}),
     ...(evidence ? { evidence } : {}),
     ...(escalation ? { escalation } : {}),
     ...(popupWindowId ? { popupWindowId } : {}),
@@ -504,6 +510,23 @@ export function toOutcome(result: ActionResult): ComputerActionOutcome {
     ...(effect === 'refused' && reason ? { error: reason } : {}),
     ...(hint ? { hint } : {}),
   }
+}
+
+export function toOutcome(result: ActionResult): ComputerActionOutcome {
+  const summaryText = nonEmptyString(result.summary)
+  return normalizeActionOutcome({
+    effect: mapEffect(result.effect),
+    route: mapRoute(result.route),
+    summaryText,
+    errorCode: nonEmptyString(result.error?.code),
+    errorHint: nonEmptyString(result.error?.hint),
+    topHint: nonEmptyString(result.hint),
+    deliveryMode: result.delivery?.mode,
+    deliveredCount: result.delivery?.deliveredCount,
+    evidence: result.evidence,
+    escalation: result.escalation,
+    popupWindowId: extractPopupWindowId(null, summaryText),
+  })
 }
 
 export function toolResultToOutcome(result: DriverToolResult): ComputerActionOutcome {
@@ -524,49 +547,23 @@ export function toolResultToOutcome(result: DriverToolResult): ComputerActionOut
     try {
       const parsed = asRecord(JSON.parse(result.structuredJson))
       if (parsed && typeof parsed.effect === 'string') {
-        const effect = mapEffect(parsed.effect)
-        const route = mapRoute(typeof parsed.route === 'string' ? parsed.route : undefined)
-        const completion = completionForEffect(effect)
-        const errObj = asRecord(parsed.error)
-        const errorCode =
-          (typeof errObj?.code === 'string' && errObj.code.trim() ? errObj.code.trim() : undefined) ??
-          (typeof result.errorCode === 'string' && result.errorCode.trim() ? result.errorCode.trim() : undefined)
-        const errHint = typeof errObj?.hint === 'string' && errObj.hint.trim() ? errObj.hint.trim() : undefined
-        const topHint = typeof parsed.hint === 'string' && parsed.hint.trim() ? parsed.hint.trim() : undefined
-        const summaryText =
-          (typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim() : undefined) ??
-          (result.text?.trim() || undefined)
-        const reason = summaryText ?? errHint ?? (errorCode ? `Refused (${errorCode}).` : undefined)
-        const hint = topHint && topHint !== reason ? topHint : errHint && errHint !== reason ? errHint : undefined
-        const deliveryObj = asRecord(parsed.delivery)
-        const deliveryMode = mapDeliveryMode(
-          typeof deliveryObj?.mode === 'string' || typeof deliveryObj?.mode === 'number'
-            ? deliveryObj.mode
-            : undefined,
-        )
-        const rawDeliveredCount = deliveryObj?.delivered_count ?? deliveryObj?.deliveredCount
-        const deliveredCount =
-          typeof rawDeliveredCount === 'number' && Number.isFinite(rawDeliveredCount)
-            ? rawDeliveredCount
-            : undefined
-        const evidence = mapEvidenceList(parsed.evidence)
-        const escalation = mapEscalation(parsed.escalation)
-        const popupWindowId = extractPopupWindowId(parsed, summaryText)
-        return {
-          effect,
-          completion,
-          route,
-          summary: reason ?? (effect === 'refused' ? 'Action refused.' : `Action ${effect} via ${route}.`),
-          uncertain: completion === 'unknown',
-          ...(deliveryMode ? { deliveryMode } : {}),
-          ...(deliveredCount !== undefined ? { deliveredCount } : {}),
-          ...(evidence ? { evidence } : {}),
-          ...(escalation ? { escalation } : {}),
-          ...(popupWindowId ? { popupWindowId } : {}),
-          ...(errorCode ? { errorCode } : {}),
-          ...(effect === 'refused' && reason ? { error: reason } : {}),
-          ...(hint ? { hint } : {}),
-        }
+        const error = asRecord(parsed.error)
+        const delivery = asRecord(parsed.delivery)
+        const mode = delivery?.mode
+        const summaryText = nonEmptyString(parsed.summary) ?? nonEmptyString(result.text)
+        return normalizeActionOutcome({
+          effect: mapEffect(parsed.effect),
+          route: mapRoute(typeof parsed.route === 'string' ? parsed.route : undefined),
+          summaryText,
+          errorCode: nonEmptyString(error?.code) ?? nonEmptyString(result.errorCode),
+          errorHint: nonEmptyString(error?.hint),
+          topHint: nonEmptyString(parsed.hint),
+          deliveryMode: typeof mode === 'number' || typeof mode === 'string' ? mode : undefined,
+          deliveredCount: delivery?.delivered_count ?? delivery?.deliveredCount,
+          evidence: parsed.evidence,
+          escalation: parsed.escalation,
+          popupWindowId: extractPopupWindowId(parsed, summaryText),
+        })
       }
     } catch {
       // Fall through to plain text interpretation.

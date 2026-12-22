@@ -985,13 +985,6 @@ async function executeCall(
       approvalArgs = { ...args, name: bot.name, assignments: bot.assignments.length }
     }
   } else if (call.name === 'computer_open' && call.args && typeof call.args === 'object' && context.computer) {
-    if (context.computerAllowed === false) {
-      return {
-        content: 'Computer Use is unavailable in this turn (disabled in Plan mode, routines, unattended delegation, and shared chats).',
-        isError: true,
-        blocked: true,
-      }
-    }
     const args = call.args as { windowId?: string; pid?: number; app?: string; launch?: boolean }
     const resolved = await context.computer.resolveOpenTarget(args, context.signal)
     if (resolved.kind === 'not_found') {
@@ -1023,13 +1016,6 @@ async function executeCall(
       }
     }
   } else if (call.name === 'computer_act' && call.args && typeof call.args === 'object' && context.computer && context.turnId) {
-    if (context.computerAllowed === false) {
-      return {
-        content: 'Computer Use is unavailable in this turn (disabled in Plan mode, routines, unattended delegation, and shared chats).',
-        isError: true,
-        blocked: true,
-      }
-    }
     const planned = await context.computer.planAction(context.turnId, toActInput(call.args as ComputerActArgs), context.signal)
     if (!planned.ok) {
       return { content: planned.error, isError: true }
@@ -1044,13 +1030,6 @@ async function executeCall(
       __approvalSummary: planned.summary,
     }
   } else if (call.name === 'computer_run' && call.args && typeof call.args === 'object' && context.computer && context.turnId) {
-    if (context.computerAllowed === false) {
-      return {
-        content: 'Computer Use is unavailable in this turn (disabled in Plan mode, routines, unattended delegation, and shared chats).',
-        isError: true,
-        blocked: true,
-      }
-    }
     const validated = validateComputerRunArgs(call.args)
     if (!validated.ok) {
       return { content: validated.error, isError: true }

@@ -4178,6 +4178,22 @@ describe('Computer Use capability', () => {
     expect(preDispatchTool.uncertain).toBe(false)
   })
 
+  it('normalizes typed and JSON driver results identically when the JSON uses outer fallback fields', () => {
+    const typed = toOutcome({
+      effect: 4, route: 1, summary: 'Window busy.', error: { code: 'input_busy', hint: 'Wait.' },
+      delivery: { mode: 1, deliveredCount: 0 },
+    })
+    const json = toolResultToOutcome({
+      text: ' Window busy. ', errorCode: 'input_busy', images: [], isError: true, degraded: false, rawJson: '{}',
+      structuredJson: JSON.stringify({
+        effect: 'refused', route: 'synthetic_events', summary: ' ', error: { code: '', hint: 'Wait.' },
+        delivery: { mode: 'foreground', delivered_count: 0 },
+      }),
+    })
+    expect(json).toEqual(typed)
+    expect(json).toMatchObject({ error: 'Window busy.', errorCode: 'input_busy', hint: 'Wait.', deliveredCount: 0 })
+  })
+
   it('preserves deliveredCount, evidence, escalation, and popupWindowId from SDK results', () => {
     const typed = toOutcome({
       effect: 0,
