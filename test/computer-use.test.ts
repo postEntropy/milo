@@ -1226,6 +1226,25 @@ describe('Computer Use capability', () => {
     }
   })
 
+  it('shares single-action constraints with batch steps without repeating field descriptions', () => {
+    const registry = createToolRegistry({ computer: new ComputerManager(makeFakeAdapter()) })
+    const act = registry.specs().find((tool) => tool.name === 'computer_act')!
+    const fields = act.parameters.properties as Record<string, Record<string, unknown>>
+    const steps = fields.steps!.items as { properties: typeof fields; required: string[] }
+    expect(steps.required).toEqual(['action'])
+    for (const [name, field] of Object.entries(steps.properties)) {
+      const { description, ...single } = fields[name]!
+      expect(description).toBeTruthy()
+      expect(field).toEqual(single)
+    }
+    const schema = registry.get('computer_act')!.schema
+    const press = { action: 'press', key: 'Return' }
+    expect(schema.safeParse(press).success).toBe(true)
+    expect(schema.safeParse({ steps: [press] }).success).toBe(true)
+    expect(schema.safeParse({ steps: [{ key: 'Return' }] }).success).toBe(false)
+    expect(schema.safeParse({ steps: Array(11).fill(press) }).success).toBe(false)
+  })
+
   it('exposes shared tool labels and keeps browser tools preferred for webpages in the system prompt', () => {
     expect(toolDisplayName('computer_list')).toBe('Listed windows')
     expect(toolDisplayName('computer_open')).toBe('Opened window')
@@ -7358,7 +7377,7 @@ describe('Computer Use capability', () => {
       deliveryMode: 'background',
     })
     expect(seenSystem).toContain('client_drops_background_keys')
-    expect(seenSystem).toContain('Qt 6 drop background keys while AT-SPI refs work directly')
+    expect(seenSystem).toContain('AT-SPI element refs')
     expect(res.isError).toBe(false)
     expect(res.content).toContain('Status: completed')
   })
