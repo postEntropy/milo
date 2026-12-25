@@ -66,6 +66,11 @@ export type AgentEvent =
    * draft with each one that follows, and with the finished `ui` when the block closes.
    */
   | { type: 'ui'; render: GenUiRender; draft?: boolean }
+  /**
+   * Optional quick-reply / follow-up suggestions lifted from a trailing
+   * `suggestions` fence at the end of the assistant's reply.
+   */
+  | { type: 'follow-ups'; items: string[] }
   | { type: 'usage'; inputTokens: number; outputTokens: number }
   /**
    * The oldest turns are being folded into the summary right now. A model call of

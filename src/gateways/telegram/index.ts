@@ -5,7 +5,6 @@ import type { AgentRuntime } from '../../core/runtime.js'
 import type { PermissionRequest, PermissionResult } from '../../core/tools/permission.js'
 import { errorMessage } from '../../util/errors.js'
 import { logWarn } from '../../util/log.js'
-import { deriveFollowUps, extractLastExchange } from '../../core/follow-ups.js'
 import { deliveryText, isTelegramPhoto, type OutgoingFile, type OutgoingMessage } from '../../core/outgoing.js'
 import { readDisplay } from '../../core/config/load.js'
 import { denialMessage, isAllowed } from '../access.js'
@@ -108,7 +107,6 @@ export class TelegramGateway implements Gateway {
   private readonly pending = new PendingDecisions()
   private readonly turns = new TurnQueue()
   private readonly followUps = new FollowUpButtonStore()
-  private readonly followUpWork = new Map<string, AbortController>()
 
   constructor(private readonly options: TelegramGatewayOptions) {}
 
@@ -316,46 +314,21 @@ export class TelegramGateway implements Gateway {
    * at a time, so awaiting it here would keep the button press queued behind the
    * very turn waiting for it.
    */
-  private clearFollowUps(chatId: string): void {
-    this.followUpWork.get(chatId)?.abort()
-    this.followUpWork.delete(chatId)
-    this.followUps.clear(chatId)
-  }
-
-  private scheduleFollowUps(bot: Bot, chatId: string, messageId: string, userText: string, assistantText: string): void {
-    this.clearFollowUps(chatId)
+  private attachFollowUps(bot: Bot, chatId: string, messageId: string, items: string[]): void {
     const numericId = Number(messageId)
-    if (!Number.isFinite(numericId)) return
-    const controller = new AbortController()
-    this.followUpWork.set(chatId, controller)
-    void (async () => {
-      try {
-        const items = await deriveFollowUps({
-          provider: this.options.runtime.provider,
-          model: this.options.runtime.model,
-          userText,
-          assistantText,
-          signal: controller.signal,
-        })
-        if (controller.signal.aborted || items.length === 0 || this.turns.busy(chatId)) return
-        const rows = this.followUps.register(chatId, items)
-        const reply_markup = toTelegramKeyboard(rows)
-        if (!reply_markup) return
-        await bot.api
-          .editMessageReplyMarkup(chatId, numericId, { reply_markup })
-          .catch((error) => {
-            if (!isNotModified(error)) logWarn(`telegram: could not attach follow-up buttons: ${errorMessage(error)}`)
-          })
-      } catch (error) {
-        logWarn(`telegram: follow-up suggestions failed: ${errorMessage(error)}`)
-      } finally {
-        if (this.followUpWork.get(chatId) === controller) this.followUpWork.delete(chatId)
-      }
-    })()
+    if (!Number.isFinite(numericId) || items.length === 0 || this.turns.busy(chatId)) return
+    const rows = this.followUps.register(chatId, items)
+    const reply_markup = toTelegramKeyboard(rows)
+    if (!reply_markup) return
+    void bot.api
+      .editMessageReplyMarkup(chatId, numericId, { reply_markup })
+      .catch((error) => {
+        if (!isNotModified(error)) logWarn(`telegram: could not attach follow-up buttons: ${errorMessage(error)}`)
+      })
   }
 
   private startTurn(bot: Bot, ctx: Context, chatId: string, text: string): void {
-    this.clearFollowUps(chatId)
+    this.followUps.clear(chatId)
     this.turns.run(chatId, (steering, signal) =>
       this.handleTurn(bot, ctx, chatId, text, steering, signal),
     )
@@ -382,7 +355,7 @@ export class TelegramGateway implements Gateway {
   }
 
   private startMediaTurn(bot: Bot, ctx: Context, chatId: string, text: string, files: IncomingFile[]): void {
-    this.clearFollowUps(chatId)
+    this.followUps.clear(chatId)
     this.turns.run(chatId, (steering, signal) => this.handleTurn(bot, ctx, chatId, text, steering, signal, [], files))
   }
 
@@ -494,12 +467,8 @@ export class TelegramGateway implements Gateway {
       files,
       sessionsAllowed,
       ignoreMentions: ctx.me?.username ? [ctx.me.username] : undefined,
-      onTurnComplete: ({ lastMessageId }) => {
-        if (!this.options.runtime.followUps) return
-        const exchange = extractLastExchange(activeSession.messages)
-        if (exchange) {
-          this.scheduleFollowUps(bot, chatId, lastMessageId, exchange.userText, exchange.assistantText)
-        }
+      onTurnComplete: ({ lastMessageId, followUps }) => {
+        if (followUps.length > 0) this.attachFollowUps(bot, chatId, lastMessageId, followUps)
       },
     })
     // A stop is not a failure, and it is already on screen as "🛑 stopped".
@@ -602,8 +571,6 @@ export class TelegramGateway implements Gateway {
   }
 
   async stop(): Promise<void> {
-    for (const controller of this.followUpWork.values()) controller.abort()
-    this.followUpWork.clear()
     this.followUps.clearAll()
     this.turns.stopAll()
     await this.bot?.stop()

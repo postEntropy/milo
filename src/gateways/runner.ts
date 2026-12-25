@@ -1,3 +1,4 @@
+import { followUpsOf } from '../core/follow-ups.js'
 import type { Session } from '../core/session.js'
 import { initialTurnWaitState, reduceTurnWaitState } from '../core/agent/turn-state.js'
 import { DEFAULT_DISPLAY, type DisplayConfig } from '../core/config/schema.js'
@@ -40,8 +41,8 @@ export interface RunTurnOptions {
   sessionsAllowed?: boolean
   /** Gateway handles (without `@`) to ignore during Crew mention routing. */
   ignoreMentions?: string[]
-  /** Called once a turn sequence finishes cleanly with the final assistant message id. */
-  onTurnComplete?: (info: { lastMessageId: string }) => void
+  /** Called once a turn sequence finishes cleanly with the final assistant message id and any inline follow-ups. */
+  onTurnComplete?: (info: { lastMessageId: string; followUps: string[] }) => void
 }
 
 const DEFAULT_FLUSH_MS = 900
@@ -88,7 +89,7 @@ export async function runTurns(options: RunTurnOptions): Promise<string | null> 
     return signal?.aborted ? null : errorMessage(error)
   }
   if (!signal?.aborted && lastMessageId) {
-    onTurnComplete?.({ lastMessageId })
+    onTurnComplete?.({ lastMessageId, followUps: followUpsOf(turn.session.messages) })
   }
   return null
 }
@@ -415,7 +416,7 @@ export async function runTurn(options: RunTurnOptions): Promise<void> {
   // what the first one sent.
   const files = session.takeOutgoing()
   if (files.length > 0) await surface.files(chatId, files)
-  options.onTurnComplete?.({ lastMessageId: messageId })
+  options.onTurnComplete?.({ lastMessageId: messageId, followUps: followUpsOf(session.messages) })
 }
 
 /** The first non-empty line of a thought, flattened. */

@@ -2,6 +2,7 @@ import { posix as pathPosix } from 'node:path'
 import { thoughtLabel } from '../../core/sessions/format.js'
 import type { FileChange } from '../../core/change.js'
 import type { OutgoingFile } from '../../core/outgoing.js'
+import { FollowUpFence } from '../../core/follow-ups.js'
 import { genUiFromArgs } from '../../core/genui.js'
 import { GenUiFence } from '../../core/genui-fence.js'
 import type { PanelRequest } from '../../core/panel.js'
@@ -307,11 +308,26 @@ export function transcriptOf(
  */
 function textParts(text: string): TranscriptPart[] {
   const fence = new GenUiFence()
+  const followUpFence = new FollowUpFence()
   const parts: TranscriptPart[] = []
+  const pushCleanText = (raw: string): void => {
+    for (const piece of followUpFence.push(raw)) {
+      if (piece.kind === 'text' && piece.text) parts.push({ kind: 'text', text: piece.text })
+    }
+  }
   for (const part of [...fence.push(text), ...fence.finish()]) {
     // No drafts are asked of this fence, so a block here is one the model finished.
-    if (part.kind === 'ui') parts.push({ kind: 'ui', render: part.render })
-    else if (part.kind === 'text' || part.kind === 'refused') parts.push({ kind: 'text', text: part.text })
+    if (part.kind === 'ui') {
+      for (const piece of followUpFence.finish()) {
+        if (piece.kind === 'text' && piece.text) parts.push({ kind: 'text', text: piece.text })
+      }
+      parts.push({ kind: 'ui', render: part.render })
+    } else if (part.kind === 'text' || part.kind === 'refused') {
+      pushCleanText(part.text)
+    }
+  }
+  for (const piece of followUpFence.finish()) {
+    if (piece.kind === 'text' && piece.text) parts.push({ kind: 'text', text: piece.text })
   }
   return parts
 }

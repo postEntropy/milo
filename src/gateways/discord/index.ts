@@ -4,7 +4,6 @@ import type { AgentRuntime } from '../../core/runtime.js'
 import type { PermissionRequest, PermissionResult } from '../../core/tools/permission.js'
 import { errorMessage } from '../../util/errors.js'
 import { logWarn } from '../../util/log.js'
-import { deriveFollowUps, extractLastExchange } from '../../core/follow-ups.js'
 import { deliveryText, type OutgoingFile, type OutgoingMessage } from '../../core/outgoing.js'
 import { readDisplay } from '../../core/config/load.js'
 import { denialMessage, isAllowed } from '../access.js'
@@ -86,7 +85,6 @@ export class DiscordGateway implements Gateway {
   private builders: DiscordBuilders | undefined
   private readonly turns = new TurnQueue()
   private readonly followUps = new FollowUpButtonStore()
-  private readonly followUpWork = new Map<string, AbortController>()
   private readonly lastUserMessage = new Map<string, Message>()
 
   constructor(private readonly options: DiscordGatewayOptions) {}
@@ -345,44 +343,24 @@ export class DiscordGateway implements Gateway {
    * events concurrently, and the queue is what keeps two turns from mutating the
    * same session at once.
    */
-  private clearFollowUps(channelId: string): void {
-    this.followUpWork.get(channelId)?.abort()
-    this.followUpWork.delete(channelId)
-    this.followUps.clear(channelId)
-  }
-
-  private scheduleFollowUps(
+  private attachFollowUps(
     channelId: string,
     messageId: string,
     postedMessages: Map<string, Message>,
     channel: Message['channel'],
-    userText: string,
-    assistantText: string,
+    items: string[],
   ): void {
-    this.clearFollowUps(channelId)
     const builders = this.builders
-    if (!builders) return
-    const controller = new AbortController()
-    this.followUpWork.set(channelId, controller)
+    if (!builders || items.length === 0 || this.turns.busy(channelId)) return
+    const rows = this.followUps.register(channelId, items)
+    const components = toDiscordComponents<ActionRowBuilder<ButtonBuilder>>(rows, builders)
+    if (components.length === 0) return
     void (async () => {
       try {
-        const items = await deriveFollowUps({
-          provider: this.options.runtime.provider,
-          model: this.options.runtime.model,
-          userText,
-          assistantText,
-          signal: controller.signal,
-        })
-        if (controller.signal.aborted || items.length === 0 || this.turns.busy(channelId)) return
-        const rows = this.followUps.register(channelId, items)
-        const components = toDiscordComponents<ActionRowBuilder<ButtonBuilder>>(rows, builders)
-        if (components.length === 0) return
         const target = postedMessages.get(messageId) ?? (await channel.messages.fetch(messageId))
         await target.edit({ components })
       } catch (error) {
         logWarn(`discord: could not attach follow-up buttons: ${errorMessage(error)}`)
-      } finally {
-        if (this.followUpWork.get(channelId) === controller) this.followUpWork.delete(channelId)
       }
     })()
   }
@@ -394,7 +372,7 @@ export class DiscordGateway implements Gateway {
     images: ImagePart[] = [],
     files?: IncomingFile[],
   ): void {
-    this.clearFollowUps(message.channelId)
+    this.followUps.clear(message.channelId)
     this.lastUserMessage.set(message.channelId, message)
     this.turns.run(message.channelId, (steering, signal) =>
       this.handleTurn(message, text, ask, steering, signal, images, files),
@@ -519,18 +497,9 @@ export class DiscordGateway implements Gateway {
       files,
       sessionsAllowed,
       ignoreMentions,
-      onTurnComplete: ({ lastMessageId }) => {
-        if (!this.options.runtime.followUps) return
-        const exchange = extractLastExchange(activeSession.messages)
-        if (exchange) {
-          this.scheduleFollowUps(
-            message.channelId,
-            lastMessageId,
-            postedMessages,
-            message.channel,
-            exchange.userText,
-            exchange.assistantText,
-          )
+      onTurnComplete: ({ lastMessageId, followUps }) => {
+        if (followUps.length > 0) {
+          this.attachFollowUps(message.channelId, lastMessageId, postedMessages, message.channel, followUps)
         }
       },
     })
@@ -580,8 +549,6 @@ export class DiscordGateway implements Gateway {
   }
 
   async stop(): Promise<void> {
-    for (const controller of this.followUpWork.values()) controller.abort()
-    this.followUpWork.clear()
     this.followUps.clearAll()
     this.lastUserMessage.clear()
     this.turns.stopAll()

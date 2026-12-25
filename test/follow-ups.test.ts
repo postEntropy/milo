@@ -1,25 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { deriveFollowUps, extractLastExchange, parseFollowUps } from '../src/core/follow-ups.js'
+import { FollowUpFence, followUpsOf, parseFollowUps, stripFollowUps } from '../src/core/follow-ups.js'
 import { FOLLOW_UP_ACTION, FollowUpButtonStore } from '../src/gateways/follow-ups.js'
-import type { Message, Provider, StreamEvent } from '../src/core/providers/types.js'
-
-function fakeProvider(responses: (string | Error)[]): Provider & { calls: Array<{ reasoningEffort?: string }> } {
-  const calls: Array<{ reasoningEffort?: string }> = []
-  let index = 0
-  return {
-    id: 'fake',
-    calls,
-    async *stream(request): AsyncIterable<StreamEvent> {
-      calls.push({ reasoningEffort: request.reasoningEffort })
-      const next = responses[index++]
-      if (next instanceof Error) throw next
-      if (typeof next === 'string') {
-        yield { type: 'text', delta: next }
-      }
-      yield { type: 'done', finishReason: 'stop' }
-    },
-  }
-}
+import type { Message } from '../src/core/providers/types.js'
 
 describe('parseFollowUps', () => {
   it('parses up to three clean suggestions and strips bullets, numbering and quotes', () => {
@@ -50,82 +32,70 @@ describe('parseFollowUps', () => {
   })
 })
 
-describe('extractLastExchange', () => {
-  it('extracts the last user prompt and assistant prose across tool calls', () => {
-    const messages: Message[] = [
-      { role: 'user', content: [{ type: 'text', text: 'Apaga as VMs Windows' }] },
-      {
-        role: 'assistant',
-        content: [
-          { type: 'text', text: 'Vou verificar as VMs.' },
-          { type: 'tool-call', id: '1', name: 'shell', args: { command: 'ls' } },
-        ],
-      },
-      { role: 'tool', content: [{ type: 'tool-result', id: '1', name: 'shell', content: 'Windows11' }] },
-      { role: 'assistant', content: [{ type: 'text', text: 'Confirma que posso apagar as duas VMs?' }] },
-    ]
+describe('FollowUpFence', () => {
+  it('lifts a trailing suggestions block out of a streamed reply', () => {
+    const fence = new FollowUpFence()
+    const input = 'Confirma que posso apagar as duas VMs?\n\n```suggestions\nSim, pode apagar\nNão, manter\n```\n'
+    let prose = ''
+    let items: string[] = []
 
-    expect(extractLastExchange(messages)).toEqual({
-      userText: 'Apaga as VMs Windows',
-      assistantText: 'Vou verificar as VMs.\n\nConfirma que posso apagar as duas VMs?',
-    })
+    // Stream two characters at a time to exercise chunk boundaries.
+    for (let i = 0; i < input.length; i += 2) {
+      for (const part of fence.push(input.slice(i, i + 2))) {
+        if (part.kind === 'text') prose += part.text
+        else items = part.items
+      }
+    }
+    for (const part of fence.finish()) {
+      if (part.kind === 'text') prose += part.text
+      else items = part.items
+    }
+
+    expect(prose.trim()).toBe('Confirma que posso apagar as duas VMs?')
+    expect(items).toEqual(['Sim, pode apagar', 'Não, manter'])
   })
 
-  it('returns null when the last message is a routine delivery or has no assistant prose', () => {
+  it('leaves normal prose and other code fences untouched', () => {
+    const input = 'Here is the code:\n```ts\nconst x = 1\n```\nAll done.'
+    expect(stripFollowUps(input)).toEqual({ text: input, followUps: [] })
+  })
+
+  it('parses an unclosed trailing suggestions block on finish without leaking the fence', () => {
+    const input = 'Should I run the tests?\n```suggestions\nYes, run tests\nSkip for now'
+    expect(stripFollowUps(input)).toEqual({
+      text: 'Should I run the tests?',
+      followUps: ['Yes, run tests', 'Skip for now'],
+    })
+  })
+})
+
+describe('followUpsOf', () => {
+  it('reads follow-ups from the latest assistant message and returns empty after a new user message', () => {
+    const messages: Message[] = [
+      { role: 'user', content: [{ type: 'text', text: 'Apaga as VMs' }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Confirma?\n```suggestions\nSim, pode apagar\nNão\n```' }],
+      },
+    ]
+    expect(followUpsOf(messages)).toEqual(['Sim, pode apagar', 'Não'])
+
+    const withNextUser: Message[] = [
+      ...messages,
+      { role: 'user', content: [{ type: 'text', text: 'Sim, pode apagar' }] },
+    ]
+    expect(followUpsOf(withNextUser)).toEqual([])
+  })
+
+  it('ignores routine deliveries', () => {
     const routineOnly: Message[] = [
       {
         role: 'assistant',
         routine: { name: 'Morning brief', at: Date.now() },
-        content: [{ type: 'text', text: 'Good morning' }],
+        content: [{ type: 'text', text: 'Good morning\n```suggestions\nOpen mail\n```' }],
       },
     ]
-    expect(extractLastExchange(routineOnly)).toBeNull()
-
-    const userOnly: Message[] = [
-      { role: 'user', content: [{ type: 'text', text: 'Hello' }] },
-    ]
-    expect(extractLastExchange(userOnly)).toBeNull()
-  })
-})
-
-describe('deriveFollowUps', () => {
-  it('returns suggestions from the model using low reasoning effort', async () => {
-    const provider = fakeProvider(['Sim, pode apagar\nNão, manter por enquanto'])
-    const items = await deriveFollowUps({
-      provider,
-      model: 'test-model',
-      userText: 'Apaga as VMs',
-      assistantText: 'Confirma que posso apagar as duas VMs?',
-    })
-
-    expect(items).toEqual(['Sim, pode apagar', 'Não, manter por enquanto'])
-    expect(provider.calls).toEqual([{ reasoningEffort: 'low' }])
-  })
-
-  it('retries once without reasoningEffort when the provider rejects the hint', async () => {
-    const provider = fakeProvider([new Error('unsupported reasoningEffort'), 'Yes, go ahead\nNo, cancel'])
-    const items = await deriveFollowUps({
-      provider,
-      model: 'test-model',
-      userText: 'Delete them',
-      assistantText: 'Should I delete both VMs?',
-    })
-
-    expect(items).toEqual(['Yes, go ahead', 'No, cancel'])
-    expect(provider.calls).toEqual([{ reasoningEffort: 'low' }, { reasoningEffort: undefined }])
-  })
-
-  it('returns an empty list when the assistant produced no prose', async () => {
-    const provider = fakeProvider(['Should not be called'])
-    const items = await deriveFollowUps({
-      provider,
-      model: 'test-model',
-      userText: 'Hi',
-      assistantText: '   ',
-    })
-
-    expect(items).toEqual([])
-    expect(provider.calls).toEqual([])
+    expect(followUpsOf(routineOnly)).toEqual([])
   })
 })
 

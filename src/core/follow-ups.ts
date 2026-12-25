@@ -1,14 +1,7 @@
-import { errorMessage } from '../util/errors.js'
-import { logWarn } from '../util/log.js'
-import type { Message, Provider } from './providers/types.js'
+import type { Message } from './providers/types.js'
 
-/**
- * How long follow-up generation may take before it is dropped.
- *
- * The turn is already finished and on screen: suggestions only appear once they
- * land, and starting the next turn cancels the call immediately.
- */
-const DEFAULT_FOLLOW_UPS_TIMEOUT_MS = 15_000
+/** Fence language tag the model uses for optional inline quick-reply suggestions. */
+export const FOLLOW_UP_FENCE_TAG = 'suggestions'
 
 /** Maximum number of quick-reply suggestions offered after a turn. */
 const MAX_FOLLOW_UPS = 3
@@ -16,85 +9,85 @@ const MAX_FOLLOW_UPS = 3
 /** Maximum length of a single suggestion chip. */
 const MAX_SUGGESTION_CHARS = 80
 
-/** Bounds on the exchange sent to the model so long turns stay cheap and fast. */
-const USER_EXCERPT_CHARS = 1_200
-const ASSISTANT_EXCERPT_CHARS = 2_400
-
-const FOLLOW_UPS_SYSTEM = `You suggest short, natural quick replies the person might tap to respond to the assistant's last message.
-
-Write up to three suggestions, one per line, plain text only:
-- When the assistant asked a confirmation or direct question, offer the clearest direct answers first (e.g. a clear yes and no, or the specific choices it offered).
-- When the assistant finished explaining or doing something, offer natural, specific follow-up questions or concrete next steps.
-- Always write in the exact same language the conversation uses.
-- Keep each suggestion short and tap-friendly (ideally 2 to 8 words, never a paragraph).
-- Do not invent files, commands, or facts not mentioned in the exchange.
-- If no suggestion would genuinely help, answer with exactly NONE.
-
-No numbering, no bullets, no quotes, no preamble, no blank lines.`
-
-export interface FollowUpInput {
-  provider: Provider
-  model: string
-  userText: string
-  assistantText: string
-  signal?: AbortSignal
-  timeoutMs?: number
-}
-
-export interface LastExchange {
-  userText: string
-  assistantText: string
-}
+const OPEN = `\`\`\`${FOLLOW_UP_FENCE_TAG}`
+const OPEN_RE = /^[ \t]{0,3}```suggestions[ \t]*\r?\n/m
+const CLOSE_RE = /```/
 
 /**
- * Pulls the latest user prompt and assistant prose out of a session's messages.
- * Shared across every surface so web, iOS, CLI, Telegram and Discord ground
- * follow-up suggestions on the exact same exchange.
+ * Prompt section teaching the model when and how to emit optional inline
+ * quick-reply suggestions in the same response — zero extra requests.
  */
-export function extractLastExchange(messages: readonly Message[]): LastExchange | null {
-  const assistantChunks: string[] = []
-  let userText = ''
-  let sawAssistant = false
+export const FOLLOW_UPS_SECTION = [
+  '## Quick-reply suggestions',
+  '- By default, end your reply with prose alone. Omit suggestions on closed answers, completed-action confirmations, or casual chat.',
+  `- Only when your reply asks a direct question, requests confirmation, offers explicit choices, or has an obvious concrete next step, you may append a \`${FOLLOW_UP_FENCE_TAG}\` fence at the very end with 1 to ${MAX_FOLLOW_UPS} short, tap-friendly replies (one per line, 2–8 words each, in the same language as the conversation):`,
+  `\`\`\`${FOLLOW_UP_FENCE_TAG}`,
+  'Yes, go ahead',
+  'No, keep them',
+  '```',
+  '- Never suggest generic filler ("Thanks", "OK", "Got it", "Tell me more"). Write nothing after the closing fence.',
+].join('\n')
 
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i]!
-    if (message.internal) continue
-    if (message.role === 'tool') continue
-    if (message.role === 'assistant') {
-      if (message.routine) {
-        if (!sawAssistant) return null
-        break
+export type FollowUpFencePart =
+  | { kind: 'text'; text: string }
+  | { kind: 'follow-ups'; items: string[] }
+
+/**
+ * Splits an answer's text stream so an optional trailing `suggestions` fence is
+ * lifted out as structured quick-reply chips and never leaks into visible prose.
+ */
+export class FollowUpFence {
+  private held = ''
+  private inside = false
+
+  push(delta: string): FollowUpFencePart[] {
+    this.held += delta
+    const parts: FollowUpFencePart[] = []
+    for (;;) {
+      if (this.inside) {
+        const close = CLOSE_RE.exec(this.held)
+        if (!close) return parts
+        const body = this.held.slice(0, close.index)
+        const lineEnd = this.held.indexOf('\n', close.index)
+        this.held = lineEnd === -1 ? '' : this.held.slice(lineEnd + 1)
+        this.inside = false
+        const items = parseFollowUps(body)
+        if (items.length > 0) parts.push({ kind: 'follow-ups', items })
+        continue
       }
-      sawAssistant = true
-      const prose = textOf(message)
-      if (prose) assistantChunks.unshift(prose)
-      continue
-    }
-    if (message.role === 'user') {
-      if (!sawAssistant) return null
-      userText = textOf(message)
-      break
+
+      const open = OPEN_RE.exec(this.held)
+      if (open) {
+        if (open.index > 0) {
+          const before = this.held.slice(0, open.index).replace(/\s+$/, '')
+          if (before) parts.push({ kind: 'text', text: before })
+        }
+        this.held = this.held.slice(open.index + open[0].length)
+        this.inside = true
+        continue
+      }
+
+      const hold = tailThatCouldOpen(this.held)
+      const safe = this.held.length - hold
+      if (safe > 0) {
+        parts.push({ kind: 'text', text: this.held.slice(0, safe) })
+        this.held = this.held.slice(safe)
+      }
+      return parts
     }
   }
 
-  const assistantText = assistantChunks.join('\n\n').trim()
-  if (!assistantText) return null
-  return { userText: userText.trim(), assistantText }
-}
-
-/**
- * Up to three dynamic quick-reply or follow-up suggestions for the just-finished
- * turn: [] when nothing is worth offering, and [] on any failure.
- */
-export async function deriveFollowUps(input: FollowUpInput): Promise<string[]> {
-  if (!input.assistantText.trim()) return []
-  const text = await ask(input)
-  if (text === null) return []
-  const items = parseFollowUps(text)
-  if (items.length === 0 && text.trim() && !/^none[.!]?$/i.test(text.trim())) {
-    logWarn('the follow-up suggestions answer held no usable lines')
+  finish(): FollowUpFencePart[] {
+    const rest = this.held
+    this.held = ''
+    if (!rest) return []
+    if (this.inside) {
+      this.inside = false
+      const items = parseFollowUps(rest)
+      return items.length > 0 ? [{ kind: 'follow-ups', items }] : []
+    }
+    return [{ kind: 'text', text: rest }]
   }
-  return items
 }
 
 /** Parses one suggestion per line, stripping accidental bullets/quotes and capping length. */
@@ -118,77 +111,54 @@ export function parseFollowUps(text: string): string[] {
   return items
 }
 
-function textOf(message: Message): string {
-  return message.content
-    .filter((part): part is { type: 'text'; text: string } => part.type === 'text')
-    .map((part) => part.text.trim())
-    .filter(Boolean)
-    .join('\n')
-}
-
-function excerpt(text: string, limit: number): string {
-  const trimmed = text.trim()
-  if (trimmed.length <= limit) return trimmed
-  return `…${trimmed.slice(trimmed.length - limit)}`
-}
-
-function groundingText(input: FollowUpInput): string {
-  const parts: string[] = []
-  if (input.userText.trim()) {
-    parts.push(`User:\n${excerpt(input.userText, USER_EXCERPT_CHARS)}`)
+/** Strips any `suggestions` fence from stored text and returns both the clean prose and items. */
+export function stripFollowUps(text: string): { text: string; followUps: string[] } {
+  const fence = new FollowUpFence()
+  let clean = ''
+  let followUps: string[] = []
+  for (const part of [...fence.push(text), ...fence.finish()]) {
+    if (part.kind === 'text') clean += part.text
+    else followUps = part.items
   }
-  parts.push(`Assistant:\n${excerpt(input.assistantText, ASSISTANT_EXCERPT_CHARS)}`)
-  return parts.join('\n\n')
+  return { text: clean, followUps }
 }
 
-async function ask(input: FollowUpInput): Promise<string | null> {
-  const hinted = await stream(input, 'low')
-  if (hinted.ok) return hinted.text
-
-  if (hinted.aborted) {
-    if (hinted.aborted === 'timeout') {
-      logWarn(`follow-up suggestions took longer than ${input.timeoutMs ?? DEFAULT_FOLLOW_UPS_TIMEOUT_MS}ms and were dropped`)
+/**
+ * Extracts follow-up suggestions from the latest non-routine assistant turn in
+ * a persisted session so reloads and reconnects restore the active chips.
+ */
+export function followUpsOf(messages: readonly Message[]): string[] {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]!
+    if (message.internal) continue
+    if (message.role === 'user') return []
+    if (message.role === 'tool') continue
+    if (message.role === 'assistant') {
+      if (message.routine) return []
+      let found: string[] = []
+      for (const part of message.content) {
+        if (part.type !== 'text') continue
+        const { followUps } = stripFollowUps(part.text)
+        if (followUps.length > 0) found = followUps
+      }
+      return found
     }
-    return null
   }
-
-  logWarn(`follow-up suggestions failed with the effort hint, asking again without it: ${hinted.error}`)
-  const plain = await stream(input, undefined)
-  if (plain.ok) return plain.text
-  logWarn(`could not derive follow-up suggestions: ${plain.error}`)
-  return null
+  return []
 }
 
-async function stream(
-  input: FollowUpInput,
-  reasoningEffort: 'low' | undefined,
-): Promise<{ ok: true; text: string } | { ok: false; aborted: 'timeout' | 'stopped' | null; error: string }> {
-  const controller = new AbortController()
-  const abort = () => controller.abort()
-  const timer = setTimeout(abort, input.timeoutMs ?? DEFAULT_FOLLOW_UPS_TIMEOUT_MS)
-  input.signal?.addEventListener('abort', abort, { once: true })
-
-  let text = ''
-  try {
-    for await (const event of input.provider.stream({
-      model: input.model,
-      system: FOLLOW_UPS_SYSTEM,
-      messages: [{ role: 'user', content: [{ type: 'text', text: groundingText(input) }] }],
-      ...(reasoningEffort ? { reasoningEffort } : {}),
-      signal: controller.signal,
-    })) {
-      if (event.type === 'text') text += event.delta
-    }
-    return { ok: true, text }
-  } catch (error) {
-    const aborted = !controller.signal.aborted
-      ? null
-      : input.signal?.aborted
-        ? 'stopped'
-        : 'timeout'
-    return { ok: false, aborted, error: errorMessage(error) }
-  } finally {
-    clearTimeout(timer)
-    input.signal?.removeEventListener('abort', abort)
+/**
+ * How many trailing characters of `text` could still become a ` ```suggestions\n `
+ * opening fence once the next chunk arrives.
+ */
+function tailThatCouldOpen(text: string): number {
+  const lineStart = text.lastIndexOf('\n') + 1
+  const line = text.slice(lineStart)
+  const trimmed = line.replace(/^[ \t]{0,3}/, '')
+  if (trimmed.length === 0) return line.length
+  if (OPEN.startsWith(trimmed)) return line.length
+  if (trimmed.startsWith(OPEN) && /^[ \t]*\r?$/.test(trimmed.slice(OPEN.length))) {
+    return line.length
   }
+  return 0
 }

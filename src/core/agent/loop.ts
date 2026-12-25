@@ -44,7 +44,8 @@ import {
 import { StepBudget } from './step-budget.js'
 import type { AgentEvent } from './events.js'
 import { CitationFilter, stripModelCitations } from './citations.js'
-import { GenUiFence, type GenUiFencePart } from '../genui-fence.js'
+import { FollowUpFence, type FollowUpFencePart } from '../follow-ups.js'
+import { GenUiFence } from '../genui-fence.js'
 
 export interface ToolPermission {
   policy: PermissionPolicy
@@ -64,12 +65,36 @@ export interface ToolPermission {
  * told to draft, so the widget fills in as the tree is written rather than landing
  * whole at the end.
  */
-function fenceEvents(parts: GenUiFencePart[]): AgentEvent[] {
-  return parts.map((part) => {
-    if (part.kind === 'ui') return { type: 'ui' as const, render: part.render }
-    if (part.kind === 'ui-draft') return { type: 'ui' as const, render: part.render, draft: true }
-    return { type: 'text-delta' as const, delta: part.text }
-  })
+function followUpEvents(parts: FollowUpFencePart[]): AgentEvent[] {
+  return parts.map((part) =>
+    part.kind === 'follow-ups'
+      ? { type: 'follow-ups' as const, items: part.items }
+      : { type: 'text-delta' as const, delta: part.text },
+  )
+}
+
+function streamTextEvents(chunk: string, genUiFence: GenUiFence | null, followUpFence: FollowUpFence): AgentEvent[] {
+  if (!genUiFence) return followUpEvents(followUpFence.push(chunk))
+  const out: AgentEvent[] = []
+  for (const part of genUiFence.push(chunk)) {
+    if (part.kind === 'ui') out.push({ type: 'ui', render: part.render })
+    else if (part.kind === 'ui-draft') out.push({ type: 'ui', render: part.render, draft: true })
+    else out.push(...followUpEvents(followUpFence.push(part.text)))
+  }
+  return out
+}
+
+function finishTextEvents(genUiFence: GenUiFence | null, followUpFence: FollowUpFence): AgentEvent[] {
+  const out: AgentEvent[] = []
+  if (genUiFence) {
+    for (const part of genUiFence.finish()) {
+      if (part.kind === 'ui') out.push({ type: 'ui', render: part.render })
+      else if (part.kind === 'ui-draft') out.push({ type: 'ui', render: part.render, draft: true })
+      else out.push(...followUpEvents(followUpFence.push(part.text)))
+    }
+  }
+  out.push(...followUpEvents(followUpFence.finish()))
+  return out
 }
 
 /**
@@ -307,6 +332,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
       const reasoningTracker = createReasoningTracker(thoughts)
       const citations = new CitationFilter()
       const fence = options.genui ? new GenUiFence({ drafts: true }) : null
+      const followUpFence = new FollowUpFence()
       try {
         yield { type: 'response-waiting' }
         // A block is written where the prose is, so it is split out of the stream
@@ -359,11 +385,7 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
               // its own words are what the next request should see. Only what the
               // surface is handed is split.
               text += clean
-              if (fence) {
-                for (const part of fenceEvents(fence.push(clean))) yield part
-              } else {
-                yield { type: 'text-delta', delta: clean }
-              }
+              for (const part of streamTextEvents(clean, fence, followUpFence)) yield part
             }
           } else if (event.type === 'tool-call') {
             const closed = reasoningTracker.end()
@@ -382,15 +404,9 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
         const tail = citations.finish()
         if (tail) {
           text += tail
-          if (fence) {
-            for (const part of fenceEvents(fence.push(tail))) yield part
-          } else {
-            yield { type: 'text-delta', delta: tail }
-          }
+          for (const part of streamTextEvents(tail, fence, followUpFence)) yield part
         }
-        if (fence) {
-          for (const part of fenceEvents(fence.finish())) yield part
-        }
+        for (const part of finishTextEvents(fence, followUpFence)) yield part
         break
       } catch (error) {
         const closed = reasoningTracker.end()
@@ -414,15 +430,9 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
           const tail = citations.finish()
           if (tail) {
             text += tail
-            if (fence) {
-              for (const part of fenceEvents(fence.push(tail))) yield part
-            } else {
-              yield { type: 'text-delta', delta: tail }
-            }
+            for (const part of streamTextEvents(tail, fence, followUpFence)) yield part
           }
-          if (fence) {
-            for (const part of fenceEvents(fence.finish())) yield part
-          }
+          for (const part of finishTextEvents(fence, followUpFence)) yield part
           // What was shown goes into the transcript before the failure is
           // reported: the next request must not be missing words the person has
           // just read. A tool call that half-arrived is left out — a call without
@@ -715,12 +725,9 @@ export async function* runAgent(options: RunAgentOptions): AsyncGenerator<AgentE
   }
   const closing = stripModelCitations(readableClosing(rawClosing))
   if (closing) {
-    if (closingFence) {
-      for (const part of fenceEvents(closingFence.push(closing))) yield part
-      for (const part of fenceEvents(closingFence.finish())) yield part
-    } else {
-      yield { type: 'text-delta', delta: closing }
-    }
+    const closingFollowUpFence = new FollowUpFence()
+    for (const part of streamTextEvents(closing, closingFence, closingFollowUpFence)) yield part
+    for (const part of finishTextEvents(closingFence, closingFollowUpFence)) yield part
     messages.push({ role: 'assistant', content: [...closingThoughts, { type: 'text', text: closing }] })
   }
 

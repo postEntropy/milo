@@ -49,7 +49,8 @@ apply, because they carry live state and behaviour the persona cannot know.
   carry their own surface so the agent keeps answers and updates brief for the popup;
   continuing the Session on another surface uses that surface's instructions.
 - **Capability sections** — `## Computer Use` when desktop automation is available, `## GenUI` on
-  surfaces that draw generated interfaces, and CUA desktop guidance when a server named `cua` is
+  surfaces that draw generated interfaces, `## Quick-reply suggestions` on interactive chat
+  surfaces for optional inline follow-up chips, and CUA desktop guidance when a server named `cua` is
   enabled in `mcp.json`.
 - **Crew & subagent context** — `## Crew bot profile` carries identity and standing instructions when
   speaking as a Crew bot; `## Session user messages` forwards bounded parent user messages to

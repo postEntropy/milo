@@ -18,6 +18,7 @@ import { searchProviderOption } from '../search/types.js'
 import { accessLabel } from '../google/tiers.js'
 import type { McpFacts } from '../mcp/servers.js'
 import type { JobFacts } from '../jobs/index.js'
+import { FOLLOW_UPS_SECTION } from '../follow-ups.js'
 import { GENUI_SECTION } from '../genui.js'
 import { formatDuration, plural } from '../../util/format.js'
 
@@ -790,6 +791,7 @@ export function buildSystemPromptParts(input: SystemPromptInput): SystemPromptPa
   // A turn that draws by writing has no tool to be taught in, so the rules and the
   // catalog go in the prompt, with the fence that marks where they belong.
   if (input.genui) sections.push(GENUI_SECTION)
+  if (surface && surface !== 'spotlight') sections.push(FOLLOW_UPS_SECTION)
 
   const environment: string[] = ['- Context for you only — do not recite it back']
   if (surface) {

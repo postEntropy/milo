@@ -6,7 +6,6 @@ import Spinner from 'ink-spinner'
 import type { AgentEvent } from '../../../core/agent/events.js'
 import { listProviderModels, listProviders, setProvider } from '../../../core/config/load.js'
 import type { DisplayConfig } from '../../../core/config/schema.js'
-import { deriveFollowUps, extractLastExchange } from '../../../core/follow-ups.js'
 import type { MemoryScope } from '../../../core/memory/index.js'
 import { byRecentUse, projectNames, readProjects } from '../../../core/projects.js'
 import type {
@@ -244,15 +243,11 @@ export function ChatScreen({
     setPhase(next)
   }, [])
   const [input, setInput] = useState('')
-  /** Dynamic quick-reply / follow-up suggestions derived after the last turn. */
+  /** Dynamic quick-reply / follow-up suggestions lifted from the last turn. */
   const [followUps, setFollowUps] = useState<string[]>([])
-  const followUpAbortRef = useRef<AbortController | null>(null)
   const clearFollowUps = useCallback(() => {
-    followUpAbortRef.current?.abort()
-    followUpAbortRef.current = null
     setFollowUps([])
   }, [])
-  useEffect(() => () => { followUpAbortRef.current?.abort() }, [])
   /** Messages typed while a turn was running, still waiting for it. */
   const [queued, setQueued] = useState(0)
   /**
@@ -1027,6 +1022,9 @@ export function ChatScreen({
             flushReasoning(ms)
             updatePhase(waitState.phase)
           },
+          onFollowUps: (items) => {
+            setFollowUps(items)
+          },
           onText: (delta) => {
             if (hasThought) flushReasoning()
             // Only text someone can read counts as an answer: a bare newline is
@@ -1242,16 +1240,13 @@ export function ChatScreen({
     runningRef.current = true
     clearFollowUps()
     void (async () => {
-      let lastTurnSucceeded = false
       try {
         while (queueRef.current.length > 0) {
           const queued = queueRef.current.shift() as { text: string; images: ImagePart[]; audio: AudioPart[]; documents?: DocumentPart[]; imagesForDisplayOnly?: boolean; displayText?: string; mediaNotices?: string[]; model?: string }
           setQueued(queueRef.current.length)
           try {
             await runTurn(queued.text, queued.images, queued.model, queued.audio, queued.documents, queued.imagesForDisplayOnly, queued.displayText, queued.mediaNotices)
-            lastTurnSucceeded = true
           } catch (error) {
-            lastTurnSucceeded = false
             // A turn that blows up must not take the rest of the queue with it.
             push({ kind: 'error', text: errorMessage(error) })
           }
@@ -1268,30 +1263,6 @@ export function ChatScreen({
             kind: 'info',
             text: `${dropped} queued message${dropped === 1 ? '' : 's'} dropped.`,
           })
-        }
-        if (runtime.followUps && lastTurnSucceeded && !abortRef.current?.signal.aborted && queueRef.current.length === 0) {
-          void (async () => {
-            try {
-              const session = await runtime.getSession(scope)
-              const exchange = extractLastExchange(session.messages)
-              if (!exchange || runningRef.current) return
-              const controller = new AbortController()
-              followUpAbortRef.current?.abort()
-              followUpAbortRef.current = controller
-              const items = await deriveFollowUps({
-                provider: runtime.provider,
-                model: runtime.model,
-                userText: exchange.userText,
-                assistantText: exchange.assistantText,
-                signal: controller.signal,
-              })
-              if (!controller.signal.aborted && !runningRef.current && items.length > 0) {
-                setFollowUps(items)
-              }
-            } catch {
-              // Follow-ups are best-effort; ignore failures on the CLI surface.
-            }
-          })()
         }
       }
     })()
@@ -1731,6 +1702,7 @@ interface EventHandlers {
   onReasoningStart: () => void
   onReasoningEnd: (ms?: number) => void
   onText: (delta: string) => void
+  onFollowUps?: (items: string[]) => void
   onReasoning: (delta: string, replayed?: boolean) => void
   onToolStart: (name: string, args: unknown) => void
   onToolEnd: (name: string, result: string, isError: boolean, change?: FileChange[]) => void
@@ -1780,6 +1752,9 @@ function applyEvent(event: AgentEvent, handlers: EventHandlers): void {
       break
     case 'text-delta':
       handlers.onText(event.delta)
+      break
+    case 'follow-ups':
+      handlers.onFollowUps?.(event.items)
       break
     case 'reasoning-delta':
       handlers.onReasoning(event.delta, event.replayed)

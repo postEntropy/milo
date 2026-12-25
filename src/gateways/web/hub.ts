@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { basename, extname } from 'node:path'
-import { deriveFollowUps, extractLastExchange } from '../../core/follow-ups.js'
+import { followUpsOf } from '../../core/follow-ups.js'
 import { deriveIdeas, type Idea } from '../../core/ideas.js'
 import type { AgentRuntime } from '../../core/runtime.js'
 import { BrowserExtensionBridge, type BrowserSession } from '../../core/browser/index.js'
@@ -188,12 +188,6 @@ export class WebHub {
   private ideaCalledAt = 0
   /** The generations still running; `flush()` waits for them, a shutdown does not. */
   private readonly pendingIdeas = new Set<Promise<void>>()
-  /** Latest derived follow-up suggestions per session, cleared when a new turn starts. */
-  private readonly followUpCache = new Map<string, { turnId: string; items: string[] }>()
-  /** In-flight follow-up generation per session, so starting the next turn cancels it. */
-  private readonly followUpWork = new Map<string, AbortController>()
-  /** Follow-up generations still running; `flush()` waits for them alongside ideas. */
-  private readonly pendingFollowUps = new Set<Promise<void>>()
   private readonly feeds = new Map<BrowserSession, BrowserFeed>()
   private readonly urlWatches = new Map<BrowserSession, () => void>()
 
@@ -282,7 +276,7 @@ export class WebHub {
     const [firstChunk = [], ...rest] = transcriptChunks(
       this.transcript(chat.session, running ? running.from + 1 : undefined),
     )
-    const followUps = !running ? this.followUpCache.get(chat.session.id)?.items : undefined
+    const followUps = !running ? followUpsOf(chat.session.messages) : undefined
     client.send({
       type: 'ready',
       // The number the handshake was checked against, not a copy of it: a client that
@@ -553,9 +547,6 @@ export class WebHub {
 
   close(): void {
     this.ideaWork?.controller.abort()
-    for (const controller of this.followUpWork.values()) controller.abort()
-    this.followUpWork.clear()
-    this.followUpCache.clear()
     for (const staged of this.stagedUploads.values()) clearTimeout(staged.timer)
     this.stagedUploads.clear()
     this.previews.close()
@@ -612,8 +603,8 @@ export class WebHub {
    * work finished before it looks — a test, or an orderly exit.
    */
   async flush(): Promise<void> {
-    while (this.pendingIdeas.size > 0 || this.pendingFollowUps.size > 0) {
-      await Promise.allSettled([...this.pendingIdeas, ...this.pendingFollowUps])
+    while (this.pendingIdeas.size > 0) {
+      await Promise.allSettled([...this.pendingIdeas])
     }
   }
 
@@ -1123,48 +1114,12 @@ export class WebHub {
     }
   }
 
-  private clearFollowUps(sessionId: string): void {
-    this.followUpWork.get(sessionId)?.abort()
-    this.followUpWork.delete(sessionId)
-    this.followUpCache.delete(sessionId)
-  }
-
-  private scheduleFollowUps(sessionId: string, turnId: string, userText: string, assistantText: string): void {
-    this.clearFollowUps(sessionId)
-    const controller = new AbortController()
-    this.followUpWork.set(sessionId, controller)
-    const work = (async () => {
-      try {
-        const items = await deriveFollowUps({
-          provider: this.runtime.provider,
-          model: this.runtime.model,
-          userText,
-          assistantText,
-          signal: controller.signal,
-        })
-        if (controller.signal.aborted || items.length === 0) return
-        if (this.live.has(sessionId)) return
-        this.followUpCache.set(sessionId, { turnId, items })
-        this.emitTurn(sessionId, { type: 'follow-ups', turnId, items })
-      } catch (error) {
-        logWarn(`could not prepare follow-up suggestions: ${errorMessage(error)}`)
-      }
-    })()
-    this.pendingFollowUps.add(work)
-    void work.finally(() => {
-      this.pendingFollowUps.delete(work)
-      if (this.followUpWork.get(sessionId) === controller) this.followUpWork.delete(sessionId)
-    })
-  }
-
   private startTurn(chatId: string, text: string, target?: SendTarget, images: ImagePart[] = [], files?: IncomingFile[], retryPendingId?: string, requestId?: string, mentions?: ExplicitMentionRef[], ownerPrincipal = 'owner'): void {
     // A person who is already typing does not want ideas. The call they started
     // is about to be wasted work, so it is cut here rather than left to finish
     // behind the turn and replace cards nobody is looking at any more.
     this.ideaWork?.controller.abort()
     this.ideaWork = null
-    const existingSessionId = this.chats.get(chatId)?.session.id
-    if (existingSessionId) this.clearFollowUps(existingSessionId)
     let pendingRetry = retryPendingId
     // The state frame that *ends* a turn comes from the queue's settle handler
     // below, not from the turn's own `finally`. `busy` is the queue's answer to
@@ -1407,6 +1362,7 @@ export class WebHub {
               )
               continue
             }
+            if (event.type === 'follow-ups') continue
             displayEvent(event, id, display, (frame) => { if (sessionId) this.emitTurn(sessionId, frame) })
           }
           currentImages = []
@@ -1464,10 +1420,10 @@ export class WebHub {
             ...(noOutput && noOutput !== raw ? { rawNoOutput: noOutput } : {}),
             ...(sources.length > 0 ? { sources } : {}),
           })
-          if (status === 'done' && endedChat && this.runtime.followUps) {
-            const exchange = extractLastExchange(endedChat.session.messages)
-            if (exchange) {
-              this.scheduleFollowUps(sessionId, id, exchange.userText, exchange.assistantText)
+          if (status === 'done' && endedChat) {
+            const followUps = followUpsOf(endedChat.session.messages)
+            if (followUps.length > 0) {
+              this.emitTurn(sessionId, { type: 'follow-ups', turnId: id, items: followUps })
             }
           }
         }
