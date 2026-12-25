@@ -288,6 +288,7 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
     deleteMemoryScope,
     recallLimit: loaded.config.memory.recallLimit,
     derive: loaded.config.memory.derive,
+    followUps: true,
     store,
     recaps,
     history: fileHistory,

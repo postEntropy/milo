@@ -40,6 +40,8 @@ export interface RunTurnOptions {
   sessionsAllowed?: boolean
   /** Gateway handles (without `@`) to ignore during Crew mention routing. */
   ignoreMentions?: string[]
+  /** Called once a turn sequence finishes cleanly with the final assistant message id. */
+  onTurnComplete?: (info: { lastMessageId: string }) => void
 }
 
 const DEFAULT_FLUSH_MS = 900
@@ -57,14 +59,26 @@ const REASONING_LIMIT = 200
  * surface to report in its own words and in its own place.
  */
 export async function runTurns(options: RunTurnOptions): Promise<string | null> {
-  const { steering, signal, ...turn } = options
+  const { steering, signal, onTurnComplete, ...turn } = options
   let pending = turn.text
   let pendingFiles = turn.files
   let pendingImages = turn.images
   let pendingAudio = turn.audio
+  let lastMessageId: string | undefined
   try {
     do {
-      await runTurn({ ...turn, text: pending, files: pendingFiles, images: pendingImages, audio: pendingAudio, steering, signal })
+      await runTurn({
+        ...turn,
+        text: pending,
+        files: pendingFiles,
+        images: pendingImages,
+        audio: pendingAudio,
+        steering,
+        signal,
+        onTurnComplete: ({ lastMessageId: id }) => {
+          lastMessageId = id
+        },
+      })
       pendingFiles = undefined
       pendingImages = undefined
       pendingAudio = undefined
@@ -72,6 +86,9 @@ export async function runTurns(options: RunTurnOptions): Promise<string | null> 
     } while (pending)
   } catch (error) {
     return signal?.aborted ? null : errorMessage(error)
+  }
+  if (!signal?.aborted && lastMessageId) {
+    onTurnComplete?.({ lastMessageId })
   }
   return null
 }
@@ -398,6 +415,7 @@ export async function runTurn(options: RunTurnOptions): Promise<void> {
   // what the first one sent.
   const files = session.takeOutgoing()
   if (files.length > 0) await surface.files(chatId, files)
+  options.onTurnComplete?.({ lastMessageId: messageId })
 }
 
 /** The first non-empty line of a thought, flattened. */

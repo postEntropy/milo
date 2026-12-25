@@ -662,6 +662,7 @@ export const MessageList = memo(function MessageList({
   onDismissPending,
   onRestorePending,
   suggestions,
+  followUps,
   sessionBot,
   crewBots,
   sessionId,
@@ -683,6 +684,8 @@ export const MessageList = memo(function MessageList({
   onRestorePending?(id: string): void
   /** What the welcome screen offers; empty until a recent session or generated ideas are present. */
   suggestions?: Suggestion[]
+  /** Dynamic quick-reply or follow-up suggestions for the last assistant turn. */
+  followUps?: string[]
   /** The bot bound to this direct Session, when chatting directly with a Crew bot. */
   sessionBot?: BotAuthor | null
   /** Live Crew bots so `task` delegations share the exact persisted/seeded avatar. */
@@ -802,6 +805,23 @@ export const MessageList = memo(function MessageList({
           regenUpToTurn={message.id === regen?.id ? regen.upToTurn : undefined}
         />
       ))}
+      {!busy && followUps && followUps.length > 0 && lastAssistant && visibleMessages[visibleMessages.length - 1]?.id === lastAssistant.id && onPrompt && (
+        <section className="follow-ups" aria-label="Suggested replies">
+          {followUps.map((item) => (
+            <button
+              key={item}
+              type="button"
+              className="follow-up-chip"
+              onClick={() => onPrompt(item)}
+            >
+              <span className="follow-up-chip-icon" aria-hidden="true">
+                <Icon name="corner-down-right" size={13} />
+              </span>
+              <span className="follow-up-chip-text">{item}</span>
+            </button>
+          ))}
+        </section>
+      )}
     </div>
     {onQuote && <QuoteButton onQuote={onQuote} />}
   </>

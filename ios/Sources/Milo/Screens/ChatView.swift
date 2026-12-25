@@ -973,6 +973,16 @@ struct ChatView: View {
                                     sizeRoom(proxy)
                                 }
                             }
+                            if !model.busy, !model.followUps.isEmpty,
+                               let last = model.messages.last, !last.isUser, !last.streaming {
+                                FollowUpRow(items: model.followUps) { suggestion in
+                                    withAnimation(SettlesIn.motion) {
+                                        model.send(suggestion)
+                                    }
+                                }
+                                .padding(.top, MiloTheme.Space.two)
+                                .transition(.opacity.combined(with: .offset(y: 4)))
+                            }
                         }
                     }
                     // The end of the thread, as something to be pointed at: where the arrow goes
@@ -1753,10 +1763,82 @@ struct WelcomeView: View {
     }
 }
 
+/// Dynamic quick-reply and follow-up suggestion pills shown under the last assistant message.
+private struct FollowUpRow: View {
+    let items: [String]
+    let onTap: (String) -> Void
+
+    var body: some View {
+        CenteredFlowLayout(
+            horizontalSpacing: MiloTheme.Space.two,
+            verticalSpacing: MiloTheme.Space.two,
+            centered: false
+        ) {
+            ForEach(Array(items.enumerated()), id: \.element) { index, item in
+                FollowUpChip(text: item, index: index) {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onTap(item)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Suggested replies")
+    }
+}
+
+private struct FollowUpChip: View {
+    let text: String
+    let index: Int
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: MiloTheme.Space.one + 2) {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MiloTheme.mutedStrong)
+
+                Text(text)
+                    .font(MiloTheme.Text.small.weight(.medium))
+                    .foregroundStyle(MiloTheme.foreground)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(.horizontal, MiloTheme.Space.three + 2)
+            .padding(.vertical, MiloTheme.Space.two + 1)
+            .frame(minHeight: 36)
+            .glassEffect(.regular.interactive(), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(PressableStyle())
+        .opacity(appeared || reduceMotion ? 1 : 0)
+        .scaleEffect(appeared || reduceMotion ? 1 : 0.92, anchor: .leading)
+        .offset(y: appeared || reduceMotion ? 0 : 10)
+        .blur(radius: appeared || reduceMotion ? 0 : 3)
+        .onAppear {
+            guard !appeared else { return }
+            if reduceMotion {
+                appeared = true
+            } else {
+                withAnimation(
+                    .spring(response: 0.42, dampingFraction: 0.78)
+                        .delay(Double(index) * 0.065)
+                ) {
+                    appeared = true
+                }
+            }
+        }
+    }
+}
+
 /// Centers suggestion capsules cleanly across wrapped rows without fixed column widths.
 private struct CenteredFlowLayout: Layout {
     var horizontalSpacing: CGFloat
     var verticalSpacing: CGFloat
+    var centered: Bool = true
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
@@ -1774,7 +1856,7 @@ private struct CenteredFlowLayout: Layout {
         var y = bounds.minY
         for row in rows {
             let rowHeight = row.map(\.size.height).max() ?? 0
-            var x = bounds.midX - rowWidth(row) / 2
+            var x = centered ? bounds.midX - rowWidth(row) / 2 : bounds.minX
             for item in row {
                 item.subview.place(
                     at: CGPoint(x: x, y: y + (rowHeight - item.size.height) / 2),

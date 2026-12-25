@@ -6,6 +6,7 @@ import Spinner from 'ink-spinner'
 import type { AgentEvent } from '../../../core/agent/events.js'
 import { listProviderModels, listProviders, setProvider } from '../../../core/config/load.js'
 import type { DisplayConfig } from '../../../core/config/schema.js'
+import { deriveFollowUps, extractLastExchange } from '../../../core/follow-ups.js'
 import type { MemoryScope } from '../../../core/memory/index.js'
 import { byRecentUse, projectNames, readProjects } from '../../../core/projects.js'
 import type {
@@ -243,6 +244,15 @@ export function ChatScreen({
     setPhase(next)
   }, [])
   const [input, setInput] = useState('')
+  /** Dynamic quick-reply / follow-up suggestions derived after the last turn. */
+  const [followUps, setFollowUps] = useState<string[]>([])
+  const followUpAbortRef = useRef<AbortController | null>(null)
+  const clearFollowUps = useCallback(() => {
+    followUpAbortRef.current?.abort()
+    followUpAbortRef.current = null
+    setFollowUps([])
+  }, [])
+  useEffect(() => () => { followUpAbortRef.current?.abort() }, [])
   /** Messages typed while a turn was running, still waiting for it. */
   const [queued, setQueued] = useState(0)
   /**
@@ -696,6 +706,14 @@ export function ChatScreen({
         void openSessionPicker()
         return
       }
+      if (key.meta && !runningRef.current && followUps.length > 0 && (inputChar === '1' || inputChar === '2' || inputChar === '3')) {
+        const picked = followUps[Number(inputChar) - 1]
+        if (picked) {
+          clearFollowUps()
+          void submit(picked, false).catch((error) => push({ kind: 'error', text: errorMessage(error) }))
+          return
+        }
+      }
       if (key.end || (key.escape && window.offset > 0)) {
         setScrollOffset(0)
         return
@@ -717,6 +735,7 @@ export function ChatScreen({
     hydrate: boolean,
   ) => {
     onSessionChange?.(nextSession.id)
+    clearFollowUps()
     setContextTokens(0)
     setScrollOffset(0)
     const loadedMessages = nextSession.messages
@@ -1221,14 +1240,18 @@ export function ChatScreen({
   const pump = () => {
     if (runningRef.current) return
     runningRef.current = true
+    clearFollowUps()
     void (async () => {
+      let lastTurnSucceeded = false
       try {
         while (queueRef.current.length > 0) {
           const queued = queueRef.current.shift() as { text: string; images: ImagePart[]; audio: AudioPart[]; documents?: DocumentPart[]; imagesForDisplayOnly?: boolean; displayText?: string; mediaNotices?: string[]; model?: string }
           setQueued(queueRef.current.length)
           try {
             await runTurn(queued.text, queued.images, queued.model, queued.audio, queued.documents, queued.imagesForDisplayOnly, queued.displayText, queued.mediaNotices)
+            lastTurnSucceeded = true
           } catch (error) {
+            lastTurnSucceeded = false
             // A turn that blows up must not take the rest of the queue with it.
             push({ kind: 'error', text: errorMessage(error) })
           }
@@ -1245,6 +1268,30 @@ export function ChatScreen({
             kind: 'info',
             text: `${dropped} queued message${dropped === 1 ? '' : 's'} dropped.`,
           })
+        }
+        if (runtime.followUps && lastTurnSucceeded && !abortRef.current?.signal.aborted && queueRef.current.length === 0) {
+          void (async () => {
+            try {
+              const session = await runtime.getSession(scope)
+              const exchange = extractLastExchange(session.messages)
+              if (!exchange || runningRef.current) return
+              const controller = new AbortController()
+              followUpAbortRef.current?.abort()
+              followUpAbortRef.current = controller
+              const items = await deriveFollowUps({
+                provider: runtime.provider,
+                model: runtime.model,
+                userText: exchange.userText,
+                assistantText: exchange.assistantText,
+                signal: controller.signal,
+              })
+              if (!controller.signal.aborted && !runningRef.current && items.length > 0) {
+                setFollowUps(items)
+              }
+            } catch {
+              // Follow-ups are best-effort; ignore failures on the CLI surface.
+            }
+          })()
         }
       }
     })()
@@ -1556,6 +1603,16 @@ export function ChatScreen({
               ))}
             </Text>
           ) : null}
+        </Box>
+      ) : null}
+
+      {!busy && !permission && !activePicker && followUps.length > 0 && input === '' ? (
+        <Box paddingX={2} width={columns} flexWrap="wrap" columnGap={2}>
+          {followUps.map((item, index) => (
+            <Text key={item} color={activeTheme.muted}>
+              <Text color={activeTheme.accent}>Alt+{index + 1}</Text> {item}
+            </Text>
+          ))}
         </Box>
       ) : null}
 

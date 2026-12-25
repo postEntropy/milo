@@ -8,6 +8,7 @@ const paths = {
   chevron: <><path d="m9 6 6 6-6 6" /></>,
   'arrow-left': <><path d="M19 12H5" /><path d="m11 18-6-6 6-6" /></>,
   'arrow-down': <><path d="M12 5v14" /><path d="m5 12 7 7 7-7" /></>,
+  'corner-down-right': <><path d="m15 10 5 5-5 5" /><path d="M4 4v7a4 4 0 0 0 4 4h12" /></>,
   'panel-left': <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></>,
   'panel-right': <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" /></>,
   monitor: <><rect x="3" y="4" width="18" height="12" rx="2" /><path d="M8 20h8M12 16v4" /></>,

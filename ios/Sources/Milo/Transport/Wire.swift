@@ -635,6 +635,8 @@ struct Ready: Decodable {
     /// daemon hands a long session over in pieces because this phone's websocket refuses
     /// a message over 1 MiB; the rows arrive here in the order they happened.
     let continues: Bool?
+    /// Dynamic quick-reply or follow-up suggestions for the last finished turn, if cached.
+    let followUps: [String]?
 }
 
 // MARK: - What the server sends
@@ -656,6 +658,7 @@ enum ServerFrame: Decodable {
     case plan(Bool)
     case jobs([JobView])
     case suggestions([Idea])
+    case followUps(turnId: String, items: [String])
     case paletteState(sync: Bool, palette: String)
     /// The Session's folder changed: every open screen on that Session updates to match.
     case sessionFolder(Project?)
@@ -734,6 +737,11 @@ enum ServerFrame: Decodable {
         case "plan": self = .plan(try container.decode(Bool.self, forKey: .plan))
         case "jobs": self = .jobs(try container.decode([JobView].self, forKey: .jobs))
         case "suggestions": self = .suggestions(try container.decode([Idea].self, forKey: .items))
+        case "follow-ups":
+            self = .followUps(
+                turnId: try container.decode(String.self, forKey: .turnId),
+                items: try container.decode([String].self, forKey: .items)
+            )
         case "palette-state":
             self = .paletteState(
                 sync: try container.decode(Bool.self, forKey: .sync),

@@ -119,6 +119,8 @@ export interface RuntimeOptions {
   recallLimit?: number
   /** Whether each finished turn is read for facts worth keeping. */
   derive?: boolean
+  /** Whether finished turns derive dynamic quick-reply / follow-up suggestions. */
+  followUps?: boolean
   permissionPolicy?: PermissionPolicy
   /**
    * The decision model's client, for a surface that asks it a question of its own —
@@ -852,6 +854,11 @@ export class AgentRuntime {
   /** The model the next turn runs on, read per turn by every session. */
   get model(): string {
     return this.options.model
+  }
+
+  /** Whether finished turns derive dynamic quick-reply / follow-up suggestions. */
+  get followUps(): boolean {
+    return this.options.followUps === true
   }
 
   /**

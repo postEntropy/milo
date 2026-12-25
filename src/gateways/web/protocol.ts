@@ -327,7 +327,7 @@ export interface ActiveTurn {
 export type ServerFrame =
   | { type: 'send-result'; requestId: string; ok: true; steered?: boolean }
   | { type: 'send-result'; requestId: string; ok: false; error: string }
-  | { type: 'ready'; version: number; sessionId: string; messages: TranscriptMessage[]; continues?: boolean; thinking: ThinkingDisplay; provider: string; providerName: string; model: string; effort?: 'low' | 'medium' | 'high'; panel?: PanelView | null; jobs?: JobView[]; activeTurn?: ActiveTurn; project?: ProjectView; bot?: BotAuthor; plan?: boolean; commands?: CommandEntry[] }
+  | { type: 'ready'; version: number; sessionId: string; messages: TranscriptMessage[]; continues?: boolean; thinking: ThinkingDisplay; provider: string; providerName: string; model: string; effort?: 'low' | 'medium' | 'high'; panel?: PanelView | null; jobs?: JobView[]; activeTurn?: ActiveTurn; project?: ProjectView; bot?: BotAuthor; plan?: boolean; commands?: CommandEntry[]; followUps?: string[] }
   /**
    * The rest of a transcript too large for the `ready` alone, in order, each one whole
    * rows. A surface appends them to the thread the `ready` opened — before the running
@@ -386,6 +386,11 @@ export type ServerFrame =
    * already showing the standing four, which they take the place of.
    */
   | { type: 'suggestions'; items: Idea[] }
+  /**
+   * Dynamic quick-reply or follow-up suggestions for the just-finished turn.
+   * Sent asynchronously after `turn-end` and cleared as soon as the next turn starts.
+   */
+  | { type: 'follow-ups'; turnId: string; items: string[] }
   | { type: 'error'; message: string }
 
 /**

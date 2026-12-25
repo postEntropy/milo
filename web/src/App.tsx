@@ -166,6 +166,7 @@ export default function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   /** Ideas the model drew for the empty home; null until they arrive. */
   const [ideas, setIdeas] = useState<{ title: string; prompt: string; symbol?: string }[] | null>(null)
+  const [followUps, setFollowUps] = useState<string[]>([])
   /** The budget the request is measured against, for the meter; null until read. */
   const [contextBudget, setContextBudget] = useState<number | null>(null)
   const [search, setSearch] = useState('')
@@ -803,6 +804,7 @@ export default function App() {
       // A reload joins the plan where it stands; a new proposal is what earns approval.
       setPlanSince(frame.messages.length)
       setJobs(frame.jobs ?? [])
+      setFollowUps(frame.activeTurn ? [] : (frame.followUps ?? []))
       // A session opens at its end, where the conversation is — the whole thread
       // is here at once, so there is no "scrolled there" to respect.
       pinToEnd.current = true
@@ -877,9 +879,11 @@ export default function App() {
       return
     }
     if (frame.type === 'suggestions') { setIdeas(frame.items); return }
+    if (frame.type === 'follow-ups') { setFollowUps(frame.items); return }
     if (frame.type === 'state') { setBusy(frame.busy); setQueued(frame.queued); return }
     if (frame.type === 'jobs') { setJobs(frame.jobs); return }
     if (frame.type === 'turn-start') {
+      setFollowUps([])
       activeBotMessageIds.current.delete(frame.id)
       if (frame.requestId && pendingMessagesRef.current.some((item) => item.id === frame.requestId)) {
         try { changePending((items) => items.filter((item) => item.id !== frame.requestId)) }
@@ -1731,7 +1735,7 @@ export default function App() {
       const item = pendingMessagesRef.current.find((entry) => entry.id === id)
       if (!item || !composerRef.current?.restore(item.text, pendingFiles.current.get(id) ?? [])) return
       try { changePending((items) => items.filter((entry) => entry.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) }
-    }} onDismissPending={(id) => { try { changePending((items) => items.filter((item) => item.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) } }} suggestions={suggestions} sessionBot={sessionBot} crewBots={crewBots} sessionId={sessionId || undefined} switchingSession={switchingSession} />
+    }} onDismissPending={(id) => { try { changePending((items) => items.filter((item) => item.id !== id)); pendingFiles.current.delete(id) } catch (error) { fail(error) } }} suggestions={suggestions} followUps={followUps} sessionBot={sessionBot} crewBots={crewBots} sessionId={sessionId || undefined} switchingSession={switchingSession} />
   </>
 
   const folderProject = (folderRoute ? projects?.find((p) => p.id === folderRoute) : null) ?? sessionProject ?? projects?.[0] ?? null

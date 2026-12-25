@@ -679,6 +679,22 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
    appears above it without moving its neighbours. Pulled up against the answer — the content's own gap leaves
    the space, and this trims the rest of it. */
 .message-toolbar { display: flex; align-items: center; gap: 0; margin-top: -4px; }
+@keyframes follow-up-in {
+  from { opacity: 0; transform: translateY(8px) scale(.96); filter: blur(3px); }
+  to { opacity: 1; transform: none; filter: blur(0); }
+}
+.follow-ups { display: flex; flex-wrap: wrap; gap: var(--space-3); margin-top: var(--space-4); }
+.follow-up-chip { display: inline-flex; align-items: center; gap: var(--space-3); min-height: var(--control-md); max-width: 100%; border: 0; border-radius: var(--radius-pill); background: var(--surface); padding: var(--space-3) var(--space-6) var(--space-3) var(--space-5); color: var(--fg-2); font-size: var(--text-sm); font-weight: 500; line-height: 1.35; text-align: start; animation: follow-up-in 380ms var(--ease-standard) backwards; transition: background var(--motion-fast), color var(--motion-fast), transform var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast); }
+.follow-up-chip:nth-child(1) { animation-delay: 30ms; }
+.follow-up-chip:nth-child(2) { animation-delay: 95ms; }
+.follow-up-chip:nth-child(3) { animation-delay: 160ms; }
+.follow-up-chip-icon { display: inline-flex; flex: none; align-items: center; justify-content: center; color: var(--muted); transition: color var(--motion-fast), transform var(--motion-fast) var(--ease-standard); }
+.follow-up-chip-text { min-width: 0; overflow-wrap: anywhere; }
+.follow-up-chip:hover, .follow-up-chip:focus-visible { background: var(--accent-wash); color: var(--fg); transform: translateY(-2px); box-shadow: var(--shadow-menu); }
+.follow-up-chip:hover .follow-up-chip-icon, .follow-up-chip:focus-visible .follow-up-chip-icon { color: var(--accent); transform: translateX(2px); }
+.follow-up-chip:active { transform: translateY(0) scale(.97); box-shadow: none; }
+.follow-up-chip:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .follow-up-chip { animation: none; transition: none; } .follow-up-chip-icon { transition: none; } .follow-up-chip:hover, .follow-up-chip:active { transform: none; } }
 .message-tool-btn { position: relative; display: inline-flex; min-height: var(--control-md); align-items: center; border: 0; border-radius: var(--radius-sm); background: transparent; padding: 0 var(--space-3); color: var(--muted); font-size: var(--text-xs); transition: background var(--motion-fast), color var(--motion-fast); }
 .message-tool-btn:hover, .message-tool-btn:focus-visible { background: var(--surface-warm); color: var(--fg); }
 .message-tool-btn:disabled { color: var(--muted); cursor: not-allowed; }
@@ -2597,6 +2613,7 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
 .an-hero-label { color: var(--muted); font-size: var(--text-sm); font-weight: 500; }
 .an-hero-value { color: var(--fg); font-size: var(--text-display); font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -.03em; line-height: 1.05; }
 .an-hero-sub { color: var(--muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.an-hero-sub .danger { color: var(--danger); font-weight: 500; }
 .an-hero .settings-segmented { background: color-mix(in oklab, var(--fg) 8%, transparent); }
 
 .an-chart { position: relative; display: flex; flex-direction: column; gap: var(--space-4); margin: 0; }
@@ -2632,10 +2649,12 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
 .an-legend-row.active { background: var(--accent-wash); }
 .an-legend-swatch { width: 8px; height: 8px; flex: none; border-radius: 50%; }
 .an-legend-name { min-width: 0; flex: 1; overflow: hidden; font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
-.an-legend-fail { flex: none; color: var(--danger); font-size: var(--text-xs); }
+.an-legend-fail { flex: none; color: var(--muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.an-legend-fail.danger { color: var(--danger); }
 .an-legend-share { flex: none; min-width: 36px; color: var(--muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; text-align: end; }
 
 .an-speed { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-5); }
+.an-speed.an-speed-four { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-6) var(--space-5); }
 .an-speed > div { display: flex; flex-direction: column; gap: var(--space-2); }
 .an-speed span { color: var(--muted); font-size: var(--text-xs); }
 .an-speed strong { font-size: var(--text-lg); font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
@@ -2678,6 +2697,7 @@ textarea.genui-text-input { min-height: 88px; resize: vertical; }
 .an-card-body { display: flex; flex-direction: column; gap: var(--space-6); padding: 0 var(--space-5) var(--space-5); }
 .an-card-action { align-self: flex-start; margin-inline-start: var(--space-4); background: var(--surface-raised); }
 .an-fail-note { color: var(--danger); font-size: var(--text-xs); font-weight: 500; }
+.an-muted-note { color: var(--muted); font-size: var(--text-xs); font-weight: 500; }
 .an-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--danger); }
 
 /* Steps of a turn. */

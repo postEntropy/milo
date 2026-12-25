@@ -398,6 +398,9 @@ final class AppModel {
     /// until the daemon draws them; the standing four stand in meanwhile.
     private(set) var ideas: [Idea] = []
 
+    /// Dynamic quick-reply or follow-up suggestions for the last finished assistant turn.
+    private(set) var followUps: [String] = []
+
     /// The cards the welcome screen draws, from what is actually here — the browser's
     /// own builder, over the session list and the ideas.
     var suggestions: [Suggestion] {
@@ -782,6 +785,7 @@ final class AppModel {
         // The chat exists only inside a bound install, so this is the account the upload
         // goes to rather than a second source for one.
         guard let account else { return }
+        followUps = []
         // Words typed into the session being opened are the first thing said there: the
         // thread kept from the one being left goes at once, and the empty id makes this
         // bubble the thing the handshake leaves alone — the fresh-session path exactly.
@@ -3040,6 +3044,7 @@ final class AppModel {
             planMode = ready.plan ?? false
             // A reload joins the plan where it stands; a new proposal is what earns approval.
             planProposed = false
+            followUps = ready.activeTurn == nil ? (ready.followUps ?? []) : []
             if !waitingForFirstSend, (!messages.isEmpty || !ready.messages.isEmpty || deliveries.contains(where: { $0.session == ready.sessionId })) {
                 // The whole session, so a reconnect replaces rather than grows it.
                 let held = messages
@@ -3144,6 +3149,7 @@ final class AppModel {
         case .turnStart(_, _, _, let requestId):
             if let requestId { updateDelivery(requestId, detail: nil) }
             busy = true
+            followUps = []
             began = false
             turnSawBotStart = false
             justSteeredText = nil
@@ -3268,6 +3274,12 @@ final class AppModel {
             note = Note(message)
         case .suggestions(let items):
             ideas = items
+        case .followUps(_, let items):
+            if !busy {
+                withAnimation(.smooth(duration: 0.22)) {
+                    followUps = items
+                }
+            }
         case .paletteState(let sync, let palette):
             applySharedPaletteState(sync: sync, palette: palette)
         case .sessionFolder(let project):
