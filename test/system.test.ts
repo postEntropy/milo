@@ -716,4 +716,9 @@ describe('what Milo knows about its own setup', () => {
     expect(turn1.dynamic).toContain('prefers tabs')
     expect(turn2.dynamic).toContain('uses neovim')
   })
+
+  it('requires inspecting screenshots with view_image before describing or assuming their contents', () => {
+    expect(DEFAULT_SYSTEM_PROMPT).toContain('Never describe or claim what is in a screenshot or image')
+    expect(DEFAULT_SYSTEM_PROMPT).toContain('check it with `view_image` before sending')
+  })
 })
