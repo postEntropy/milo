@@ -7606,6 +7606,8 @@ describe('Computer Use capability', () => {
       computer: manager.facts(),
     })
     expect(prompt).toContain('Do not fall back to `shell_command`, Hyprland, `wtype`, or `ydotool`')
+    expect(prompt).toContain('`computer_open` binds a `windowId` or launches an `app`')
+    expect(prompt).toContain('launch desktop apps')
     expect(prompt).toContain('degraded with no editable `ref`s')
   })
 
@@ -8626,5 +8628,80 @@ describe('Computer Use capability', () => {
     const ref3 = manager.currentSnapshot('t-atspi-opt')!.elementList[0]!.ref
     const act3 = await actTool.execute({ action: 'click', ref: ref3 }, ctx)
     expect(act3.images).toHaveLength(1)
+  })
+
+  it('refreshes unavailable desktop status before the first interactive prompt', async () => {
+    let probeCount = 0
+    const adapter = makeFakeAdapter({
+      probe: async () => {
+        probeCount += 1
+        if (probeCount === 1) {
+          return {
+            available: false,
+            platform: 'linux',
+            sdkVersion: null,
+            displayServer: 'none',
+            waylandEnabled: false,
+            atspiAvailable: false,
+            screenCaptureAvailable: false,
+            inputModes: { accessibility: false, windowScopedPointer: false, xsendEvent: false, hyprlandPlugin: false },
+            limitations: ['No active desktop display found (WAYLAND_DISPLAY and DISPLAY are both unset).'],
+            reason: 'No active desktop display found (WAYLAND_DISPLAY and DISPLAY are both unset).',
+            summary: 'Unavailable (no display server)',
+          }
+        }
+        return readyStatus()
+      },
+    })
+    const manager = new ComputerManager(adapter)
+    // Simulate startup probe failing before the graphical session exported WAYLAND_DISPLAY.
+    const startupStatus = await manager.probe()
+    expect(startupStatus.available).toBe(false)
+
+    const registry = createToolRegistry({ computer: manager })
+    let seenSystemDynamic = ''
+    let seenSystemStatic = ''
+    let seenTools: string[] = []
+    const provider = scriptedProvider([
+      (req) => {
+        seenSystemDynamic = req.systemDynamic ?? ''
+        seenSystemStatic = req.system ?? ''
+        seenTools = (req.tools ?? []).map((t) => t.name)
+        return [
+          { type: 'text', delta: 'Ready to open it.' },
+          { type: 'done', finishReason: 'stop' },
+        ]
+      },
+    ])
+
+    const runtime = new AgentRuntime({
+      provider,
+      model: 'test-model',
+      system: 'Base',
+      registry,
+      computer: manager,
+      store: new MemorySessionStore(),
+      permissionPolicy: new DefaultPermissionPolicy({ mode: 'yolo' }),
+      memory: {
+        recall: async () => [],
+        remember: async () => ({ processed: 0, duplicates: 0 }),
+        list: async () => [],
+        update: async () => ({ ok: true }),
+        forget: async () => false,
+      } as never,
+      cwd: process.cwd(),
+    })
+
+    const session = await runtime.newSession({ gateway: 'web', chatId: 'desktop-startup' })
+    for await (const _ev of session.send('open t3', { ask: async () => ({ allowed: true }) })) {
+      // drain turn
+    }
+
+    expect(probeCount).toBe(2)
+    expect(seenTools).toContain('computer_list')
+    expect(seenTools).toContain('computer_open')
+    expect(seenSystemDynamic).toContain('Computer Use right now: Ready')
+    expect(seenSystemDynamic).not.toContain('Unavailable (no display server)')
+    expect(seenSystemStatic).toContain('try `computer_list` or `computer_open`')
   })
 })

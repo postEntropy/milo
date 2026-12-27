@@ -1359,6 +1359,14 @@ export class Session {
       })
       registry = sessionGoogleCtx.registry
     }
+    if (computerAllowed && this.options.computer) {
+      try {
+        await this.options.computer.probe(opts?.signal)
+      } catch (error) {
+        if (opts?.signal?.aborted) throw error
+        logWarn(`could not refresh Computer Use status: ${errorMessage(error)}`)
+      }
+    }
     const promptParts = buildSystemPromptParts({
       ...prompt,
       summary: this.summary,
