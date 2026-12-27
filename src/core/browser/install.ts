@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { chmod, mkdir, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
+import { gunzipSync } from 'node:zlib'
 import { errorMessage } from '../../util/errors.js'
 import { humanSize } from '../../util/format.js'
 
@@ -18,6 +20,13 @@ import { humanSize } from '../../util/format.js'
 
 const INDEX_URL =
   'https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json'
+
+const BLOOD_RELEASE_URL = 'https://api.github.com/repos/context-dot-dev/blood-browser/releases/latest'
+
+interface GitHubRelease {
+  tag_name?: string
+  assets?: { name?: string; browser_download_url?: string }[]
+}
 
 interface Index {
   channels?: {
@@ -231,6 +240,117 @@ async function extract(archive: string, destDir: string, platform = process.plat
 export async function tryInstall(destDir: string, report: InstallProgress): Promise<InstalledBrowser | null> {
   try {
     return await installChromeForTesting({ destDir, onProgress: report })
+  } catch (error) {
+    report(`could not install: ${errorMessage(error)}`)
+    return null
+  }
+}
+
+function bloodAssetName(platform: NodeJS.Platform, arch: string): string | null {
+  if (platform === 'linux' && arch === 'x64') return 'blood-browser-linux-x64.gz'
+  if (platform === 'linux' && arch === 'arm64') return 'blood-browser-linux-arm64.gz'
+  if (platform === 'darwin' && arch === 'arm64') return 'blood-browser-macos-arm64.gz'
+  if (platform === 'win32' && arch === 'x64') return 'blood-browser-windows-x64.exe'
+  return null
+}
+
+function parseSha256Sums(text: string, assetName: string): string | null {
+  for (const line of text.split(/\r?\n/)) {
+    const match = line.trim().match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/)
+    if (!match) continue
+    const [, hash, file] = match
+    if (file?.trim() === assetName) return hash!.toLowerCase()
+  }
+  return null
+}
+
+async function fetchBuffer(
+  url: string,
+  report: InstallProgress,
+  label: string,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const response = await fetch(url, { signal, redirect: 'follow' })
+  if (!response.ok) throw new Error(`the download answered ${response.status}`)
+  if (!response.body) throw new Error('the download came back empty')
+
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let announced = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    chunks.push(value)
+    total += value.byteLength
+    if (total - announced >= 5_242_880) {
+      announced = total
+      report(`downloading ${label} — ${Math.round(total / 1_048_576)} MB`)
+    }
+  }
+  if (total < 1) throw new Error('the download came back empty')
+  return Buffer.concat(chunks)
+}
+
+/**
+ * Downloads the latest Blood Browser release into `destDir`, verifies its SHA-256
+ * against `SHA256SUMS`, decompresses `.gz` assets with Node's `zlib`, and writes
+ * the executable binary.
+ */
+export async function installBloodBrowser(options: {
+  destDir: string
+  platform?: NodeJS.Platform
+  arch?: string
+  onProgress?: InstallProgress
+  signal?: AbortSignal
+  releaseUrl?: string
+}): Promise<InstalledBrowser> {
+  const platform = options.platform ?? process.platform
+  const arch = options.arch ?? process.arch
+  const assetName = bloodAssetName(platform, arch)
+  const report = options.onProgress ?? (() => undefined)
+  if (!assetName) throw new Error(`there is no Blood Browser build for ${platform}/${arch}`)
+
+  report('looking up the latest Blood Browser release')
+  const release = await get<GitHubRelease>(options.releaseUrl ?? BLOOD_RELEASE_URL, options.signal)
+  const version = (release.tag_name ?? '').replace(/^v/, '') || 'latest'
+  const assetUrl = release.assets?.find((entry) => entry.name === assetName)?.browser_download_url
+  const sumsUrl = release.assets?.find((entry) => entry.name === 'SHA256SUMS')?.browser_download_url
+  if (!assetUrl) throw new Error(`Blood Browser release did not include ${assetName}`)
+  if (!sumsUrl) throw new Error('Blood Browser release did not include SHA256SUMS')
+
+  report(`downloading Blood Browser ${version} (${assetName})`)
+  const sumsResponse = await fetch(sumsUrl, {
+    signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
+  })
+  if (!sumsResponse.ok) throw new Error(`SHA256SUMS answered ${sumsResponse.status}`)
+  const expectedHash = parseSha256Sums(await sumsResponse.text(), assetName)
+  if (!expectedHash) throw new Error(`SHA256SUMS did not list ${assetName}`)
+
+  const raw = await fetchBuffer(assetUrl, report, 'Blood Browser', options.signal)
+  const actualHash = createHash('sha256').update(raw).digest('hex').toLowerCase()
+  if (actualHash !== expectedHash) {
+    throw new Error(`SHA-256 mismatch for ${assetName}: expected ${expectedHash}, got ${actualHash}`)
+  }
+
+  const binaryBytes = assetName.endsWith('.gz') ? gunzipSync(raw) : raw
+  await mkdir(options.destDir, { recursive: true })
+  const binaryName = platform === 'win32' ? 'blood-browser.exe' : 'blood-browser'
+  const binaryPath = path.join(options.destDir, binaryName)
+  await writeFile(binaryPath, binaryBytes, { mode: 0o755 })
+  if (platform !== 'win32') await chmod(binaryPath, 0o755)
+
+  report(`ready: Blood Browser ${version}`)
+  return { path: binaryPath, version }
+}
+
+/** Best effort Blood Browser install for settings screens. */
+export async function tryInstallBloodBrowser(
+  destDir: string,
+  report: InstallProgress,
+): Promise<InstalledBrowser | null> {
+  try {
+    return await installBloodBrowser({ destDir, onProgress: report })
   } catch (error) {
     report(`could not install: ${errorMessage(error)}`)
     return null

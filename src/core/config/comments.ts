@@ -86,8 +86,9 @@ export const CONFIG_NOTES: Record<string, string> = {
   'classifier.keyEnv': 'Which environment variable holds the key. Absent, OPENAI_API_KEY or OPENROUTER_API_KEY, matching the backend.',
   'classifier.timeoutMs': 'Abort a review after this long, then fail closed to asking.',
 
-  browser: 'The Chromium Milo drives for its browser tools. Off until it is turned on.',
-  'browser.enabled': 'Enable Browser for both the separate Chromium browser and the extension.',
+  browser: 'The browser Milo drives for its browser tools. Off until it is turned on.',
+  'browser.enabled': 'Enable Browser for both the separate browser and the extension.',
+  'browser.engine': 'Which browser engine to run: chromium (default) or blood (experimental headless-only engine).',
   'browser.profileDir': 'Default browser folder. Restart after changing it. Use /browser profile work for a separate Session sign-in.',
   'browser.headless': 'false opens a window, which is how a sign-in is done once by hand.',
 

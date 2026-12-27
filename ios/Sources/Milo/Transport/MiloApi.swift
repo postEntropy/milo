@@ -909,6 +909,7 @@ struct SettingsOverview: Decodable {
 
     struct Browser: Decodable, Equatable {
         let enabled: Bool?
+        let engine: String?
         let headless: Bool?
         let chromePath: String?
         let profileDir: String?

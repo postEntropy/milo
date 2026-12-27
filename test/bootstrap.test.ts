@@ -49,6 +49,7 @@ const loadedConfig = (
     classifier,
     browser: {
       enabled: browser,
+      engine: 'chromium',
       chromePath: null,
       headless: true,
       profileDir: null,

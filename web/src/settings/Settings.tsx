@@ -95,7 +95,7 @@ type SettingsConfig = {
   media?: { vision?: string; audio?: string; document?: string }
   permissions: { mode: 'ask' | 'auto' | 'yolo'; allow: string[]; deny: string[]; jevThreshold: number; jevTimeoutMs: number }
   classifier: { backend: 'commandcode' | 'openai' | 'openrouter' | 'ollaya' | 'custom'; model?: string; url?: string; keyEnv?: string; timeoutMs?: number }
-  browser: { enabled: boolean; chromePath: string | null; headless: boolean; profileDir: string | null; cdpUrl: string | null; keepSnapshots: number }
+  browser: { enabled: boolean; engine: 'chromium' | 'blood'; chromePath: string | null; headless: boolean; profileDir: string | null; cdpUrl: string | null; keepSnapshots: number }
   computer: { enabled: boolean }
   search?: { provider: 'tavily' | 'exa' | 'parallel'; keyEnv?: string }
   systemPrompt?: string
@@ -1635,6 +1635,26 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                     onChange={(next) => update(['browser', 'enabled'], next)}
                   />
                 </SettingRow>
+                <SettingRow
+                  label="Engine"
+                  description={
+                    draft.browser.engine === 'blood'
+                      ? 'Experimental, headless-only engine with unaudited TLS — not recommended for sensitive logins.'
+                      : 'Chromium is the default engine. Blood Browser is a lightweight experimental alternative.'
+                  }
+                  disabled={!draft.browser.enabled}
+                >
+                  <Segmented<'chromium' | 'blood'>
+                    label="Browser engine"
+                    value={draft.browser.engine ?? 'chromium'}
+                    disabled={!draft.browser.enabled}
+                    choices={[
+                      { value: 'chromium', label: 'Chromium' },
+                      { value: 'blood', label: 'Blood Browser (experimental)' },
+                    ]}
+                    onChange={(next) => update(['browser', 'engine'], next)}
+                  />
+                </SettingRow>
                 {data.extensionGuide && (() => {
                   const guide = data.extensionGuide
                   const statusLabel = extensionStatusLabel(extensionStatus)
@@ -1810,12 +1830,17 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                 )}
                 <SettingRow
                   label="Headless mode"
-                  description="Run without a visible browser window."
-                  disabled={!draft.browser.enabled}
+                  description={
+                    draft.browser.engine === 'blood'
+                      ? 'Blood Browser is headless-only.'
+                      : 'Run without a visible browser window.'
+                  }
+                  disabled={!draft.browser.enabled || draft.browser.engine === 'blood'}
                 >
                   <Switch
                     label="Run without a visible window"
-                    checked={draft.browser.headless}
+                    disabled={!draft.browser.enabled || draft.browser.engine === 'blood'}
+                    checked={draft.browser.engine === 'blood' ? true : draft.browser.headless}
                     onChange={(next) => update(['browser', 'headless'], next)}
                   />
                 </SettingRow>
@@ -1836,9 +1861,42 @@ export function Settings({ section, onSection, chatId, sessionId, onClose, onSes
                 </SettingRow>
                 <div className="settings-row">
                   <div className="settings-inline-actions">
-                    <button className="button settings-btn-sm" type="button" onClick={async () => { try { setBrowsers(await api('browsers')) } catch (error) { setNotice({ text: message(error), error: true }) } }}>Find browsers</button>
-                    <button className="button settings-btn-sm" type="button" disabled={saving} onClick={() => void startJob('browser-install')}><Icon name="download" size={14} /> Download Chrome</button>
-                    <button className="button settings-btn-sm" type="button" onClick={async () => { try { setProfiles(await api('profiles')) } catch (error) { setNotice({ text: message(error), error: true }) } }}>Find profiles</button>
+                    <button
+                      className="button settings-btn-sm"
+                      type="button"
+                      disabled={!draft.browser.enabled || draft.browser.engine === 'blood'}
+                      onClick={async () => { try { setBrowsers(await api('browsers')) } catch (error) { setNotice({ text: message(error), error: true }) } }}
+                    >
+                      Find browsers
+                    </button>
+                    {draft.browser.engine === 'blood' ? (
+                      <button
+                        className="button settings-btn-sm"
+                        type="button"
+                        disabled={saving || !draft.browser.enabled}
+                        onClick={() => void startJob('browser-install', { engine: 'blood' })}
+                      >
+                        <Icon name="download" size={14} /> Install Blood Browser
+                      </button>
+                    ) : (
+                      <button
+                        className="button settings-btn-sm"
+                        type="button"
+                        disabled={saving || !draft.browser.enabled}
+                        onClick={() => void startJob('browser-install', { engine: 'chromium' })}
+                      >
+                        <Icon name="download" size={14} /> Download Chrome
+                      </button>
+                    )}
+                    <button
+                      className="button settings-btn-sm"
+                      type="button"
+                      disabled={!draft.browser.enabled || draft.browser.engine === 'blood'}
+                      title={draft.browser.engine === 'blood' ? 'Chrome profile import is not compatible with Blood Browser' : undefined}
+                      onClick={async () => { try { setProfiles(await api('profiles')) } catch (error) { setNotice({ text: message(error), error: true }) } }}
+                    >
+                      Find profiles
+                    </button>
                   </div>
                 </div>
                 {browsers && (browsers.length === 0

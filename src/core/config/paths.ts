@@ -54,6 +54,7 @@ export const fetchedDir = (): string => path.join(MILO_HOME, 'fetched')
 export const browserDir = (): string => path.join(MILO_HOME, 'browser')
 export const browserProfileDir = (): string => path.join(browserDir(), 'profile')
 export const browserChromeDir = (): string => path.join(browserDir(), 'chrome')
+export const browserBloodDir = (): string => path.join(browserDir(), 'blood')
 /** Profiles copied out of a browser the person already uses, one directory each. */
 export const browserProfilesDir = (): string => path.join(browserDir(), 'profiles')
 /** Last connected browser extension (`browser`, `extensionVersion`), so updates remain visible after restart. */

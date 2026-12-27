@@ -14,13 +14,21 @@ export {
   attachUrl,
   clearActivePort,
   defaultProfileRoots,
+  findBloodBrowser,
+  findBrowser,
   findChrome,
   isDefaultProfile,
   launchChrome,
   listBrowsers,
 } from './chrome.js'
 export type { DiscoveryOptions, FoundBrowser } from './chrome.js'
-export { chromeVersion, installChromeForTesting, tryInstall } from './install.js'
+export {
+  chromeVersion,
+  installBloodBrowser,
+  installChromeForTesting,
+  tryInstall,
+  tryInstallBloodBrowser,
+} from './install.js'
 export type { InstalledBrowser } from './install.js'
 export { copyProfile, findProfiles, profileBytes, readProfileOrigin } from './profile.js'
 export type { CopyResult, ProfileOrigin, ProfileSource } from './profile.js'

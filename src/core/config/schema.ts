@@ -310,6 +310,9 @@ export type PaletteConfig = z.infer<typeof PaletteConfigSchema>
 
 export const DEFAULT_PALETTE: PaletteConfig = DEFAULT_PALETTE_STATE
 
+export const BrowserEngineSchema = z.enum(['chromium', 'blood'])
+export type BrowserEngine = z.infer<typeof BrowserEngineSchema>
+
 /**
  * The browser Milo drives. Off until it is turned on, like every other optional
  * capability — and off also means the tools are not registered at all, so the
@@ -317,6 +320,8 @@ export const DEFAULT_PALETTE: PaletteConfig = DEFAULT_PALETTE_STATE
  */
 export const BrowserSchema = z.object({
   enabled: z.boolean().default(false),
+  /** Which browser engine to run: `chromium` (default) or `blood` (experimental headless-only). */
+  engine: BrowserEngineSchema.default('chromium'),
   /** An explicit binary; otherwise `MILO_BROWSER_CHROME`, then the usual places. */
   chromePath: z.string().nullable().default(null),
   headless: z.boolean().default(true),
@@ -340,6 +345,7 @@ export type BrowserConfig = z.infer<typeof BrowserSchema>
 
 export const DEFAULT_BROWSER: BrowserConfig = {
   enabled: false,
+  engine: 'chromium',
   chromePath: null,
   headless: true,
   profileDir: null,

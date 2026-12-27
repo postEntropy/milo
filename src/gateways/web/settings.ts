@@ -52,7 +52,7 @@ import {
   setProvider as persistProvider,
   setReasoningEffort,
 } from '../../core/config/load.js'
-import { browserChromeDir, browserProfilesDir, embedEngineDir, memoryDir, skillsDir } from '../../core/config/paths.js'
+import { browserBloodDir, browserChromeDir, browserProfilesDir, embedEngineDir, memoryDir, skillsDir } from '../../core/config/paths.js'
 import { type BotEnvironment, type BotEnvironmentPatch } from '../../core/crew.js'
 import { prepareBotEnvironmentUpdate } from '../../core/bot-environment.js'
 import { mcpFacts } from '../../core/mcp/servers.js'
@@ -76,7 +76,7 @@ import {
   type WireInput,
 } from '../../core/config/schema.js'
 import { extensionGuide, extensionRelease } from '../../core/browser/extension-guide.js'
-import { chromeVersion, copyProfile, findProfiles, listBrowsers, tryInstall } from '../../core/browser/index.js'
+import { chromeVersion, copyProfile, findProfiles, listBrowsers, tryInstall, tryInstallBloodBrowser } from '../../core/browser/index.js'
 import { INSTALL_SCOPE, memoryStatus } from '../../core/memory/index.js'
 import { provisionEmbedding } from '../../core/memory/provision.js'
 import { parseSkill, readSkillFolders } from '../../core/skills/index.js'
@@ -1182,14 +1182,19 @@ export class WebSettings {
     const kind = optionalText(body.kind) ?? ''
 
     if (kind === 'browser-install') {
+      const engine = optionalText(body.engine) === 'blood' ? 'blood' : 'chromium'
       return { id: this.jobs.start(kind, async (say) => {
-        const installed = await tryInstall(browserChromeDir(), say)
+        const installed =
+          engine === 'blood'
+            ? await tryInstallBloodBrowser(browserBloodDir(), say)
+            : await tryInstall(browserChromeDir(), say)
         if (!installed) throw new Error('The download did not finish — see the log above.')
         await this.patchConfig((config) => {
           config.browser.chromePath = installed.path
           config.browser.enabled = true
+          config.browser.engine = engine
         })
-        return { path: installed.path, version: installed.version, restart: true }
+        return { path: installed.path, version: installed.version, engine, restart: true }
       }) }
     }
 

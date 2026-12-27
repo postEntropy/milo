@@ -103,6 +103,7 @@ export function createRuntime(loaded: LoadedConfig, cwd: string): AgentRuntime {
   // never asked for one. Nothing is started here — the first browser call does.
   const browserProfiles = loaded.config.browser.enabled
     ? new BrowserProfiles({
+        engine: loaded.config.browser.engine,
         chromePath: loaded.config.browser.chromePath,
         // Its own unless one was named — and a named one is expanded like every
         // other path Milo takes, so `~/profiles/chrome-copy` means what it says.

@@ -5,7 +5,8 @@ import { errorMessage } from '../../util/errors.js'
 import { logDebug } from '../../util/log.js'
 import { browserProfileDir } from '../config/paths.js'
 import { CdpConnection } from './cdp.js'
-import { attachUrl, findChrome, launchChrome } from './chrome.js'
+import { attachUrl, findBrowser, launchChrome } from './chrome.js'
+import type { BrowserEngine } from '../config/schema.js'
 import { isMetadataUrl, resolvesToMetadataHost } from './metadata.js'
 import { keyStroke } from './keys.js'
 import {
@@ -72,6 +73,8 @@ export type ActRequest =
 export type ScrollDirection = 'up' | 'down' | 'top' | 'bottom'
 
 export interface BrowserSessionOptions {
+  /** Which browser engine to run: `'chromium'` (default) or `'blood'`. */
+  engine?: BrowserEngine
   /** An explicit binary; otherwise `MILO_BROWSER_CHROME`, then the usual places. */
   chromePath?: string | null
   /** Where cookies and sign-ins live, so they outlive a restart. */
@@ -205,10 +208,14 @@ export class BrowserSession {
 
   /** One line's worth of truth about what the browser is and whether it is up. */
   facts(): BrowserFacts {
+    const engine = this.options.engine ?? 'chromium'
     const port = this.endpoint ? Number.parseInt(new URL(this.endpoint).port, 10) : Number.NaN
     return {
-      binary: this.binary ?? this.options.chromePath ?? 'the first Chromium on PATH',
-      headless: this.options.headless !== false,
+      binary:
+        this.binary ??
+        this.options.chromePath ??
+        (engine === 'blood' ? 'blood-browser (auto)' : 'the first Chromium on PATH'),
+      headless: engine === 'blood' ? true : this.options.headless !== false,
       // Its own profile is the common case and the long path is noise in a prompt
       // line: the reader only needs to know whether this is Milo's own or one
       // copied from a browser they use.
@@ -766,9 +773,15 @@ export class BrowserSession {
       this.connection = connection
       this.mode = 'attached'
     } else {
-      const chromePath = await findChrome(this.options.chromePath)
+      const engine = this.options.engine ?? 'chromium'
+      const chromePath = await findBrowser(engine, this.options.chromePath)
       if (epoch !== this.generation) throw abortError()
       if (!chromePath) {
+        if (engine === 'blood') {
+          throw new Error(
+            'no Blood Browser found — install it from the Browser section of `milo setup` or Web Settings',
+          )
+        }
         throw new Error(
           'no Chrome or Chromium found — install one from the Browser section of `milo setup`' +
             (process.platform === 'linux' ? ' (or `apt install chromium`)' : ''),
@@ -777,7 +790,8 @@ export class BrowserSession {
       const { handle, stop, exited } = await launchChrome({
         chromePath,
         profileDir: this.options.profileDir,
-        headless: this.options.headless !== false,
+        headless: engine === 'blood' ? true : this.options.headless !== false,
+        engine,
       })
       if (epoch !== this.generation) {
         stop()

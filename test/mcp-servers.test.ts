@@ -585,6 +585,7 @@ describe('the runtime', () => {
       classifier: { backend: 'commandcode' },
       browser: {
         enabled: false,
+        engine: 'chromium',
         chromePath: null,
         headless: true,
         profileDir: null,

@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:
 import { access, constants } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { browserBloodDir } from '../config/paths.js'
+import type { BrowserEngine } from '../config/schema.js'
 import { errorMessage } from '../../util/errors.js'
 
 /**
@@ -110,6 +112,8 @@ export interface DiscoveryOptions {
   pathEnv?: string
   /** A home directory to look under instead of this user's. For tests. */
   home?: string
+  /** A Blood Browser install directory to look in instead of `~/.milo/browser/blood`. For tests. */
+  bloodDir?: string
 }
 
 /**
@@ -158,6 +162,37 @@ export async function findChrome(explicit?: string | null): Promise<string | nul
   }
   const [first] = await listBrowsers()
   return first?.path ?? null
+}
+
+/**
+ * The Blood Browser binary to run, or null.
+ * Checks explicit path, then Milo's own `~/.milo/browser/blood/`, then `PATH`.
+ */
+export async function findBloodBrowser(
+  explicit?: string | null,
+  options: DiscoveryOptions = {},
+): Promise<string | null> {
+  const named = explicit?.trim()
+  if (named) return (await isExecutable(named)) ? named : null
+
+  const binaryName = process.platform === 'win32' ? 'blood-browser.exe' : 'blood-browser'
+  const installed = path.join(options.bloodDir ?? browserBloodDir(), binaryName)
+  if (await isExecutable(installed)) return installed
+
+  const pathEnv = options.pathEnv ?? process.env.PATH ?? ''
+  const fromPath = onPath('blood-browser', pathEnv, process.platform)
+  if (fromPath && (await isExecutable(fromPath))) return fromPath
+
+  return null
+}
+
+/** Resolves the browser binary for the configured engine. */
+export async function findBrowser(
+  engine: BrowserEngine = 'chromium',
+  explicit?: string | null,
+  options: DiscoveryOptions = {},
+): Promise<string | null> {
+  return engine === 'blood' ? findBloodBrowser(explicit, options) : findChrome(explicit)
 }
 
 /**
@@ -240,6 +275,7 @@ export async function launchChrome(options: {
   chromePath: string
   profileDir: string
   headless: boolean
+  engine?: BrowserEngine
   signal?: AbortSignal
   /** How long to wait for `DevToolsActivePort` — a cold Chrome is not instant. */
   timeoutMs?: number
@@ -250,27 +286,32 @@ export async function launchChrome(options: {
   clearActivePort(options.profileDir)
   const portFile = path.join(options.profileDir, 'DevToolsActivePort')
 
+  const args =
+    options.engine === 'blood'
+      ? ['serve', '--cdp', '--remote-debugging-port=0', `--user-data-dir=${options.profileDir}`, '--shared']
+      : [
+          ...(options.headless ? ['--headless=new'] : []),
+          // Port 0 hands the choice to the OS: a fixed port collides with a second
+          // Milo, and with whatever else on the machine already took it.
+          '--remote-debugging-port=0',
+          `--user-data-dir=${options.profileDir}`,
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--disable-background-networking',
+          '--disable-background-timer-throttling',
+          '--disable-backgrounding-occluded-windows',
+          '--disable-renderer-backgrounding',
+          '--disable-features=Translate,MediaRouter,OptimizationHints',
+          '--disable-sync',
+          '--disable-dev-shm-usage',
+          '--hide-scrollbars',
+          '--mute-audio',
+          'about:blank',
+        ]
+
   const child = spawn(
     options.chromePath,
-    [
-      ...(options.headless ? ['--headless=new'] : []),
-      // Port 0 hands the choice to the OS: a fixed port collides with a second
-      // Milo, and with whatever else on the machine already took it.
-      '--remote-debugging-port=0',
-      `--user-data-dir=${options.profileDir}`,
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-background-networking',
-      '--disable-background-timer-throttling',
-      '--disable-backgrounding-occluded-windows',
-      '--disable-renderer-backgrounding',
-      '--disable-features=Translate,MediaRouter,OptimizationHints',
-      '--disable-sync',
-      '--disable-dev-shm-usage',
-      '--hide-scrollbars',
-      '--mute-audio',
-      'about:blank',
-    ],
+    args,
     {
       stdio: ['ignore', 'ignore', 'pipe'],
       // Its own process group, so the whole browser — root, zygote, renderers, GPU —

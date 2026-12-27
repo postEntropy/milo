@@ -129,3 +129,15 @@ browser:
 `cdpUrl` attaches to a browser already running. `milo serve` adds `browser headless` or `browser off`
 to its boot line. `keepSnapshots` is how many page snapshots ride in context; the older ones are
 trimmed to the line that says what happened, before every request inside a turn.
+
+## Experimental Blood Browser engine
+
+Set `browser.engine: "blood"` (or choose **Blood Browser (experimental)** in `milo setup` → **Tools** → **Browser** or Web Settings) to run [Blood Browser](https://github.com/context-dot-dev/blood-browser) instead of Chromium.
+
+- **Benefits:** small single-binary footprint (~26 MB) and native Linux ARM64 support (where Chrome for Testing is unavailable).
+- **Discovery & install:** Milo checks `browser.chromePath`, `~/.milo/browser/blood/blood-browser`, and `PATH`, or installs the latest release into `~/.milo/browser/blood/` with SHA-256 verification.
+- **Caveats:**
+  - Headless-only (`visible` window mode is disabled).
+  - Uses unaudited TLS — not recommended for sensitive logins.
+  - Incompatible with Chrome profile imports.
+  - Does not implement `DOMDebugger.getEventListeners`, so `[clickable]` fallback detection on non-semantic `<div>` controls is unavailable.

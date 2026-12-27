@@ -9,20 +9,24 @@ import Spinner from 'ink-spinner'
 import {
   chromeVersion,
   copyProfile,
+  findBloodBrowser,
   findChrome,
   findProfiles,
   isDefaultProfile,
   listBrowsers,
   readProfileOrigin,
   tryInstall,
+  tryInstallBloodBrowser,
   type FoundBrowser,
   type ProfileOrigin,
   type ProfileSource,
 } from '../../../core/browser/index.js'
+import type { BrowserEngine } from '../../../core/config/schema.js'
 import { probeComputerStatus, type ComputerCapabilityStatus } from '../../../core/computer/index.js'
 import { mutateConfig, mutateAuth } from '../../../core/settings.js'
 import { readAuth } from '../../../core/config/load.js'
 import {
+  browserBloodDir,
   browserChromeDir,
   browserExtensionStateFile,
   browserProfileDir,
@@ -162,7 +166,7 @@ interface BrowserChoice {
   hintColor?: string
   header?: boolean
   path?: string
-  fetch?: 'chrome'
+  fetch?: 'chrome' | 'blood'
 }
 
 interface MenuItem {
@@ -359,8 +363,23 @@ export function SettingsScreen({
     found: FoundBrowser[]
   }>({ hint: 'checking…', path: null, version: null, found: [] })
 
-  const probeBrowser = useCallback(async (explicit: string | null): Promise<void> => {
+  const probeBrowser = useCallback(async (explicit: string | null, engine: BrowserEngine = 'chromium'): Promise<void> => {
     setBrowser({ hint: 'checking…', path: null, version: null, found: [] })
+    if (engine === 'blood') {
+      const path = await findBloodBrowser(explicit)
+      if (!path) {
+        setBrowser({ hint: 'no Blood Browser found', path: null, version: null, found: [] })
+        return
+      }
+      const version = await chromeVersion(path)
+      setBrowser({
+        hint: version ? `Blood Browser ${version}` : path,
+        path,
+        version,
+        found: [{ id: 'blood', name: 'Blood Browser', path }],
+      })
+      return
+    }
     const found = await listBrowsers()
 
     const path = await findChrome(explicit)
@@ -374,10 +393,10 @@ export function SettingsScreen({
   }, [])
 
   useEffect(() => {
-    void probeBrowser(config.browser.chromePath)
+    void probeBrowser(config.browser.chromePath, config.browser.engine)
     // Re-probed whenever the value it resolved from changes, which is what
     // naming a different binary — or clearing one — does.
-  }, [config.browser.chromePath, probeBrowser])
+  }, [config.browser.chromePath, config.browser.engine, probeBrowser])
 
   const [computerStatus, setComputerStatus] = useState<ComputerCapabilityStatus | null>(null)
   const probeComputer = useCallback(async (): Promise<void> => {
@@ -429,23 +448,27 @@ export function SettingsScreen({
    * step while it runs: a download with a silent screen is indistinguishable
    * from one that never started.
    */
-  const installBrowser = async (): Promise<void> => {
+  const installBrowser = async (engine: BrowserEngine = config.browser.engine): Promise<void> => {
     setNotices([])
-    setBusy('Looking up the current Chrome…')
+    setBusy(engine === 'blood' ? 'Looking up the latest Blood Browser…' : 'Looking up the current Chrome…')
     try {
-      const installed = await tryInstall(browserChromeDir(), (line) => setBusy(line))
+      const installed =
+        engine === 'blood'
+          ? await tryInstallBloodBrowser(browserBloodDir(), (line) => setBusy(line))
+          : await tryInstall(browserChromeDir(), (line) => setBusy(line))
       if (!installed) {
         setNotices([{ text: 'Could not install a browser — see the line above.', tone: 'danger' }])
         return
       }
       updateConfig((current) => ({
         ...current,
-        browser: { ...current.browser, chromePath: installed.path, enabled: true },
+        browser: { ...current.browser, chromePath: installed.path, enabled: true, engine },
       }))
-      setBrowser({ hint: `Google Chrome ${installed.version}`, path: installed.path, version: installed.version, found: browser.found })
+      const label = engine === 'blood' ? `Blood Browser ${installed.version}` : `Google Chrome ${installed.version}`
+      setBrowser({ hint: label, path: installed.path, version: installed.version, found: browser.found })
       setNotices([
         {
-          text: `Chrome ${installed.version} ready, and the browser is on — the three tools arrive with the next session`,
+          text: `${engine === 'blood' ? `Blood Browser ${installed.version}` : `Chrome ${installed.version}`} ready, and the browser is on — the three tools arrive with the next session`,
           tone: 'success',
         },
       ])
@@ -924,10 +947,16 @@ export function SettingsScreen({
     () => extensionGuide(config.web, undefined, readExtensionLastSeen(browserExtensionStateFile())),
     [config.web, view],
   )
+  const isBloodEngine = config.browser.engine === 'blood'
   const browserItems: MenuItem[] = [
     {
       label: 'Enabled',
       hint: config.browser.enabled ? 'on' : 'off',
+      hintColor: theme.accent,
+    },
+    {
+      label: 'Engine',
+      hint: isBloodEngine ? 'Blood Browser (experimental)' : 'Chromium',
       hintColor: theme.accent,
     },
     {
@@ -941,21 +970,27 @@ export function SettingsScreen({
     },
     {
       label: 'Window',
-      hint: config.browser.headless ? 'headless' : 'visible',
-      hintColor: theme.accent,
+      hint: isBloodEngine
+        ? 'headless (Blood Browser is headless-only)'
+        : config.browser.headless
+          ? 'headless'
+          : 'visible',
+      hintColor: isBloodEngine ? theme.muted : theme.accent,
     },
     {
       // Where the sign-ins live. A default profile is the one case the browser
       // refuses outright, so it says so here rather than failing at launch.
       label: 'Profile',
-      hint: profileBlocked
-        ? `${config.browser.profileDir} — the browser will not open its own default profile for debugging`
-        : profileOrigin
-          ? `copied from ${profileOrigin.label ?? path.basename(profileOrigin.from)} on ${profileOrigin.at.slice(0, 10)}`
-          : config.browser.profileDir
-            ? config.browser.profileDir
-            : 'its own — sign in once and it is kept',
-      hintColor: profileBlocked ? theme.danger : theme.accent,
+      hint: isBloodEngine
+        ? 'its own (profile import unavailable for Blood Browser)'
+        : profileBlocked
+          ? `${config.browser.profileDir} — the browser will not open its own default profile for debugging`
+          : profileOrigin
+            ? `copied from ${profileOrigin.label ?? path.basename(profileOrigin.from)} on ${profileOrigin.at.slice(0, 10)}`
+            : config.browser.profileDir
+              ? config.browser.profileDir
+              : 'its own — sign in once and it is kept',
+      hintColor: isBloodEngine ? theme.muted : profileBlocked ? theme.danger : theme.accent,
     },
     {
       label: 'Connection',
@@ -964,7 +999,7 @@ export function SettingsScreen({
     },
     {
       label: 'Binary',
-      hint: config.browser.chromePath ?? 'found on PATH',
+      hint: config.browser.chromePath ?? (isBloodEngine ? 'auto (~/.milo/browser/blood or PATH)' : 'found on PATH'),
     },
     {
       label: 'Snapshots kept',
@@ -1012,23 +1047,41 @@ export function SettingsScreen({
    * the browser it picks have to stay in step — and because one of these rows is
    * not a browser yet, it is the download that produces one.
    */
-  const browserChoices: BrowserChoice[] = [
-    ...browser.found.map((entry) => ({
-      label: entry.name,
-      hint: entry.path === browser.path ? `in use · ${entry.path}` : entry.path,
-      hintColor: entry.path === config.browser.chromePath ? theme.success : undefined,
-      path: entry.path,
-    })),
-    ...(browser.found.length === 0
-      ? [{ label: 'Nothing found on this machine', hint: 'fetch one below', header: true }]
-      : []),
-    {
-      label: 'Download a Chrome for Testing',
-      hint: 'no installer, no sudo',
-      hintColor: theme.accent,
-      fetch: 'chrome' as const,
-    },
-  ]
+  const browserChoices: BrowserChoice[] = isBloodEngine
+    ? [
+        ...browser.found.map((entry) => ({
+          label: entry.name,
+          hint: entry.path === browser.path ? `in use · ${entry.path}` : entry.path,
+          hintColor: entry.path === config.browser.chromePath ? theme.success : undefined,
+          path: entry.path,
+        })),
+        ...(browser.found.length === 0
+          ? [{ label: 'Blood Browser not found on this machine', hint: 'install below', header: true }]
+          : []),
+        {
+          label: 'Install Blood Browser',
+          hint: 'experimental, headless-only · no sudo',
+          hintColor: theme.accent,
+          fetch: 'blood' as const,
+        },
+      ]
+    : [
+        ...browser.found.map((entry) => ({
+          label: entry.name,
+          hint: entry.path === browser.path ? `in use · ${entry.path}` : entry.path,
+          hintColor: entry.path === config.browser.chromePath ? theme.success : undefined,
+          path: entry.path,
+        })),
+        ...(browser.found.length === 0
+          ? [{ label: 'Nothing found on this machine', hint: 'fetch one below', header: true }]
+          : []),
+        {
+          label: 'Download a Chrome for Testing',
+          hint: 'no installer, no sudo',
+          hintColor: theme.accent,
+          fetch: 'chrome' as const,
+        },
+      ]
 
   const browserPickItems: MenuItem[] = browserChoices.map((choice) => ({
     label: choice.label,
@@ -1509,21 +1562,42 @@ export function SettingsScreen({
               },
             ])
           } else if (index === 1) {
-            setNotices([])
-            void probeBrowser(config.browser.chromePath)
-            go({ kind: 'browserPick' })
+            const engine: BrowserEngine = config.browser.engine === 'blood' ? 'chromium' : 'blood'
+            patchConfig({ browser: { ...config.browser, engine, chromePath: null } })
+            void probeBrowser(null, engine)
+            setNotices([
+              {
+                text:
+                  engine === 'blood'
+                    ? 'Browser engine: Blood Browser (experimental, headless-only, unaudited TLS)'
+                    : 'Browser engine: Chromium',
+                tone: 'success',
+              },
+            ])
           } else if (index === 2) {
+            setNotices([])
+            void probeBrowser(config.browser.chromePath, config.browser.engine)
+            go({ kind: 'browserPick' })
+          } else if (index === 3) {
+            if (isBloodEngine) {
+              setNotices([{ text: 'Blood Browser is headless-only; visible window mode is disabled.', tone: 'warning' }])
+              break
+            }
             const headless = !config.browser.headless
             patchConfig({ browser: { ...config.browser, headless } })
             setNotices([{ text: `Browser window: ${headless ? 'headless' : 'visible'}`, tone: 'success' }])
-          } else if (index === 3) {
+          } else if (index === 4) {
+            if (isBloodEngine) {
+              setNotices([{ text: 'Chrome profile import is not compatible with Blood Browser.', tone: 'warning' }])
+              break
+            }
             void loadProfiles()
             go({ kind: 'browserProfile' })
-          } else if (index === 4) {
-            go({ kind: 'browserEdit', field: 'cdpUrl' }, config.browser.cdpUrl ?? '')
           } else if (index === 5) {
+            go({ kind: 'browserEdit', field: 'cdpUrl' }, config.browser.cdpUrl ?? '')
+          } else if (index === 6) {
             go({ kind: 'browserEdit', field: 'chromePath' }, config.browser.chromePath ?? '')
-          } else if (index === 7) {
+          } else if (index === 8) {
             go({ kind: 'extensionGuide' })
           } else {
             const choices = [0, 1, 2, 4]
@@ -1586,13 +1660,17 @@ export function SettingsScreen({
           // Two of these rows are not a browser yet — they are the fetch that
           // produces one, which is why they are in the same list.
           if (chosen.fetch === 'chrome') {
-            void installBrowser()
+            void installBrowser('chromium')
+            return
+          }
+          if (chosen.fetch === 'blood') {
+            void installBrowser('blood')
             return
           }
           if (!chosen.path) break
           patchConfig({ browser: { ...config.browser, chromePath: chosen.path } })
           setNotices([{ text: `Browser: ${chosen.label} at ${chosen.path}`, tone: 'success' }])
-          void probeBrowser(chosen.path)
+          void probeBrowser(chosen.path, config.browser.engine)
           go({ kind: 'browser' })
         } else if (key.escape) go({ kind: 'browser' })
         break
@@ -2025,6 +2103,12 @@ export function SettingsScreen({
                   : 'Off: the browser tools are not in the catalog at all, so the model never sees them.'}
               </Text>
               {config.browser.enabled && <Text color={theme.muted}>{guide.profileHelp}</Text>}
+              {isBloodEngine && (
+                <Text color={theme.warning}>
+                  Blood Browser is experimental, headless-only, and uses unaudited TLS — not
+                  recommended for sensitive logins.
+                </Text>
+              )}
               {profileBlocked ? (
                 <Text color={theme.danger}>
                   That profile is a browser's own default one, and Chrome 136 and later ignore the

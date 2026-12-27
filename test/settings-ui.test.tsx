@@ -21,7 +21,7 @@ const config = {
   web: { enabled: true, host: '127.0.0.1', port: 7717 },
   permissions: { mode: 'ask' as const, allow: [], deny: [], jevThreshold: 0.35, jevTimeoutMs: 1500 },
   classifier: { backend: 'commandcode' as const },
-  browser: { enabled: false, chromePath: null, headless: true, profileDir: null, cdpUrl: null, keepSnapshots: 2 },
+  browser: { enabled: false, engine: 'chromium', chromePath: null, headless: true, profileDir: null, cdpUrl: null, keepSnapshots: 2 },
   google: { enabled: false },
 }
 writeFileSync(path.join(home, 'config.yml'), stringify(config))
@@ -1069,6 +1069,24 @@ describe('SettingsScreen', () => {
     // 2 → 4: the one direction that changes anything, since the row reads its
     // value from the config the shell hands back.
     await waitUntil(() => readData('config.yml').browser.keepSnapshots === 4)
+  })
+
+  it('switches the browser engine to Blood Browser and guards window and profile import', async () => {
+    const app = renderSettings()
+    await moveTo(app, 'Tools')
+    await press(app, '\r')
+    await moveTo(app, 'Browser')
+    await press(app, '\r')
+    await moveTo(app, 'Engine')
+    await press(app, '\r')
+
+    await waitUntil(() => readData('config.yml').browser.engine === 'blood')
+    expect(app.lastFrame()).toContain('Blood Browser (experimental)')
+    expect(app.lastFrame()).toContain('headless-only')
+
+    await moveTo(app, 'Window')
+    await press(app, '\r')
+    expect(app.lastFrame()).toContain('visible window mode is disabled')
   })
 
   it('turns the web UI off, and moves where it listens', async () => {
