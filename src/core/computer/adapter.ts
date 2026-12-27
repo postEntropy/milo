@@ -1421,12 +1421,17 @@ export class CuaDriverAdapter implements ComputerDriverAdapter {
   async listApps(signal?: AbortSignal): Promise<DiscoveredApp[]> {
     const { sdk, driver } = await this.ensureDriver()
     const res = await driver.listApps(sdk.ListAppsInput.new({}), signal ? { signal } : undefined)
+    const linux = (this.probeDeps.platform ?? process.platform) === 'linux'
     return res.apps.map((app) => ({
       pid: app.pid,
       name: app.name,
       running: app.running,
       active: app.active,
-      ...(app.launchPath ? { launchPath: app.launchPath } : {}),
+      // Linux list_apps can retain Exec quotes after removing field codes.
+      // Only unwrap a single executable. Leave commands with arguments intact.
+      ...(app.launchPath
+        ? { launchPath: linux ? app.launchPath.replace(/^"([^"\\]+)"(?:\s+%[fFuU])*$/, '$1') : app.launchPath }
+        : {}),
       ...(app.kind ? { kind: app.kind } : {}),
     }))
   }

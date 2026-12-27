@@ -8704,4 +8704,32 @@ describe('Computer Use capability', () => {
     expect(seenSystemDynamic).not.toContain('Unavailable (no display server)')
     expect(seenSystemStatic).toContain('try `computer_list` or `computer_open`')
   })
+
+  it('opens a quoted Linux desktop executable by name or path through the driver', async () => {
+    const executable = '/opt/T3 Code/T3-Code.AppImage'
+    const command = '"other app" --profile "Default User"'
+    const driver = {
+      listApps: async () => ({
+        apps: [
+          { name: 'T3 Code', launchPath: `"${executable}"` },
+          { name: 'Other', launchPath: command },
+          { name: 'Files', launchPath: '"/opt/File Manager" %U' },
+        ],
+      }),
+      callTool: vi.fn(async () => ({ isError: false, text: 'Launched.', structuredJson: '{"pid":4162}' })),
+    }
+    const adapter = new CuaDriverAdapter({ platform: 'linux' })
+    Object.assign(adapter, { driver, sdk: { ListAppsInput: { new: () => ({}) } } })
+    const apps = await adapter.listApps()
+    expect(apps.map((app) => app.launchPath)).toEqual([executable, command, '/opt/File Manager'])
+    const manager = new ComputerManager(makeFakeAdapter({ apps: () => apps, windows: () => [] }))
+    for (const app of ['T3 Code', executable]) {
+      const target = await manager.resolveOpenTarget({ app, launch: true })
+      expect(target).toEqual({ kind: 'launch', app, launchPath: executable })
+      if (target.kind !== 'launch') throw new Error('Expected a launch target')
+      expect(await adapter.launchApp(target)).toEqual({ ok: true, text: 'Launched.', pid: 4162 })
+      expect(driver.callTool).toHaveBeenCalledWith('launch_app', JSON.stringify({ launch_path: executable }), undefined)
+    }
+    expect(driver.callTool).toHaveBeenCalledTimes(2)
+  })
 })
