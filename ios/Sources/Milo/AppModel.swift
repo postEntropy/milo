@@ -2112,6 +2112,7 @@ final class AppModel {
     private(set) var updateSummary: UpdateBadgeSummary?
     private(set) var updatesTick = 0
     private(set) var browserEnabled = false
+    private(set) var browserEngine = "chromium"
     private(set) var browserHeadless = false
     private(set) var browserChromePath: String?
     private(set) var browserProfileDir: String?
@@ -2241,6 +2242,7 @@ final class AppModel {
             extensionGuide = overview.extensionGuide
             updateSummary = overview.updates
             browserEnabled = overview.config?.browser?.enabled ?? false
+            browserEngine = overview.config?.browser?.engine == "blood" ? "blood" : "chromium"
             browserHeadless = overview.config?.browser?.headless ?? false
             browserChromePath = overview.config?.browser?.chromePath
             browserProfileDir = overview.config?.browser?.profileDir
@@ -2716,6 +2718,13 @@ final class AppModel {
         guard await write({ try await MiloApi.saveConfig($0, ["browser": ["enabled": value]]) })
         else { return }
         browserEnabled = value
+    }
+
+    func setBrowserEngine(_ value: String) async {
+        let next = value == "blood" ? "blood" : "chromium"
+        guard await write({ try await MiloApi.saveConfig($0, ["browser": ["engine": next]]) })
+        else { return }
+        browserEngine = next
     }
 
     func setComputerEnabled(_ value: Bool) async {

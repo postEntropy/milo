@@ -693,7 +693,7 @@ private struct ToolsSettingsView: View {
                 NavigationLink {
                     BrowserSettingsView()
                 } label: {
-                    LabeledContent("Browser", value: model.browserEnabled ? "On" : "Off")
+                    LabeledContent("Browser", value: model.browserEnabled ? (model.browserEngine == "blood" ? "On · Blood" : "On") : "Off")
                 }
                 NavigationLink {
                     ComputerUseSettingsView(onOpenSession: onOpenSession)
@@ -1462,9 +1462,19 @@ private struct BrowserSettingsView: View {
         List {
             Section {
                 Toggle("Enable the browser", isOn: enabled)
-                Toggle("Run without a visible window", isOn: headless)
+                Picker("Engine", selection: engine) {
+                    Text("Chromium").tag("chromium")
+                    Text("Blood Browser (experimental)").tag("blood")
+                }
+                .disabled(!model.browserEnabled)
+                Toggle("Run without a visible window", isOn: isBlood ? .constant(true) : headless)
+                    .disabled(!model.browserEnabled || isBlood)
             } footer: {
-                Text("Restart Milo to apply browser enablement changes.")
+                Text(
+                    isBlood
+                        ? "Blood Browser is experimental, headless-only, and uses unaudited TLS — avoid sensitive logins. Restart Milo to apply changes."
+                        : "Restart Milo to apply browser enablement changes."
+                )
             }
 
             Section {
@@ -1619,14 +1629,24 @@ private struct BrowserSettingsView: View {
                 Button("Find browsers") {
                     Task { await model.findBrowsers() }
                 }
-                Button("Download Chrome for Testing") {
-                    Task { await model.runSetupJob(kind: "browser-install") }
+                .disabled(!model.browserEnabled || isBlood)
+
+                if isBlood {
+                    Button("Install Blood Browser") {
+                        Task { await model.runSetupJob(kind: "browser-install", extra: ["engine": "blood"]) }
+                    }
+                    .disabled(model.setupJob?.status == "running" || !model.browserEnabled)
+                } else {
+                    Button("Download Chrome for Testing") {
+                        Task { await model.runSetupJob(kind: "browser-install", extra: ["engine": "chromium"]) }
+                    }
+                    .disabled(model.setupJob?.status == "running" || !model.browserEnabled)
                 }
-                .disabled(model.setupJob?.status == "running")
 
                 Button("Find profiles") {
                     Task { await model.findProfiles() }
                 }
+                .disabled(!model.browserEnabled || isBlood)
             }
 
             if let browsers = model.detectedBrowsers {
@@ -1700,10 +1720,21 @@ private struct BrowserSettingsView: View {
         .onDisappear { commitFields() }
     }
 
+    private var isBlood: Bool {
+        model.browserEngine == "blood"
+    }
+
     private var enabled: Binding<Bool> {
         Binding(
             get: { model.browserEnabled },
             set: { value in Task { await model.setBrowserEnabled(value) } }
+        )
+    }
+
+    private var engine: Binding<String> {
+        Binding(
+            get: { model.browserEngine },
+            set: { value in Task { await model.setBrowserEngine(value) } }
         )
     }
 
