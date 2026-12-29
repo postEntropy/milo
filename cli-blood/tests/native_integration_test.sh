@@ -863,6 +863,16 @@ try:
                 conn.close()
                 return resp.status, res_headers, data
 
+            st, hdrs, data = api_req("GET", "/")
+            check("serve web ui 200 html", st == 200 and "text/html" in hdrs.get("content-type", ""), (st, hdrs))
+            csp = hdrs.get("content-security-policy", "")
+            check("serve web ui csp header", "default-src 'self'" in csp and "frame-ancestors 'none'" in csp, csp)
+            check("serve web ui html content", "<!DOCTYPE html>" in data and "Session" in data and "conversation" not in data.lower() and "yolo" not in data.lower(), data[:200])
+            check("serve web ui security headers", hdrs.get("x-content-type-options") == "nosniff" and hdrs.get("cache-control") == "no-store", hdrs)
+
+            st, hdrs, data = api_req("POST", "/")
+            check("serve rejects POST / with 405", st == 405 and hdrs.get("allow") == "GET", (st, hdrs))
+
             st, hdrs, data = api_req("GET", "/api/health")
             check("serve health 200", st == 200 and json.loads(data).get("ok") is True and json.loads(data).get("runtime") == "blood", (st, data))
             check("serve security headers", hdrs.get("x-content-type-options") == "nosniff" and hdrs.get("cache-control") == "no-store", hdrs)

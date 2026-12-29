@@ -25,6 +25,7 @@ pub struct HttpParseError {
 }
 
 pub enum ServerRoute {
+    WebUi
     OptionsPreflight
     Health
     Status
@@ -310,6 +311,12 @@ pub fn validate_request_security(req: HttpRequest, bound_port: u16, extra_allow_
 }
 
 pub fn match_server_route(method: str, path: str) -> ServerRoute {
+    if (path == "/" || path == "/index.html") {
+        if (method == "GET") {
+            return .WebUi
+        }
+        return .MethodNotAllowed { allowed: "GET" }
+    }
     if (method == "OPTIONS" && path.starts_with("/api/")) {
         return .OptionsPreflight
     }
@@ -1237,6 +1244,12 @@ fn handle_client_connection(
     }
 
     match (match_server_route(req.method, req.path)) {
+        .WebUi => {
+            let extra = "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'\r\n"
+            let body = render_web_ui_html()
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "text/html; charset=utf-8", body, allow_origin, extra))
+            http_pool
+        }
         .OptionsPreflight => {
             let extra = "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 600\r\n"
             let _ = server_send_all(client_fd, format_http_response(204, "No Content", "text/plain", "", allow_origin, extra))

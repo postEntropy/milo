@@ -153,7 +153,7 @@ Agent loop details
 
 ## Native HTTP/SSE API server (`milo-blood serve`)
 
-Starts a loopback-only HTTP/1.1 + SSE API server directly from the native Blood agent core (no Node.js dependency). It loads `$MILO_HOME/config.yml` (or `MILO_NATIVE_PROVIDER` when set) automatically without requiring `MILO_NATIVE=1`.
+Starts a loopback-only HTTP/1.1 + SSE API server and built-in zero-Node Web Chat UI directly from the native Blood agent core (no Node.js dependency). It loads `$MILO_HOME/config.yml` (or `MILO_NATIVE_PROVIDER` when set) automatically without requiring `MILO_NATIVE=1`. Open `http://127.0.0.1:<port>/` in a browser to use the embedded Web UI.
 
 ```sh
 ./cli-blood/milo-blood serve --host 127.0.0.1 --port 3847 --mode auto
@@ -162,6 +162,7 @@ Starts a loopback-only HTTP/1.1 + SSE API server directly from the native Blood 
 Supported flags: `--host <127.0.0.1|localhost|::1>` (default `127.0.0.1`; non-loopback hosts are rejected), `--port <port>` (default `3847`; `0` picks an ephemeral port), `--provider <id>`, `--model <id>` / `-m`, `--cwd <folder>`, `--mode <ask|auto|yolo>`, `--yolo`, `--help` / `-h`.
 
 Endpoints:
+- `GET /` (and `GET /index.html`) — embedded single-file Web Chat UI (`text/html; charset=utf-8` with strict CSP)
 - `GET /api/health` — `{ "ok": true, "runtime": "blood", "version": "0.1.0" }`
 - `GET /api/status` — `{ "provider", "model", "permissionMode", "tools", "sessionsDir" }`
 - `GET /api/sessions` — list saved Sessions
