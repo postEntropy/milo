@@ -18,3 +18,8 @@ docs/web-frontend-audit.md
 /docs/ios-ui-ux-review.md
 # Local mise tool pin (not part of the project).
 ios/mise.toml
+
+# Local Blood toolchain, build and benchmark outputs
+/.tools/
+/cli-blood/milo-blood
+/bench-results/
