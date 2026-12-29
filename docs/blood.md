@@ -22,6 +22,7 @@ paired runs with a warmup discarded and medians of the remaining samples.
 12. [x] MCP stdio JSON-RPC 2.0 client (`~/.milo/mcp.json`, user-declared `readOnly` gating; native runtime ready opt-in via `MILO_NATIVE=1`)
 13. [x] W1 · Native HTTP/SSE API server (`milo-blood serve`, loopback-only REST + SSE)
 14. [x] W2 · Embedded Web Chat UI served by `milo-blood serve` at `GET /` (zero Node/Vite/CDN)
+15. [x] W3 · Full Settings parity (10 sections, 13 color palettes, live preview, atomic `config.yml`/`secrets.json` persistence, Provider/Memory/Session/MCP CRUD, Skills scanner)
 
 ## Headline deltas (Node baseline vs Blood)
 
@@ -46,7 +47,9 @@ section (local loopback fixtures, warmup discarded).
 | W1 · HTTP/SSE API server (`milo web` vs `serve`) | Startup to listening (ms) | 347.12 | 1.09 | -99.7% (318.5×) |
 | W1 · HTTP/SSE API server (`milo web` vs `serve`) | Idle RSS (MiB) | 103.38 | 3.51 | -96.6% (29.5×) |
 | W1 · HTTP/SSE API server (`milo web` vs `serve`) | Status API latency (ms) | 4.60 | 0.25 | -94.6% (18.4×) |
-| W2 · Web UI payload (`web/dist` vs `GET /`) | Total payload (KiB) | 1129.6 | 61.0 | -94.6% (18.5×) |
+| W2 → W3 · Web UI + 10-section Settings (`web/dist` vs `GET /`) | Total payload (KiB) | 1129.6 | 160.0 | -85.8% (7.1×) |
+| W3 · Full API + Settings server (`milo web` vs `serve`) | Startup to listening (ms) | 348.78 | 1.04 | -99.7% (335.4×) |
+| W3 · Full API + Settings server (`milo web` vs `serve`) | Idle RSS (MiB) | 103.29 | 3.66 | -96.5% (28.2×) |
 
 ## 2026-12-29 · 01 · One-shot CLI
 
@@ -515,7 +518,33 @@ consistent `{"session": ...}` envelopes. Validation passed `blood check`,
 `blood lint` (0 findings), 111 Blood unit tests, 38 CLI integration checks, and
 118 native integration checks (`1.8 MB` release binary). Caveat: Node `milo web`
 also initializes WebSocket, static SPA assets, skills, and device pairing, while
-`milo-blood serve` currently exposes the core REST + SSE agent API only.
+## 2026-12-29 · W3 · Full Settings parity & persistence APIs
+
+| Median of 5 | Node (`milo web`) | Blood (`milo-blood serve`) | Delta |
+| --- | ---: | ---: | ---: |
+| Startup to listening (ms) | 348.78 | 1.04 | -99.7% (335.4×) |
+| Idle RSS (MiB) | 103.29 | 3.66 | -96.5% (28.2×) |
+| Warm RSS after 10 reqs (MiB) | 108.46 | 3.79 | -96.5% (28.6×) |
+| Status API latency (ms) | 4.46 | 0.28 | -93.7% (15.9×) |
+| Web UI + 10-section Settings payload (KiB) | 1129.6 | 160.0 | -85.8% (7.1×) |
+
+[Samples](blood-results/w3-settings-1798584714154906094.json)
+
+**Scope & security audit.** Adds full 10-section Settings parity
+([native_settings_api.blood](../cli-blood/native_settings_api.blood),
+[native_web_ui.blood](../cli-blood/native_web_ui.blood)): Provider & model
+CRUD + reasoning effort + system prompt persisted atomically to `config.yml`,
+API keys in `secrets.json` (never echoed, automatically cleared if a provider's
+`baseUrl` changes without a new key), Appearance with all 13 official Milo
+color palettes + live Display preview, Tools switches + limits, live MCP
+reload/toggle, Skills scanner (`SKILL.md` with symlink/entry bounds), Memory
+add/edit/forget with staged rollback on save failure, Permissions
+(`Ask`/`Auto`/`Unrestricted`, respecting explicit CLI `--mode` precedence),
+Sessions rename/delete + compaction config, and Web runtime readout. Audited by
+GPT Astra 6.3 medium with all P1 security/durability findings resolved before
+final build (`2.1 MB` release binary; `blood check` OK, `blood lint` 0 findings,
+123 unit tests, 38 CLI integration checks, 143 native integration checks, and
+5 headless Chrome visual checks).
 
 ## 2026-12-29 · W2 · Embedded Web Chat UI (`GET /`)
 
