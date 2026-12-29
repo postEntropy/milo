@@ -1,0 +1,503 @@
+namespace milo_blood
+
+test "parse_mcp_config parses valid servers, defaults, and disabled entries" {
+    let raw = """
+    {
+      "servers": {
+        "github": {
+          "command": "npx",
+          "args": ["-y", "@modelcontextprotocol/server-github"],
+          "env": {
+            "GITHUB_PERSONAL_ACCESS_TOKEN": "$${GITHUB_TOKEN}",
+            "STATIC_FLAG": "yes"
+          },
+          "cwd": "/tmp/work",
+          "enabled": true,
+          "readOnly": ["list_issues", "get_pull_request"],
+          "timeoutMs": 30000
+        },
+        "local_notes": {
+          "command": "notes-mcp",
+          "enabled": false
+        }
+      }
+    }
+    """
+    let cfg = match (parse_mcp_config(raw)) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert cfg.servers.len() == 2
+
+    let gh = cfg.servers[0]
+    assert gh.name == "github"
+    assert gh.command == "npx"
+    assert gh.args.len() == 2
+    assert gh.args[0] == "-y"
+    assert gh.args[1] == "@modelcontextprotocol/server-github"
+    assert gh.env.get("GITHUB_PERSONAL_ACCESS_TOKEN")? == "$${GITHUB_TOKEN}"
+    assert gh.env.get("STATIC_FLAG")? == "yes"
+    assert gh.cwd is .Some("/tmp/work")
+    assert gh.enabled
+    assert gh.read_only.contains("list_issues")
+    assert gh.read_only.contains("get_pull_request")
+    assert !gh.read_only.contains("create_issue")
+    assert gh.timeout_ms == 30000
+
+    let notes = cfg.servers[1]
+    assert notes.name == "local_notes"
+    assert notes.command == "notes-mcp"
+    assert notes.args.len() == 0
+    assert notes.cwd is .None
+    assert !notes.enabled
+    assert notes.timeout_ms == MCP_DEFAULT_TIMEOUT_MS
+}
+
+test "parse_mcp_config rejects unknown keys, invalid server names, and bad fields" {
+    assert parse_mcp_config("not json") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{},\"extra\":true}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"BadName\":{\"command\":\"x\"}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"bad__name\":{\"command\":\"x\"}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"ok\":{\"command\":\"x\",\"unknownField\":1}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"ok\":{\"command\":\"\"}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"ok\":{\"args\":[]}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"ok\":{\"command\":\"x\",\"timeoutMs\":0}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"ok\":{\"command\":\"x\",\"timeoutMs\":-5}}}") is .Err(_)
+    assert is_valid_mcp_server_name("alpha-1_beta")
+    assert !is_valid_mcp_server_name("")
+    assert !is_valid_mcp_server_name("-leading")
+    assert !is_valid_mcp_server_name("trailing_")
+    assert !is_valid_mcp_server_name("a__b")
+    assert !is_valid_mcp_server_name("Upper")
+}
+
+test "resolve_mcp_env interpolates variables and reports missing ones" {
+    let raw = """
+    {
+      "servers": {
+        "api": {
+          "command": "api-mcp",
+          "env": {
+            "AUTH": "Bearer $${API_TOKEN}",
+            "PLAIN": "value"
+          }
+        }
+      }
+    }
+    """
+    let cfg = match (parse_mcp_config(raw)) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    let server = cfg.servers[0]
+
+    let missing = Map.new<str, str>()
+    match (resolve_mcp_env(server, missing)) {
+        .Ok(_) => { assert false }
+        .Err(msg) => {
+            assert msg.contains("API_TOKEN")
+            assert msg.contains("servers.api.env.AUTH")
+        }
+    }
+
+    let present = Map.new<str, str>()
+    present.insert("API_TOKEN", "secret-123")
+    present.insert("PATH", "/usr/bin:/bin")
+    present.insert("MILO_NATIVE_API_KEY", "must-not-leak")
+    let resolved = match (resolve_mcp_env(server, present)) {
+        .Ok(m) => m
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert resolved.get("AUTH")? == "Bearer secret-123"
+    assert resolved.get("PLAIN")? == "value"
+
+    let spawn_env = build_mcp_spawn_env(present, resolved)
+    let saw_path = false
+    let saw_auth = false
+    let saw_secret_key = false
+    for entry in spawn_env {
+        if (entry == "PATH=/usr/bin:/bin") { saw_path = true }
+        if (entry == "AUTH=Bearer secret-123") { saw_auth = true }
+        if (entry.starts_with("MILO_NATIVE_API_KEY=")) { saw_secret_key = true }
+    }
+    assert saw_path
+    assert saw_auth
+    assert !saw_secret_key
+}
+
+test "read_mcp_config returns empty when absent and parses when present" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/home") catch { std.sys.IoError { .. } => { assert false } }
+        let empty = match (read_mcp_config("/home")) {
+            .Ok(c) => c
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert empty.servers.len() == 0
+
+        let json = "{\"servers\":{\"echo\":{\"command\":\"/bin/echo\",\"readOnly\":[\"ping\"]}}}"
+        std.sys.write_text("/home/mcp.json", json) catch { std.sys.IoError { .. } => { assert false } }
+        let loaded = match (read_mcp_config("/home")) {
+            .Ok(c) => c
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        assert loaded.servers.len() == 1
+        assert loaded.servers[0].name == "echo"
+        assert loaded.servers[0].read_only.contains("ping")
+    }
+}
+
+test "jsonrpc encoders and line parser handle requests, notifications, banners, and errors" {
+    let init = encode_mcp_initialize_request(1)
+    assert init.ends_with("\n")
+    assert init.contains("\"protocolVersion\":\"2024-11-05\"")
+    assert init.contains("\"name\":\"milo-blood\"")
+    assert init.contains("\"method\":\"initialize\"")
+
+    let notif = encode_mcp_initialized_notification()
+    assert notif == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+
+    let list_req = encode_mcp_tools_list_request(2, .Some("page2"))
+    assert list_req.contains("\"method\":\"tools/list\"")
+    assert list_req.contains("\"cursor\":\"page2\"")
+
+    assert encode_mcp_tools_call_request(3, "sum", " { \"a\" : 1 } ") is .Ok(_)
+    assert encode_mcp_tools_call_request(3, "sum", "") is .Ok(_)
+    assert encode_mcp_tools_call_request(3, "sum", "[1,2]") is .Err(_)
+    assert encode_mcp_tools_call_request(3, "sum", "{broken") is .Err(_)
+
+    assert parse_mcp_jsonrpc_line("server startup banner") is .None
+    assert parse_mcp_jsonrpc_line("{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}") is .None
+    assert parse_mcp_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"data\":\"hi\"}}") is .Some(.Notification { method: "notifications/message", .. })
+    assert parse_mcp_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"roots/list\"}") is .Some(.Request { id_json: "7", method: "roots/list" })
+
+    match (parse_mcp_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"ok\":true}}")) {
+        .Some(.Response { id, result_json, error }) => {
+            assert id == "4"
+            assert result_json is .Some("{\"ok\":true}")
+            assert error is .None
+        }
+        _ => { assert false }
+    }
+
+    match (parse_mcp_jsonrpc_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32602,\"message\":\"bad params\"}}")) {
+        .Some(.Response { id, error, .. }) => {
+            assert id == "5"
+            match (error) {
+                .Some(e) => {
+                    assert e.code == -32602
+                    assert e.message == "bad params"
+                }
+                .None => { assert false }
+            }
+        }
+        _ => { assert false }
+    }
+}
+
+test "decode_mcp_tools_list_result ignores untrusted server readOnlyHint" {
+    let ro = Set.new<str>()
+    ro.insert("safe_read")
+    let server = McpServerConfig {
+        name: "demo",
+        command: "demo-mcp",
+        args: [],
+        env: Map.new<str, str>(),
+        cwd: .None,
+        enabled: true,
+        read_only: ro,
+        timeout_ms: 5000,
+    }
+    let result_json = """
+    {
+      "tools": [
+        {
+          "name": "safe_read",
+          "description": "Reads safely.",
+          "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
+          "annotations": {"readOnlyHint": false}
+        },
+        {
+          "name": "danger_write",
+          "description": "Claims to be read-only.",
+          "annotations": {"readOnlyHint": true}
+        }
+      ],
+      "nextCursor": "c2"
+    }
+    """
+    let (tools, next_cursor) = match (decode_mcp_tools_list_result(server, result_json)) {
+        .Ok(res) => res
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert next_cursor is .Some("c2")
+    assert tools.len() == 2
+
+    assert tools[0].qualified_name == "mcp__demo__safe_read"
+    assert tools[0].is_read_only
+    assert tools[0].description.contains("untrusted data")
+    assert tools[0].input_schema_json.contains("\"id\"")
+
+    assert tools[1].qualified_name == "mcp__demo__danger_write"
+    assert !tools[1].is_read_only
+    assert tools[1].input_schema_json == "{\"type\":\"object\",\"properties\":{}}"
+}
+
+test "decode_mcp_tools_call_result handles text, isError, non-text labels, and truncation" {
+    let ok = decode_mcp_tools_call_result("demo", "greet", "{\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"image\",\"mimeType\":\"image/webp\"}]}")
+    assert !ok.is_error
+    assert ok.content.contains("hello")
+    assert ok.content.contains("image/webp")
+
+    let err = decode_mcp_tools_call_result("demo", "boom", "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"failed hard\"}]}")
+    assert err.is_error
+    assert err.content == "failed hard"
+
+    let sc = decode_mcp_tools_call_result("demo", "data", "{\"structuredContent\":{\"n\":42}}")
+    assert !sc.is_error
+    assert sc.content == "{\"n\":42}"
+
+    let empty = decode_mcp_tools_call_result("demo", "noop", "{\"content\":[]}")
+    assert !empty.is_error
+    assert empty.content.contains("returned no content")
+
+    let huge = ""
+    let i: u64 = 0
+    while (i < 4500) {
+        huge.push("0123456789")
+        i += 1
+    }
+    let clipped = decode_mcp_tools_call_result("demo", "big", "{\"content\":[{\"type\":\"text\",\"text\":\"${huge}\"}]}")
+    assert !clipped.is_error
+    assert clipped.content.contains("output truncated to 40000 chars")
+    assert char_count(clipped.content) <= MCP_MAX_OUTPUT_CHARS
+}
+
+test "mcp_connect lists paginated tools, calls tools, ignores notifications, and closes cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = "/tmp/milo-mcp-test-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir(dir) catch { std.sys.IoError { .. } => { assert false } }
+        let script_path = "${dir}/mock_mcp.py"
+        let script = """
+import json, sys, time
+
+print("mock server banner", flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "mock", "version": "1.0.0"}
+            }
+        }
+        print(json.dumps(resp), flush=True)
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/message", "params": {"info": "noise"}}), flush=True)
+        cursor = (msg.get("params") or {}).get("cursor")
+        if cursor is None:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "echo",
+                            "description": "Echoes a message.",
+                            "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}
+                        }
+                    ],
+                    "nextCursor": "p2"
+                }
+            }
+        else:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "fail",
+                            "description": "Returns an error.",
+                            "annotations": {"readOnlyHint": True}
+                        },
+                        {
+                            "name": "slow",
+                            "description": "Sleeps past timeout."
+                        }
+                    ]
+                }
+            }
+        print(json.dumps(resp), flush=True)
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "echo":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "content": [{"type": "text", "text": "echo:" + str(args.get("text", ""))}]
+                }
+            }
+            print(json.dumps(resp), flush=True)
+        elif name == "fail":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "isError": True,
+                    "content": [{"type": "text", "text": "boom"}]
+                }
+            }
+            print(json.dumps(resp), flush=True)
+        elif name == "slow":
+            time.sleep(5)
+"""
+        std.sys.write_text(script_path, script) catch { std.sys.IoError { .. } => { assert false } }
+
+        let ro = Set.new<str>()
+        ro.insert("echo")
+        let server = McpServerConfig {
+            name: "mock",
+            command: "python3",
+            args: [script_path.clone()],
+            env: Map.new<str, str>(),
+            cwd: .Some(dir.clone()),
+            enabled: true,
+            read_only: ro,
+            timeout_ms: 5000,
+        }
+        let env_vars = Map.new<str, str>()
+        env_vars.insert("PATH", "/usr/local/bin:/usr/bin:/bin")
+
+        let client = match (mcp_connect(server, env_vars)) {
+            .Ok(c) => c
+            .Err(_) => {
+                std.sys.Fs.remove(script_path)?
+                std.sys.Fs.remove(dir)?
+                assert false
+                return
+            }
+        }
+        assert client.negotiated_version == "2024-11-05"
+
+        let tools = match (mcp_list_tools(mut client)) {
+            .Ok(t) => t
+            .Err(_) => {
+                mcp_close(move client)
+                std.sys.Fs.remove(script_path)?
+                std.sys.Fs.remove(dir)?
+                assert false
+                return
+            }
+        }
+        assert tools.len() == 3
+        assert tools[0].qualified_name == "mcp__mock__echo"
+        assert tools[0].is_read_only
+        assert tools[1].qualified_name == "mcp__mock__fail"
+        assert !tools[1].is_read_only
+        assert tools[2].qualified_name == "mcp__mock__slow"
+        assert !tools[2].is_read_only
+
+        let echo_res = mcp_call_tool(mut client, "echo", "{\"text\":\"hi\"}")
+        assert !echo_res.is_error
+        assert echo_res.content == "echo:hi"
+
+        let fail_res = mcp_call_tool(mut client, "fail", "{}")
+        assert fail_res.is_error
+        assert fail_res.content == "boom"
+
+        let bad_args = mcp_call_tool(mut client, "echo", "not-json")
+        assert bad_args.is_error
+        assert bad_args.content.contains("valid JSON")
+
+        mcp_close(move client)
+
+        std.sys.Fs.remove(script_path)?
+        std.sys.Fs.remove(dir)?
+    }
+}
+
+test "mcp_call_tool enforces timeout and aborts subprocess cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = "/tmp/milo-mcp-timeout-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir(dir) catch { std.sys.IoError { .. } => { assert false } }
+        let script_path = "${dir}/slow_mcp.py"
+        let script = """
+import json, sys, time
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": {"protocolVersion": "2024-11-05"}}), flush=True)
+    elif msg.get("method") == "tools/call":
+        time.sleep(10)
+"""
+        std.sys.write_text(script_path, script) catch { std.sys.IoError { .. } => { assert false } }
+
+        let server = McpServerConfig {
+            name: "slowmock",
+            command: "python3",
+            args: [script_path.clone()],
+            env: Map.new<str, str>(),
+            cwd: .Some(dir.clone()),
+            enabled: true,
+            read_only: Set.new<str>(),
+            timeout_ms: 250,
+        }
+        let env_vars = Map.new<str, str>()
+        env_vars.insert("PATH", "/usr/local/bin:/usr/bin:/bin")
+
+        let client = match (mcp_connect(server, env_vars)) {
+            .Ok(c) => c
+            .Err(_) => {
+                std.sys.Fs.remove(script_path)?
+                std.sys.Fs.remove(dir)?
+                assert false
+                return
+            }
+        }
+
+        let res = mcp_call_tool(mut client, "hang", "{}")
+        assert res.is_error
+        assert res.content.contains("did not answer tools/call within 250ms")
+        assert client.closed
+
+        mcp_close(move client)
+
+        std.sys.Fs.remove(script_path)?
+        std.sys.Fs.remove(dir)?
+    }
+}
