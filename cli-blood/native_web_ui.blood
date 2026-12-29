@@ -17,6 +17,7 @@ pub fn render_web_ui_html() -> str {
     --surface-warm: #F2F2F4;
     --surface-raised: #FFFFFF;
     --action-fill: #FFFFFF;
+    --knob: #FFFFFF;
     --sidebar-tint: #E9EEF8;
     --track: #DDDDE2;
     --fg: #1C1C1E;
@@ -79,14 +80,50 @@ pub fn render_web_ui_html() -> str {
     --ease-standard: cubic-bezier(.16, 1, .3, 1);
   }
 
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #151517;
+    --surface: #232324;
+    --surface-warm: #19191B;
+    --surface-raised: #2E2E32;
+    --action-fill: #3A3A3F;
+    --knob: #F2F2F3;
+    --sidebar-tint: #283142;
+    --track: #1A1A1D;
+    --fg: #F2F2F3;
+    --fg-2: #D1D1D6;
+    --muted: #8E8E93;
+    --border: #38383A;
+    --border-soft: #2C2C2E;
+    --accent: #D66B58;
+    --accent-on: #FFFFFF;
+    --accent-hover: #E07A68;
+    --accent-wash: #382522;
+    --secondary: #80B5B3;
+    --secondary-hover: #9AC9C7;
+    --success: #8FB457;
+    --warn: #D6A23A;
+    --danger: #F07068;
+    --code-keyword: #C79AD0;
+    --code-string: #7FB2E8;
+    --code-number: #D6A23A;
+    --shadow: 0 2px 8px rgb(0 0 0 / 25%);
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 20%);
+    --shadow-menu: 0 8px 24px rgb(0 0 0 / 40%), 0 2px 6px rgb(0 0 0 / 25%);
+    --shadow-seam: -1px 0 0 var(--border);
+    --focus-ring: 0 0 0 3px rgb(255 255 255 / 14%);
+    --focus-outline: color-mix(in oklab, var(--fg) 25%, transparent);
+  }
+
   @media (prefers-color-scheme: dark) {
-    :root {
+    :root:not([data-theme="light"]) {
       color-scheme: dark;
       --bg: #151517;
       --surface: #232324;
       --surface-warm: #19191B;
       --surface-raised: #2E2E32;
       --action-fill: #3A3A3F;
+      --knob: #F2F2F3;
       --sidebar-tint: #283142;
       --track: #1A1A1D;
       --fg: #F2F2F3;
@@ -158,7 +195,7 @@ pub fn render_web_ui_html() -> str {
     overflow: hidden;
   }
 
-  button, input, textarea {
+  button, input, textarea, select {
     font: inherit;
     color: inherit;
   }
@@ -174,7 +211,8 @@ pub fn render_web_ui_html() -> str {
 
   button:focus-visible,
   input:focus-visible,
-  textarea:focus-visible {
+  textarea:focus-visible,
+  select:focus-visible {
     outline: 2px solid var(--focus-outline);
     outline-offset: 2px;
   }
@@ -218,8 +256,12 @@ pub fn render_web_ui_html() -> str {
     background: var(--surface-warm);
   }
 
+  :root[data-theme="dark"] .sidebar {
+    background: linear-gradient(180deg, var(--sidebar-tint), var(--surface-warm) 70%);
+  }
+
   @media (prefers-color-scheme: dark) {
-    .sidebar {
+    :root:not([data-theme="light"]) .sidebar {
       background: linear-gradient(180deg, var(--sidebar-tint), var(--surface-warm) 70%);
     }
   }
@@ -483,6 +525,44 @@ pub fn render_web_ui_html() -> str {
     font-size: var(--text-xs);
     text-align: start;
     margin: 0;
+  }
+
+  .sidebar-footer {
+    flex: none;
+    padding: var(--space-4) var(--space-7) var(--space-6);
+    border-top: 1px solid var(--border-soft);
+  }
+
+  .sidebar-settings-btn {
+    display: flex;
+    width: 100%;
+    min-height: var(--control-md);
+    align-items: center;
+    gap: var(--space-5);
+    border: 0;
+    border-radius: var(--radius-md);
+    background: transparent;
+    padding: var(--space-3) var(--space-5);
+    color: var(--fg-2);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    text-align: start;
+    transition: background var(--motion-fast), color var(--motion-fast);
+  }
+
+  .sidebar-settings-btn:hover {
+    background: var(--surface);
+    color: var(--fg);
+  }
+
+  .sidebar-settings-btn.active {
+    background: var(--accent-wash);
+    color: var(--fg);
+    font-weight: 600;
+  }
+
+  .sidebar-settings-btn.active > svg {
+    color: var(--accent);
   }
 
   .sidebar-scrim {
@@ -1076,7 +1156,747 @@ pub fn render_web_ui_html() -> str {
     transform: none;
   }
 
+  .chat-view[hidden],
+  .settings-workspace[hidden] {
+    display: none;
+  }
+
+  .settings-workspace {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    flex-direction: column;
+    overflow: auto;
+  }
+
+  .settings-layout {
+    display: flex;
+    flex: 1;
+    width: min(1040px, 100%);
+    min-width: 0;
+    margin-inline: auto;
+  }
+
+  .settings-index {
+    position: sticky;
+    top: 0;
+    display: flex;
+    flex: none;
+    align-self: flex-start;
+    width: 236px;
+    flex-direction: column;
+    padding: var(--space-8) var(--space-6) var(--space-9) var(--space-8);
+  }
+
+  .settings-back {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    width: 100%;
+    min-height: var(--control-md);
+    margin-bottom: var(--space-6);
+    border: 0;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    padding: var(--space-3) var(--space-5);
+    color: var(--fg);
+    box-shadow: var(--shadow-sm);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    text-align: start;
+    transition: background var(--motion-fast);
+  }
+
+  .settings-back:hover {
+    background: var(--border-soft);
+  }
+
+  .settings-back > svg {
+    flex: none;
+    color: var(--accent);
+  }
+
+  .settings-index-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-5);
+    padding: 0 var(--space-2) var(--space-6);
+  }
+
+  .settings-index-head h1 {
+    margin: 0;
+    font-size: var(--text-xl);
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+
+  .settings-index-groups {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-7);
+  }
+
+  .settings-index-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .settings-index-group-label {
+    padding: 0 var(--space-5);
+    color: var(--muted);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .settings-index-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .settings-index-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    width: 100%;
+    min-height: var(--control-md);
+    border: 0;
+    border-radius: var(--radius-md);
+    background: transparent;
+    padding: var(--space-3) var(--space-5);
+    color: var(--fg-2);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    text-align: start;
+    transition: background var(--motion-fast), color var(--motion-fast);
+  }
+
+  .settings-index-row:hover {
+    background: var(--surface);
+    color: var(--fg);
+  }
+
+  .settings-index-row.active {
+    background: var(--accent-wash);
+    color: var(--fg);
+    font-weight: 600;
+  }
+
+  .settings-inner {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    flex-direction: column;
+    padding: var(--space-8) var(--space-10) var(--space-10) var(--space-9);
+  }
+
+  .settings-panel-stack {
+    width: 100%;
+    max-width: 680px;
+  }
+
+  .settings-status-bar {
+    display: flex;
+    align-items: center;
+    min-height: var(--control-sm);
+    margin-bottom: var(--space-4);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    color: var(--success);
+    opacity: 0;
+    transition: opacity var(--motion-fast);
+  }
+
+  .settings-status-bar.visible {
+    opacity: 1;
+  }
+
+  .settings-section {
+    width: 100%;
+  }
+
+  .settings-section[hidden] {
+    display: none;
+  }
+
+  .settings-section-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-6);
+    padding: 0 0 var(--space-7);
+  }
+
+  .settings-section-head-copy {
+    min-width: 0;
+  }
+
+  .settings-section-head h2 {
+    margin: 0;
+    color: var(--fg);
+    font-size: var(--text-xl);
+    font-weight: 600;
+    letter-spacing: -0.015em;
+  }
+
+  .settings-section-head p {
+    margin: var(--space-2) 0 0;
+    color: var(--muted);
+    font-size: var(--text-sm);
+    line-height: 1.5;
+  }
+
+  .settings-groups-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-8);
+  }
+
+  .settings-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    min-width: 0;
+  }
+
+  .settings-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-5);
+    padding-inline: var(--space-2);
+  }
+
+  .settings-group-head-left {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-4);
+    min-width: 0;
+  }
+
+  .settings-group-title {
+    margin: 0;
+    color: var(--fg-2);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .settings-group-meta {
+    color: var(--muted);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .settings-group-body {
+    display: flex;
+    flex-direction: column;
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+  }
+
+  .settings-group-body > :first-child {
+    border-top-left-radius: var(--radius-lg);
+    border-top-right-radius: var(--radius-lg);
+  }
+
+  .settings-group-body > :last-child {
+    border-bottom-left-radius: var(--radius-lg);
+    border-bottom-right-radius: var(--radius-lg);
+  }
+
+  .settings-group-body > * + * {
+    border-top: 1px solid var(--border-soft);
+  }
+
+  .settings-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-7);
+    padding: var(--space-5) var(--space-6);
+  }
+
+  .settings-row.is-active-row {
+    background: var(--accent-wash);
+  }
+
+  .settings-row-stack {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-4);
+  }
+
+  .settings-row-info {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .settings-row.is-disabled .settings-row-info {
+    opacity: 0.55;
+  }
+
+  .settings-row.is-disabled .settings-row-control {
+    pointer-events: none;
+  }
+
+  .settings-row-label {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+    color: var(--fg);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    line-height: 1.35;
+  }
+
+  .settings-row-desc {
+    margin: 0;
+    color: var(--muted);
+    font-size: var(--text-xs);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  .settings-row-desc.primary-text {
+    color: var(--fg-2);
+    font-size: var(--text-sm);
+  }
+
+  .settings-row-value {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    color: var(--fg-2);
+    overflow-wrap: anywhere;
+    text-align: end;
+  }
+
+  .settings-row-control {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-3);
+  }
+
+  .settings-inline-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .settings-pill {
+    display: inline-flex;
+    align-items: center;
+    border-radius: var(--radius-pill);
+    background: var(--surface-raised);
+    padding: var(--space-1) var(--space-4);
+    color: var(--fg-2);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    white-space: nowrap;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .settings-pill.accent {
+    background: var(--accent);
+    color: var(--accent-on);
+    box-shadow: none;
+  }
+
+  .settings-pill.ok {
+    color: var(--success);
+  }
+
+  .settings-pill.warn {
+    color: var(--warn);
+  }
+
+  .settings-pill.muted {
+    color: var(--muted);
+  }
+
+  .settings-input-action {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    width: 100%;
+  }
+
+  .settings-form-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-4);
+  }
+
+  .settings-form-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-4);
+  }
+
+  .settings-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    min-width: 0;
+  }
+
+  .settings-field-label {
+    color: var(--fg-2);
+    font-size: var(--text-xs);
+    font-weight: 500;
+  }
+
+  .settings-input,
+  .settings-select,
+  .settings-textarea {
+    flex: 1;
+    min-width: 0;
+    min-height: var(--control-md);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    padding: var(--space-3) var(--space-5);
+    color: var(--fg);
+    font-size: var(--text-sm);
+    transition: border-color var(--motion-fast), box-shadow var(--motion-fast);
+  }
+
+  .settings-textarea {
+    min-height: 84px;
+    resize: vertical;
+    line-height: 1.5;
+  }
+
+  .settings-select {
+    flex: none;
+    background: var(--bg);
+  }
+
+  .settings-input:hover,
+  .settings-select:hover,
+  .settings-textarea:hover {
+    border-color: var(--border);
+  }
+
+  .settings-input:focus,
+  .settings-select:focus,
+  .settings-textarea:focus {
+    outline: 0;
+    border-color: var(--border);
+    box-shadow: var(--focus-ring);
+  }
+
+  .settings-input.mono {
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+  }
+
+  .settings-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    min-height: var(--control-md);
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: var(--surface-raised);
+    padding: 0 var(--space-6);
+    color: var(--fg);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    white-space: nowrap;
+    box-shadow: var(--shadow-sm);
+    transition: background var(--motion-fast), color var(--motion-fast);
+  }
+
+  .settings-btn.sm {
+    min-height: var(--control-sm);
+    padding: 0 var(--space-4);
+  }
+
+  .settings-btn:hover:not(:disabled) {
+    background: var(--border-soft);
+  }
+
+  .settings-btn.primary {
+    background: var(--accent);
+    color: var(--accent-on);
+    box-shadow: none;
+  }
+
+  .settings-btn.primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  .settings-btn.danger {
+    color: var(--danger);
+  }
+
+  .settings-btn.danger:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--danger) 12%, var(--surface-raised));
+  }
+
+  .settings-disclosure {
+    border-radius: var(--radius-lg);
+    background: var(--surface);
+  }
+
+  .settings-disclosure > summary {
+    list-style: none;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--space-5) var(--space-6);
+    color: var(--fg);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    border-radius: var(--radius-lg);
+    transition: background var(--motion-fast);
+  }
+
+  .settings-disclosure > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .settings-disclosure > summary:hover {
+    background: var(--border-soft);
+  }
+
+  .settings-disclosure-chevron {
+    color: var(--muted);
+    font-size: var(--text-xs);
+    transition: transform var(--motion-fast);
+  }
+
+  .settings-disclosure[open] > summary .settings-disclosure-chevron {
+    transform: rotate(180deg);
+  }
+
+  .settings-disclosure-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+    padding: var(--space-2) var(--space-6) var(--space-6);
+    border-top: 1px solid var(--border-soft);
+  }
+
+  .settings-segmented {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-1);
+    margin: 0;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: var(--track);
+    padding: 3px;
+  }
+
+  :root[data-theme="dark"] .settings-segmented {
+    background: var(--bg);
+  }
+
+  .settings-segmented-item {
+    min-height: var(--control-sm);
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    padding: 0 var(--space-5);
+    color: var(--muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background var(--motion-fast), color var(--motion-fast), box-shadow var(--motion-fast);
+  }
+
+  .settings-segmented-item:hover {
+    color: var(--fg);
+  }
+
+  .settings-segmented-item.active {
+    background: var(--surface-raised);
+    color: var(--fg);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .switch {
+    position: relative;
+    flex: none;
+    width: 40px;
+    height: 24px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: var(--border);
+    padding: 0;
+    transition: background var(--motion-fast);
+  }
+
+  .switch:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--fg) 22%, var(--border));
+  }
+
+  .switch.is-on {
+    background: var(--accent);
+  }
+
+  .switch.is-on:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  .switch-knob {
+    position: absolute;
+    inset-block-start: 3px;
+    inset-inline-start: 3px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--knob);
+    box-shadow: var(--shadow-sm);
+    transition: transform var(--motion-fast) var(--ease-standard);
+  }
+
+  .switch.is-on .switch-knob {
+    transform: translateX(16px);
+  }
+
+  .palette-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+    gap: var(--space-3);
+  }
+
+  .palette-swatch {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-height: var(--control-md);
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: var(--surface-raised);
+    padding: var(--space-2) var(--space-4);
+    color: var(--fg-2);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    text-align: start;
+    box-shadow: var(--shadow-sm);
+    transition: background var(--motion-fast), box-shadow var(--motion-fast), color var(--motion-fast);
+  }
+
+  .palette-swatch:hover {
+    background: var(--border-soft);
+    color: var(--fg);
+  }
+
+  .palette-swatch.active {
+    background: var(--accent-wash);
+    color: var(--fg);
+    font-weight: 600;
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+
+  .palette-dot {
+    width: 16px;
+    height: 16px;
+    flex: none;
+    border-radius: 50%;
+  }
+
+  .preview-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+    padding: var(--space-7);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-lg);
+    background: var(--bg);
+  }
+
+  .preview-card .msg-user {
+    font-size: var(--text-sm);
+    padding: var(--space-4) var(--space-6);
+  }
+
+  .preview-card .msg-assistant {
+    font-size: var(--text-sm);
+  }
+
+  .preview-card .msg-assistant p {
+    margin-bottom: var(--space-3);
+  }
+
+  .preview-card .code-block {
+    margin: var(--space-3) 0 0;
+  }
+
+  .preview-card .code-block pre {
+    font-size: var(--text-xs);
+    padding: var(--space-4) var(--space-5);
+  }
+
+  .settings-empty-inline {
+    margin: 0;
+    padding: var(--space-5) var(--space-6);
+    color: var(--muted);
+    font-size: var(--text-xs);
+  }
+
+  .settings-warning-text {
+    color: var(--warn);
+    font-size: var(--text-xs);
+  }
+
   @media (max-width: 900px) {
+    .settings-layout {
+      flex-direction: column;
+    }
+
+    .settings-index {
+      position: static;
+      width: 100%;
+      padding: var(--space-5) var(--space-7) var(--space-3);
+    }
+
+    .settings-inner {
+      padding: var(--space-5) var(--space-7) var(--space-9);
+    }
+
+    .settings-section-head {
+      flex-direction: column;
+      gap: var(--space-4);
+    }
+
+    .settings-row {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: var(--space-4);
+    }
+
+    .settings-row-control {
+      justify-content: flex-start;
+    }
+
+    .settings-row-value {
+      text-align: start;
+    }
+
+    .settings-form-grid,
+    .settings-form-grid-3 {
+      grid-template-columns: 1fr;
+    }
+
     .app-shell {
       grid-template-columns: minmax(0, 1fr);
     }
@@ -1199,6 +2019,16 @@ pub fn render_web_ui_html() -> str {
         <p class="list-empty">Loading Sessions…</p>
       </nav>
     </div>
+
+    <div class="sidebar-footer">
+      <button type="button" class="sidebar-settings-btn" id="settingsToggleBtn" aria-label="Settings" title="Open Settings">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+        <span>Settings</span>
+      </button>
+    </div>
   </aside>
 
   <main class="main">
@@ -1231,7 +2061,7 @@ pub fn render_web_ui_html() -> str {
       <button type="button" class="btn-dismiss" id="dismissErrorBtn">Dismiss</button>
     </div>
 
-    <section class="chat-view">
+    <section class="chat-view" id="chatView">
       <div class="transcript-wrap" id="transcriptWrap">
         <div class="transcript" id="transcript">
           <section class="empty-state" aria-labelledby="welcome-title">
@@ -1284,12 +2114,690 @@ pub fn render_web_ui_html() -> str {
         </div>
       </footer>
     </section>
+
+    <section class="settings-workspace" id="settingsView" hidden aria-label="Settings">
+      <div class="settings-layout">
+        <nav class="settings-index" aria-label="Settings sections">
+          <button type="button" class="settings-back" id="settingsBackBtn" title="Return to chat">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M19 12H5M12 19l-7-7 7-7"/>
+            </svg>
+            <span>Back to chat</span>
+          </button>
+          <div class="settings-index-head">
+            <h1>Settings</h1>
+          </div>
+          <div class="settings-index-groups">
+            <div class="settings-index-group">
+              <div class="settings-index-group-label">General</div>
+              <div class="settings-index-list">
+                <button type="button" class="settings-index-row active" data-section="provider" aria-current="page">Provider &amp; model</button>
+                <button type="button" class="settings-index-row" data-section="keys">API keys</button>
+                <button type="button" class="settings-index-row" data-section="appearance">Appearance</button>
+              </div>
+            </div>
+            <div class="settings-index-group">
+              <div class="settings-index-group-label">Agent</div>
+              <div class="settings-index-list">
+                <button type="button" class="settings-index-row" data-section="tools">Tools</button>
+                <button type="button" class="settings-index-row" data-section="mcp">MCP</button>
+                <button type="button" class="settings-index-row" data-section="skills">Skills</button>
+                <button type="button" class="settings-index-row" data-section="memory">Memory</button>
+                <button type="button" class="settings-index-row" data-section="permissions">Permissions</button>
+              </div>
+            </div>
+            <div class="settings-index-group">
+              <div class="settings-index-group-label">System</div>
+              <div class="settings-index-list">
+                <button type="button" class="settings-index-row" data-section="sessions">Sessions</button>
+                <button type="button" class="settings-index-row" data-section="web">Web</button>
+              </div>
+            </div>
+          </div>
+        </nav>
+
+        <div class="settings-inner">
+          <div class="settings-panel-stack">
+            <div class="settings-status-bar" id="settingsStatus" role="status" aria-live="polite"></div>
+
+            <!-- 1. Provider & model -->
+            <section class="settings-section" id="sec-provider">
+              <div class="settings-section-head">
+                <div class="settings-section-head-copy">
+                  <h2>Provider &amp; model</h2>
+                  <p>Choose your provider, active model, reasoning effort, and system prompt.</p>
+                </div>
+              </div>
+              <div class="settings-groups-stack">
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Active connection</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body">
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Wire</div>
+                      </div>
+                      <div class="settings-row-value" id="setProviderWire">—</div>
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Endpoint</div>
+                      </div>
+                      <div class="settings-row-value" id="setProviderBaseUrl">—</div>
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">API key</div>
+                        <div class="settings-row-desc">Credentials stay on the server and are never returned to the browser.</div>
+                      </div>
+                      <div class="settings-row-control">
+                        <span class="settings-pill muted" id="setProviderKeyStatus">—</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Providers</h3>
+                      <span class="settings-group-meta" id="setProvidersCount">0</span>
+                    </div>
+                  </div>
+                  <div class="settings-group-body" id="setProvidersList">
+                    <p class="settings-empty-inline">Loading providers…</p>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Model &amp; prompt</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body">
+                    <div class="settings-row settings-row-stack">
+                      <div class="settings-row-info">
+                        <label class="settings-row-label" for="setModelInput">Active model</label>
+                        <p class="settings-row-desc">Takes effect on the next message without restarting the server.</p>
+                      </div>
+                      <input type="text" class="settings-input mono" id="setModelInput" autocomplete="off" spellcheck="false" placeholder="Model name">
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Reasoning effort</div>
+                        <p class="settings-row-desc">Controls how deeply reasoning models think before replying.</p>
+                      </div>
+                      <div class="settings-row-control">
+                        <fieldset class="settings-segmented" aria-label="Reasoning effort" id="setEffortSegmented">
+                          <button type="button" class="settings-segmented-item" data-effort-value="low" aria-pressed="false">Low</button>
+                          <button type="button" class="settings-segmented-item" data-effort-value="medium" aria-pressed="true">Medium</button>
+                          <button type="button" class="settings-segmented-item" data-effort-value="high" aria-pressed="false">High</button>
+                        </fieldset>
+                      </div>
+                    </div>
+                    <div class="settings-row settings-row-stack">
+                      <div class="settings-row-info">
+                        <label class="settings-row-label" for="setSystemPromptInput">System prompt</label>
+                        <p class="settings-row-desc">Optional instructions prepended to every turn.</p>
+                      </div>
+                      <textarea class="settings-textarea" id="setSystemPromptInput" rows="3" placeholder="Optional system prompt…"></textarea>
+                      <div class="settings-inline-actions" style="justify-content:flex-end">
+                        <button type="button" class="settings-btn primary" id="setProviderSaveBtn">Save</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <details class="settings-disclosure" id="providerFormDetails">
+                  <summary>
+                    <span>Add or edit provider</span>
+                    <span class="settings-disclosure-chevron" aria-hidden="true">▾</span>
+                  </summary>
+                  <div class="settings-disclosure-body">
+                    <div class="settings-form-grid">
+                      <label class="settings-field">
+                        <span class="settings-field-label">Provider id</span>
+                        <input type="text" class="settings-input mono" id="provFormId" autocomplete="off" spellcheck="false" placeholder="custom-openai">
+                      </label>
+                      <label class="settings-field">
+                        <span class="settings-field-label">Wire</span>
+                        <select class="settings-select" id="provFormWire">
+                          <option value="openai">openai</option>
+                          <option value="anthropic">anthropic</option>
+                          <option value="responses">responses</option>
+                        </select>
+                      </label>
+                    </div>
+                    <label class="settings-field">
+                      <span class="settings-field-label">Base URL</span>
+                      <input type="text" class="settings-input mono" id="provFormBaseUrl" autocomplete="off" spellcheck="false" placeholder="api.example.com/v1">
+                    </label>
+                    <div class="settings-form-grid">
+                      <label class="settings-field">
+                        <span class="settings-field-label">API key (optional)</span>
+                        <input type="password" class="settings-input" id="provFormApiKey" autocomplete="off" spellcheck="false" placeholder="Leave blank to keep existing">
+                      </label>
+                      <div class="settings-field" style="justify-content:flex-end">
+                        <div class="settings-row" style="padding:0;gap:var(--space-4)">
+                          <span class="settings-field-label">Keyless</span>
+                          <button type="button" class="switch" id="provFormKeyless" role="switch" aria-checked="false" aria-label="Keyless provider">
+                            <span class="switch-knob"></span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="settings-inline-actions" style="justify-content:flex-end">
+                      <button type="button" class="settings-btn primary" id="provFormSaveBtn">Save provider</button>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </section>
+
+            <!-- 2. API keys -->
+            <section class="settings-section" id="sec-keys" hidden>
+              <div class="settings-section-head">
+                <div class="settings-section-head-copy">
+                  <h2>API keys</h2>
+                  <p>Store provider credentials securely on disk. Existing keys are never echoed back.</p>
+                </div>
+              </div>
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div class="settings-group-head-left">
+                    <h3 class="settings-group-title">Provider credentials</h3>
+                  </div>
+                </div>
+                <div class="settings-group-body" id="setKeysList">
+                  <p class="settings-empty-inline">Loading providers…</p>
+                </div>
+              </div>
+            </section>
+
+            <!-- 3. Appearance -->
+            <section class="settings-section" id="sec-appearance" hidden>
+              <div class="settings-section-head">
+                <div class="settings-section-head-copy">
+                  <h2>Appearance</h2>
+                  <p>Theme, color palette, and tool card display for this browser.</p>
+                </div>
+              </div>
+              <div class="settings-groups-stack">
+                <div class="settings-group">
+                  <div class="settings-group-body">
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Theme</div>
+                        <p class="settings-row-desc">Follow your operating system or pick a fixed mode.</p>
+                      </div>
+                      <div class="settings-row-control">
+                        <fieldset class="settings-segmented" aria-label="Theme">
+                          <button type="button" class="settings-segmented-item" data-theme-choice="system" aria-pressed="true">System</button>
+                          <button type="button" class="settings-segmented-item" data-theme-choice="light" aria-pressed="false">Light</button>
+                          <button type="button" class="settings-segmented-item" data-theme-choice="dark" aria-pressed="false">Dark</button>
+                        </fieldset>
+                      </div>
+                    </div>
+                    <div class="settings-row settings-row-stack">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Color palette</div>
+                        <p class="settings-row-desc">Accent pointer and brand mark gradient across every screen.</p>
+                      </div>
+                      <div class="palette-grid" id="paletteGrid" role="group" aria-label="Color palette"></div>
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Tool display</div>
+                        <p class="settings-row-desc">Choose whether tool call cards open collapsed or expanded in chat.</p>
+                      </div>
+                      <div class="settings-row-control">
+                        <fieldset class="settings-segmented" aria-label="Tool display">
+                          <button type="button" class="settings-segmented-item" data-tool-display="compact" aria-pressed="true">Compact</button>
+                          <button type="button" class="settings-segmented-item" data-tool-display="detailed" aria-pressed="false">Detailed</button>
+                        </fieldset>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Display preview</h3>
+                    </div>
+                  </div>
+                  <div class="preview-card" id="displayPreviewCard" aria-label="Display preview">
+                    <div class="msg-user">Show me the active server route table.</div>
+                    <div class="msg-assistant">
+                      <p>Here is the core handler in <code class="inline-code">native_server.blood</code>.</p>
+                      <div class="code-block">
+                        <div class="code-header"><span>blood</span></div>
+                        <pre><code>if (path == "/api/settings") { return .GetSettings }</code></pre>
+                      </div>
+                    </div>
+                    <details class="tool-card" id="previewToolCard">
+                      <summary>
+                        <span class="tool-name">read_file</span>
+                        <span class="tool-state ok">Done</span>
+                      </summary>
+                      <div class="tool-body">
+                        <div class="tool-section-label">Arguments</div>
+                        <pre class="tool-pre">{"path": "cli-blood/native_server.blood"}</pre>
+                        <div class="tool-section-label">Result</div>
+                        <pre class="tool-pre">Loaded 2181 lines.</pre>
+                      </div>
+                    </details>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 4. Tools -->
+            <section class="settings-section" id="sec-tools" hidden>
+              <div class="settings-section-head">
+                <div class="settings-section-head-copy">
+                  <h2>Tools</h2>
+                  <p>Toggle native tools and turn limits applied on subsequent turns.</p>
+                </div>
+              </div>
+              <div class="settings-groups-stack">
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Workspace</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body">
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Workspace root</div>
+                      </div>
+                      <div class="settings-row-value" id="setToolsRoot">—</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Capabilities</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body" id="setToolsList">
+                    <p class="settings-empty-inline">Loading tools…</p>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Limits</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body">
+                    <div class="settings-row settings-row-stack">
+                      <div class="settings-form-grid">
+                        <label class="settings-field">
+                          <span class="settings-field-label">Max tokens</span>
+                          <input type="number" min="1" max="1000000" step="1" class="settings-input mono" id="setMaxTokensInput" placeholder="4096">
+                        </label>
+                        <label class="settings-field">
+                          <span class="settings-field-label">Max rounds</span>
+                          <input type="number" min="1" max="500" step="1" class="settings-input mono" id="setMaxStepsInput" placeholder="25">
+                        </label>
+                      </div>
+                      <div class="settings-inline-actions" style="justify-content:flex-end">
+                        <button type="button" class="settings-btn primary" id="setLimitsSaveBtn">Save limits</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 5. MCP -->
+            <section class="settings-section" id="sec-mcp" hidden>
+              <div class="settings-section-head">
+                <div class="settings-section-head-copy">
+                  <h2>MCP</h2>
+                  <p>Configured Model Context Protocol servers and discovered tools.</p>
+                </div>
+                <button type="button" class="settings-btn" id="mcpReloadBtn">Reload servers</button>
+              </div>
+              <div class="settings-groups-stack">
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Configured servers</h3>
+                      <span class="settings-group-meta" id="setMcpServersCount">0</span>
+                    </div>
+                  </div>
+                  <div class="settings-group-body" id="setMcpServersList">
+                    <p class="settings-empty-inline">No MCP servers configured.</p>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Discovered tools</h3>
+                      <span class="settings-group-meta" id="setMcpCount">0</span>
+                    </div>
+                  </div>
+                  <div class="settings-group-body" id="setMcpList">
+                    <p class="settings-empty-inline">No MCP tools connected.</p>
+                  </div>
+                </div>
+
+                <div class="settings-group" id="setMcpWarningsGroup" hidden>
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Warnings</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body" id="setMcpWarningsList"></div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 6. Skills -->
+            <section class="settings-section" id="sec-skills" hidden>
+              <div class="settings-section-head">
+                <div class="settings-section-head-copy">
+                  <h2>Skills</h2>
+                  <p>Installed <code class="inline-code">SKILL.md</code> packages loaded from user and workspace directories.</p>
+                </div>
+              </div>
+              <div class="settings-group">
+                <div class="settings-group-head">
+                  <div class="settings-group-head-left">
+                    <h3 class="settings-group-title">Installed skills</h3>
+                    <span class="settings-group-meta" id="setSkillsCount">0</span>
+                  </div>
+                </div>
+                <div class="settings-group-body" id="setSkillsList">
+                  <p class="settings-empty-inline">No skills installed.</p>
+                </div>
+              </div>
+            </section>
+
+            <!-- 7. Memory -->
+            <section class="settings-section" id="sec-memory" hidden>
+              <div class="settings-section-head">
+                <div class="settings-section-head-copy">
+                  <h2>Memory</h2>
+                  <p>Persistent facts remembered across Sessions.</p>
+                </div>
+              </div>
+              <div class="settings-groups-stack">
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Store</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body">
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Stored entries</div>
+                      </div>
+                      <div class="settings-row-value" id="setMemoryCount">0</div>
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Path</div>
+                      </div>
+                      <div class="settings-row-value" id="setMemoryPath">—</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Add memory</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body">
+                    <div class="settings-row settings-row-stack">
+                      <div class="settings-input-action">
+                        <input type="text" class="settings-input" id="memAddText" placeholder="Remember a fact or preference…">
+                        <select class="settings-select" id="memAddCategory" aria-label="Memory category">
+                          <option value="semantic">semantic</option>
+                          <option value="preference">preference</option>
+                          <option value="episodic">episodic</option>
+                          <option value="procedural">procedural</option>
+                        </select>
+                        <button type="button" class="settings-btn primary" id="memAddBtn">Add</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Stored memories</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body" id="setMemoryList">
+                    <p class="settings-empty-inline">No memory entries stored yet.</p>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 8. Permissions -->
+            <section class="settings-section" id="sec-permissions" hidden>
+              <div class="settings-section-head">
+                <div class="settings-section-head-copy">
+                  <h2>Permissions</h2>
+                  <p>Control how tool calls are approved when running turns.</p>
+                </div>
+              </div>
+              <div class="settings-group">
+                <div class="settings-group-body">
+                  <div class="settings-row">
+                    <div class="settings-row-info">
+                      <div class="settings-row-label">Mode</div>
+                      <p class="settings-row-desc">Ask denies writes and shell commands without interactive approval. Auto allows scoped writes. Unrestricted allows all enabled tools.</p>
+                    </div>
+                    <div class="settings-row-control">
+                      <fieldset class="settings-segmented" aria-label="Permission mode" id="setPermSegmented">
+                        <button type="button" class="settings-segmented-item" data-perm-label="Ask" data-perm-value="ask" aria-pressed="true">Ask</button>
+                        <button type="button" class="settings-segmented-item" data-perm-label="Auto" data-perm-value="auto" aria-pressed="false">Auto</button>
+                        <button type="button" class="settings-segmented-item" data-perm-label="Unrestricted" data-perm-value="unrestricted" aria-pressed="false">Unrestricted</button>
+                      </fieldset>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 9. Sessions -->
+            <section class="settings-section" id="sec-sessions" hidden>
+              <div class="settings-section-head">
+                <div class="settings-section-head-copy">
+                  <h2>Sessions</h2>
+                  <p>Storage location, context compaction thresholds, and saved Sessions.</p>
+                </div>
+              </div>
+              <div class="settings-groups-stack">
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Storage</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body">
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Saved Sessions</div>
+                      </div>
+                      <div class="settings-row-value" id="setSessionsCount">0</div>
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Directory</div>
+                      </div>
+                      <div class="settings-row-value" id="setSessionsDir">—</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Context compaction</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body">
+                    <div class="settings-row settings-row-stack">
+                      <div class="settings-form-grid-3">
+                        <label class="settings-field">
+                          <span class="settings-field-label">Context window</span>
+                          <input type="number" min="1024" step="1024" class="settings-input mono" id="setCompactWindow" placeholder="128000">
+                        </label>
+                        <label class="settings-field">
+                          <span class="settings-field-label">Compact at (%)</span>
+                          <input type="number" min="1" max="100" step="1" class="settings-input mono" id="setCompactPct" placeholder="80">
+                        </label>
+                        <label class="settings-field">
+                          <span class="settings-field-label">Keep turns</span>
+                          <input type="number" min="1" max="100" step="1" class="settings-input mono" id="setCompactKeep" placeholder="6">
+                        </label>
+                      </div>
+                      <div class="settings-inline-actions" style="justify-content:flex-end">
+                        <button type="button" class="settings-btn primary" id="setCompactSaveBtn">Save</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Saved Sessions</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body" id="setSessionsManageList">
+                    <p class="settings-empty-inline">No saved Sessions.</p>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <!-- 10. Web -->
+            <section class="settings-section" id="sec-web" hidden>
+              <div class="settings-section-head">
+                <div class="settings-section-head-copy">
+                  <h2>Web</h2>
+                  <p>Live local server status, runtime details, and security posture.</p>
+                </div>
+              </div>
+              <div class="settings-groups-stack">
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Server</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body">
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Bound address</div>
+                      </div>
+                      <div class="settings-row-value" id="setWebAddress">—</div>
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Runtime</div>
+                      </div>
+                      <div class="settings-row-value" id="setWebRuntime">Blood</div>
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Version</div>
+                      </div>
+                      <div class="settings-row-value" id="setWebVersion">—</div>
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Config path</div>
+                      </div>
+                      <div class="settings-row-value" id="setWebConfigPath">—</div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <div class="settings-group-head-left">
+                      <h3 class="settings-group-title">Security posture</h3>
+                    </div>
+                  </div>
+                  <div class="settings-group-body">
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Loopback-only bind</div>
+                        <p class="settings-row-desc">Server listens exclusively on local loopback interfaces.</p>
+                      </div>
+                      <div class="settings-row-control">
+                        <span class="settings-pill ok">Active</span>
+                      </div>
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Same-port Origin allowlist</div>
+                        <p class="settings-row-desc">Cross-origin requests from other ports or hosts are rejected.</p>
+                      </div>
+                      <div class="settings-row-control">
+                        <span class="settings-pill ok">Enforced</span>
+                      </div>
+                    </div>
+                    <div class="settings-row">
+                      <div class="settings-row-info">
+                        <div class="settings-row-label">Atomic disk writes</div>
+                        <p class="settings-row-desc">Config, secrets, Sessions, and memory use temp-file atomic replacement.</p>
+                      </div>
+                      <div class="settings-row-control">
+                        <span class="settings-pill ok">Enabled</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 </div>
 
 <script>
 (function () {
   "use strict";
+
+  var PALETTES = [
+    { id: "terracotta", label: "Terracotta", logo: ["#A83F1F", "#D66A3A"], light: { accent: "#A83F1F", on: "#FFFFFF", hover: "#8F3418", wash: "#F6E8E2" }, dark: { accent: "#CC5A32", on: "#FFFFFF", hover: "#D86840", wash: "#36231C" } },
+    { id: "tangerine",  label: "Tangerine",  logo: ["#E94B0C", "#FF9A28"], light: { accent: "#C8430C", on: "#FFFFFF", hover: "#AC3808", wash: "#F9EAE2" }, dark: { accent: "#DF5B20", on: "#FFFFFF", hover: "#EA6B32", wash: "#3A241A" } },
+    { id: "apricot",    label: "Apricot",    logo: ["#D96B36", "#E9AF56"], light: { accent: "#BD5828", on: "#FFFFFF", hover: "#A1491E", wash: "#F8ECE4" }, dark: { accent: "#D46D3A", on: "#FFFFFF", hover: "#DF7C4B", wash: "#38271E" } },
+    { id: "peach",      label: "Peach",      logo: ["#D96D5A", "#F3B18F"], light: { accent: "#C25947", on: "#FFFFFF", hover: "#A84A3A", wash: "#F8EAE7" }, dark: { accent: "#D66B58", on: "#FFFFFF", hover: "#E07A68", wash: "#382522" } },
+    { id: "forest",     label: "Forest",     logo: ["#315C3B", "#73A66A"], light: { accent: "#315C3B", on: "#FFFFFF", hover: "#264A2F", wash: "#E6EFE8" }, dark: { accent: "#4B8354", on: "#FFFFFF", hover: "#589262", wash: "#1E2E21" } },
+    { id: "mint",       label: "Mint",       logo: ["#3D9B83", "#83CBB0"], light: { accent: "#2B7A65", on: "#FFFFFF", hover: "#216351", wash: "#E4F2EE" }, dark: { accent: "#3B947C", on: "#FFFFFF", hover: "#48A38A", wash: "#1B312B" } },
+    { id: "lime",       label: "Lime",       logo: ["#799B22", "#C0D64F"], light: { accent: "#5E7A18", on: "#FFFFFF", hover: "#4C6411", wash: "#EDF2E1" }, dark: { accent: "#759624", on: "#FFFFFF", hover: "#84A630", wash: "#273019" } },
+    { id: "cherry",     label: "Cherry",     logo: ["#C5294C", "#F07551"], light: { accent: "#BD284A", on: "#FFFFFF", hover: "#A11F3D", wash: "#F8E5EA" }, dark: { accent: "#D44260", on: "#FFFFFF", hover: "#DF5370", wash: "#381E24" } },
+    { id: "rose",       label: "Rose",       logo: ["#B84F72", "#E9949C"], light: { accent: "#AE476A", on: "#FFFFFF", hover: "#943A59", wash: "#F6E7EC" }, dark: { accent: "#C96082", on: "#FFFFFF", hover: "#D47191", wash: "#352229" } },
+    { id: "ocean",      label: "Ocean",      logo: ["#318EA8", "#58B8A0"], light: { accent: "#27748B", on: "#FFFFFF", hover: "#1E5E72", wash: "#E4EFF3" }, dark: { accent: "#388EA6", on: "#FFFFFF", hover: "#469DB5", wash: "#1B2D33" } },
+    { id: "lagoon",     label: "Lagoon",     logo: ["#3479C4", "#54C6C0"], light: { accent: "#2B68AD", on: "#FFFFFF", hover: "#21548F", wash: "#E5EEF8" }, dark: { accent: "#4282C8", on: "#FFFFFF", hover: "#5291D4", wash: "#1D2A38" } },
+    { id: "berry",      label: "Berry",      logo: ["#8F59B8", "#D85D85"], light: { accent: "#814CA8", on: "#FFFFFF", hover: "#6C3D8F", wash: "#F0E8F6" }, dark: { accent: "#9B65C2", on: "#FFFFFF", hover: "#A875CD", wash: "#2D2236" } },
+    { id: "violet",     label: "Violet",     logo: ["#6357B8", "#C16BC4"], light: { accent: "#5A4EAD", on: "#FFFFFF", hover: "#493E92", wash: "#EAE8F7" }, dark: { accent: "#7668C9", on: "#FFFFFF", hover: "#8578D4", wash: "#252238" } }
+  ];
 
   var state = {
     sessions: [],
@@ -1301,11 +2809,41 @@ pub fn render_web_ui_html() -> str {
     toolCards: {},
     searchQuery: "",
     searchOpen: false,
-    sidebarCollapsed: false
+    sidebarCollapsed: false,
+    view: "chat",
+    settingsSection: "provider",
+    settings: null,
+    theme: "system",
+    palette: "peach",
+    toolDisplay: "compact",
+    editingMemoryId: null,
+    renamingSessionId: null,
+    settingsNoticeTimer: null
   };
 
   try {
     state.sidebarCollapsed = localStorage.getItem("milo-sidebar") === "collapsed";
+  } catch (_e) {}
+
+  try {
+    var savedTheme = localStorage.getItem("milo-theme");
+    if (savedTheme === "light" || savedTheme === "dark" || savedTheme === "system") {
+      state.theme = savedTheme;
+    }
+  } catch (_e) {}
+
+  try {
+    var savedPalette = localStorage.getItem("milo-palette");
+    if (savedPalette && PALETTES.some(function (p) { return p.id === savedPalette; })) {
+      state.palette = savedPalette;
+    }
+  } catch (_e) {}
+
+  try {
+    var savedToolDisplay = localStorage.getItem("milo-tool-display");
+    if (savedToolDisplay === "compact" || savedToolDisplay === "detailed") {
+      state.toolDisplay = savedToolDisplay;
+    }
   } catch (_e) {}
 
   var els = {
@@ -1333,8 +2871,1113 @@ pub fn render_web_ui_html() -> str {
     promptInput: document.getElementById("promptInput"),
     sendBtn: document.getElementById("sendBtn"),
     sendIcon: document.getElementById("sendIcon"),
-    stopIcon: document.getElementById("stopIcon")
+    stopIcon: document.getElementById("stopIcon"),
+    chatView: document.getElementById("chatView"),
+    settingsView: document.getElementById("settingsView"),
+    settingsToggleBtn: document.getElementById("settingsToggleBtn"),
+    settingsBackBtn: document.getElementById("settingsBackBtn"),
+    settingsStatus: document.getElementById("settingsStatus"),
+    setProviderWire: document.getElementById("setProviderWire"),
+    setProviderBaseUrl: document.getElementById("setProviderBaseUrl"),
+    setProviderKeyStatus: document.getElementById("setProviderKeyStatus"),
+    setProvidersCount: document.getElementById("setProvidersCount"),
+    setProvidersList: document.getElementById("setProvidersList"),
+    setModelInput: document.getElementById("setModelInput"),
+    setSystemPromptInput: document.getElementById("setSystemPromptInput"),
+    setProviderSaveBtn: document.getElementById("setProviderSaveBtn"),
+    provFormDetails: document.getElementById("providerFormDetails"),
+    provFormId: document.getElementById("provFormId"),
+    provFormWire: document.getElementById("provFormWire"),
+    provFormBaseUrl: document.getElementById("provFormBaseUrl"),
+    provFormApiKey: document.getElementById("provFormApiKey"),
+    provFormKeyless: document.getElementById("provFormKeyless"),
+    provFormSaveBtn: document.getElementById("provFormSaveBtn"),
+    setKeysList: document.getElementById("setKeysList"),
+    paletteGrid: document.getElementById("paletteGrid"),
+    previewToolCard: document.getElementById("previewToolCard"),
+    setToolsRoot: document.getElementById("setToolsRoot"),
+    setToolsList: document.getElementById("setToolsList"),
+    setMaxTokensInput: document.getElementById("setMaxTokensInput"),
+    setMaxStepsInput: document.getElementById("setMaxStepsInput"),
+    setLimitsSaveBtn: document.getElementById("setLimitsSaveBtn"),
+    mcpReloadBtn: document.getElementById("mcpReloadBtn"),
+    setMcpServersCount: document.getElementById("setMcpServersCount"),
+    setMcpServersList: document.getElementById("setMcpServersList"),
+    setMcpCount: document.getElementById("setMcpCount"),
+    setMcpList: document.getElementById("setMcpList"),
+    setMcpWarningsGroup: document.getElementById("setMcpWarningsGroup"),
+    setMcpWarningsList: document.getElementById("setMcpWarningsList"),
+    setSkillsCount: document.getElementById("setSkillsCount"),
+    setSkillsList: document.getElementById("setSkillsList"),
+    setMemoryCount: document.getElementById("setMemoryCount"),
+    setMemoryPath: document.getElementById("setMemoryPath"),
+    memAddText: document.getElementById("memAddText"),
+    memAddCategory: document.getElementById("memAddCategory"),
+    memAddBtn: document.getElementById("memAddBtn"),
+    setMemoryList: document.getElementById("setMemoryList"),
+    setSessionsCount: document.getElementById("setSessionsCount"),
+    setSessionsDir: document.getElementById("setSessionsDir"),
+    setCompactWindow: document.getElementById("setCompactWindow"),
+    setCompactPct: document.getElementById("setCompactPct"),
+    setCompactKeep: document.getElementById("setCompactKeep"),
+    setCompactSaveBtn: document.getElementById("setCompactSaveBtn"),
+    setSessionsManageList: document.getElementById("setSessionsManageList"),
+    setWebAddress: document.getElementById("setWebAddress"),
+    setWebRuntime: document.getElementById("setWebRuntime"),
+    setWebVersion: document.getElementById("setWebVersion"),
+    setWebConfigPath: document.getElementById("setWebConfigPath")
   };
+
+  function isDarkActive() {
+    if (state.theme === "dark") {
+      return true;
+    }
+    if (state.theme === "light") {
+      return false;
+    }
+    return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  }
+
+  function findPalette(id) {
+    for (var i = 0; i < PALETTES.length; i += 1) {
+      if (PALETTES[i].id === id) {
+        return PALETTES[i];
+      }
+    }
+    return PALETTES[3];
+  }
+
+  function applyPalette(id) {
+    var preset = findPalette(id);
+    state.palette = preset.id;
+    var tokens = isDarkActive() ? preset.dark : preset.light;
+    var root = document.documentElement;
+    root.setAttribute("data-palette", preset.id);
+    root.style.setProperty("--accent", tokens.accent);
+    root.style.setProperty("--accent-on", tokens.on);
+    root.style.setProperty("--accent-hover", tokens.hover);
+    root.style.setProperty("--accent-wash", tokens.wash);
+    root.style.setProperty("--milo-mark-top", preset.logo[0]);
+    root.style.setProperty("--milo-mark-bottom", preset.logo[1]);
+    try {
+      localStorage.setItem("milo-palette", preset.id);
+    } catch (_e) {}
+    document.querySelectorAll("[data-palette-id]").forEach(function (btn) {
+      var active = btn.getAttribute("data-palette-id") === preset.id;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  function renderPaletteSwatches() {
+    els.paletteGrid.innerHTML = "";
+    PALETTES.forEach(function (p) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "palette-swatch" + (p.id === state.palette ? " active" : "");
+      btn.setAttribute("data-palette-id", p.id);
+      btn.setAttribute("aria-pressed", p.id === state.palette ? "true" : "false");
+      btn.title = p.label;
+
+      var dot = document.createElement("span");
+      dot.className = "palette-dot";
+      dot.style.background = "linear-gradient(135deg, " + p.logo[0] + ", " + p.logo[1] + ")";
+
+      var label = document.createElement("span");
+      label.textContent = p.label;
+
+      btn.appendChild(dot);
+      btn.appendChild(label);
+      btn.addEventListener("click", function () {
+        applyPalette(p.id);
+        showSettingsNotice("Saved");
+      });
+      els.paletteGrid.appendChild(btn);
+    });
+  }
+
+  function applyTheme(choice) {
+    var mode = (choice === "light" || choice === "dark") ? choice : "system";
+    state.theme = mode;
+    if (mode === "system") {
+      document.documentElement.removeAttribute("data-theme");
+    } else {
+      document.documentElement.setAttribute("data-theme", mode);
+    }
+    try {
+      localStorage.setItem("milo-theme", mode);
+    } catch (_e) {}
+    document.querySelectorAll("[data-theme-choice]").forEach(function (btn) {
+      var active = btn.getAttribute("data-theme-choice") === mode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    applyPalette(state.palette);
+  }
+
+  function applyToolDisplay(mode) {
+    var next = mode === "detailed" ? "detailed" : "compact";
+    state.toolDisplay = next;
+    try {
+      localStorage.setItem("milo-tool-display", next);
+    } catch (_e) {}
+    document.querySelectorAll("[data-tool-display]").forEach(function (btn) {
+      var active = btn.getAttribute("data-tool-display") === next;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    if (els.previewToolCard) {
+      els.previewToolCard.open = next === "detailed";
+    }
+    els.transcript.querySelectorAll("details.tool-card").forEach(function (card) {
+      if (next === "detailed") {
+        card.open = true;
+      } else if (!card.querySelector(".tool-state.err")) {
+        card.open = false;
+      }
+    });
+  }
+
+  renderPaletteSwatches();
+  applyTheme(state.theme);
+  applyToolDisplay(state.toolDisplay);
+
+  if (window.matchMedia) {
+    var mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq && typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", function () {
+        if (state.theme === "system") {
+          applyPalette(state.palette);
+        }
+      });
+    }
+  }
+
+  function showSettingsNotice(msg) {
+    els.settingsStatus.textContent = msg || "Saved";
+    els.settingsStatus.classList.add("visible");
+    if (state.settingsNoticeTimer) {
+      clearTimeout(state.settingsNoticeTimer);
+    }
+    state.settingsNoticeTimer = setTimeout(function () {
+      els.settingsStatus.classList.remove("visible");
+      state.settingsNoticeTimer = null;
+    }, 2400);
+  }
+
+  function setSettingsSection(section) {
+    state.settingsSection = section;
+    document.querySelectorAll(".settings-index-row").forEach(function (btn) {
+      var active = btn.getAttribute("data-section") === section;
+      btn.classList.toggle("active", active);
+      if (active) {
+        btn.setAttribute("aria-current", "page");
+      } else {
+        btn.removeAttribute("aria-current");
+      }
+    });
+    document.querySelectorAll(".settings-section").forEach(function (sec) {
+      sec.hidden = sec.id !== ("sec-" + section);
+    });
+  }
+
+  function setView(view) {
+    state.view = view;
+    var inSettings = view === "settings";
+    els.chatView.hidden = inSettings;
+    els.settingsView.hidden = !inSettings;
+    els.settingsToggleBtn.classList.toggle("active", inSettings);
+    if (inSettings) {
+      els.sessionTitle.textContent = "Settings";
+      els.sessionTitle.classList.remove("is-hidden");
+      loadSettings();
+      loadSessions();
+    } else {
+      var hasMsgs = Boolean(state.activeSession && Array.isArray(state.activeSession.messages) && state.activeSession.messages.length > 0);
+      updateHeader(state.activeSession, hasMsgs);
+    }
+  }
+
+  function renderProvidersSection(data) {
+    var prov = data.provider || {};
+    var wire = prov.wire || "unknown";
+    var model = prov.model || "";
+    els.setProviderWire.textContent = wire;
+    els.setProviderBaseUrl.textContent = prov.baseUrl || "—";
+    els.setProviderKeyStatus.textContent = prov.hasApiKey ? "Configured" : "Keyless";
+    els.setProviderKeyStatus.className = "settings-pill " + (prov.hasApiKey ? "ok" : "muted");
+    els.setModelInput.value = model;
+    els.setSystemPromptInput.value = prov.systemPrompt ? String(prov.systemPrompt) : "";
+    els.modelPillText.textContent = wire + " · " + (model || "unknown");
+
+    var effort = prov.reasoningEffort || "medium";
+    document.querySelectorAll("[data-effort-value]").forEach(function (btn) {
+      var active = btn.getAttribute("data-effort-value") === effort;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+
+    var providers = Array.isArray(data.providers) ? data.providers : [];
+    els.setProvidersCount.textContent = String(providers.length);
+    els.setProvidersList.innerHTML = "";
+    if (providers.length === 0) {
+      var empty = document.createElement("p");
+      empty.className = "settings-empty-inline";
+      empty.textContent = "No providers available.";
+      els.setProvidersList.appendChild(empty);
+      return;
+    }
+
+    providers.forEach(function (p) {
+      var row = document.createElement("div");
+      row.className = "settings-row" + (p.isActive ? " is-active-row" : "");
+
+      var info = document.createElement("div");
+      info.className = "settings-row-info";
+
+      var lbl = document.createElement("div");
+      lbl.className = "settings-row-label";
+      var nameSpan = document.createElement("span");
+      nameSpan.textContent = p.name || p.id;
+      lbl.appendChild(nameSpan);
+
+      var wireBadge = document.createElement("span");
+      wireBadge.className = "settings-pill muted";
+      wireBadge.textContent = p.wire || "openai";
+      lbl.appendChild(wireBadge);
+
+      if (p.isActive) {
+        var activeBadge = document.createElement("span");
+        activeBadge.className = "settings-pill accent";
+        activeBadge.textContent = "Active";
+        lbl.appendChild(activeBadge);
+      } else if (!p.isPreset) {
+        var customBadge = document.createElement("span");
+        customBadge.className = "settings-pill muted";
+        customBadge.textContent = "Custom";
+        lbl.appendChild(customBadge);
+      }
+
+      var desc = document.createElement("p");
+      desc.className = "settings-row-desc";
+      desc.textContent = (p.id || "") + (p.baseUrl ? " · " + p.baseUrl : "");
+
+      info.appendChild(lbl);
+      info.appendChild(desc);
+
+      var ctrl = document.createElement("div");
+      ctrl.className = "settings-row-control";
+
+      if (!p.isActive) {
+        var useBtn = document.createElement("button");
+        useBtn.type = "button";
+        useBtn.className = "settings-btn sm";
+        useBtn.textContent = "Use";
+        useBtn.addEventListener("click", function () {
+          selectProvider(p.id);
+        });
+        ctrl.appendChild(useBtn);
+      }
+
+      if (!p.isPreset && !p.isActive) {
+        var rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "settings-btn sm danger";
+        rmBtn.textContent = "Remove";
+        rmBtn.addEventListener("click", function () {
+          removeProvider(p.id);
+        });
+        ctrl.appendChild(rmBtn);
+      }
+
+      row.appendChild(info);
+      row.appendChild(ctrl);
+      els.setProvidersList.appendChild(row);
+    });
+  }
+
+  function renderKeysSection(data) {
+    var providers = Array.isArray(data.providers) ? data.providers : [];
+    els.setKeysList.innerHTML = "";
+    if (providers.length === 0) {
+      var empty = document.createElement("p");
+      empty.className = "settings-empty-inline";
+      empty.textContent = "No providers available.";
+      els.setKeysList.appendChild(empty);
+      return;
+    }
+
+    providers.forEach(function (p) {
+      var row = document.createElement("div");
+      row.className = "settings-row settings-row-stack";
+
+      var top = document.createElement("div");
+      top.style.display = "flex";
+      top.style.alignItems = "center";
+      top.style.justifyContent = "space-between";
+      top.style.gap = "var(--space-4)";
+
+      var lbl = document.createElement("div");
+      lbl.className = "settings-row-label";
+      var nameSpan = document.createElement("span");
+      nameSpan.textContent = p.name || p.id;
+      lbl.appendChild(nameSpan);
+
+      var idSpan = document.createElement("span");
+      idSpan.className = "settings-group-meta";
+      idSpan.textContent = p.id;
+      lbl.appendChild(idSpan);
+
+      var statusBadge = document.createElement("span");
+      if (p.hasApiKey) {
+        statusBadge.className = "settings-pill ok";
+        statusBadge.textContent = "Configured";
+      } else if (p.keyless) {
+        statusBadge.className = "settings-pill muted";
+        statusBadge.textContent = "Keyless";
+      } else {
+        statusBadge.className = "settings-pill warn";
+        statusBadge.textContent = "Not set";
+      }
+
+      top.appendChild(lbl);
+      top.appendChild(statusBadge);
+
+      var controls = document.createElement("div");
+      controls.className = "settings-input-action";
+
+      var input = document.createElement("input");
+      input.type = "password";
+      input.className = "settings-input";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.placeholder = p.hasApiKey ? "Enter new key to replace" : "Paste API key";
+      input.setAttribute("aria-label", (p.name || p.id) + " API key");
+
+      var saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "settings-btn sm primary";
+      saveBtn.textContent = "Save key";
+      saveBtn.addEventListener("click", function () {
+        var val = input.value.trim();
+        if (!val) {
+          showError("API key cannot be empty.");
+          return;
+        }
+        saveProviderKey(p.id, val, input);
+      });
+
+      var removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "settings-btn sm danger";
+      removeBtn.textContent = "Remove";
+      removeBtn.disabled = !p.hasApiKey;
+      removeBtn.addEventListener("click", function () {
+        removeProviderKey(p.id);
+      });
+
+      controls.appendChild(input);
+      controls.appendChild(saveBtn);
+      controls.appendChild(removeBtn);
+
+      row.appendChild(top);
+      row.appendChild(controls);
+      els.setKeysList.appendChild(row);
+    });
+  }
+
+  function renderMcpSection(mcp) {
+    var servers = Array.isArray(mcp.servers) ? mcp.servers : [];
+    els.setMcpServersCount.textContent = String(servers.length);
+    els.setMcpServersList.innerHTML = "";
+    if (servers.length === 0) {
+      var noSrv = document.createElement("p");
+      noSrv.className = "settings-empty-inline";
+      noSrv.textContent = "No MCP servers configured.";
+      els.setMcpServersList.appendChild(noSrv);
+    } else {
+      servers.forEach(function (srv) {
+        var row = document.createElement("div");
+        row.className = "settings-row";
+
+        var info = document.createElement("div");
+        info.className = "settings-row-info";
+        var lbl = document.createElement("div");
+        lbl.className = "settings-row-label";
+        lbl.textContent = srv.name;
+        var desc = document.createElement("p");
+        desc.className = "settings-row-desc";
+        desc.textContent = srv.command || "";
+        info.appendChild(lbl);
+        info.appendChild(desc);
+
+        var ctrl = document.createElement("div");
+        ctrl.className = "settings-row-control";
+        var sw = document.createElement("button");
+        sw.type = "button";
+        sw.setAttribute("role", "switch");
+        sw.setAttribute("aria-checked", srv.enabled ? "true" : "false");
+        sw.setAttribute("aria-label", "Toggle MCP server " + srv.name);
+        sw.className = "switch" + (srv.enabled ? " is-on" : "");
+        var knob = document.createElement("span");
+        knob.className = "switch-knob";
+        sw.appendChild(knob);
+        sw.addEventListener("click", function () {
+          toggleMcpServer(srv.name, !srv.enabled);
+        });
+        ctrl.appendChild(sw);
+
+        row.appendChild(info);
+        row.appendChild(ctrl);
+        els.setMcpServersList.appendChild(row);
+      });
+    }
+
+    var mcpTools = Array.isArray(mcp.tools) ? mcp.tools : [];
+    els.setMcpCount.textContent = String(mcpTools.length);
+    els.setMcpList.innerHTML = "";
+    if (mcpTools.length === 0) {
+      var noMcp = document.createElement("p");
+      noMcp.className = "settings-empty-inline";
+      noMcp.textContent = "No MCP tools connected.";
+      els.setMcpList.appendChild(noMcp);
+    } else {
+      mcpTools.forEach(function (t) {
+        var row = document.createElement("div");
+        row.className = "settings-row";
+        var info = document.createElement("div");
+        info.className = "settings-row-info";
+        var lbl = document.createElement("div");
+        lbl.className = "settings-row-label";
+        var nameEl = document.createElement("span");
+        nameEl.textContent = t.name;
+        lbl.appendChild(nameEl);
+        var srvBadge = document.createElement("span");
+        srvBadge.className = "settings-pill muted";
+        srvBadge.textContent = t.server || "server";
+        lbl.appendChild(srvBadge);
+        info.appendChild(lbl);
+        var ctrl = document.createElement("div");
+        ctrl.className = "settings-row-control";
+        var pill = document.createElement("span");
+        pill.className = "settings-pill " + (t.readOnly ? "ok" : "warn");
+        pill.textContent = t.readOnly ? "Read-only" : "Requires approval";
+        ctrl.appendChild(pill);
+        row.appendChild(info);
+        row.appendChild(ctrl);
+        els.setMcpList.appendChild(row);
+      });
+    }
+
+    var mcpWarnings = Array.isArray(mcp.warnings) ? mcp.warnings : [];
+    els.setMcpWarningsList.innerHTML = "";
+    if (mcpWarnings.length === 0) {
+      els.setMcpWarningsGroup.hidden = true;
+    } else {
+      els.setMcpWarningsGroup.hidden = false;
+      mcpWarnings.forEach(function (w) {
+        var row = document.createElement("div");
+        row.className = "settings-row";
+        var txt = document.createElement("span");
+        txt.className = "settings-warning-text";
+        txt.textContent = String(w);
+        row.appendChild(txt);
+        els.setMcpWarningsList.appendChild(row);
+      });
+    }
+  }
+
+  function renderSkillsSection(skills) {
+    var list = Array.isArray(skills) ? skills : [];
+    els.setSkillsCount.textContent = String(list.length);
+    els.setSkillsList.innerHTML = "";
+    if (list.length === 0) {
+      var empty = document.createElement("p");
+      empty.className = "settings-empty-inline";
+      empty.textContent = "No skills installed. Add SKILL.md folders to your user or workspace skills directory.";
+      els.setSkillsList.appendChild(empty);
+      return;
+    }
+    list.forEach(function (sk) {
+      var row = document.createElement("div");
+      row.className = "settings-row";
+      var info = document.createElement("div");
+      info.className = "settings-row-info";
+      var lbl = document.createElement("div");
+      lbl.className = "settings-row-label";
+      var nameEl = document.createElement("span");
+      nameEl.textContent = sk.name || "unnamed";
+      lbl.appendChild(nameEl);
+      var src = document.createElement("span");
+      src.className = "settings-pill muted";
+      src.textContent = sk.source || "user";
+      lbl.appendChild(src);
+      info.appendChild(lbl);
+      if (sk.description) {
+        var desc = document.createElement("p");
+        desc.className = "settings-row-desc";
+        desc.textContent = String(sk.description);
+        info.appendChild(desc);
+      }
+      row.appendChild(info);
+      els.setSkillsList.appendChild(row);
+    });
+  }
+
+  function renderMemorySection(mem) {
+    els.setMemoryCount.textContent = String(Number(mem.count || 0));
+    els.setMemoryPath.textContent = mem.path || "—";
+    els.setMemoryList.innerHTML = "";
+    var memEntries = Array.isArray(mem.entries) ? mem.entries : [];
+    if (memEntries.length === 0) {
+      var noMem = document.createElement("p");
+      noMem.className = "settings-empty-inline";
+      noMem.textContent = "No memory entries stored yet.";
+      els.setMemoryList.appendChild(noMem);
+      return;
+    }
+
+    memEntries.forEach(function (e) {
+      var row = document.createElement("div");
+      row.className = "settings-row settings-row-stack";
+
+      var header = document.createElement("div");
+      header.style.display = "flex";
+      header.style.alignItems = "center";
+      header.style.justifyContent = "space-between";
+      header.style.gap = "var(--space-4)";
+
+      var lbl = document.createElement("div");
+      lbl.className = "settings-row-label";
+      var cat = document.createElement("span");
+      cat.className = "settings-pill muted";
+      cat.textContent = e.category || "semantic";
+      lbl.appendChild(cat);
+      if (e.updatedAt) {
+        var ts = document.createElement("span");
+        ts.className = "settings-group-meta";
+        try {
+          ts.textContent = new Date(Number(e.updatedAt)).toLocaleString();
+        } catch (_err) {
+          ts.textContent = String(e.updatedAt);
+        }
+        lbl.appendChild(ts);
+      }
+
+      var actions = document.createElement("div");
+      actions.className = "settings-inline-actions";
+
+      if (state.editingMemoryId === e.id) {
+        header.appendChild(lbl);
+        row.appendChild(header);
+
+        var editWrap = document.createElement("div");
+        editWrap.className = "settings-input-action";
+        var editInput = document.createElement("input");
+        editInput.type = "text";
+        editInput.className = "settings-input";
+        editInput.value = String(e.text || "");
+        var saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "settings-btn sm primary";
+        saveBtn.textContent = "Save";
+        saveBtn.addEventListener("click", function () {
+          var nextText = editInput.value.trim();
+          if (!nextText) {
+            showError("Memory text cannot be empty.");
+            return;
+          }
+          updateMemoryEntry(e.id, nextText);
+        });
+        var cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "settings-btn sm";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", function () {
+          state.editingMemoryId = null;
+          renderMemorySection(mem);
+        });
+        editWrap.appendChild(editInput);
+        editWrap.appendChild(saveBtn);
+        editWrap.appendChild(cancelBtn);
+        row.appendChild(editWrap);
+      } else {
+        var editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "settings-btn sm";
+        editBtn.textContent = "Edit";
+        editBtn.addEventListener("click", function () {
+          state.editingMemoryId = e.id;
+          renderMemorySection(mem);
+        });
+        var forgetBtn = document.createElement("button");
+        forgetBtn.type = "button";
+        forgetBtn.className = "settings-btn sm danger";
+        forgetBtn.textContent = "Forget";
+        forgetBtn.addEventListener("click", function () {
+          forgetMemoryEntry(e.id);
+        });
+        actions.appendChild(editBtn);
+        actions.appendChild(forgetBtn);
+        header.appendChild(lbl);
+        header.appendChild(actions);
+
+        var body = document.createElement("p");
+        body.className = "settings-row-desc primary-text";
+        body.textContent = String(e.text || "");
+        row.appendChild(header);
+        row.appendChild(body);
+      }
+
+      els.setMemoryList.appendChild(row);
+    });
+  }
+
+  function renderSessionsManageList() {
+    if (!els.setSessionsManageList) {
+      return;
+    }
+    els.setSessionsManageList.innerHTML = "";
+    if (!state.sessions || state.sessions.length === 0) {
+      var empty = document.createElement("p");
+      empty.className = "settings-empty-inline";
+      empty.textContent = "No saved Sessions.";
+      els.setSessionsManageList.appendChild(empty);
+      return;
+    }
+
+    state.sessions.forEach(function (s) {
+      var row = document.createElement("div");
+      row.className = "settings-row settings-row-stack";
+      var label = s.title && String(s.title).trim() ? String(s.title).trim() : (s.preview && String(s.preview).trim() ? String(s.preview).trim() : s.id);
+
+      if (state.renamingSessionId === s.id) {
+        var editWrap = document.createElement("div");
+        editWrap.className = "settings-input-action";
+        var input = document.createElement("input");
+        input.type = "text";
+        input.className = "settings-input";
+        input.value = label;
+        input.setAttribute("aria-label", "Rename Session");
+        var saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "settings-btn sm primary";
+        saveBtn.textContent = "Save";
+        saveBtn.addEventListener("click", function () {
+          var nextTitle = input.value.trim();
+          if (!nextTitle) {
+            showError("Session title cannot be empty.");
+            return;
+          }
+          renameSession(s.id, nextTitle);
+        });
+        var cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "settings-btn sm";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", function () {
+          state.renamingSessionId = null;
+          renderSessionsManageList();
+        });
+        editWrap.appendChild(input);
+        editWrap.appendChild(saveBtn);
+        editWrap.appendChild(cancelBtn);
+        row.appendChild(editWrap);
+      } else {
+        var top = document.createElement("div");
+        top.style.display = "flex";
+        top.style.alignItems = "center";
+        top.style.justifyContent = "space-between";
+        top.style.gap = "var(--space-4)";
+
+        var info = document.createElement("div");
+        info.className = "settings-row-info";
+        var lbl = document.createElement("div");
+        lbl.className = "settings-row-label";
+        lbl.textContent = label;
+        var meta = document.createElement("p");
+        meta.className = "settings-row-desc";
+        var n = Number(s.messageCount || 0);
+        meta.textContent = s.id + " · " + n + (n === 1 ? " message" : " messages");
+        info.appendChild(lbl);
+        info.appendChild(meta);
+
+        var actions = document.createElement("div");
+        actions.className = "settings-inline-actions";
+        var renBtn = document.createElement("button");
+        renBtn.type = "button";
+        renBtn.className = "settings-btn sm";
+        renBtn.textContent = "Rename";
+        renBtn.addEventListener("click", function () {
+          state.renamingSessionId = s.id;
+          renderSessionsManageList();
+        });
+        var delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "settings-btn sm danger";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", function () {
+          deleteSession(s.id);
+        });
+        actions.appendChild(renBtn);
+        actions.appendChild(delBtn);
+
+        top.appendChild(info);
+        top.appendChild(actions);
+        row.appendChild(top);
+      }
+
+      els.setSessionsManageList.appendChild(row);
+    });
+  }
+
+  function renderWebSection(web) {
+    var w = web || {};
+    var host = w.host || "127.0.0.1";
+    var port = w.port ? String(w.port) : "—";
+    els.setWebAddress.textContent = w.port ? (host + ":" + port) : "—";
+    els.setWebRuntime.textContent = w.runtime ? (w.runtime.charAt(0).toUpperCase() + w.runtime.slice(1)) : "Blood";
+    els.setWebVersion.textContent = w.version || "—";
+    els.setWebConfigPath.textContent = w.configPath || "—";
+  }
+
+  function renderSettings(data) {
+    if (!data) {
+      return;
+    }
+    state.settings = data;
+
+    renderProvidersSection(data);
+    renderKeysSection(data);
+
+    var prov = data.provider || {};
+    els.setMaxTokensInput.value = prov.maxTokens ? String(prov.maxTokens) : "4096";
+    els.setMaxStepsInput.value = prov.maxSteps ? String(prov.maxSteps) : "25";
+
+    var perm = data.permissions || {};
+    var permLabel = perm.label || "Ask";
+    els.modeBadge.textContent = permLabel;
+    document.querySelectorAll("[data-perm-label]").forEach(function (btn) {
+      var active = btn.getAttribute("data-perm-label") === permLabel;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+
+    var tools = data.tools || {};
+    els.setToolsRoot.textContent = tools.hasRoot && tools.root ? tools.root : "No workspace root configured";
+    els.setToolsList.innerHTML = "";
+    var toolItems = Array.isArray(tools.items) ? tools.items : [];
+    if (toolItems.length === 0) {
+      var noTools = document.createElement("p");
+      noTools.className = "settings-empty-inline";
+      noTools.textContent = "No tools available.";
+      els.setToolsList.appendChild(noTools);
+    } else {
+      toolItems.forEach(function (item) {
+        var row = document.createElement("div");
+        row.className = "settings-row" + (item.disabled ? " is-disabled" : "");
+        if (item.disabled) {
+          row.setAttribute("aria-disabled", "true");
+        }
+        var info = document.createElement("div");
+        info.className = "settings-row-info";
+        var lbl = document.createElement("div");
+        lbl.className = "settings-row-label";
+        lbl.textContent = item.name;
+        info.appendChild(lbl);
+        if (item.disabled) {
+          var desc = document.createElement("p");
+          desc.className = "settings-row-desc";
+          desc.textContent = "Requires a workspace root.";
+          info.appendChild(desc);
+        }
+        var ctrl = document.createElement("div");
+        ctrl.className = "settings-row-control";
+        var sw = document.createElement("button");
+        sw.type = "button";
+        sw.setAttribute("role", "switch");
+        sw.setAttribute("aria-checked", item.enabled ? "true" : "false");
+        sw.setAttribute("aria-label", item.name);
+        sw.className = "switch" + (item.enabled ? " is-on" : "");
+        sw.disabled = Boolean(item.disabled);
+        var knob = document.createElement("span");
+        knob.className = "switch-knob";
+        sw.appendChild(knob);
+        sw.addEventListener("click", function () {
+          if (item.disabled) {
+            return;
+          }
+          var patch = { tools: {} };
+          patch.tools[item.name] = !item.enabled;
+          saveSettings(patch);
+        });
+        ctrl.appendChild(sw);
+        row.appendChild(info);
+        row.appendChild(ctrl);
+        els.setToolsList.appendChild(row);
+      });
+    }
+
+    renderMcpSection(data.mcp || {});
+    renderSkillsSection(data.skills || []);
+    renderMemorySection(data.memory || {});
+
+    var sess = data.sessions || {};
+    els.setSessionsCount.textContent = String(Number(sess.count || 0));
+    els.setSessionsDir.textContent = sess.dir || "—";
+    var cc = sess.compaction || {};
+    if (cc.contextWindow) {
+      els.setCompactWindow.value = String(cc.contextWindow);
+    }
+    if (cc.compactAtPct) {
+      els.setCompactPct.value = String(cc.compactAtPct);
+    }
+    if (cc.keepTurns) {
+      els.setCompactKeep.value = String(cc.keepTurns);
+    }
+    renderSessionsManageList();
+    renderWebSection(data.web || {});
+  }
+
+  async function loadSettings() {
+    try {
+      var data = await apiJson("/api/settings");
+      renderSettings(data);
+    } catch (err) {
+      showError("Could not load settings: " + err.message);
+    }
+  }
+
+  async function saveSettings(patch) {
+    clearError();
+    try {
+      var data = await apiJson("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch)
+      });
+      renderSettings(data);
+      showSettingsNotice("Saved");
+    } catch (err) {
+      showError("Could not save settings: " + err.message);
+    }
+  }
+
+  async function selectProvider(id) {
+    clearError();
+    try {
+      await apiJson("/api/providers/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: id })
+      });
+      await loadSettings();
+      await loadStatus();
+      showSettingsNotice("Provider switched");
+    } catch (err) {
+      showError("Could not select provider: " + err.message);
+    }
+  }
+
+  async function removeProvider(id) {
+    clearError();
+    try {
+      await apiJson("/api/providers/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: id })
+      });
+      await loadSettings();
+      showSettingsNotice("Provider removed");
+    } catch (err) {
+      showError("Could not remove provider: " + err.message);
+    }
+  }
+
+  async function saveProviderForm() {
+    clearError();
+    var id = els.provFormId.value.trim();
+    var baseUrl = els.provFormBaseUrl.value.trim();
+    var wire = els.provFormWire.value;
+    var keyless = els.provFormKeyless.classList.contains("is-on");
+    var apiKey = els.provFormApiKey.value.trim();
+    if (!id || !baseUrl) {
+      showError("Provider id and Base URL are required.");
+      return;
+    }
+    var payload = { id: id, baseUrl: baseUrl, wire: wire, keyless: keyless };
+    if (apiKey) {
+      payload.apiKey = apiKey;
+    }
+    try {
+      await apiJson("/api/providers/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      els.provFormApiKey.value = "";
+      els.provFormDetails.open = false;
+      await loadSettings();
+      showSettingsNotice("Provider saved");
+    } catch (err) {
+      showError("Could not save provider: " + err.message);
+    }
+  }
+
+  async function saveProviderKey(providerId, apiKey, inputEl) {
+    clearError();
+    try {
+      await apiJson("/api/secrets/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: providerId, apiKey: apiKey })
+      });
+      if (inputEl) {
+        inputEl.value = "";
+      }
+      await loadSettings();
+      showSettingsNotice("API key saved");
+    } catch (err) {
+      showError("Could not save API key: " + err.message);
+    }
+  }
+
+  async function removeProviderKey(providerId) {
+    clearError();
+    try {
+      await apiJson("/api/secrets/remove", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: providerId })
+      });
+      await loadSettings();
+      showSettingsNotice("API key removed");
+    } catch (err) {
+      showError("Could not remove API key: " + err.message);
+    }
+  }
+
+  async function reloadMcpServers() {
+    clearError();
+    try {
+      var data = await apiJson("/api/mcp/reload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
+      renderMcpSection(data || {});
+      showSettingsNotice("MCP servers reloaded");
+    } catch (err) {
+      showError("Could not reload MCP servers: " + err.message);
+    }
+  }
+
+  async function toggleMcpServer(name, enabled) {
+    clearError();
+    try {
+      var data = await apiJson("/api/mcp/toggle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name, enabled: enabled })
+      });
+      renderMcpSection(data || {});
+      showSettingsNotice("Saved");
+    } catch (err) {
+      showError("Could not toggle MCP server: " + err.message);
+    }
+  }
+
+  async function addMemoryEntry() {
+    clearError();
+    var text = els.memAddText.value.trim();
+    var category = els.memAddCategory.value || "semantic";
+    if (!text) {
+      showError("Memory text cannot be empty.");
+      return;
+    }
+    try {
+      await apiJson("/api/memory/add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: text, category: category })
+      });
+      els.memAddText.value = "";
+      await loadSettings();
+      showSettingsNotice("Memory added");
+    } catch (err) {
+      showError("Could not add memory: " + err.message);
+    }
+  }
+
+  async function updateMemoryEntry(id, text) {
+    clearError();
+    try {
+      await apiJson("/api/memory/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: id, text: text })
+      });
+      state.editingMemoryId = null;
+      await loadSettings();
+      showSettingsNotice("Memory updated");
+    } catch (err) {
+      showError("Could not update memory: " + err.message);
+    }
+  }
+
+  async function forgetMemoryEntry(id) {
+    clearError();
+    try {
+      await apiJson("/api/memory/forget", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: id })
+      });
+      await loadSettings();
+      showSettingsNotice("Memory forgotten");
+    } catch (err) {
+      showError("Could not forget memory: " + err.message);
+    }
+  }
+
+  async function renameSession(id, title) {
+    clearError();
+    try {
+      await apiJson("/api/sessions/" + encodeURIComponent(id) + "/rename", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: title })
+      });
+      state.renamingSessionId = null;
+      if (state.activeSession && state.activeSession.id === id) {
+        state.activeSession.title = title;
+      }
+      await loadSessions();
+      await loadSettings();
+      showSettingsNotice("Session renamed");
+    } catch (err) {
+      showError("Could not rename Session: " + err.message);
+    }
+  }
+
+  async function deleteSession(id) {
+    clearError();
+    try {
+      await apiJson("/api/sessions/" + encodeURIComponent(id), {
+        method: "DELETE"
+      });
+      if (state.activeId === id) {
+        state.activeId = null;
+        state.activeSession = null;
+        renderTranscriptMessages([]);
+      }
+      await loadSessions();
+      await loadSettings();
+      showSettingsNotice("Session deleted");
+    } catch (err) {
+      showError("Could not delete Session: " + err.message);
+    }
+  }
 
   if (state.sidebarCollapsed) {
     els.appShell.classList.add("sidebar-collapsed");
@@ -1629,6 +4272,9 @@ pub fn render_web_ui_html() -> str {
     var details = document.createElement("details");
     details.className = "tool-card";
     details.dataset.toolId = id || "";
+    if (state.toolDisplay === "detailed") {
+      details.open = true;
+    }
 
     var summary = document.createElement("summary");
     var nameEl = document.createElement("span");
@@ -1686,7 +4332,7 @@ pub fn render_web_ui_html() -> str {
     }
     record.resultPre.className = isError ? "tool-pre err" : "tool-pre";
     record.resultPre.textContent = String(resultText || "");
-    if (isError) {
+    if (isError || state.toolDisplay === "detailed") {
       record.el.open = true;
     }
     scrollToBottom(false);
@@ -1786,6 +4432,7 @@ pub fn render_web_ui_html() -> str {
           stopStream();
         }
         setDrawerOpen(false);
+        setView("chat");
         loadSession(s.id);
       });
 
@@ -1875,6 +4522,7 @@ pub fn render_web_ui_html() -> str {
       var data = await apiJson("/api/sessions");
       state.sessions = Array.isArray(data && data.sessions) ? data.sessions : [];
       renderSessionsList();
+      renderSessionsManageList();
     } catch (err) {
       showError("Could not load Sessions: " + err.message);
     }
@@ -1904,6 +4552,7 @@ pub fn render_web_ui_html() -> str {
       stopStream();
     }
     setDrawerOpen(false);
+    setView("chat");
     try {
       var data = await apiJson("/api/sessions", { method: "POST" });
       var session = data && data.session;
@@ -2149,6 +4798,113 @@ pub fn render_web_ui_html() -> str {
 
   els.newSessionBtn.addEventListener("click", function () {
     createSession();
+  });
+
+  els.settingsToggleBtn.addEventListener("click", function () {
+    setDrawerOpen(false);
+    setView(state.view === "settings" ? "chat" : "settings");
+  });
+
+  els.settingsBackBtn.addEventListener("click", function () {
+    setView("chat");
+  });
+
+  document.querySelectorAll(".settings-index-row").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      setSettingsSection(btn.getAttribute("data-section"));
+    });
+  });
+
+  document.querySelectorAll("[data-theme-choice]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      applyTheme(btn.getAttribute("data-theme-choice"));
+      showSettingsNotice("Saved");
+    });
+  });
+
+  document.querySelectorAll("[data-tool-display]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      applyToolDisplay(btn.getAttribute("data-tool-display"));
+      showSettingsNotice("Saved");
+    });
+  });
+
+  document.querySelectorAll("[data-effort-value]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      saveSettings({ reasoningEffort: btn.getAttribute("data-effort-value") });
+    });
+  });
+
+  document.querySelectorAll("[data-perm-value]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      saveSettings({ permissionMode: btn.getAttribute("data-perm-value") });
+    });
+  });
+
+  els.setProviderSaveBtn.addEventListener("click", function () {
+    var model = els.setModelInput.value.trim();
+    if (!model) {
+      showError("Model name cannot be empty.");
+      return;
+    }
+    var sp = els.setSystemPromptInput.value.trim();
+    saveSettings({
+      model: model,
+      systemPrompt: sp ? sp : null
+    });
+  });
+
+  els.setModelInput.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      els.setProviderSaveBtn.click();
+    }
+  });
+
+  els.provFormKeyless.addEventListener("click", function () {
+    var next = !els.provFormKeyless.classList.contains("is-on");
+    els.provFormKeyless.classList.toggle("is-on", next);
+    els.provFormKeyless.setAttribute("aria-checked", next ? "true" : "false");
+  });
+
+  els.provFormSaveBtn.addEventListener("click", saveProviderForm);
+
+  els.setLimitsSaveBtn.addEventListener("click", function () {
+    var mt = parseInt(els.setMaxTokensInput.value, 10);
+    var ms = parseInt(els.setMaxStepsInput.value, 10);
+    if (!mt || mt < 1 || !ms || ms < 1) {
+      showError("Max tokens and max rounds must be positive integers.");
+      return;
+    }
+    saveSettings({ maxTokens: mt, maxSteps: ms });
+  });
+
+  els.mcpReloadBtn.addEventListener("click", reloadMcpServers);
+
+  els.memAddBtn.addEventListener("click", addMemoryEntry);
+
+  els.memAddText.addEventListener("keydown", function (ev) {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      addMemoryEntry();
+    }
+  });
+
+  els.setCompactSaveBtn.addEventListener("click", function () {
+    var cw = parseInt(els.setCompactWindow.value, 10);
+    var pct = parseInt(els.setCompactPct.value, 10);
+    var kt = parseInt(els.setCompactKeep.value, 10);
+    if (!cw || cw < 1024 || !pct || pct < 1 || pct > 100 || !kt || kt < 1 || kt > 100) {
+      showError("Enter valid compaction values (window >= 1024, percent 1-100, keep turns 1-100).");
+      return;
+    }
+    saveSettings({
+      compaction: {
+        contextWindow: cw,
+        compactAtPct: pct,
+        keepTurns: kt
+      }
+    });
   });
 
   els.dismissErrorBtn.addEventListener("click", clearError);
