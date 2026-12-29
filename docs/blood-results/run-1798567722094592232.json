@@ -1,0 +1,49 @@
+{
+  "scenario": "run",
+  "platform": "Linux-7.3.11-1-omarchy-x86_64-with-glibc2.44",
+  "node": "v22.24.0",
+  "head": "8e6324e803388413968b0a8a9903a77f35776a0a",
+  "dirty": true,
+  "executables": {
+    "node": {
+      "bytes": 12061,
+      "sha256": "df1cf144fff61e5384d9334e891e55eba3937b0990992337bcbdfad6c565acdc"
+    },
+    "blood": {
+      "bytes": 646888,
+      "sha256": "0a9c4c0d09aa1f7a6cc38e35c2ead1498995a22d8dcc8e0a1032dde16bcc8c59"
+    }
+  },
+  "medians": {
+    "node": {
+      "first_ms": 460.76,
+      "wall_ms": 607.51,
+      "cpu_ms": 649.49,
+      "tree_rss_mib": 134.89
+    },
+    "blood": {
+      "first_ms": 473.75,
+      "wall_ms": 621.42,
+      "cpu_ms": 649.25,
+      "tree_rss_mib": 137.81
+    }
+  },
+  "samples": {
+    "node": [
+      {
+        "first_ms": 460.76418600023317,
+        "wall_ms": 607.5069700000313,
+        "cpu_ms": 649.489,
+        "tree_rss_mib": 134.89453125
+      }
+    ],
+    "blood": [
+      {
+        "first_ms": 473.75298400038446,
+        "wall_ms": 621.4226160009275,
+        "cpu_ms": 649.2490000000001,
+        "tree_rss_mib": 137.8125
+      }
+    ]
+  }
+}

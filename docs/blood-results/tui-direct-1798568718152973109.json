@@ -1,0 +1,193 @@
+{
+  "scenario": "tui-direct",
+  "platform": "Linux-7.3.11-1-omarchy-x86_64-with-glibc2.44",
+  "node": "v22.24.0",
+  "head": "8e6324e803388413968b0a8a9903a77f35776a0a",
+  "dirty": true,
+  "executables": {
+    "node": {
+      "bytes": 12061,
+      "sha256": "69c87a045515d2960d91f0c83a0827adf5bcb58961798e64ccdd5714bba60442"
+    },
+    "blood": {
+      "bytes": 778536,
+      "sha256": "81f71d1bc603cf39eb0d8ca637ad1a43241ae79fa0364e65a5dfe4b235334ce7"
+    },
+    "native": {
+      "bytes": 778536,
+      "sha256": "81f71d1bc603cf39eb0d8ca637ad1a43241ae79fa0364e65a5dfe4b235334ce7"
+    }
+  },
+  "medians": {
+    "node": {
+      "ready_ms": 555.52,
+      "idle_mib": 148.97,
+      "warm_idle_mib": 162.56,
+      "first_reply_ms": 146.12,
+      "second_reply_ms": 69.47,
+      "cpu_ms": 1433.6,
+      "tree_rss_mib": 164.74
+    },
+    "blood": {
+      "ready_ms": 0.89,
+      "idle_mib": 2.66,
+      "warm_idle_mib": 127.38,
+      "first_reply_ms": 518.33,
+      "second_reply_ms": 44.4,
+      "cpu_ms": 676.99,
+      "tree_rss_mib": 135.07
+    },
+    "native": {
+      "ready_ms": 0.9,
+      "idle_mib": 2.65,
+      "warm_idle_mib": 2.69,
+      "first_reply_ms": 46.15,
+      "second_reply_ms": 25.84,
+      "cpu_ms": 13.97,
+      "tree_rss_mib": 12.25
+    }
+  },
+  "samples": {
+    "node": [
+      {
+        "ready_ms": 554.1660649996629,
+        "idle_mib": 144.578125,
+        "warm_idle_mib": 162.55859375,
+        "first_reply_ms": 264.5943770003214,
+        "second_reply_ms": 69.46899000104167,
+        "cpu_ms": 1442.2640000000001,
+        "tree_rss_mib": 164.99609375
+      },
+      {
+        "ready_ms": 545.1084220003395,
+        "idle_mib": 142.9765625,
+        "warm_idle_mib": 160.27734375,
+        "first_reply_ms": 146.1151860003156,
+        "second_reply_ms": 71.39587600067898,
+        "cpu_ms": 1394.9360000000004,
+        "tree_rss_mib": 161.921875
+      },
+      {
+        "ready_ms": 571.1244840003928,
+        "idle_mib": 149.51171875,
+        "warm_idle_mib": 163.34765625,
+        "first_reply_ms": 145.78100200014887,
+        "second_reply_ms": 69.33971500075131,
+        "cpu_ms": 1433.597999999999,
+        "tree_rss_mib": 164.73828125
+      },
+      {
+        "ready_ms": 555.5215770000359,
+        "idle_mib": 149.85546875,
+        "warm_idle_mib": 162.4375,
+        "first_reply_ms": 152.18707399981213,
+        "second_reply_ms": 73.03228000091622,
+        "cpu_ms": 1405.7400000000016,
+        "tree_rss_mib": 163.90234375
+      },
+      {
+        "ready_ms": 578.0299040015962,
+        "idle_mib": 148.97265625,
+        "warm_idle_mib": 163.8515625,
+        "first_reply_ms": 142.90904299923568,
+        "second_reply_ms": 69.05227999959607,
+        "cpu_ms": 1434.3769999999995,
+        "tree_rss_mib": 165.25
+      }
+    ],
+    "blood": [
+      {
+        "ready_ms": 0.9028830008901423,
+        "idle_mib": 2.66015625,
+        "warm_idle_mib": 127.3828125,
+        "first_reply_ms": 483.5319439989689,
+        "second_reply_ms": 46.49110200080031,
+        "cpu_ms": 670.2860000000004,
+        "tree_rss_mib": 135.0703125
+      },
+      {
+        "ready_ms": 0.8755309991101967,
+        "idle_mib": 2.6640625,
+        "warm_idle_mib": 123.90234375,
+        "first_reply_ms": 518.3632379994378,
+        "second_reply_ms": 43.37726500125427,
+        "cpu_ms": 677.9070000000003,
+        "tree_rss_mib": 131.1953125
+      },
+      {
+        "ready_ms": 0.9036339997692266,
+        "idle_mib": 2.6640625,
+        "warm_idle_mib": 135.0859375,
+        "first_reply_ms": 546.7871470009413,
+        "second_reply_ms": 44.4044939995365,
+        "cpu_ms": 676.9910000000001,
+        "tree_rss_mib": 138.13671875
+      },
+      {
+        "ready_ms": 0.8684969998284942,
+        "idle_mib": 2.66015625,
+        "warm_idle_mib": 132.98828125,
+        "first_reply_ms": 501.3953110010334,
+        "second_reply_ms": 43.86554200027604,
+        "cpu_ms": 659.3630000000009,
+        "tree_rss_mib": 135.78515625
+      },
+      {
+        "ready_ms": 0.893114000064088,
+        "idle_mib": 2.65625,
+        "warm_idle_mib": 126.05078125,
+        "first_reply_ms": 518.3268079999834,
+        "second_reply_ms": 44.879364999360405,
+        "cpu_ms": 696.3069999999991,
+        "tree_rss_mib": 133.30078125
+      }
+    ],
+    "native": [
+      {
+        "ready_ms": 0.8784969995758729,
+        "idle_mib": 2.6640625,
+        "warm_idle_mib": 2.6953125,
+        "first_reply_ms": 46.20824599987827,
+        "second_reply_ms": 25.797437001529033,
+        "cpu_ms": 14.092999999999467,
+        "tree_rss_mib": 12.1640625
+      },
+      {
+        "ready_ms": 0.9671850002632709,
+        "idle_mib": 2.6640625,
+        "warm_idle_mib": 2.6953125,
+        "first_reply_ms": 46.35099600091053,
+        "second_reply_ms": 26.1625200000708,
+        "cpu_ms": 13.971999999999873,
+        "tree_rss_mib": 12.296875
+      },
+      {
+        "ready_ms": 0.8530890008842107,
+        "idle_mib": 2.65234375,
+        "warm_idle_mib": 2.6875,
+        "first_reply_ms": 46.14961400147877,
+        "second_reply_ms": 25.907725999786635,
+        "cpu_ms": 14.003999999999905,
+        "tree_rss_mib": 12.1875
+      },
+      {
+        "ready_ms": 0.9534590008115629,
+        "idle_mib": 2.65234375,
+        "warm_idle_mib": 2.68359375,
+        "first_reply_ms": 46.15462400033721,
+        "second_reply_ms": 25.844597001196234,
+        "cpu_ms": 13.748999999998901,
+        "tree_rss_mib": 12.25
+      },
+      {
+        "ready_ms": 0.9022810008900706,
+        "idle_mib": 2.6484375,
+        "warm_idle_mib": 2.6796875,
+        "first_reply_ms": 45.84651899858727,
+        "second_reply_ms": 25.655248000475694,
+        "cpu_ms": 13.600000000000279,
+        "tree_rss_mib": 12.26953125
+      }
+    ]
+  }
+}

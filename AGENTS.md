@@ -114,6 +114,12 @@ folder selection or inspection.
   `xtool dev run`; there is no simulator and no Xcode project to open — xtool is the
   whole loop.
 
+## Blood branch
+
+For each port milestone, save the before and after measurements in [docs/blood.md](docs/blood.md)
+with the raw reports under `docs/blood-results/`. Use the same fixture and host for both paths.
+State which work each path performs, the test coverage and any regressions. Keep prior entries.
+
 ## Commits
 
 - `area: what the change does`, lowercase and plain — for example

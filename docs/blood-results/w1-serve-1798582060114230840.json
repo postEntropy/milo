@@ -1,0 +1,77 @@
+{
+  "scenario": "w1-serve",
+  "host": {
+    "platform": "Linux-7.3.11-1-omarchy-x86_64-with-glibc2.44",
+    "python": "3.14.10"
+  },
+  "binaries": {
+    "blood_sha256": "c393029fd3dd5cd5",
+    "blood_bytes": 1808440
+  },
+  "samples": {
+    "node_server": [
+      {
+        "ready_ms": 347.1155600018392,
+        "idle_mib": 104.00390625,
+        "warm_idle_mib": 109.640625,
+        "first_ms": 4.082916000697878
+      },
+      {
+        "ready_ms": 352.30813099769875,
+        "idle_mib": 103.7265625,
+        "warm_idle_mib": 108.80078125,
+        "first_ms": 4.942241001117509
+      },
+      {
+        "ready_ms": 352.1942039988062,
+        "idle_mib": 101.484375,
+        "warm_idle_mib": 105.578125,
+        "first_ms": 5.057775000750553
+      },
+      {
+        "ready_ms": 334.52548399873194,
+        "idle_mib": 103.375,
+        "warm_idle_mib": 109.265625,
+        "first_ms": 4.281377499864902
+      },
+      {
+        "ready_ms": 335.9451180003816,
+        "idle_mib": 101.203125,
+        "warm_idle_mib": 107.08203125,
+        "first_ms": 4.604490501151304
+      }
+    ],
+    "blood_server": [
+      {
+        "ready_ms": 1.03942200075835,
+        "idle_mib": 3.58984375,
+        "warm_idle_mib": 3.65625,
+        "first_ms": 0.24576099895057268
+      },
+      {
+        "ready_ms": 1.0864309988392051,
+        "idle_mib": 3.4296875,
+        "warm_idle_mib": 3.49609375,
+        "first_ms": 0.28745000054186676
+      },
+      {
+        "ready_ms": 1.1103969991381746,
+        "idle_mib": 3.58984375,
+        "warm_idle_mib": 3.65625,
+        "first_ms": 0.28176950036140624
+      },
+      {
+        "ready_ms": 1.0390110001026187,
+        "idle_mib": 3.51171875,
+        "warm_idle_mib": 3.640625,
+        "first_ms": 0.23093849995348137
+      },
+      {
+        "ready_ms": 1.1052570007450413,
+        "idle_mib": 3.41015625,
+        "warm_idle_mib": 3.5390625,
+        "first_ms": 0.24673299776623026
+      }
+    ]
+  }
+}
