@@ -23,6 +23,10 @@ export interface Args {
   session?: string
   /** `milo run --json`: one JSON object per event. */
   json: boolean
+  /** Include the Session id before streamed events when requested by a client. */
+  emitSession?: boolean
+  /** `milo run --stdio`: keep one runtime and Session alive over stdin/stdout NDJSON. */
+  stdio?: boolean
   /** `milo run --allow tool,…`: tools this unattended run may use without asking. */
   allow: string[]
   unknownFlags: string[]
@@ -68,6 +72,8 @@ export function parseArgs(argv: string[]): Args {
     else if (flag === '--yolo') args.yolo = true
     else if (flag === '--no-web') args.noWeb = true
     else if (flag === '--json') args.json = true
+    else if (args.command === 'run' && flag === '--emit-session') args.emitSession = true
+    else if (args.command === 'run' && flag === '--stdio') args.stdio = true
     else if (flag === '--web-port') {
       const value = takeValue(argv, ++i, flag, args)
       if (value !== undefined) args.webPort = Number(value)
