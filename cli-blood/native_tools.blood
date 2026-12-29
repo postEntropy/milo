@@ -1,0 +1,849 @@
+namespace milo_blood
+
+pub const NATIVE_MAX_FILE_BYTES: u64 = 1048576
+pub const NATIVE_FILE_PAGE_LINES: u64 = 400
+pub const NATIVE_FILE_PAGE_CHARS: u64 = 40000
+pub const NATIVE_LIST_MAX_ENTRIES: u64 = 500
+pub const NATIVE_LIST_MAX_CHARS: u64 = 40000
+
+@derive(Copy)
+pub enum NativeToolKind {
+    ReadFile
+    ListDir
+    Glob
+    Grep
+    WriteFile
+    EditFile
+    ShellCommand
+    Remember
+    Recall
+    Mcp
+}
+
+pub struct NativeToolSpec {
+    kind: NativeToolKind
+    name: str
+    description: str
+    parameters_json: str
+}
+
+pub struct NativeToolConfig {
+    root: str
+    allow_read_file: bool
+    allow_list_dir: bool
+    allow_glob: bool
+    allow_grep: bool
+    allow_write_file: bool
+    allow_edit_file: bool
+    allow_shell_command: bool
+    allow_memory: bool
+}
+
+pub struct ToolExecutionResult {
+    content: str
+    is_error: bool
+}
+
+pub fn empty_native_tool_config() -> NativeToolConfig {
+    NativeToolConfig {
+        root: "",
+        allow_read_file: false,
+        allow_list_dir: false,
+        allow_glob: false,
+        allow_grep: false,
+        allow_write_file: false,
+        allow_edit_file: false,
+        allow_shell_command: false,
+        allow_memory: false,
+    }
+}
+
+fn to_extended_tool_config(cfg: NativeToolConfig) -> ExtendedToolConfig {
+    ExtendedToolConfig {
+        root: cfg.root.clone(),
+        allow_write_file: cfg.allow_write_file,
+        allow_edit_file: cfg.allow_edit_file,
+        allow_glob: cfg.allow_glob,
+        allow_grep: cfg.allow_grep,
+        allow_shell_command: cfg.allow_shell_command,
+    }
+}
+
+fn map_extended_kind(kind: ExtendedToolKind) -> NativeToolKind {
+    match (kind) {
+        .WriteFile => .WriteFile
+        .EditFile => .EditFile
+        .Glob => .Glob
+        .Grep => .Grep
+        .ShellCommand => .ShellCommand
+    }
+}
+
+pub fn active_native_tool_specs(cfg: NativeToolConfig) -> Vec<NativeToolSpec> {
+    let specs: Vec<NativeToolSpec> = []
+    if (cfg.allow_read_file) {
+        specs.push(NativeToolSpec {
+            kind: .ReadFile,
+            name: "read_file",
+            description: "Read a UTF-8 text file from disk and return its line-numbered contents. Use when the user points you at a file. A long file comes back in pages: the reply says where it stopped, and the offset that continues from there.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the allowed root directory (or absolute within it).\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"1-based line to start reading from.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Maximum number of lines to return.\"}},\"required\":[\"path\"],\"additionalProperties\":false}",
+        })
+    }
+    if (cfg.allow_list_dir) {
+        specs.push(NativeToolSpec {
+            kind: .ListDir,
+            name: "list_dir",
+            description: "List one directory (not recursive): directories with a trailing slash, files with their size. Symlinks and special files are skipped. Build and dependency directories are summarized as a count instead of being expanded.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory to list, relative to the allowed root directory (default: the root directory).\"}},\"additionalProperties\":false}",
+        })
+    }
+    let ext = extended_tool_specs(to_extended_tool_config(cfg))
+    for s in ext {
+        specs.push(NativeToolSpec {
+            kind: map_extended_kind(s.kind),
+            name: s.name.clone(),
+            description: s.description.clone(),
+            parameters_json: s.parameters_json.clone(),
+        })
+    }
+    if (cfg.allow_memory) {
+        let mem_specs = memory_tool_specs()
+        for ms in mem_specs {
+            let kind: NativeToolKind = if (ms.name == "remember") { .Remember } else { .Recall }
+            specs.push(NativeToolSpec {
+                kind,
+                name: ms.name.clone(),
+                description: ms.description.clone(),
+                parameters_json: ms.parameters_json.clone(),
+            })
+        }
+    }
+    specs
+}
+
+fn is_default_ignore(name: str) -> bool {
+    name == ".git"
+        || name == "node_modules"
+        || name == "dist"
+        || name == "build"
+        || name == "target"
+        || name == ".next"
+        || name == ".cache"
+        || name == "__pycache__"
+}
+
+fn strip_trailing_slashes_path(p: str) -> str {
+    let end = p.len()
+    while (end > 1 && p.byte(end - 1) == '/') {
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+fn normalize_abs_segments(path: str) -> Result<Vec<str>, str> {
+    if (path.is_empty() || !path.starts_with("/")) {
+        return .Err("Path must be absolute.")
+    }
+    let parts = path.split("/")
+    let segs: Vec<str> = []
+    for raw in parts {
+        if (raw.is_empty() || raw == ".") {
+            continue
+        }
+        if (raw == "..") {
+            if (segs.len() > 0) {
+                segs = segs.slice(0, segs.len() - 1)
+            }
+            continue
+        }
+        segs.push(raw.clone())
+    }
+    .Ok(segs)
+}
+
+fn join_abs_segments(segs: [str]) -> str {
+    if (segs.len() == 0) {
+        return "/"
+    }
+    let out = ""
+    let i: u64 = 0
+    while (i < segs.len()) {
+        out.push("/")
+        out.push(segs[i])
+        i += 1
+    }
+    out
+}
+
+pub fn resolve_native_tool_config(
+    tools_env: Option<str>,
+    root_env: Option<str>,
+) -> Result<NativeToolConfig, str> needs { std.sys.Fs } {
+    let raw_tools = match (tools_env) {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+    if (raw_tools.is_empty()) {
+        return .Ok(empty_native_tool_config())
+    }
+
+    let allow_read_file = false
+    let allow_list_dir = false
+    let allow_glob = false
+    let allow_grep = false
+    let allow_write_file = false
+    let allow_edit_file = false
+    let allow_shell_command = false
+    let allow_memory = false
+    let entries = raw_tools.split(",")
+    for raw_entry in entries {
+        let name = raw_entry.trim()
+        if (name.is_empty()) {
+            continue
+        }
+        if (name == "read_file") {
+            allow_read_file = true
+        } else if (name == "list_dir") {
+            allow_list_dir = true
+        } else if (name == "glob") {
+            allow_glob = true
+        } else if (name == "grep") {
+            allow_grep = true
+        } else if (name == "write_file") {
+            allow_write_file = true
+        } else if (name == "edit_file") {
+            allow_edit_file = true
+        } else if (name == "shell_command") {
+            allow_shell_command = true
+        } else if (name == "remember" || name == "recall") {
+            allow_memory = true
+        } else if (name == "readonly") {
+            allow_read_file = true
+            allow_list_dir = true
+            allow_glob = true
+            allow_grep = true
+        } else if (name == "all") {
+            allow_read_file = true
+            allow_list_dir = true
+            allow_glob = true
+            allow_grep = true
+            allow_write_file = true
+            allow_edit_file = true
+            allow_shell_command = true
+            allow_memory = true
+        } else {
+            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, write_file, edit_file, shell_command, remember, recall, readonly, all.")
+        }
+    }
+
+    let needs_fs_root = allow_read_file || allow_list_dir || allow_glob || allow_grep || allow_write_file || allow_edit_file || allow_shell_command
+    if (!needs_fs_root && !allow_memory) {
+        return .Ok(empty_native_tool_config())
+    }
+    if (!needs_fs_root) {
+        return .Ok(NativeToolConfig {
+            root: "",
+            allow_read_file: false,
+            allow_list_dir: false,
+            allow_glob: false,
+            allow_grep: false,
+            allow_write_file: false,
+            allow_edit_file: false,
+            allow_shell_command: false,
+            allow_memory,
+        })
+    }
+
+    let raw_root = match (root_env) {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+    if (raw_root.is_empty()) {
+        return .Err("MILO_NATIVE_ROOT is required when MILO_NATIVE_TOOLS is set.")
+    }
+    if (has_control_or_nul(raw_root)) {
+        return .Err("MILO_NATIVE_ROOT must not contain control characters.")
+    }
+    if (!raw_root.starts_with("/")) {
+        return .Err("MILO_NATIVE_ROOT must be an absolute directory path.")
+    }
+    let root_segs = match (normalize_abs_segments(raw_root)) {
+        .Ok(s) => s
+        .Err(msg) => { return .Err(msg) }
+    }
+    let root = join_abs_segments(root_segs.view_of())
+
+    let cur = ""
+    let si: u64 = 0
+    while (si < root_segs.len()) {
+        cur.push("/")
+        cur.push(root_segs[si])
+        let pst = std.sys.Fs.lstat(cur) catch {
+            err => {
+                return .Err("MILO_NATIVE_ROOT \"${root}\" is not accessible at \"${cur}\": ${format_fs_error(err)}")
+            }
+        }
+        match (pst.kind) {
+            .Symlink => {
+                return .Err("MILO_NATIVE_ROOT \"${root}\" must not contain symbolic links (found at \"${cur}\").")
+            }
+            .Dir => {}
+            _ => {
+                return .Err("MILO_NATIVE_ROOT component \"${cur}\" is not a directory.")
+            }
+        }
+        si += 1
+    }
+
+    let st = std.sys.Fs.lstat(root) catch {
+        err => {
+            return .Err("MILO_NATIVE_ROOT \"${root}\" is not accessible: ${format_fs_error(err)}")
+        }
+    }
+    match (st.kind) {
+        .Symlink => {
+            return .Err("MILO_NATIVE_ROOT \"${root}\" must not be a symbolic link.")
+        }
+        .Dir => {}
+        _ => {
+            return .Err("MILO_NATIVE_ROOT \"${root}\" is not a directory.")
+        }
+    }
+
+    .Ok(NativeToolConfig {
+        root,
+        allow_read_file,
+        allow_list_dir,
+        allow_glob,
+        allow_grep,
+        allow_write_file,
+        allow_edit_file,
+        allow_shell_command,
+        allow_memory,
+    })
+}
+
+fn format_fs_error(err: std.sys.IoError) -> str {
+    match (err.kind) {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .NotPermitted => "operation not permitted"
+        .Invalid => "invalid path or argument"
+        .Other { code } => "OS error ${code}"
+        _ => "I/O error"
+    }
+}
+
+fn resolve_relative_under_root(root: str, raw_path: str) -> Result<(str, str, Vec<str>), str> {
+    if (has_control_or_nul(raw_path)) {
+        return .Err("Path must not contain control characters.")
+    }
+    let trimmed = raw_path.trim()
+    let norm_root = strip_trailing_slashes_path(root)
+    let root_segs = match (normalize_abs_segments(norm_root)) {
+        .Ok(s) => s
+        .Err(msg) => { return .Err(msg) }
+    }
+
+    let rel_input = if (trimmed.is_empty() || trimmed == ".") {
+        ""
+    } else if (trimmed.starts_with("/")) {
+        if (norm_root == "/") {
+            trimmed[1..trimmed.len()].clone()
+        } else if (trimmed == norm_root) {
+            ""
+        } else if (trimmed.starts_with("${norm_root}/")) {
+            trimmed[norm_root.len() + 1..trimmed.len()].clone()
+        } else {
+            return .Err("Path \"${trimmed}\" is outside MILO_NATIVE_ROOT.")
+        }
+    } else {
+        trimmed.clone()
+    }
+
+    let rel_segs: Vec<str> = []
+    if (!rel_input.is_empty()) {
+        let parts = rel_input.split("/")
+        for part in parts {
+            if (part.is_empty() || part == ".") {
+                continue
+            }
+            if (part == "..") {
+                if (rel_segs.len() == 0) {
+                    return .Err("Path \"${trimmed}\" escapes MILO_NATIVE_ROOT.")
+                }
+                rel_segs = rel_segs.slice(0, rel_segs.len() - 1)
+                continue
+            }
+            rel_segs.push(part.clone())
+        }
+    }
+
+    let full_segs: Vec<str> = []
+    for s in root_segs {
+        full_segs.push(s.clone())
+    }
+    for s in rel_segs {
+        full_segs.push(s.clone())
+    }
+    let abs_path = join_abs_segments(full_segs.view_of())
+    let display = if (rel_segs.len() == 0) {
+        "."
+    } else {
+        std.text.join(rel_segs, "/")
+    }
+    .Ok((abs_path, display, rel_segs))
+}
+
+fn check_no_symlink_walk(root: str, rel_segs: [str], expect_dir: bool) -> Result<std.sys.Stat, str> needs { std.sys.Fs } {
+    let cur = strip_trailing_slashes_path(root)
+    let root_st = std.sys.Fs.lstat(cur) catch {
+        err => { return .Err("Failed to inspect root directory: ${format_fs_error(err)}") }
+    }
+    if (root_st.kind is .Symlink) {
+        return .Err("Refusing to follow symbolic link at MILO_NATIVE_ROOT.")
+    }
+    if (!(root_st.kind is .Dir)) {
+        return .Err("MILO_NATIVE_ROOT is not a directory.")
+    }
+
+    if (rel_segs.len() == 0) {
+        if (!expect_dir) {
+            return .Err("Path \".\" is a directory, not a regular file.")
+        }
+        return .Ok(root_st)
+    }
+
+    let last_idx = rel_segs.len() - 1
+    let i: u64 = 0
+    let rel_so_far = ""
+    while (i < rel_segs.len()) {
+        let seg = rel_segs[i]
+        if (cur == "/") {
+            cur = "/${seg}"
+        } else {
+            cur.push("/")
+            cur.push(seg)
+        }
+        if (i == 0) {
+            rel_so_far = seg.clone()
+        } else {
+            rel_so_far.push("/")
+            rel_so_far.push(seg)
+        }
+        let st = std.sys.Fs.lstat(cur) catch {
+            err => { return .Err("Failed to access \"${rel_so_far}\": ${format_fs_error(err)}") }
+        }
+        if (st.kind is .Symlink) {
+            return .Err("Refusing to follow symbolic link \"${rel_so_far}\".")
+        }
+        if (i < last_idx) {
+            if (!(st.kind is .Dir)) {
+                return .Err("Path component \"${rel_so_far}\" is not a directory.")
+            }
+        } else {
+            if (expect_dir) {
+                if (!(st.kind is .Dir)) {
+                    return .Err("\"${rel_so_far}\" is not a directory.")
+                }
+            } else {
+                match (st.kind) {
+                    .File => {}
+                    .Dir => { return .Err("\"${rel_so_far}\" is a directory, not a regular file.") }
+                    _ => { return .Err("\"${rel_so_far}\" is not a regular file.") }
+                }
+            }
+            return .Ok(st)
+        }
+        i += 1
+    }
+    .Ok(root_st)
+}
+
+fn has_binary_nul(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        if (bytes[i] == 0) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn clip_line(text: str, max_chars: u64) -> str {
+    if (char_count(text) <= max_chars) {
+        return text.clone()
+    }
+    let out = ""
+    let idx: u64 = 0
+    let seen: u64 = 0
+    while (idx < text.len() && seen < max_chars) {
+        idx = next_char_boundary(text, idx)
+        seen += 1
+    }
+    out.push(text[0..idx])
+    out.push(" …")
+    out
+}
+
+pub fn page_text_native(raw: str, offset_arg: u64, limit_arg: u64) -> Result<str, str> {
+    if (raw.is_empty()) {
+        return .Ok("(empty file)")
+    }
+    let lines = raw.split("\n")
+    if (lines.len() > 1 && lines[lines.len() - 1].is_empty()) {
+        lines = lines.slice(0, lines.len() - 1)
+    }
+    let start_idx: u64 = if (offset_arg > 0) { offset_arg - 1 } else { 0 }
+    if (start_idx > 0 && start_idx >= lines.len()) {
+        return .Err("Line ${start_idx + 1} is past the end of the file — it has ${lines.len()} line(s).")
+    }
+
+    let limit = if (limit_arg == 0 || limit_arg > NATIVE_FILE_PAGE_LINES) {
+        NATIVE_FILE_PAGE_LINES
+    } else {
+        limit_arg
+    }
+
+    let out_lines: Vec<str> = []
+    let chars: u64 = 0
+    let i: u64 = 0
+    while (i < limit && start_idx + i < lines.len()) {
+        let line_no = start_idx + i + 1
+        let raw_line = lines[start_idx + i]
+        let entry = clip_line("${line_no}\t${raw_line}", NATIVE_FILE_PAGE_CHARS)
+        let entry_len = char_count(entry)
+        if (chars > 0 && chars + entry_len + 1 > NATIVE_FILE_PAGE_CHARS) {
+            break
+        }
+        out_lines.push(entry)
+        chars += entry_len + 1
+        i += 1
+    }
+
+    let next_idx = start_idx + out_lines.len()
+    let body = std.text.join(out_lines, "\n")
+    if (next_idx < lines.len()) {
+        let remaining = lines.len() - next_idx
+        body.push("\n… ${remaining} more line(s); continue with offset=${next_idx + 1}")
+    }
+    .Ok(body)
+}
+
+fn human_size(bytes: u64) -> str {
+    if (bytes < 1024) {
+        "${bytes} B"
+    } else if (bytes < 1024 * 1024) {
+        "${bytes / 1024} KB"
+    } else {
+        "${bytes / (1024 * 1024)} MB"
+    }
+}
+
+pub fn check_tool_object_args(text: str) -> Result<(), str> {
+    let trimmed = text.trim()
+    let args_text = if (trimmed.is_empty()) { "{}" } else { trimmed }
+    let compacted = match (compact_json(args_text)) {
+        .Ok(c) => c
+        .Err(msg) => {
+            return .Err("Tool arguments must be valid JSON (${msg}).")
+        }
+    }
+    if (!compacted.starts_with("{")) {
+        return .Err("Tool arguments must be a JSON object.")
+    }
+    .Ok(())
+}
+
+fn exec_read_file(root: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cursor = std.json.Cursor.new(args_text)
+
+    let path_opt = cursor.opt_str("path") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"path\" argument: expected a string.", is_error: true }
+        }
+    }
+    let rel_path = match (path_opt) {
+        .Some(p) if !p.trim().is_empty() => p
+        _ => {
+            return ToolExecutionResult { content: "Missing required \"path\" argument.", is_error: true }
+        }
+    }
+
+    let offset: u64 = match (cursor.opt_u64("offset") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"offset\" argument: expected a non-negative integer.", is_error: true }
+        }
+    }) {
+        .Some(v) => v
+        .None => 0
+    }
+
+    let limit: u64 = match (cursor.opt_u64("limit") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"limit\" argument: expected a positive integer.", is_error: true }
+        }
+    }) {
+        .Some(0) => {
+            return ToolExecutionResult { content: "Invalid \"limit\" argument: must be at least 1.", is_error: true }
+        }
+        .Some(v) => v
+        .None => 0
+    }
+
+    let (abs_path, display, rel_segs) = match (resolve_relative_under_root(root, rel_path)) {
+        .Ok(t) => t
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+
+    let st = match (check_no_symlink_walk(root, rel_segs.view_of(), false)) {
+        .Ok(s) => s
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+
+    if (st.len > NATIVE_MAX_FILE_BYTES) {
+        return ToolExecutionResult {
+            content: "File \"${display}\" is too large (${human_size(st.len)}); limit is ${human_size(NATIVE_MAX_FILE_BYTES)}.",
+            is_error: true,
+        }
+    }
+
+    let data = std.sys.Fs.read_regular_bounded_nofollow(abs_path, NATIVE_MAX_FILE_BYTES) catch {
+        err => {
+            return ToolExecutionResult {
+                content: "Failed to read \"${display}\": ${format_fs_error(err)}.",
+                is_error: true,
+            }
+        }
+    }
+
+    if (has_binary_nul(data.view_of())) {
+        return ToolExecutionResult {
+            content: "Refusing to read binary file \"${display}\".",
+            is_error: true,
+        }
+    }
+
+    let text = std.text.from_utf8_slice(data.view_of()) catch {
+        std.Malformed => {
+            return ToolExecutionResult {
+                content: "File \"${display}\" is not valid UTF-8 text.",
+                is_error: true,
+            }
+        }
+    }
+
+    match (page_text_native(text, offset, limit)) {
+        .Ok(paged) => ToolExecutionResult { content: paged, is_error: false }
+        .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+    }
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let len = char_count(s)
+    let i = len
+    while (i < width) {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+fn exec_list_dir(root: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cursor = std.json.Cursor.new(args_text)
+
+    let path_opt = cursor.opt_str("path") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"path\" argument: expected a string.", is_error: true }
+        }
+    }
+    let rel_path = path_opt ?? ""
+
+    let (abs_path, display, rel_segs) = match (resolve_relative_under_root(root, rel_path)) {
+        .Ok(t) => t
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+
+    let _st = match (check_no_symlink_walk(root, rel_segs.view_of(), true)) {
+        .Ok(s) => s
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+
+    let entries = std.sys.Fs.list(abs_path) catch {
+        err => {
+            return ToolExecutionResult {
+                content: "Failed to list \"${display}\": ${format_fs_error(err)}.",
+                is_error: true,
+            }
+        }
+    }
+
+    let dirs: Vec<str> = []
+    let files: Vec<(str, u64)> = []
+    let collapsed: Vec<str> = []
+
+    for entry in entries {
+        if (is_default_ignore(entry.name)) {
+            collapsed.push(entry.name.clone())
+            continue
+        }
+        match (entry.kind) {
+            .Dir => {
+                dirs.push("${entry.name}/")
+            }
+            .File => {
+                let child = if (abs_path == "/") { "/${entry.name}" } else { "${abs_path}/${entry.name}" }
+                let st_res: Result<std.sys.Stat, std.sys.IoError> = match (std.sys.Fs.lstat(child) catch {
+                    err => {
+                        if (err.kind is .NotFound) {
+                            continue
+                        }
+                        return ToolExecutionResult {
+                            content: "Failed to inspect \"${entry.name}\": ${format_fs_error(err)}.",
+                            is_error: true,
+                        }
+                    }
+                }) {
+                    s => .Ok(s)
+                }
+                let size: u64 = match (st_res) {
+                    .Ok(st) if st.kind is .File => st.len
+                    _ => { continue }
+                }
+                files.push((entry.name.clone(), size))
+            }
+            _ => {
+                // Skip symlinks and special files.
+                continue
+            }
+        }
+    }
+
+    dirs.sort()
+    files.sort_by(|a, b| a.0.cmp(b.0))
+    collapsed.sort()
+
+    let total_rows = dirs.len() + files.len()
+    if (total_rows == 0) {
+        let out = "(no entries in ${display})"
+        if (collapsed.len() > 0) {
+            out.push("\n(${collapsed.len()} not expanded: ${std.text.join(collapsed, ", ")})")
+        }
+        return ToolExecutionResult { content: out, is_error: false }
+    }
+
+    let lines: Vec<str> = []
+    let shown: u64 = 0
+    let chars: u64 = 0
+    let max_name_w: u64 = 0
+
+    for (_name, _size) in files {
+        let w = char_count(_name)
+        if (w > max_name_w) {
+            max_name_w = w
+        }
+    }
+
+    for d in dirs {
+        if (shown >= NATIVE_LIST_MAX_ENTRIES) {
+            break
+        }
+        let w = char_count(d)
+        if (chars > 0 && chars + w + 1 > NATIVE_LIST_MAX_CHARS) {
+            break
+        }
+        lines.push(d.clone())
+        chars += w + 1
+        shown += 1
+    }
+
+    for (name, size) in files {
+        if (shown >= NATIVE_LIST_MAX_ENTRIES) {
+            break
+        }
+        let line = "${pad_right(name, max_name_w)}  ${human_size(size)}"
+        let w = char_count(line)
+        if (chars > 0 && chars + w + 1 > NATIVE_LIST_MAX_CHARS) {
+            break
+        }
+        lines.push(line)
+        chars += w + 1
+        shown += 1
+    }
+
+    if (total_rows > shown) {
+        lines.push("… ${total_rows - shown} more entries")
+    }
+    if (collapsed.len() > 0) {
+        lines.push("(${collapsed.len()} not expanded: ${std.text.join(collapsed, ", ")})")
+    }
+
+    ToolExecutionResult { content: std.text.join(lines, "\n"), is_error: false }
+}
+
+pub fn check_native_tool_enabled(cfg: NativeToolConfig, name: str) -> Option<str> {
+    if (name == "read_file") {
+        if (!cfg.allow_read_file) { .Some("Tool \"read_file\" is not authorized.") } else { .None }
+    } else if (name == "list_dir") {
+        if (!cfg.allow_list_dir) { .Some("Tool \"list_dir\" is not authorized.") } else { .None }
+    } else if (name == "glob") {
+        if (!cfg.allow_glob) { .Some("Tool \"glob\" is not authorized.") } else { .None }
+    } else if (name == "grep") {
+        if (!cfg.allow_grep) { .Some("Tool \"grep\" is not authorized.") } else { .None }
+    } else if (name == "write_file") {
+        if (!cfg.allow_write_file) { .Some("Tool \"write_file\" is not authorized.") } else { .None }
+    } else if (name == "edit_file") {
+        if (!cfg.allow_edit_file) { .Some("Tool \"edit_file\" is not authorized.") } else { .None }
+    } else if (name == "shell_command") {
+        if (!cfg.allow_shell_command) { .Some("Tool \"shell_command\" is not authorized.") } else { .None }
+    } else if (name == "remember" || name == "recall") {
+        if (!cfg.allow_memory) { .Some("Tool \"${name}\" is not authorized.") } else { .None }
+    } else {
+        .Some("Tool \"${name}\" is not supported in native mode.")
+    }
+}
+
+pub fn execute_native_tool(
+    cfg: NativeToolConfig,
+    name: str,
+    raw_args: str,
+) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if (name == "read_file") {
+        if (!cfg.allow_read_file) {
+            return ToolExecutionResult {
+                content: "Tool \"read_file\" is not authorized.",
+                is_error: true,
+            }
+        }
+        exec_read_file(cfg.root, raw_args)
+    } else if (name == "list_dir") {
+        if (!cfg.allow_list_dir) {
+            return ToolExecutionResult {
+                content: "Tool \"list_dir\" is not authorized.",
+                is_error: true,
+            }
+        }
+        exec_list_dir(cfg.root, raw_args)
+    } else if (name == "glob" || name == "grep" || name == "write_file" || name == "edit_file" || name == "shell_command") {
+        execute_extended_tool(to_extended_tool_config(cfg), name, raw_args)
+    } else {
+        ToolExecutionResult {
+            content: "Tool \"${name}\" is not supported in native mode.",
+            is_error: true,
+        }
+    }
+}

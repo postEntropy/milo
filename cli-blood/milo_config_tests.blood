@@ -1,0 +1,205 @@
+namespace milo_blood
+
+test "resolves milo home and config paths" {
+    let from_milo = resolve_milo_home(.Some("/opt/milo/"), .Some("/home/user"))
+    assert from_milo is .Ok("/opt/milo")
+
+    let from_home = resolve_milo_home(.None, .Some("/home/user/"))
+    assert from_home is .Ok("/home/user/.milo")
+
+    let from_blank = resolve_milo_home(.Some("   "), .Some("/home/user"))
+    assert from_blank is .Ok("/home/user/.milo")
+
+    let missing = resolve_milo_home(.None, .None)
+    assert missing is .Err(_)
+
+    assert milo_config_path("/opt/milo/") == "/opt/milo/config.yml"
+    assert milo_secrets_path("/opt/milo") == "/opt/milo/secrets.json"
+    assert milo_auth_path("/opt/milo") == "/opt/milo/auth.json"
+}
+
+test "parses JSON config.yml including bench-blood shape and headers" {
+    let raw = "{\"provider\":\"bench\",\"model\":\"fixture\",\"systemPrompt\":\"Be brief.\",\"maxTokens\":2048,\"maxSteps\":20,\"memory\":{\"derive\":false},\"providers\":{\"bench\":{\"baseURL\":\"http://127.0.0.1:9000/v1\",\"wire\":\"openai\",\"keyless\":true,\"headers\":{\"X-Test\":\"yes\"}}}}"
+    let parsed = parse_milo_config(raw)
+    let .Ok(cfg) = parsed else { assert false }
+    assert cfg.provider == .Some("bench")
+    assert cfg.model == .Some("fixture")
+    assert cfg.system_prompt == .Some("Be brief.")
+    assert cfg.max_tokens == .Some(2048)
+    assert cfg.max_steps == .Some(20)
+    let .Some(entry) = mc_map_get_provider(cfg.providers, "bench") else { assert false }
+    assert entry.base_url == .Some("http://127.0.0.1:9000/v1")
+    assert entry.wire == .Some("openai")
+    assert entry.keyless
+    assert mc_map_get_str(entry.headers, "X-Test") == .Some("yes")
+}
+
+test "parses YAML config.yml with comments, quotes, nested providers, and block scalar" {
+    let raw = "# Milo config\nprovider: custom # active provider\nmodel: 'claude-sonnet-5'\nmaxTokens: 4096\nmaxSteps: 50\nsystemPrompt: |\n  Line one.\n  Line two.\nmemory:\n  derive: false\n  embedding:\n    provider: ollama\nproviders:\n  custom:\n    baseURL: \"https://example.com/v1\" # keep hash # inside quotes? no\n    wire: auto\n    apiKeyEnv: CUSTOM_KEY\n    keyless: false\n    headers:\n      X-App: \"milo#1\"\n"
+    let parsed = parse_milo_config(raw)
+    let .Ok(cfg) = parsed else { assert false }
+    assert cfg.provider == .Some("custom")
+    assert cfg.model == .Some("claude-sonnet-5")
+    assert cfg.max_tokens == .Some(4096)
+    assert cfg.max_steps == .Some(50)
+    assert cfg.system_prompt == .Some("Line one.\nLine two.")
+    let .Some(entry) = mc_map_get_provider(cfg.providers, "custom") else { assert false }
+    assert entry.base_url == .Some("https://example.com/v1")
+    assert entry.wire == .Some("auto")
+    assert entry.api_key_env == .Some("CUSTOM_KEY")
+    assert !entry.keyless
+    assert mc_map_get_str(entry.headers, "X-App") == .Some("milo#1")
+}
+
+test "reports explicit errors for malformed JSON and YAML configs" {
+    assert parse_milo_config("") is .Err(_)
+    assert parse_milo_config("   \n  ") is .Err(_)
+    assert parse_milo_config("{bad json}") is .Err(_)
+    assert parse_milo_config("{} trailing") is .Err(_)
+    assert parse_milo_config("{\"maxTokens\":0}") is .Err(_)
+    assert parse_milo_config("provider: openai\n\tmodel: gpt-5") is .Err(_)
+    assert parse_milo_config("provider openai") is .Err(_)
+    assert parse_milo_config("provider: \"unterminated") is .Err(_)
+    assert parse_milo_config("providers: inline") is .Err(_)
+    assert parse_milo_config("maxTokens: 0") is .Err(_)
+    assert parse_milo_config("providers:\n  p:\n    keyless: maybe") is .Err(_)
+}
+
+test "resolves built-in presets, auto wire, and provider/model overrides" {
+    let raw = "provider: commandcode\nmodel: gpt-5.6-luna\n"
+    let .Ok(parsed) = parse_milo_config(raw) else { assert false }
+
+    let secrets = Map.new<str, str>()
+    let env_vars = Map.new<str, str>()
+    env_vars.insert("COMMANDCODE_API_KEY", "cmd-secret")
+
+    // Auto wire with GPT model -> OpenAI
+    let r_gpt = resolve_milo_config_from_parsed(parsed, .None, .None, secrets, env_vars)
+    let .Ok { config: c1, provider_id: pid1, .. } = r_gpt else { assert false }
+    assert pid1 == "commandcode"
+    assert c1.provider is .OpenAI
+    assert c1.base_url == "https://api.commandcode.ai/provider/v1"
+    assert c1.model == "gpt-5.6-luna"
+    assert c1.api_key == .Some("cmd-secret")
+
+    // Override model to Claude -> auto wire picks Anthropic
+    let r_claude = resolve_milo_config_from_parsed(parsed, .None, .Some("claude-sonnet-5"), secrets, env_vars)
+    let .Ok { config: c2, .. } = r_claude else { assert false }
+    assert c2.provider is .Anthropic
+    assert c2.model == "claude-sonnet-5"
+
+    // Override provider to keyless ollama preset
+    let r_ollama = resolve_milo_config_from_parsed(parsed, .Some("ollama"), .Some("qwen2.5"), secrets, Map.new<str, str>())
+    let .Ok { config: c3, provider_id: pid3, .. } = r_ollama else { assert false }
+    assert pid3 == "ollama"
+    assert c3.provider is .OpenAI
+    assert c3.is_http
+    assert c3.api_key is .None
+}
+
+test "enforces API key resolution priority order" {
+    let raw = "provider: openai\nmodel: gpt-5.4-mini\nproviders:\n  openai:\n    baseURL: https://api.openai.com/v1\n    wire: openai\n    apiKeyEnv: MY_OPENAI_KEY\n"
+    let .Ok(parsed) = parse_milo_config(raw) else { assert false }
+
+    // 4. secrets fallback when no explicit key or env var
+    let sec = Map.new<str, str>()
+    sec.insert("openai", "from-secrets")
+    let r_sec = resolve_milo_config_from_parsed(parsed, .None, .None, sec, Map.new<str, str>())
+    let .Ok { config: c_sec, .. } = r_sec else { assert false }
+    assert c_sec.api_key == .Some("from-secrets")
+
+    // 3. standard env var beats secrets
+    let env_std = Map.new<str, str>()
+    env_std.insert("OPENAI_API_KEY", "from-std-env")
+    let r_std = resolve_milo_config_from_parsed(parsed, .None, .None, sec, env_std)
+    let .Ok { config: c_std, .. } = r_std else { assert false }
+    assert c_std.api_key == .Some("from-std-env")
+
+    // 2. apiKeyEnv beats standard env var
+    let env_custom = Map.new<str, str>()
+    env_custom.insert("OPENAI_API_KEY", "from-std-env")
+    env_custom.insert("MY_OPENAI_KEY", "from-custom-env")
+    let r_custom = resolve_milo_config_from_parsed(parsed, .None, .None, sec, env_custom)
+    let .Ok { config: c_custom, .. } = r_custom else { assert false }
+    assert c_custom.api_key == .Some("from-custom-env")
+
+    // 1. explicit apiKey beats all
+    let raw_exp = "provider: openai\nmodel: gpt-5.4-mini\nproviders:\n  openai:\n    baseURL: https://api.openai.com/v1\n    wire: openai\n    apiKey: from-config\n    apiKeyEnv: MY_OPENAI_KEY\n"
+    let .Ok(parsed_exp) = parse_milo_config(raw_exp) else { assert false }
+    let r_exp = resolve_milo_config_from_parsed(parsed_exp, .None, .None, sec, env_custom)
+    let .Ok { config: c_exp, .. } = r_exp else { assert false }
+    assert c_exp.api_key == .Some("from-config")
+
+    // Missing key on non-keyless provider fails explicitly
+    let r_missing = resolve_milo_config_from_parsed(parsed, .None, .None, Map.new<str, str>(), Map.new<str, str>())
+    assert r_missing is .Err { .. }
+}
+
+test "rejects unknown provider and insecure remote http base URL" {
+    let raw_unknown = "provider: nope\nmodel: m1\n"
+    let .Ok(parsed_unknown) = parse_milo_config(raw_unknown) else { assert false }
+    let r_unknown = resolve_milo_config_from_parsed(parsed_unknown, .None, .None, Map.new<str, str>(), Map.new<str, str>())
+    let .Err { message: msg1 } = r_unknown else { assert false }
+    assert msg1.contains("Valid presets")
+
+    let raw_http = "provider: custom\nmodel: m1\nproviders:\n  custom:\n    baseURL: http://remote.example.com/v1\n    wire: openai\n    keyless: true\n"
+    let .Ok(parsed_http) = parse_milo_config(raw_http) else { assert false }
+    let r_http = resolve_milo_config_from_parsed(parsed_http, .None, .None, Map.new<str, str>(), Map.new<str, str>())
+    let .Err { message: msg2 } = r_http else { assert false }
+    assert msg2.contains("loopback")
+}
+
+test "parses flat secrets.json and auth.json provider shapes" {
+    let .Ok(flat) = parse_secrets_map("{\"openai\":\"sk-flat\",\"OTHER\":\"val\"}") else { assert false }
+    assert mc_map_get_str(flat, "openai") == .Some("sk-flat")
+    assert mc_map_get_str(flat, "OTHER") == .Some("val")
+
+    let .Ok(auth) = parse_secrets_map("{\"providers\":{\"anthropic\":\"sk-ant\"},\"gateways\":{\"telegram\":\"tok\"}}") else { assert false }
+    assert mc_map_get_str(auth, "anthropic") == .Some("sk-ant")
+
+    assert parse_secrets_map("{broken") is .Err(_)
+}
+
+test "loads config and secrets from home directory using MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/milo") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/milo/config.yml", "provider: anthropic\nmodel: claude-sonnet-5\n") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/milo/auth.json", "{\"providers\":{\"anthropic\":\"from-auth\"}}") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/milo/secrets.json", "{\"anthropic\":\"from-secrets\"}") catch { std.sys.IoError { .. } => { assert false } }
+
+        let loaded = load_milo_config_from_home_with_env("/milo", .None, .None, Map.new<str, str>())
+        let .Ok { config, provider_id, .. } = loaded else { assert false }
+        assert provider_id == "anthropic"
+        assert config.provider is .Anthropic
+        assert config.api_key == .Some("from-secrets")
+    }
+}
+
+test "builds system prompt and loads workspace AGENTS.md or CLAUDE.md rules" {
+    let built_default = build_milo_system_prompt(.None, .Some("Keep edits small."))
+    assert built_default.contains("You are Milo")
+    assert built_default.contains("## Project rules")
+    assert built_default.contains("Keep edits small.")
+
+    let built_custom = build_milo_system_prompt(.Some("Custom persona."), .Some("Use English."))
+    assert built_custom.starts_with("Custom persona.")
+    assert !built_custom.contains("You are Milo")
+    assert built_custom.contains("Use English.")
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/ws-agents") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/ws-agents/AGENTS.md", "Rules from AGENTS.") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/ws-agents/CLAUDE.md", "Rules from CLAUDE.") catch { std.sys.IoError { .. } => { assert false } }
+        assert read_workspace_rules("/ws-agents") is .Ok(.Some("Rules from AGENTS."))
+
+        std.sys.Fs.create_dir("/ws-claude") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/ws-claude/CLAUDE.md", "Fallback rules.") catch { std.sys.IoError { .. } => { assert false } }
+        let .Ok(prompt_claude) = load_milo_system_prompt(.None, .Some("/ws-claude")) else { assert false }
+        assert prompt_claude.contains("Fallback rules.")
+
+        std.sys.Fs.create_dir("/ws-bin") catch { std.sys.IoError { .. } => { assert false } }
+        let bin: Vec<u8> = [65, 0, 66]
+        std.sys.Fs.write("/ws-bin/AGENTS.md", bin) catch { std.sys.IoError { .. } => { assert false } }
+        assert read_workspace_rules("/ws-bin") is .Err(_)
+    }
+}

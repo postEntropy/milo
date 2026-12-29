@@ -1,0 +1,415 @@
+namespace milo_blood
+
+fn test_openai_config(base_url: str, api_key: Option<str>) -> NativeConfig {
+    NativeConfig {
+        provider: .OpenAI,
+        base_url: base_url.clone(),
+        model: "test-model",
+        api_key: api_key.clone(),
+        is_http: true,
+        tools: empty_native_tool_config(),
+        system_prompt: .None,
+        use_sessions: false,
+        sessions_dir: "",
+        milo_home: "",
+        permission_mode: .Ask,
+        from_milo_config: false,
+    }
+}
+
+fn test_anthropic_config(base_url: str, api_key: Option<str>) -> NativeConfig {
+    NativeConfig {
+        provider: .Anthropic,
+        base_url: base_url.clone(),
+        model: "claude-test",
+        api_key: api_key.clone(),
+        is_http: false,
+        tools: empty_native_tool_config(),
+        system_prompt: .None,
+        use_sessions: false,
+        sessions_dir: "",
+        milo_home: "",
+        permission_mode: .Ask,
+        from_milo_config: false,
+    }
+}
+
+test "native_http_supports_scheme reports TCP support and curl fallback for TLS" {
+    assert native_http_supports_scheme(false)
+    assert !native_http_supports_scheme(true)
+}
+
+test "parses valid HTTP and HTTPS URLs with IPv4, localhost, IPv6, and default ports" {
+    let .Ok(u1) = parse_http_url("http://127.0.0.1:8080/v1/chat/completions") else { assert false }
+    assert u1.scheme == "http"
+    assert u1.host == "127.0.0.1"
+    assert u1.port == 8080
+    assert u1.path == "/v1/chat/completions"
+    assert !u1.is_https
+    assert u1.is_loopback
+    assert http_url_host_header(u1) == "127.0.0.1:8080"
+
+    let .Ok(u2) = parse_http_url("HTTP://localhost/api?stream=1") else { assert false }
+    assert u2.scheme == "http"
+    assert u2.host == "localhost"
+    assert u2.port == 80
+    assert u2.path == "/api?stream=1"
+    assert !u2.is_https
+    assert u2.is_loopback
+    assert http_url_host_header(u2) == "localhost"
+
+    let .Ok(u3) = parse_http_url("http://[::1]:11434/v1/responses") else { assert false }
+    assert u3.host == "::1"
+    assert u3.port == 11434
+    assert u3.path == "/v1/responses"
+    assert u3.is_loopback
+    assert http_url_host_header(u3) == "[::1]:11434"
+
+    let .Ok(u4) = parse_http_url("https://api.example.com/v1/messages") else { assert false }
+    assert u4.scheme == "https"
+    assert u4.host == "api.example.com"
+    assert u4.port == 443
+    assert u4.path == "/v1/messages"
+    assert u4.is_https
+    assert !u4.is_loopback
+    assert http_url_host_header(u4) == "api.example.com"
+
+    let .Ok(u5) = parse_http_url("https://api.example.com?foo=bar") else { assert false }
+    assert u5.path == "/?foo=bar"
+    assert u5.port == 443
+
+    let .Ok(u6) = parse_http_url("https://[::1]") else { assert false }
+    assert u6.path == "/"
+    assert u6.port == 443
+    assert http_url_host_header(u6) == "[::1]"
+}
+
+test "rejects unsafe and malformed HTTP URLs" {
+    assert parse_http_url("") is .Err(_)
+    assert parse_http_url("ftp://127.0.0.1/v1") is .Err(_)
+    assert parse_http_url("http://api.example.com/v1/chat/completions") is .Err(_)
+    assert parse_http_url("https://user:pass@api.example.com/v1") is .Err(_)
+    assert parse_http_url("http://127.0.0.1:8080/v1#frag") is .Err(_)
+    assert parse_http_url("http://127.0.0.1:8080/v1 bad") is .Err(_)
+    assert parse_http_url("http://127.0.0.1:8080/v1\r\nX-Inject: 1") is .Err(_)
+    assert parse_http_url("http://[::1/v1") is .Err(_)
+    assert parse_http_url("http://127.0.0.1:0/v1") is .Err(_)
+    assert parse_http_url("http://127.0.0.1:70000/v1") is .Err(_)
+    assert parse_http_url("http://127.0.0.1:abc/v1") is .Err(_)
+    assert parse_http_url("http://::1/v1") is .Err(_)
+    assert parse_http_url("http://127.0.0.1:8080/\u{0000}") is .Err(_)
+}
+
+test "builds HTTP/1.1 POST requests with provider auth headers and rejects header injection" {
+    let .Ok(url) = parse_http_url("http://127.0.0.1:8080/v1/chat/completions") else { assert false }
+    let cfg = test_openai_config("http://127.0.0.1:8080/v1", .Some("sk-test"))
+    let body = "{\"model\":\"test-model\"}"
+    let .Ok(req) = build_http_post_request(url, cfg, body, true) else { assert false }
+
+    assert req.starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
+    assert req.contains("Host: 127.0.0.1:8080\r\n")
+    assert req.contains("Content-Type: application/json\r\n")
+    assert req.contains("Accept: text/event-stream\r\n")
+    assert req.contains("Content-Length: ${body.len()}\r\n")
+    assert req.contains("Connection: keep-alive\r\n")
+    assert req.contains("Authorization: Bearer sk-test\r\n")
+    assert req.ends_with("\r\n\r\n${body}")
+
+    let acfg = test_anthropic_config("https://api.anthropic.com/v1", .Some("ant-key"))
+    let .Ok(aurl) = parse_http_url("https://api.anthropic.com/v1/messages") else { assert false }
+    let .Ok(areq) = build_http_post_request(aurl, acfg, "{}", false) else { assert false }
+    assert areq.contains("anthropic-version: 2023-06-01\r\n")
+    assert areq.contains("x-api-key: ant-key\r\n")
+    assert areq.contains("Connection: close\r\n")
+
+    let bad_cfg = test_openai_config("http://127.0.0.1:8080/v1", .Some("sk-bad\r\nEvil: 1"))
+    assert build_http_post_request(url, bad_cfg, "{}", true) is .Err(_)
+}
+
+test "parses HTTP response heads and rejects ambiguous or unsupported framing" {
+    let .Ok(h1) = parse_http_response_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream") else { assert false }
+    assert h1.status_code == 200
+    assert h1.framing is .Chunked
+    assert h1.keep_alive
+
+    let .Ok(h2) = parse_http_response_head("HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: keep-alive") else { assert false }
+    assert h2.status_code == 200
+    assert h2.framing is .ContentLength { remaining: 42 }
+    assert h2.keep_alive
+
+    let .Ok(h3) = parse_http_response_head("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close") else { assert false }
+    assert !h3.keep_alive
+
+    let .Ok(h4) = parse_http_response_head("HTTP/1.0 200 OK\r\nContent-Length: 5") else { assert false }
+    assert !h4.keep_alive
+
+    let .Ok(h5) = parse_http_response_head("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream") else { assert false }
+    assert h5.framing is .UntilClose
+    assert !h5.keep_alive
+
+    let .Ok(h6) = parse_http_response_head("HTTP/1.1 204 No Content\r\n") else { assert false }
+    assert h6.framing is .Empty
+    assert h6.keep_alive
+
+    assert parse_http_response_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 10") is .Err(_)
+    assert parse_http_response_head("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2") is .Err(_)
+    assert parse_http_response_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip") is .Err(_)
+    assert parse_http_response_head("HTTP/1.1 200 OK\r\nContent-Length: nope") is .Err(_)
+}
+
+test "decodes chunked HTTP bodies across arbitrary split boundaries and trailers" {
+    let raw = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n"
+    let dec = new_http_body_decoder()
+    let body = std.bytes.Bytes.new()
+    let raw_bytes = std.bytes.of_str(raw)
+    let i: u64 = 0
+    while (i < raw_bytes.len()) {
+        let .Ok(piece) = feed_http_body(mut dec, raw_bytes.view_of()[i..i + 1]) else { assert false }
+        if (piece.len() > 0) {
+            body.push_bytes(piece.view_of())
+        }
+        i += 1
+    }
+    assert dec.headers_done
+    assert dec.status_code == 200
+    assert dec.body_done
+    assert std.text.from_utf8_lossy(body.view_of()) == "hello world"
+    assert finish_http_body(mut dec) is .Ok(())
+    assert http_body_can_reuse_conn(dec)
+}
+
+test "refuses 3xx redirects and rejects malformed or truncated chunked bodies" {
+    let redir = new_http_body_decoder()
+    let r = feed_http_body(mut redir, std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: https://evil.example/\r\n\r\n").view_of())
+    assert r is .Err(_)
+    assert redir.failed
+    assert !http_body_can_reuse_conn(redir)
+
+    let bad_hex = new_http_body_decoder()
+    let r2 = feed_http_body(mut bad_hex, std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n").view_of())
+    assert r2 is .Err(_)
+
+    let bad_crlf = new_http_body_decoder()
+    let r3 = feed_http_body(mut bad_crlf, std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcXX").view_of())
+    assert r3 is .Err(_)
+
+    let trunc = new_http_body_decoder()
+    let .Ok(_) = feed_http_body(mut trunc, std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe").view_of()) else { assert false }
+    assert finish_http_body(mut trunc) is .Err(_)
+}
+
+test "decodes Content-Length bodies and detects leftover or truncated payloads" {
+    let dec = new_http_body_decoder()
+    let .Ok(p1) = feed_http_body(mut dec, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello ").view_of()) else { assert false }
+    assert std.text.from_utf8_lossy(p1.view_of()) == "hello "
+    assert !dec.body_done
+
+    let .Ok(p2) = feed_http_body(mut dec, std.bytes.of_str("world").view_of()) else { assert false }
+    assert std.text.from_utf8_lossy(p2.view_of()) == "world"
+    assert dec.body_done
+    assert finish_http_body(mut dec) is .Ok(())
+    assert http_body_can_reuse_conn(dec)
+
+    let over = new_http_body_decoder()
+    let .Ok(op) = feed_http_body(mut over, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcextra").view_of()) else { assert false }
+    assert std.text.from_utf8_lossy(op.view_of()) == "abc"
+    assert over.body_done
+    assert !http_body_can_reuse_conn(over)
+
+    let short = new_http_body_decoder()
+    let .Ok(_) = feed_http_body(mut short, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc").view_of()) else { assert false }
+    assert finish_http_body(mut short) is .Err(_)
+}
+
+test "streams chunked SSE and reuses a loopback TCP socket across two POSTs" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
+    let addr = std.sys.SocketAddr.localhost(0)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 4,
+        v6_only: .None,
+    }) catch {
+        _ => { assert false }
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    let url_str = "http://127.0.0.1:${port}/v1/chat/completions"
+    let .Ok(url) = parse_http_url(url_str) else {
+        std.sys.Net.close_quiet(move listener)
+        assert false
+    }
+    let cfg = test_openai_config("http://127.0.0.1:${port}/v1", .Some("local-key"))
+
+    let pool = new_native_http_pool()
+
+    // Round 1: opens a fresh connection.
+    let stream1 = match (native_http_open_stream(
+        move pool,
+        url,
+        cfg,
+        "{\"round\":1}",
+        2000,
+        2000,
+        5000,
+        true,
+    )) {
+        .Opened { stream } => stream
+        .Failed { pool: p, message: _ } => {
+            native_http_pool_close(move p)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    assert !stream1.reused
+
+    let server_fd = std.sys.Net.accept(listener) catch {
+        _ => {
+            let p = native_http_stream_abort(move stream1)
+            native_http_pool_close(move p)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    let server_nonblock = std.sys.Net.set_nonblocking(server_fd, true) catch {
+        _ => {
+            let p = native_http_stream_abort(move stream1)
+            native_http_pool_close(move p)
+            std.sys.Net.close_quiet(move server_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    let _ = server_nonblock
+
+    let req1 = std.bytes.Bytes.new()
+    let _p1 = std.os.term_poll(raw_fd_of(server_fd), std.os.POLLIN, 500)
+    let r1 = std.sys.Net.recv_upto(server_fd, mut req1, 4096) catch {
+        _ => {
+            let p = native_http_stream_abort(move stream1)
+            native_http_pool_close(move p)
+            std.sys.Net.close_quiet(move server_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    assert r1 > 0
+    assert std.text.from_utf8_lossy(req1.view_of()).contains("POST /v1/chat/completions HTTP/1.1")
+
+    let resp1 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n13\r\ndata: {\"round\":1}\n\n\r\n0\r\n\r\n"
+    let s1 = std.sys.Net.send(server_fd, std.bytes.of_str(resp1).view_of()) catch {
+        _ => {
+            let p = native_http_stream_abort(move stream1)
+            native_http_pool_close(move p)
+            std.sys.Net.close_quiet(move server_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    let _ = s1
+
+    let out1 = std.bytes.Bytes.new()
+    let polls: u64 = 0
+    while (!stream1.done && polls < 20) {
+        match (native_http_stream_poll_body(mut stream1, 100)) {
+            .Ok(.Data { bytes }) => { out1.push_bytes(bytes.view_of()) }
+            .Ok(.Timeout) => {}
+            .Ok(.Eof) => { break }
+            .Err(_) => {
+                let p = native_http_stream_abort(move stream1)
+                native_http_pool_close(move p)
+                std.sys.Net.close_quiet(move server_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        polls += 1
+    }
+    assert stream1.done
+    assert std.text.from_utf8_lossy(out1.view_of()) == "data: {\"round\":1}\n\n"
+
+    // Return the keep-alive socket to the pool.
+    let pool2 = native_http_stream_finish(move stream1)
+    assert native_http_pool_has_idle(pool2)
+    assert native_http_pool_matches(pool2, url)
+
+    // Round 2: reuses the exact same accepted server_fd!
+    let stream2 = match (native_http_open_stream(
+        move pool2,
+        url,
+        cfg,
+        "{\"round\":2}",
+        2000,
+        2000,
+        5000,
+        true,
+    )) {
+        .Opened { stream } => stream
+        .Failed { pool: p, message: _ } => {
+            native_http_pool_close(move p)
+            std.sys.Net.close_quiet(move server_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    assert stream2.reused
+
+    // Read round 2 request directly from the SAME server_fd without accept().
+    let req2 = std.bytes.Bytes.new()
+    let _p2 = std.os.term_poll(raw_fd_of(server_fd), std.os.POLLIN, 500)
+    let r2 = std.sys.Net.recv_upto(server_fd, mut req2, 4096) catch {
+        _ => {
+            let p = native_http_stream_abort(move stream2)
+            native_http_pool_close(move p)
+            std.sys.Net.close_quiet(move server_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    assert r2 > 0
+    assert std.text.from_utf8_lossy(req2.view_of()).contains("{\"round\":2}")
+
+    let resp2 = "HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\ndata: {\"round\":2}\n\n"
+    let s2 = std.sys.Net.send(server_fd, std.bytes.of_str(resp2).view_of()) catch {
+        _ => {
+            let p = native_http_stream_abort(move stream2)
+            native_http_pool_close(move p)
+            std.sys.Net.close_quiet(move server_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    let _ = s2
+
+    let out2 = std.bytes.Bytes.new()
+    let polls2: u64 = 0
+    while (!stream2.done && polls2 < 20) {
+        match (native_http_stream_poll_body(mut stream2, 100)) {
+            .Ok(.Data { bytes }) => { out2.push_bytes(bytes.view_of()) }
+            .Ok(.Timeout) => {}
+            .Ok(.Eof) => { break }
+            .Err(_) => {
+                let p = native_http_stream_abort(move stream2)
+                native_http_pool_close(move p)
+                std.sys.Net.close_quiet(move server_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        polls2 += 1
+    }
+    assert stream2.done
+    assert std.text.from_utf8_lossy(out2.view_of()) == "data: {\"round\":2}\n\n"
+
+    // Connection: close must NOT be returned to the pool.
+    let pool3 = native_http_stream_finish(move stream2)
+    assert !native_http_pool_has_idle(pool3)
+    native_http_pool_close(move pool3)
+    std.sys.Net.close_quiet(move server_fd)
+    std.sys.Net.close_quiet(move listener)
+    }
+}

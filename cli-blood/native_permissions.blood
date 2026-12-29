@@ -1,0 +1,448 @@
+namespace milo_blood
+
+pub const PERMISSION_SUMMARY_PREVIEW: u64 = 400
+
+@derive(Copy, Eq)
+pub enum PermissionMode {
+    Ask
+    Auto
+    Yolo
+}
+
+@derive(Copy, Eq)
+pub enum ToolRisk {
+    ReadOnly
+    Write
+    Shell
+}
+
+@derive(Copy, Eq)
+pub enum ApprovalChoice {
+    AllowOnce
+    AllowSession
+    Deny
+}
+
+pub struct PermissionRequest {
+    tool: str
+    summary: str
+    approval_scope: Option<str>
+    dangerous: bool
+}
+
+pub enum PermissionDecision {
+    Allow
+    Ask { request: PermissionRequest }
+    Deny { reason: str }
+}
+
+pub struct PermissionStore {
+    remembered: Set<str>
+}
+
+pub fn new_permission_store() -> PermissionStore {
+    PermissionStore {
+        remembered: Set.new(),
+    }
+}
+
+pub fn remember_approval(mut store: PermissionStore, scope: str) {
+    if (!scope.trim().is_empty()) {
+        let _ = store.remembered.insert(scope.clone())
+    }
+}
+
+pub fn is_approval_remembered(store: PermissionStore, scope: str) -> bool {
+    store.remembered.contains(scope)
+}
+
+pub fn parse_permission_mode(raw: str) -> Result<PermissionMode, str> {
+    let trimmed = raw.trim()
+    if (trimmed == "ask") {
+        .Ok(.Ask)
+    } else if (trimmed == "auto") {
+        .Ok(.Auto)
+    } else if (trimmed == "yolo") {
+        .Ok(.Yolo)
+    } else {
+        .Err("Invalid permission mode \"${trimmed}\". Valid values: ask, auto, yolo.")
+    }
+}
+
+/// User-facing label for a permission mode. The stored value `yolo` is never shown on screen.
+pub fn permission_mode_label(mode: PermissionMode) -> str {
+    match (mode) {
+        .Ask => "Ask"
+        .Auto => "Auto"
+        .Yolo => "Unrestricted"
+    }
+}
+
+pub fn permission_mode_value(mode: PermissionMode) -> str {
+    match (mode) {
+        .Ask => "ask"
+        .Auto => "auto"
+        .Yolo => "yolo"
+    }
+}
+
+pub fn classify_tool_risk(tool: str) -> ToolRisk {
+    if (tool == "read_file" || tool == "list_dir" || tool == "glob" || tool == "grep" || tool == "remember" || tool == "recall") {
+        .ReadOnly
+    } else if (tool == "write_file" || tool == "edit_file") {
+        .Write
+    } else {
+        .Shell
+    }
+}
+
+fn perm_ascii_lower(text: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while (i < text.len()) {
+        let b = text.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn perm_preview(text: str, max_chars: u64) -> str {
+    if (char_count(text) <= max_chars) {
+        return text.clone()
+    }
+    let idx: u64 = 0
+    let seen: u64 = 0
+    while (idx < text.len() && seen < max_chars) {
+        idx = next_char_boundary(text, idx)
+        seen += 1
+    }
+    "${text[0..idx]} …"
+}
+
+fn perm_parent_dir(path: str) -> str {
+    let trimmed = path.trim()
+    if (trimmed.is_empty() || trimmed == ".") {
+        return "."
+    }
+    let end = trimmed.len()
+    while (end > 1 && trimmed.byte(end - 1) == '/') {
+        end -= 1
+    }
+    let norm = trimmed[0..end]
+    let last_slash: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while (i < norm.len()) {
+        if (norm.byte(i) == '/') {
+            last_slash = i
+            found = true
+        }
+        i += 1
+    }
+    if (!found) {
+        "."
+    } else if (last_slash == 0) {
+        "/"
+    } else {
+        norm[0..last_slash].clone()
+    }
+}
+
+fn perm_canonical_dir(root: str, raw_path: str) -> str {
+    let trimmed = raw_path.trim()
+    if (trimmed.is_empty()) {
+        return if (root.is_empty()) { "." } else { root.clone() }
+    }
+    if (trimmed.starts_with("/") || root.is_empty()) {
+        return perm_parent_dir(trimmed)
+    }
+    let root_end = root.len()
+    while (root_end > 1 && root.byte(root_end - 1) == '/') {
+        root_end -= 1
+    }
+    let base = root[0..root_end]
+    let combined = if (base == "/") { "/${trimmed}" } else { "${base}/${trimmed}" }
+    perm_parent_dir(combined)
+}
+
+pub fn is_dangerous_shell_command(command: str) -> bool {
+    let lower = perm_ascii_lower(command.trim())
+    if (lower.is_empty()) {
+        return false
+    }
+    lower.contains("rm -rf")
+        || lower.contains("rm -fr")
+        || lower.contains("rm -r -f")
+        || lower.contains("sudo ")
+        || lower == "sudo"
+        || lower.contains("mkfs")
+        || lower.contains("dd if=")
+        || lower.contains("chmod 777")
+        || lower.contains("chmod -r 777")
+        || lower.contains("> /dev/")
+        || lower.contains("shutdown")
+        || lower.contains("reboot")
+        || lower.contains("poweroff")
+        || ((lower.contains("curl ") || lower.contains("wget "))
+            && (lower.contains("| sh") || lower.contains("|sh") || lower.contains("| bash") || lower.contains("|bash")))
+}
+
+fn is_chained_shell_command(command: str) -> bool {
+    command.contains("&&")
+        || command.contains("||")
+        || command.contains(";")
+        || command.contains("|")
+        || command.contains("`")
+        || command.contains("$(")
+        || command.contains("\n")
+        || command.contains("\r")
+}
+
+fn split_ws_tokens(text: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    let len = text.len()
+    while (i < len) {
+        while (i < len && (text.byte(i) == ' ' || text.byte(i) == '\t')) {
+            i += 1
+        }
+        let start = i
+        while (i < len && text.byte(i) != ' ' && text.byte(i) != '\t') {
+            i += 1
+        }
+        if (i > start) {
+            tokens.push(text[start..i].clone())
+        }
+    }
+    tokens
+}
+
+fn parse_json_str_field(args_json: str, key: str) -> Option<str> {
+    let trimmed = args_json.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    let cursor = std.json.Cursor.new(trimmed)
+    cursor.opt_str(key) catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+fn perm_resolve_cwd(root: str, raw_cwd: str) -> str {
+    let trimmed = raw_cwd.trim()
+    let norm_root = if (root.trim().is_empty()) {
+        "."
+    } else {
+        let r = root.trim()
+        let end = r.len()
+        while (end > 1 && r.byte(end - 1) == '/') {
+            end -= 1
+        }
+        r[0..end].clone()
+    }
+    if (trimmed.is_empty() || trimmed == ".") {
+        return norm_root
+    }
+    if (trimmed.starts_with("/") || norm_root == ".") {
+        let end = trimmed.len()
+        while (end > 1 && trimmed.byte(end - 1) == '/') {
+            end -= 1
+        }
+        return trimmed[0..end].clone()
+    }
+    let combined = if (norm_root == "/") { "/${trimmed}" } else { "${norm_root}/${trimmed}" }
+    let end = combined.len()
+    while (end > 1 && combined.byte(end - 1) == '/') {
+        end -= 1
+    }
+    combined[0..end].clone()
+}
+
+pub fn compute_approval_scope(tool: str, args_json: str, root: str) -> Option<str> {
+    let risk = classify_tool_risk(tool)
+    if (risk is .ReadOnly) {
+        return .None
+    }
+    if (tool == "write_file" || tool == "edit_file") {
+        let path_opt = parse_json_str_field(args_json, "path")
+        return match (path_opt) {
+            .Some(p) if !p.trim().is_empty() => .Some("dir:${perm_canonical_dir(root, p)}")
+            _ => .None
+        }
+    }
+    if (tool == "shell_command") {
+        let cmd_opt = parse_json_str_field(args_json, "command")
+        let cmd = match (cmd_opt) {
+            .Some(c) => c.trim()
+            .None => { return .None }
+        }
+        if (cmd.is_empty() || is_dangerous_shell_command(cmd) || is_chained_shell_command(cmd)) {
+            return .None
+        }
+        let raw_cwd = parse_json_str_field(args_json, "cwd") ?? ""
+        let resolved_cwd = perm_resolve_cwd(root, raw_cwd)
+        return .Some("shell:${resolved_cwd}:${cmd}")
+    }
+    .Some("tool:${tool}")
+}
+
+pub fn summarize_permission_request(tool: str, args_json: str) -> str {
+    if (tool == "shell_command") {
+        let cmd = parse_json_str_field(args_json, "command") ?? ""
+        let cwd = parse_json_str_field(args_json, "cwd") ?? ""
+        let trimmed_cwd = cwd.trim()
+        let trimmed_cmd = cmd.trim()
+        if (!trimmed_cwd.is_empty()) {
+            return "cd ${trimmed_cwd} && ${trimmed_cmd}"
+        }
+        if (!trimmed_cmd.is_empty()) {
+            return trimmed_cmd
+        }
+        return "Run shell command"
+    }
+    if (tool == "write_file") {
+        let path = parse_json_str_field(args_json, "path") ?? ""
+        let content = parse_json_str_field(args_json, "content") ?? ""
+        if (path.is_empty()) {
+            return "Write file"
+        }
+        if (content.is_empty()) {
+            return "${path}\nNew content: (empty)"
+        }
+        return "${path}\nNew content:\n${perm_preview(content, PERMISSION_SUMMARY_PREVIEW)}"
+    }
+    if (tool == "edit_file") {
+        let path = parse_json_str_field(args_json, "path") ?? ""
+        let old_text = (parse_json_str_field(args_json, "old_string") ?? (parse_json_str_field(args_json, "old_text") ?? ""))
+        let new_text = (parse_json_str_field(args_json, "new_string") ?? (parse_json_str_field(args_json, "new_text") ?? ""))
+        if (path.is_empty()) {
+            return "Edit file"
+        }
+        return "${path}\n- ${perm_preview(old_text, 160)}\n+ ${perm_preview(new_text, 160)}"
+    }
+    let trimmed = args_json.trim()
+    if (trimmed.is_empty()) {
+        "${tool}"
+    } else {
+        "${tool}: ${perm_preview(trimmed, 120)}"
+    }
+}
+
+pub fn evaluate_permission(
+    mode: PermissionMode,
+    store: PermissionStore,
+    tool: str,
+    args_json: str,
+    root: str,
+) -> PermissionDecision {
+    if (mode is .Yolo) {
+        return .Allow
+    }
+    let risk = classify_tool_risk(tool)
+    if (risk is .ReadOnly) {
+        return .Allow
+    }
+    if (risk is .Write) {
+        if (mode is .Auto) {
+            return .Allow
+        }
+        let scope = compute_approval_scope(tool, args_json, root)
+        if (scope is .Some(key) && is_approval_remembered(store, key)) {
+            return .Allow
+        }
+        return .Ask {
+            request: PermissionRequest {
+                tool: tool.clone(),
+                summary: summarize_permission_request(tool, args_json),
+                approval_scope: scope,
+                dangerous: false,
+            },
+        }
+    }
+
+    // Shell commands and unknown tools ask in both Ask and Auto modes.
+    let cmd = parse_json_str_field(args_json, "command") ?? ""
+    let dangerous = tool == "shell_command" && is_dangerous_shell_command(cmd)
+    let scope: Option<str> = if (dangerous) { .None } else { compute_approval_scope(tool, args_json, root) }
+    if (!dangerous) {
+        if (scope is .Some(key) && is_approval_remembered(store, key)) {
+            return .Allow
+        }
+    }
+    .Ask {
+        request: PermissionRequest {
+            tool: tool.clone(),
+            summary: summarize_permission_request(tool, args_json),
+            approval_scope: scope,
+            dangerous,
+        },
+    }
+}
+
+pub fn evaluate_mcp_permission(
+    mode: PermissionMode,
+    store: PermissionStore,
+    remote_tool: McpRemoteTool,
+    args_json: str,
+) -> PermissionDecision {
+    if (mode is .Yolo || remote_tool.is_read_only) {
+        return .Allow
+    }
+    let scope_key = "mcp:${remote_tool.qualified_name}"
+    if (is_approval_remembered(store, scope_key)) {
+        return .Allow
+    }
+    .Ask {
+        request: PermissionRequest {
+            tool: remote_tool.qualified_name.clone(),
+            summary: summarize_permission_request(remote_tool.qualified_name, args_json),
+            approval_scope: .Some(scope_key),
+            dangerous: false,
+        },
+    }
+}
+
+pub fn decode_approval_key(ev: KeyEvent, can_remember: bool) -> Option<ApprovalChoice> {
+    match (ev) {
+        .Enter => .Some(.AllowOnce)
+        .Escape => .Some(.Deny)
+        .CtrlC => .Some(.Deny)
+        .Char { text } => {
+            if (text == "y" || text == "Y") {
+                .Some(.AllowOnce)
+            } else if (text == "a" || text == "A") {
+                if (can_remember) { .Some(.AllowSession) } else { .None }
+            } else if (text == "n" || text == "N") {
+                .Some(.Deny)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn format_permission_prompt(request: PermissionRequest) -> str {
+    let lines: Vec<str> = []
+    lines.push("Permission required: ${request.tool}")
+    if (!request.summary.trim().is_empty()) {
+        lines.push(request.summary.clone())
+    }
+    if (request.dangerous) {
+        lines.push("Warning: this command matches a potentially destructive pattern and cannot be remembered for the session.")
+    }
+    match (request.approval_scope) {
+        .Some(scope) => {
+            lines.push("[y/Enter] Allow once  [a] Allow for session (${scope})  [n/Esc] Deny")
+        }
+        .None => {
+            lines.push("[y/Enter] Allow once  [n/Esc] Deny")
+        }
+    }
+    std.text.join(lines, "\n")
+}

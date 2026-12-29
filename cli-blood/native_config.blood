@@ -1,0 +1,423 @@
+namespace milo_blood
+
+@derive(Copy)
+pub enum NativeProviderKind {
+    OpenAI
+    Anthropic
+    Responses
+}
+
+pub struct NativeConfig {
+    provider: NativeProviderKind
+    base_url: str
+    model: str
+    api_key: Option<str>
+    is_http: bool
+    tools: NativeToolConfig
+    system_prompt: Option<str>
+    use_sessions: bool
+    sessions_dir: str
+    milo_home: str
+    permission_mode: PermissionMode
+    from_milo_config: bool
+}
+
+pub enum NativeConfigResult {
+    Disabled
+    Enabled { config: NativeConfig }
+    Error { message: str }
+}
+
+pub fn provider_name(kind: NativeProviderKind) -> str {
+    match (kind) {
+        .OpenAI => "openai"
+        .Anthropic => "anthropic"
+        .Responses => "responses"
+    }
+}
+
+pub fn provider_endpoint(config: NativeConfig) -> str {
+    match (config.provider) {
+        .OpenAI => "${config.base_url}/chat/completions"
+        .Anthropic => "${config.base_url}/messages"
+        .Responses => "${config.base_url}/responses"
+    }
+}
+
+fn has_control_or_nul(s: str) -> bool {
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b < 32 || b == 127) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn has_whitespace(s: str) -> bool {
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn ascii_lower_str(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            out.push_byte(b + 32)
+        } else if (b < 128) {
+            out.push_byte(b)
+        } else {
+            let next = next_char_boundary(s, i)
+            out.push(s[i..next])
+            i = next
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+fn parse_valid_port(port: str) -> bool {
+    if (port.is_empty() || port.len() > 5) {
+        return false
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < port.len()) {
+        let b = port.byte(i)
+        if (!is_ascii_digit(b)) {
+            return false
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    val >= 1 && val <= 65535
+}
+
+fn parse_ipv4_octet(s: str) -> Option<u64> {
+    if (s.is_empty() || s.len() > 3) {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (!is_ascii_digit(b)) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if (val > 255) {
+        .None
+    } else {
+        .Some(val)
+    }
+}
+
+fn is_loopback_host(host: str) -> bool {
+    let lower = ascii_lower_str(host)
+    if (lower == "localhost" || lower == "::1") {
+        return true
+    }
+    let parts = lower.split(".")
+    if (parts.len() != 4) {
+        return false
+    }
+    let a = parse_ipv4_octet(parts[0])
+    let b = parse_ipv4_octet(parts[1])
+    let c = parse_ipv4_octet(parts[2])
+    let d = parse_ipv4_octet(parts[3])
+    match ((a, b, c, d)) {
+        (.Some(127), .Some(_), .Some(_), .Some(_)) => true
+        _ => false
+    }
+}
+
+fn strip_trailing_slashes(url: str) -> str {
+    let end = url.len()
+    while (end > 0 && url.byte(end - 1) == '/') {
+        end -= 1
+    }
+    url[0..end].clone()
+}
+
+fn split_authority_host_port(authority: str) -> Result<(str, Option<str>), str> {
+    if (authority.is_empty()) {
+        return .Err("MILO_NATIVE_BASE_URL is missing a host.")
+    }
+    if (authority.contains("@")) {
+        return .Err("MILO_NATIVE_BASE_URL must not contain userinfo.")
+    }
+    if (authority.starts_with("[")) {
+        let close = authority.find("]") catch {
+            NotFound => {
+                return .Err("MILO_NATIVE_BASE_URL has an unclosed IPv6 host.")
+            }
+        }
+        let host = authority[1..close].clone()
+        if (host.is_empty()) {
+            return .Err("MILO_NATIVE_BASE_URL is missing an IPv6 host.")
+        }
+        let rest = authority[close + 1..authority.len()]
+        if (rest.is_empty()) {
+            return .Ok((host, .None))
+        }
+        if (!rest.starts_with(":")) {
+            return .Err("MILO_NATIVE_BASE_URL has an invalid authority after IPv6 host.")
+        }
+        let port = rest[1..rest.len()].clone()
+        if (!parse_valid_port(port)) {
+            return .Err("MILO_NATIVE_BASE_URL has an invalid port \"${port}\".")
+        }
+        return .Ok((host, .Some(port)))
+    }
+    let colon = authority.find(":") catch {
+        NotFound => {
+            return .Ok((authority.clone(), .None))
+        }
+    }
+    let host = authority[0..colon].clone()
+    let port = authority[colon + 1..authority.len()].clone()
+    if (host.is_empty()) {
+        return .Err("MILO_NATIVE_BASE_URL is missing a host.")
+    }
+    if (port.contains(":")) {
+        return .Err("MILO_NATIVE_BASE_URL IPv6 hosts must be enclosed in brackets.")
+    }
+    if (!parse_valid_port(port)) {
+        return .Err("MILO_NATIVE_BASE_URL has an invalid port \"${port}\".")
+    }
+    .Ok((host, .Some(port)))
+}
+
+pub fn validate_native_base_url(raw: str) -> Result<(str, bool), str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("MILO_NATIVE_BASE_URL is required when MILO_NATIVE_PROVIDER is set.")
+    }
+    if (has_control_or_nul(trimmed) || has_whitespace(trimmed)) {
+        return .Err("MILO_NATIVE_BASE_URL must not contain whitespace or control characters.")
+    }
+    if (trimmed.contains("?") || trimmed.contains("#")) {
+        return .Err("MILO_NATIVE_BASE_URL must not contain a query string or fragment.")
+    }
+
+    let scheme_end = trimmed.find("://") catch {
+        NotFound => {
+            return .Err("MILO_NATIVE_BASE_URL must start with https:// or loopback http://.")
+        }
+    }
+    let scheme = ascii_lower_str(trimmed[0..scheme_end])
+    let is_http = if (scheme == "https") {
+        false
+    } else if (scheme == "http") {
+        true
+    } else {
+        return .Err("Unsupported scheme \"${scheme}\" in MILO_NATIVE_BASE_URL. Use https:// or loopback http://.")
+    }
+
+    let after_scheme = trimmed[scheme_end + 3..trimmed.len()]
+    let path_start = after_scheme.find("/") catch {
+        NotFound => after_scheme.len()
+    }
+    let authority = after_scheme[0..path_start].clone()
+    let path = after_scheme[path_start..after_scheme.len()]
+    let (host, port) = split_authority_host_port(authority)?
+
+    if (is_http && !is_loopback_host(host)) {
+        return .Err("Plain HTTP in MILO_NATIVE_BASE_URL is only allowed on loopback hosts (localhost, 127.0.0.1, [::1]). Use https:// for remote endpoints.")
+    }
+
+    let normalized_host = if (host.contains(":")) { "[${host}]" } else { host }
+    let normalized = match (port) {
+        .Some(p) => "${scheme}://${normalized_host}:${p}${path}"
+        .None => "${scheme}://${normalized_host}${path}"
+    }
+    .Ok((strip_trailing_slashes(normalized), is_http))
+}
+
+fn parse_provider_kind(raw: str) -> Result<NativeProviderKind, str> {
+    if (raw == "openai") {
+        .Ok(.OpenAI)
+    } else if (raw == "anthropic") {
+        .Ok(.Anthropic)
+    } else if (raw == "responses") {
+        .Ok(.Responses)
+    } else {
+        .Err("Invalid MILO_NATIVE_PROVIDER \"${raw}\". Valid values: openai, anthropic, responses.")
+    }
+}
+
+pub fn resolve_native_config(
+    provider_env: Option<str>,
+    base_url_env: Option<str>,
+    model_env: Option<str>,
+    api_key_env: Option<str>,
+    model_override: Option<str>,
+) -> NativeConfigResult {
+    let raw_provider = match (provider_env) {
+        .Some(v) => v.trim()
+        .None => { return .Disabled }
+    }
+    if (raw_provider.is_empty()) {
+        return .Disabled
+    }
+
+    let provider = match (parse_provider_kind(raw_provider)) {
+        .Ok(p) => p
+        .Err(msg) => { return .Error { message: msg } }
+    }
+
+    let raw_base = match (base_url_env) {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+    let (base_url, is_http) = match (validate_native_base_url(raw_base)) {
+        .Ok(pair) => pair
+        .Err(msg) => { return .Error { message: msg } }
+    }
+
+    let model = match (model_override) {
+        .Some(v) if !v.trim().is_empty() => v.trim()
+        _ => match (model_env) {
+            .Some(v) => v.trim()
+            .None => ""
+        }
+    }
+    if (model.is_empty()) {
+        return .Error {
+            message: "MILO_NATIVE_MODEL is required when MILO_NATIVE_PROVIDER is set.",
+        }
+    }
+    if (has_control_or_nul(model)) {
+        return .Error {
+            message: "MILO_NATIVE_MODEL must not contain control characters.",
+        }
+    }
+
+    let api_key: Option<str> = match (api_key_env) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if (trimmed.is_empty()) {
+                .None
+            } else if (has_control_or_nul(trimmed)) {
+                return .Error {
+                    message: "MILO_NATIVE_API_KEY must not contain control characters.",
+                }
+            } else {
+                .Some(trimmed)
+            }
+        }
+        .None => .None
+    }
+
+    .Enabled {
+        config: NativeConfig {
+            provider,
+            base_url,
+            model,
+            api_key,
+            is_http,
+            tools: empty_native_tool_config(),
+            system_prompt: .None,
+            use_sessions: false,
+            sessions_dir: "",
+            milo_home: "",
+            permission_mode: .Ask,
+            from_milo_config: false,
+        },
+    }
+}
+
+pub fn resolve_native_permission_mode(opts: RunOptions) -> Result<PermissionMode, str> {
+    if (opts.yolo) {
+        return .Ok(.Yolo)
+    }
+    match (opts.mode) {
+        .Some(raw) => parse_permission_mode(raw)
+        .None => .Ok(.Ask)
+    }
+}
+
+pub fn resolve_native_sessions_dir() -> Result<str, str> needs { std.sys.Env } {
+    let home = milo_home_dir()?
+    let base = strip_trailing_slashes_path(home)
+    if (base == "/") {
+        .Ok("/sessions/native")
+    } else {
+        .Ok("${base}/sessions/native")
+    }
+}
+
+pub fn resolve_effective_root_env(
+    root_env: Option<str>,
+    cwd_override: Option<str>,
+    default_cwd: Option<str>,
+) -> Option<str> {
+    match (cwd_override) {
+        .Some(v) if !v.trim().is_empty() => { return .Some(v.trim()) }
+        _ => {}
+    }
+    match (root_env) {
+        .Some(v) if !v.trim().is_empty() => { return .Some(v.trim()) }
+        _ => {}
+    }
+    match (default_cwd) {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim())
+        _ => .None
+    }
+}
+
+pub fn resolve_native_config_with_tools(
+    provider_env: Option<str>,
+    base_url_env: Option<str>,
+    model_env: Option<str>,
+    api_key_env: Option<str>,
+    model_override: Option<str>,
+    tools_env: Option<str>,
+    root_env: Option<str>,
+) -> NativeConfigResult needs { std.sys.Fs } {
+    match (resolve_native_config(provider_env, base_url_env, model_env, api_key_env, model_override)) {
+        .Disabled => .Disabled
+        .Error { message } => .Error { message }
+        .Enabled { config } => {
+            match (resolve_native_tool_config(tools_env, root_env)) {
+                .Ok(tools) => {
+                    let next = config
+                    next.tools = tools
+                    .Enabled { config: next }
+                }
+                .Err(message) => .Error { message }
+            }
+        }
+    }
+}
+
+pub fn validate_native_run_options(opts: RunOptions, from_milo_config: bool) -> Result<(), str> {
+    if (opts.project is .Some(_)) {
+        return .Err("--project is not supported in native mode. Use --cwd or MILO_NATIVE_ROOT for scoped tools.")
+    }
+    if (!from_milo_config && opts.provider is .Some(_)) {
+        return .Err("--provider cannot be combined with MILO_NATIVE_PROVIDER. Use MILO_NATIVE_PROVIDER instead, or use MILO_NATIVE=1 with config.yml.")
+    }
+    if (opts.allow.len() > 0) {
+        return .Err("--allow is not supported in native mode. Use MILO_NATIVE_TOOLS (e.g. readonly, all, read_file,list_dir,write_file,edit_file,glob,grep,shell_command).")
+    }
+    .Ok(())
+}
