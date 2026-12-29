@@ -21,6 +21,7 @@ paired runs with a warmup discarded and medians of the remaining samples.
 11. [x] Memory & context compaction (EN/PT lexical BM25 memory store, `remember`/`recall`, turn-preserving compaction)
 12. [x] MCP stdio JSON-RPC 2.0 client (`~/.milo/mcp.json`, user-declared `readOnly` gating; native runtime ready opt-in via `MILO_NATIVE=1`)
 13. [x] W1 · Native HTTP/SSE API server (`milo-blood serve`, loopback-only REST + SSE)
+14. [x] W2 · Embedded Web Chat UI served by `milo-blood serve` at `GET /` (zero Node/Vite/CDN)
 
 ## Headline deltas (Node baseline vs Blood)
 
@@ -45,6 +46,7 @@ section (local loopback fixtures, warmup discarded).
 | W1 · HTTP/SSE API server (`milo web` vs `serve`) | Startup to listening (ms) | 347.12 | 1.09 | -99.7% (318.5×) |
 | W1 · HTTP/SSE API server (`milo web` vs `serve`) | Idle RSS (MiB) | 103.38 | 3.51 | -96.6% (29.5×) |
 | W1 · HTTP/SSE API server (`milo web` vs `serve`) | Status API latency (ms) | 4.60 | 0.25 | -94.6% (18.4×) |
+| W2 · Web UI payload (`web/dist` vs `GET /`) | Total payload (KiB) | 1129.6 | 61.0 | -94.6% (18.5×) |
 
 ## 2026-12-29 · 01 · One-shot CLI
 
@@ -514,3 +516,23 @@ consistent `{"session": ...}` envelopes. Validation passed `blood check`,
 118 native integration checks (`1.8 MB` release binary). Caveat: Node `milo web`
 also initializes WebSocket, static SPA assets, skills, and device pairing, while
 `milo-blood serve` currently exposes the core REST + SSE agent API only.
+
+## 2026-12-29 · W2 · Embedded Web Chat UI (`GET /`)
+
+| Metric | React + Vite (`web/dist`) | Blood (`milo-blood serve` `GET /`) | Delta |
+| --- | ---: | ---: | ---: |
+| Payload size (bytes) | 1,156,661 | 62,464 | -94.6% (18.5×) |
+| `GET /` serve latency (median of 10, ms) | — | 0.35 | — |
+
+**Scope & validation.** Embeds a self-contained, zero-CDN Web Chat UI
+([native_web_ui.blood](../cli-blood/native_web_ui.blood)) directly inside the
+`1.87 MB` (`1,871,544` bytes) `milo-blood` release binary, served at `GET /`
+with strict CSP, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
+Includes Sessions sidebar, status header (`Ask` / `Auto` / `Unrestricted`),
+XSS-safe Markdown renderer, collapsible tool cards, and streaming SSE via
+`fetch` + `AbortController`. Validation passed `blood check`, `blood lint`
+(0 findings), 112 Blood unit tests, `node --check` on the embedded script, 38
+CLI integration checks, and 123 native integration checks. Caveat: `web/dist`
+covers Milo's full multi-screen React app (GenUI, Email, Routines, Crew,
+Analytics, Settings, FolderInspector), while W2 covers core chat, Sessions,
+Markdown, and tool cards.
