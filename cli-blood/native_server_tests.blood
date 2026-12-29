@@ -1,0 +1,151 @@
+namespace milo_blood
+
+test "parses valid serve flags and defaults" {
+    let cmd = parse_args(["serve"])
+    match (cmd) {
+        .Serve { options } => {
+            assert options.host == "127.0.0.1"
+            assert options.port == 3847
+            assert !options.yolo
+        }
+        _ => { assert false }
+    }
+
+    let custom = parse_args(["serve", "--host", "localhost", "--port", "0", "--allow-origin", "http://127.0.0.1:5173", "--mode", "auto", "-m", "gpt-5"])
+    match (custom) {
+        .Serve { options } => {
+            assert options.host == "localhost"
+            assert options.port == 0
+            assert options.allow_origin == .Some("http://127.0.0.1:5173")
+            assert options.mode == .Some("auto")
+            assert options.model == .Some("gpt-5")
+        }
+        _ => { assert false }
+    }
+}
+
+test "rejects non-loopback serve hosts and invalid ports" {
+    assert parse_args(["serve", "--host", "0.0.0.0"]) is .Error { .. }
+    assert parse_args(["serve", "--host", "192.168.1.5"]) is .Error { .. }
+    assert parse_args(["serve", "--allow-origin", "https://evil.example"]) is .Error { .. }
+    assert parse_args(["serve", "--port", "70000"]) is .Error { .. }
+    assert parse_args(["serve", "--port", "abc"]) is .Error { .. }
+    assert parse_args(["serve", "extra"]) is .Error { .. }
+}
+
+test "parses valid HTTP request heads and rejects malformed ones" {
+    let ok_get = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847")
+    match (ok_get) {
+        .Ok(req) => {
+            assert req.method == "GET"
+            assert req.path == "/api/health"
+            assert req.version == "HTTP/1.1"
+            assert req.content_length == 0
+        }
+        .Err(_) => { assert false }
+    }
+
+    let ok_post = parse_http_request_head("POST /api/sessions/calm-otter-1/message?x=1 HTTP/1.1\r\nHost: localhost:3847\r\nContent-Length: 18")
+    match (ok_post) {
+        .Ok(req) => {
+            assert req.method == "POST"
+            assert req.path == "/api/sessions/calm-otter-1/message"
+            assert req.content_length == 18
+        }
+        .Err(_) => { assert false }
+    }
+
+    let bad_ver = parse_http_request_head("GET /api/health HTTP/2.0\r\nHost: 127.0.0.1")
+    assert bad_ver is .Err(e) && e.status == 400
+
+    let bad_cl = parse_http_request_head("POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: nope")
+    assert bad_cl is .Err(e) && e.status == 400
+
+    let huge_cl = parse_http_request_head("POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2097152")
+    assert huge_cl is .Err(e) && e.status == 413
+
+    let te = parse_http_request_head("POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked")
+    assert te is .Err(e) && e.status == 501
+
+    let bad_hdr = parse_http_request_head("GET /api/health HTTP/1.1\r\nBrokenHeader")
+    assert bad_hdr is .Err(e) && e.status == 400
+
+    let dup_host = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nHost: localhost:3847")
+    assert dup_host is .Err(e) && e.status == 400
+
+    let dup_origin = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: http://127.0.0.1:3847\r\nOrigin: http://localhost:3847")
+    assert dup_origin is .Err(e) && e.status == 400
+
+    assert find_crlf_header_end(std.bytes.of_str("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").view_of()) is .Some(_)
+    assert find_crlf_header_end(std.bytes.of_str("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\n\n").view_of()) is .None
+}
+
+test "enforces loopback Host and Origin security checks" {
+    let .Ok(good_no_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847") else { assert false }
+    assert validate_request_security(good_no_origin, 3847, .None) is .Ok(.None)
+
+    let .Ok(same_port_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: localhost:3847\r\nOrigin: http://127.0.0.1:3847") else { assert false }
+    match (validate_request_security(same_port_origin, 3847, .None)) {
+        .Ok(.Some(o)) => { assert o == "http://127.0.0.1:3847" }
+        _ => { assert false }
+    }
+
+    let .Ok(other_port_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: localhost:3847\r\nOrigin: http://127.0.0.1:5173") else { assert false }
+    assert validate_request_security(other_port_origin, 3847, .None) is .Err(e) && e.status == 403
+    match (validate_request_security(other_port_origin, 3847, .Some("http://127.0.0.1:5173"))) {
+        .Ok(.Some(o)) => { assert o == "http://127.0.0.1:5173" }
+        _ => { assert false }
+    }
+
+    let .Ok(good_v6) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: [::1]:3847\r\nOrigin: http://[::1]:3847") else { assert false }
+    assert validate_request_security(good_v6, 3847, .None) is .Ok(.Some(_))
+
+    let .Ok(bad_host) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: evil.example") else { assert false }
+    assert validate_request_security(bad_host, 3847, .None) is .Err(e) && e.status == 403
+
+    let .Ok(bad_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example") else { assert false }
+    assert validate_request_security(bad_origin, 3847, .None) is .Err(e) && e.status == 403
+
+    assert is_json_content_type("application/json")
+    assert is_json_content_type("APPLICATION/JSON; charset=utf-8")
+    assert !is_json_content_type("text/plain")
+    assert !is_json_content_type("application/json2")
+    assert !is_json_content_type("")
+
+    let resp_204 = format_http_response(204, "No Content", "text/plain", "", .None, "")
+    assert !resp_204.contains("Content-Length")
+}
+
+test "routes API endpoints and rejects invalid methods and paths" {
+    assert match_server_route("GET", "/api/health") is .Health
+    assert match_server_route("POST", "/api/health") is .MethodNotAllowed { .. }
+    assert match_server_route("GET", "/api/status") is .Status
+    assert match_server_route("GET", "/api/sessions") is .ListSessions
+    assert match_server_route("POST", "/api/sessions") is .CreateSession
+    assert match_server_route("DELETE", "/api/sessions") is .MethodNotAllowed { .. }
+    assert match_server_route("OPTIONS", "/api/sessions") is .OptionsPreflight
+    match (match_server_route("GET", "/api/sessions/calm-otter-7")) {
+        .GetSession { id } => { assert id == "calm-otter-7" }
+        _ => { assert false }
+    }
+    match (match_server_route("POST", "/api/sessions/calm-otter-7/message")) {
+        .PostSessionMessage { id } => { assert id == "calm-otter-7" }
+        _ => { assert false }
+    }
+    assert match_server_route("GET", "/api/sessions/calm-otter-7/message") is .MethodNotAllowed { .. }
+    assert match_server_route("GET", "/unknown") is .NotFound
+}
+
+test "formats single-line SSE frames and validates prompt JSON" {
+    let frame = format_sse_event("text-delta", "{\"type\":\"text-delta\",\"delta\":\"hi\"}\n")
+    assert frame == "event: text-delta\ndata: {\"type\":\"text-delta\",\"delta\":\"hi\"}\n\n"
+
+    let paused_frame = format_provider_sse_event(.Paused { message: "limit hit", pause_reason: "max_steps" })
+    assert paused_frame.contains("event: paused\n")
+    assert paused_frame.contains("event: done\n")
+
+    assert parse_message_prompt("{\"prompt\":\"hello\"}") is .Ok("hello")
+    assert parse_message_prompt("{\"prompt\":\"   \"}") is .Err(_)
+    assert parse_message_prompt("{}") is .Err(_)
+    assert parse_message_prompt("not json") is .Err(_)
+}

@@ -1,0 +1,1478 @@
+namespace milo_blood
+
+const SERVER_MAX_HEADER_BYTES: u64 = 65536
+const SERVER_MAX_BODY_BYTES: u64 = 1048576
+const SERVER_READ_TIMEOUT_MS: u64 = 10000
+const SERVER_WRITE_TIMEOUT_MS: u64 = 10000
+const SERVER_RECV_POLL_SLICE_MS: u64 = 100
+const SERVER_NS_PER_MS: u64 = 1000000
+const SERVER_VERSION: str = "0.1.0"
+
+pub struct HttpRequest {
+    method: str
+    target: str
+    path: str
+    version: str
+    headers: Map<str, str>
+    content_length: u64
+    body: str
+}
+
+pub struct HttpParseError {
+    status: u64
+    reason: str
+    message: str
+}
+
+pub enum ServerRoute {
+    OptionsPreflight
+    Health
+    Status
+    ListSessions
+    CreateSession
+    GetSession { id: str }
+    PostSessionMessage { id: str }
+    MethodNotAllowed { allowed: str }
+    NotFound
+}
+
+pub fn resolve_serve_permission_mode(opts: ServeOptions) -> Result<PermissionMode, str> {
+    if (opts.yolo) {
+        return .Ok(.Yolo)
+    }
+    match (opts.mode) {
+        .Some(raw) => parse_permission_mode(raw)
+        .None => .Ok(.Ask)
+    }
+}
+
+fn http_err(status: u64, reason: str, message: str) -> HttpParseError {
+    HttpParseError { status, reason: reason.clone(), message: message.clone() }
+}
+
+fn parse_content_length_value(raw: str) -> Result<u64, HttpParseError> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err(http_err(400, "Bad Request", "Malformed Content-Length header."))
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < trimmed.len()) {
+        let b = trimmed.byte(i)
+        if (b < '0' || b > '9') {
+            return .Err(http_err(400, "Bad Request", "Malformed Content-Length header."))
+        }
+        if (val > 100000000) {
+            return .Err(http_err(413, "Payload Too Large", "Request body exceeds the 1 MiB limit."))
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if (val > SERVER_MAX_BODY_BYTES) {
+        return .Err(http_err(413, "Payload Too Large", "Request body exceeds the 1 MiB limit."))
+    }
+    .Ok(val)
+}
+
+fn extract_request_path(target: str) -> str {
+    let i: u64 = 0
+    while (i < target.len()) {
+        let b = target.byte(i)
+        if (b == '?' || b == '#') {
+            return target[0..i].clone()
+        }
+        i += 1
+    }
+    target.clone()
+}
+
+pub fn parse_http_request_head(head_text: str) -> Result<HttpRequest, HttpParseError> {
+    if (head_text.is_empty()) {
+        return .Err(http_err(400, "Bad Request", "Empty HTTP request."))
+    }
+    let lines = head_text.split("\r\n")
+    if (lines.len() == 0) {
+        return .Err(http_err(400, "Bad Request", "Missing HTTP request line."))
+    }
+    let req_line = lines[0]
+    let parts = req_line.split(" ")
+    if (parts.len() != 3) {
+        return .Err(http_err(400, "Bad Request", "Malformed HTTP request line."))
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+    if (method.is_empty() || has_control_or_nul(method) || has_whitespace(method)) {
+        return .Err(http_err(400, "Bad Request", "Invalid HTTP method."))
+    }
+    if (target.is_empty() || !target.starts_with("/") || has_control_or_nul(target)) {
+        return .Err(http_err(400, "Bad Request", "Invalid HTTP request target."))
+    }
+    if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return .Err(http_err(400, "Bad Request", "Unsupported HTTP version \"${version}\"."))
+    }
+
+    let headers = Map.new<str, str>()
+    let content_length: u64 = 0
+    let saw_content_length = false
+    let saw_host = false
+    let saw_origin = false
+
+    let i: u64 = 1
+    while (i < lines.len()) {
+        let line = lines[i]
+        i += 1
+        if (line.is_empty()) {
+            continue
+        }
+        if (has_control_or_nul(line)) {
+            return .Err(http_err(400, "Bad Request", "Control character in HTTP header."))
+        }
+        let colon_idx: u64 = 0
+        let found_colon = false
+        let j: u64 = 0
+        while (j < line.len()) {
+            if (line.byte(j) == ':') {
+                colon_idx = j
+                found_colon = true
+                break
+            }
+            j += 1
+        }
+        if (!found_colon || colon_idx == 0) {
+            return .Err(http_err(400, "Bad Request", "Malformed HTTP header line."))
+        }
+        let raw_name = line[0..colon_idx]
+        if (has_whitespace(raw_name)) {
+            return .Err(http_err(400, "Bad Request", "Whitespace in HTTP header name."))
+        }
+        let name = ascii_lower_str(raw_name)
+        let value = line[(colon_idx + 1)..line.len()].trim()
+
+        if (name == "transfer-encoding") {
+            return .Err(http_err(501, "Not Implemented", "Transfer-Encoding on request bodies is not supported."))
+        }
+        if (name == "host") {
+            if (saw_host) {
+                return .Err(http_err(400, "Bad Request", "Duplicate Host header."))
+            }
+            saw_host = true
+        }
+        if (name == "origin") {
+            if (saw_origin) {
+                return .Err(http_err(400, "Bad Request", "Duplicate Origin header."))
+            }
+            saw_origin = true
+        }
+        if (name == "content-length") {
+            let parsed_len = parse_content_length_value(value)?
+            if (saw_content_length && parsed_len != content_length) {
+                return .Err(http_err(400, "Bad Request", "Conflicting Content-Length headers."))
+            }
+            content_length = parsed_len
+            saw_content_length = true
+        }
+        headers.insert(name, value)
+    }
+
+    .Ok(HttpRequest {
+        method,
+        target: target.clone(),
+        path: extract_request_path(target),
+        version,
+        headers,
+        content_length,
+        body: "",
+    })
+}
+
+pub fn is_loopback_authority(value: str) -> bool {
+    let trimmed = value.trim()
+    if (trimmed.is_empty() || has_control_or_nul(trimmed) || has_whitespace(trimmed)) {
+        return false
+    }
+    if (trimmed.starts_with("[")) {
+        let close_idx: u64 = 0
+        let found = false
+        let i: u64 = 1
+        while (i < trimmed.len()) {
+            if (trimmed.byte(i) == ']') {
+                close_idx = i
+                found = true
+                break
+            }
+            i += 1
+        }
+        if (!found) {
+            return false
+        }
+        let host = trimmed[1..close_idx]
+        if (host != "::1") {
+            return false
+        }
+        if (close_idx + 1 == trimmed.len()) {
+            return true
+        }
+        if (trimmed.byte(close_idx + 1) != ':') {
+            return false
+        }
+        let port = trimmed[(close_idx + 2)..trimmed.len()]
+        return parse_valid_port(port)
+    }
+
+    let colon_idx: u64 = 0
+    let colons: u64 = 0
+    let j: u64 = 0
+    while (j < trimmed.len()) {
+        if (trimmed.byte(j) == ':') {
+            colon_idx = j
+            colons += 1
+        }
+        j += 1
+    }
+    if (colons > 1) {
+        return false
+    }
+    if (colons == 1) {
+        let host = trimmed[0..colon_idx]
+        let port = trimmed[(colon_idx + 1)..trimmed.len()]
+        let lower = ascii_lower_str(host)
+        (lower == "127.0.0.1" || lower == "localhost") && parse_valid_port(port)
+    } else {
+        let lower = ascii_lower_str(trimmed)
+        lower == "127.0.0.1" || lower == "localhost"
+    }
+}
+
+pub fn is_loopback_origin(origin: str) -> bool {
+    let trimmed = origin.trim()
+    if (trimmed.len() <= 7) {
+        return false
+    }
+    let scheme = ascii_lower_str(trimmed[0..7])
+    if (scheme != "http://") {
+        return false
+    }
+    let rest = trimmed[7..trimmed.len()]
+    if (rest.contains("/") || rest.contains("@") || rest.contains("?") || rest.contains("#")) {
+        return false
+    }
+    is_loopback_authority(rest)
+}
+
+pub fn is_allowed_origin(origin: str, bound_port: u16, extra_allow_origin: Option<str>) -> bool {
+    if (!is_loopback_origin(origin)) {
+        return false
+    }
+    let norm = ascii_lower_str(origin.trim())
+    if (extra_allow_origin is .Some(allowed)) {
+        if (norm == ascii_lower_str(allowed.trim())) {
+            return true
+        }
+    }
+    norm == "http://127.0.0.1:${bound_port}"
+        || norm == "http://localhost:${bound_port}"
+        || norm == "http://[::1]:${bound_port}"
+}
+
+pub fn is_json_content_type(raw: str) -> bool {
+    let trimmed = raw.trim()
+    let semi_idx = trimmed.len()
+    let i: u64 = 0
+    while (i < trimmed.len()) {
+        if (trimmed.byte(i) == ';') {
+            semi_idx = i
+            break
+        }
+        i += 1
+    }
+    let media_type = ascii_lower_str(trimmed[0..semi_idx].trim())
+    media_type == "application/json"
+}
+
+pub fn validate_request_security(req: HttpRequest, bound_port: u16, extra_allow_origin: Option<str>) -> Result<Option<str>, HttpParseError> {
+    let host = req.headers.get_str("host") catch {
+        std.NotFound { .. } => {
+            return .Err(http_err(403, "Forbidden", "Missing Host header."))
+        }
+    }
+    if (!is_loopback_authority(host)) {
+        return .Err(http_err(403, "Forbidden", "Invalid Host header. Only loopback hosts are allowed."))
+    }
+
+    let origin = req.headers.get_str("origin") catch {
+        std.NotFound { .. } => { return .Ok(.None) }
+    }
+    if (!is_allowed_origin(origin, bound_port, extra_allow_origin)) {
+        return .Err(http_err(403, "Forbidden", "Origin rejected. Expected the server origin or --allow-origin."))
+    }
+    .Ok(.Some(origin.clone()))
+}
+
+pub fn match_server_route(method: str, path: str) -> ServerRoute {
+    if (method == "OPTIONS" && path.starts_with("/api/")) {
+        return .OptionsPreflight
+    }
+    if (path == "/api/health") {
+        if (method == "GET") {
+            return .Health
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path == "/api/status") {
+        if (method == "GET") {
+            return .Status
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path == "/api/sessions") {
+        if (method == "GET") {
+            return .ListSessions
+        }
+        if (method == "POST") {
+            return .CreateSession
+        }
+        return .MethodNotAllowed { allowed: "GET, POST, OPTIONS" }
+    }
+    if (path.starts_with("/api/sessions/")) {
+        let rest = path[14..path.len()]
+        if (rest.is_empty()) {
+            return .NotFound
+        }
+        if (rest.ends_with("/message")) {
+            let id_len = rest.len() - 8
+            let id = rest[0..id_len].clone()
+            if (method == "POST") {
+                return .PostSessionMessage { id }
+            }
+            return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+        }
+        if (method == "GET") {
+            return .GetSession { id: rest.clone() }
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    .NotFound
+}
+
+pub fn format_http_response(
+    status: u64,
+    reason: str,
+    content_type: str,
+    body: str,
+    allow_origin: Option<str>,
+    extra_headers: str,
+) -> str {
+    let cors = match (allow_origin) {
+        .Some(origin) => "Access-Control-Allow-Origin: ${origin}\r\nVary: Origin\r\n"
+        .None => ""
+    }
+    let body_headers = if (status == 204) {
+        ""
+    } else {
+        "Content-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\n"
+    }
+    "HTTP/1.1 ${status} ${reason}\r\n${body_headers}X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n${cors}${extra_headers}\r\n${body}"
+}
+
+pub fn format_json_error(status: u64, reason: str, message: str, allow_origin: Option<str>) -> str {
+    let body = "{\"error\":${std.json.encode(message)}}"
+    format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, "")
+}
+
+pub fn format_sse_headers(allow_origin: Option<str>) -> str {
+    let cors = match (allow_origin) {
+        .Some(origin) => "Access-Control-Allow-Origin: ${origin}\r\nVary: Origin\r\n"
+        .None => ""
+    }
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n${cors}\r\n"
+}
+
+fn trim_trailing_newlines(text: str) -> str {
+    let end = text.len()
+    while (end > 0 && (text.byte(end - 1) == '\n' || text.byte(end - 1) == '\r')) {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+pub fn format_sse_event(event_type: str, data_json: str) -> str {
+    let single = trim_trailing_newlines(data_json)
+    "event: ${event_type}\ndata: ${single}\n\n"
+}
+
+pub fn format_provider_sse_event(ev: ProviderEvent) -> str {
+    match (ev) {
+        .TextDelta { .. } => format_sse_event("text-delta", format_agent_event_json(ev))
+        .ToolCall { .. } => format_sse_event("tool-start", format_agent_event_json(ev))
+        .ToolStart { .. } => format_sse_event("tool-start", format_agent_event_json(ev))
+        .ToolEnd { .. } => format_sse_event("tool-end", format_agent_event_json(ev))
+        .Usage { .. } => format_sse_event("usage", format_agent_event_json(ev))
+        .Done { .. } => format_sse_event("done", format_agent_event_json(ev))
+        .Paused { message, pause_reason } => {
+            let paused_json = "{\"type\":\"paused\",\"finishReason\":\"paused\",\"message\":${std.json.encode(message)},\"pauseReason\":${std.json.encode(pause_reason)}}"
+            let done_json = "{\"type\":\"done\",\"finishReason\":\"paused\",\"message\":${std.json.encode(message)},\"pauseReason\":${std.json.encode(pause_reason)}}"
+            "${format_sse_event("paused", paused_json)}${format_sse_event("done", done_json)}"
+        }
+        .Error { .. } => format_sse_event("error", format_agent_event_json(ev))
+    }
+}
+
+pub fn parse_message_prompt(body: str) -> Result<str, str> {
+    let compacted = compact_json(body)?
+    let cursor = std.json.Cursor.new(compacted)
+    let kind = cursor.kind() catch {
+        std.json.Bad { .. } => { return .Err("Request body must be valid JSON.") }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Err("Request body must be a JSON object.") }
+    }
+    let prompt_opt = cursor.opt_str("prompt") catch {
+        std.json.Bad { .. } => { return .Err("Field \"prompt\" must be a string.") }
+    }
+    match (prompt_opt) {
+        .Some(p) => {
+            let trimmed = p.trim()
+            if (trimmed.is_empty()) {
+                return .Err("Field \"prompt\" must be a non-empty string.")
+            }
+            .Ok(trimmed)
+        }
+        .None => .Err("Field \"prompt\" is required.")
+    }
+}
+
+fn format_status_json(config: NativeConfig, mcp_tools: [McpToolEntry]) -> str {
+    let specs = active_native_tool_specs(config.tools)
+    append_mcp_tool_specs(mut specs, mcp_tools)
+    let tools_json = "["
+    let i: u64 = 0
+    while (i < specs.len()) {
+        if (i > 0) {
+            tools_json.push(",")
+        }
+        tools_json.push(std.json.encode(specs[i].name))
+        i += 1
+    }
+    tools_json.push("]")
+    let prov = std.json.encode(provider_name(config.provider))
+    let model = std.json.encode(config.model)
+    let mode_label = std.json.encode(permission_mode_label(config.permission_mode))
+    let sessions_dir = std.json.encode(config.sessions_dir)
+    "{\"provider\":${prov},\"model\":${model},\"permissionMode\":${mode_label},\"tools\":${tools_json},\"sessionsDir\":${sessions_dir}}"
+}
+
+pub fn format_sessions_list_json(summaries: [NativeSessionSummary]) -> str {
+    let out = "{\"sessions\":["
+    let i: u64 = 0
+    while (i < summaries.len()) {
+        if (i > 0) {
+            out.push(",")
+        }
+        let s = summaries[i]
+        out.push("{\"id\":${std.json.encode(s.id)}")
+        match (s.title) {
+            .Some(t) => { out.push(",\"title\":${std.json.encode(t)}") }
+            .None => { out.push(",\"title\":null") }
+        }
+        out.push(",\"createdAt\":${s.created_at},\"updatedAt\":${s.updated_at},\"messageCount\":${s.message_count},\"preview\":${std.json.encode(s.preview)}}")
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
+fn format_session_wrapped_json(session: NativeSession) -> str {
+    let encoded = trim_trailing_newlines(encode_session_json(session))
+    "{\"session\":${encoded}}"
+}
+
+fn remaining_ms_ceil(now_ns: u64, deadline_ns: u64) -> u64 {
+    if (now_ns >= deadline_ns) {
+        return 0
+    }
+    let rem_ns = deadline_ns - now_ns
+    let ms = rem_ns / SERVER_NS_PER_MS
+    if (rem_ns % SERVER_NS_PER_MS > 0) {
+        ms + 1
+    } else {
+        ms
+    }
+}
+
+fn check_shutdown(sig_watcher: view std.sys.SignalWatcher, mut shutdown_requested: bool) -> bool needs { std.sys.Signals } {
+    if (shutdown_requested) {
+        return true
+    }
+    let sig = std.sys.Signals.try_recv(sig_watcher) catch {
+        std.sys.IoError { .. } => .None
+    }
+    if (sig is .Some(_)) {
+        shutdown_requested = true
+        return true
+    }
+    false
+}
+
+fn is_client_disconnected(client_fd: view std.os.Fd) -> bool needs { std.sys.Net, std.os.Libc } {
+    let raw_fd = raw_fd_of(client_fd)
+    let p = std.os.term_poll(raw_fd, std.os.POLLHUP | std.os.POLLERR | std.os.POLLIN, 0)
+    if (p < 0) {
+        return true
+    }
+    if (p == 0) {
+        return false
+    }
+    let probe = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(client_fd, mut probe, 1) catch {
+        err => {
+            if (err.kind is .WouldBlock) {
+                return false
+            }
+            return true
+        }
+    }
+    n == 0
+}
+
+pub fn find_crlf_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    let len = buf.len()
+    let i: u64 = 0
+    while (i + 3 < len) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            return .Some((i, i + 4))
+        }
+        i += 1
+    }
+    .None
+}
+
+fn server_send_all(fd: view std.os.Fd, text: str) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (text.is_empty()) {
+        return true
+    }
+    let tx_vec = std.bytes.of_str(text)
+    let tx = std.bytes.Bytes.from_vec(move tx_vec)
+    let total = tx.len()
+    let sent: u64 = 0
+    let deadline_ns = std.sys.Clock.now() + SERVER_WRITE_TIMEOUT_MS * SERVER_NS_PER_MS
+    let raw_fd = raw_fd_of(fd)
+    while (sent < total) {
+        let n = std.sys.Net.send_from(fd, tx, sent) catch {
+            err => {
+                if (err.kind is .WouldBlock) {
+                    let cur = std.sys.Clock.now()
+                    if (cur >= deadline_ns) {
+                        return false
+                    }
+                    let wait_ms = remaining_ms_ceil(cur, deadline_ns).to_i32()
+                    let p = std.os.term_poll(raw_fd, std.os.POLLOUT, wait_ms)
+                    if (p < 0) {
+                        return false
+                    }
+                    continue
+                }
+                return false
+            }
+        }
+        if (n == 0) {
+            return false
+        }
+        sent += n
+    }
+    true
+}
+
+fn server_recv_into(
+    fd: view std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    max_bytes: u64,
+    deadline_ns: u64,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> Result<u64, HttpParseError> needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let raw_fd = raw_fd_of(fd)
+    loop {
+        if (check_shutdown(sig_watcher, mut shutdown_requested)) {
+            return .Err(http_err(503, "Service Unavailable", "Server is shutting down."))
+        }
+        let cur = std.sys.Clock.now()
+        if (cur >= deadline_ns) {
+            return .Err(http_err(408, "Request Timeout", "Timed out reading HTTP request."))
+        }
+        let rem_ms = remaining_ms_ceil(cur, deadline_ns)
+        let slice_ms = if (rem_ms > SERVER_RECV_POLL_SLICE_MS) { SERVER_RECV_POLL_SLICE_MS } else { rem_ms }
+        let p = std.os.term_poll(raw_fd, std.os.POLLIN, slice_ms.to_i32())
+        if (p < 0) {
+            if (check_shutdown(sig_watcher, mut shutdown_requested)) {
+                return .Err(http_err(503, "Service Unavailable", "Server is shutting down."))
+            }
+            return .Err(http_err(400, "Bad Request", "Socket poll failed."))
+        }
+        if (p == 0) {
+            continue
+        }
+        let n = std.sys.Net.recv_upto(fd, mut buf, max_bytes) catch {
+            err => {
+                if (err.kind is .WouldBlock) {
+                    continue
+                }
+                return .Err(http_err(400, "Bad Request", "Failed reading HTTP request."))
+            }
+        }
+        return .Ok(n)
+    }
+}
+
+fn read_http_request(
+    fd: view std.os.Fd,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> Result<HttpRequest, HttpParseError> needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let raw = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let deadline_ns = std.sys.Clock.now() + SERVER_READ_TIMEOUT_MS * SERVER_NS_PER_MS
+    let head_len: u64 = 0
+    let header_end: u64 = 0
+    let found_headers = false
+
+    while (!found_headers) {
+        if (raw.len() >= SERVER_MAX_HEADER_BYTES) {
+            return .Err(http_err(431, "Request Header Fields Too Large", "HTTP headers exceed the 64 KiB limit."))
+        }
+        chunk.clear()
+        let remaining = SERVER_MAX_HEADER_BYTES - raw.len()
+        let read_cap = if (remaining < 4096) { remaining } else { 4096 }
+        let n = server_recv_into(fd, mut chunk, read_cap, deadline_ns, sig_watcher, mut shutdown_requested)?
+        if (n == 0) {
+            return .Err(http_err(400, "Bad Request", "Incomplete HTTP request headers."))
+        }
+        raw.push_bytes(chunk.view_of())
+        if (find_crlf_header_end(raw.view_of()) is .Some((h_len, b_start))) {
+            head_len = h_len
+            header_end = b_start
+            found_headers = true
+        }
+    }
+
+    let head_bytes = raw.view_of()[0..head_len]
+    let head_text = std.text.from_utf8_slice(head_bytes) catch {
+        _ => { return .Err(http_err(400, "Bad Request", "HTTP request headers must be valid UTF-8.")) }
+    }
+    let req = parse_http_request_head(head_text)?
+
+    let body_buf = std.bytes.Bytes.new()
+    if (header_end < raw.len()) {
+        body_buf.push_bytes(raw.view_of()[header_end..raw.len()])
+    }
+    if (body_buf.len() > req.content_length) {
+        body_buf.truncate(req.content_length)
+    }
+    while (body_buf.len() < req.content_length) {
+        chunk.clear()
+        let rem = req.content_length - body_buf.len()
+        let read_cap = if (rem < 8192) { rem } else { 8192 }
+        let n = server_recv_into(fd, mut chunk, read_cap, deadline_ns, sig_watcher, mut shutdown_requested)?
+        if (n == 0) {
+            return .Err(http_err(400, "Bad Request", "Request body ended before Content-Length bytes were received."))
+        }
+        body_buf.push_bytes(chunk.view_of())
+    }
+
+    req.body = std.text.from_utf8_slice(body_buf.view_of()) catch {
+        _ => { return .Err(http_err(400, "Bad Request", "Request body must be valid UTF-8.")) }
+    }
+    .Ok(req)
+}
+
+fn apply_server_provider_events(
+    events: [ProviderEvent],
+    mut reply_buf: str,
+    mut tool_calls: Vec<ToolCall>,
+    client_fd: view std.os.Fd,
+    mut wrote_any_text: bool,
+) -> Result<(), bool> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    for ev in events {
+        match (ev) {
+            .TextDelta { delta } => {
+                reply_buf.push(delta)
+                wrote_any_text = true
+                if (!server_send_all(client_fd, format_provider_sse_event(.TextDelta { delta: delta.clone() }))) {
+                    return .Err(true)
+                }
+            }
+            .ToolCall { id, name, raw_args } => {
+                tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
+            }
+            .Usage { input_tokens, output_tokens } => {
+                if (!server_send_all(client_fd, format_provider_sse_event(.Usage { input_tokens, output_tokens }))) {
+                    return .Err(true)
+                }
+            }
+            .Error { message } => {
+                if (!server_send_all(client_fd, format_provider_sse_event(.Error { message: message.clone() }))) {
+                    return .Err(true)
+                }
+            }
+            _ => {}
+        }
+    }
+    .Ok(())
+}
+
+priv fn run_server_round_native_http(
+    config: NativeConfig,
+    url: ParsedHttpUrl,
+    body: str,
+    move pool: NativeHttpPool,
+    client_fd: view std.os.Fd,
+    mut wrote_any_text: bool,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let stream = match (native_http_open_stream(
+        move pool,
+        url,
+        config,
+        body,
+        HTTP_DEFAULT_CONNECT_TIMEOUT_MS,
+        HTTP_DEFAULT_IDLE_TIMEOUT_MS,
+        HTTP_DEFAULT_TOTAL_TIMEOUT_MS,
+        true,
+    )) {
+        .Opened { stream } => stream
+        .Failed { pool: next_pool, message } => {
+            return (failed_round_outcome(message, wrote_any_text), next_pool)
+        }
+    }
+
+    let decoder = new_body_http_sse_decoder()
+    let pstate = new_provider_stream_state()
+    let reply_buf = ""
+    let tool_calls: Vec<ToolCall> = []
+
+    loop {
+        if (check_shutdown(sig_watcher, mut shutdown_requested) || is_client_disconnected(client_fd)) {
+            let next_pool = native_http_stream_abort(move stream)
+            return (cancelled_round_outcome(), next_pool)
+        }
+        match (native_http_stream_poll_body(mut stream, 20)) {
+            .Err(msg) => {
+                let next_pool = native_http_stream_abort(move stream)
+                return (failed_round_outcome(msg, wrote_any_text || pstate.wrote_text), next_pool)
+            }
+            .Ok(.Timeout) => {
+                continue
+            }
+            .Ok(.Eof) => {
+                let status_code = stream.decoder.status_code
+                let next_pool = native_http_stream_finish(move stream)
+                if (status_code < 200 || status_code >= 300) {
+                    let body_text = std.text.from_utf8_lossy(decoder.error_body.view_of())
+                    return (
+                        failed_round_outcome(extract_http_error_message(status_code, body_text), wrote_any_text || pstate.wrote_text),
+                        next_pool,
+                    )
+                }
+                let tail_msgs = finish_http_sse(mut decoder)
+                if (decoder.failed) {
+                    return (failed_round_outcome(decoder.error_message, wrote_any_text || pstate.wrote_text), next_pool)
+                }
+                for sm in tail_msgs {
+                    let events = decode_provider_sse(config.provider, sm, mut pstate)
+                    if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text) is .Err(_)) {
+                        return (cancelled_round_outcome(), next_pool)
+                    }
+                    if (pstate.failed) {
+                        return (failed_round_outcome("", wrote_any_text || pstate.wrote_text), next_pool)
+                    }
+                }
+                let outcome = finalize_native_http_outcome(status_code, decoder, mut pstate, reply_buf, mut tool_calls, wrote_any_text)
+                return (outcome, next_pool)
+            }
+            .Ok(.Data { bytes }) => {
+                let status_code = stream.decoder.status_code
+                if (status_code < 200 || status_code >= 300) {
+                    if (decoder.error_body.len() < 16384) {
+                        decoder.error_body.push_bytes(bytes.view_of())
+                    }
+                    continue
+                }
+                let sse_msgs = feed_http_sse(mut decoder, bytes.view_of())
+                if (decoder.failed) {
+                    let next_pool = native_http_stream_abort(move stream)
+                    return (failed_round_outcome(decoder.error_message, wrote_any_text || pstate.wrote_text), next_pool)
+                }
+                for sm in sse_msgs {
+                    let events = decode_provider_sse(config.provider, sm, mut pstate)
+                    if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text) is .Err(_)) {
+                        let next_pool = native_http_stream_abort(move stream)
+                        return (cancelled_round_outcome(), next_pool)
+                    }
+                    if (pstate.failed) {
+                        let next_pool = native_http_stream_abort(move stream)
+                        return (failed_round_outcome("", wrote_any_text || pstate.wrote_text), next_pool)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_server_round(
+    config: NativeConfig,
+    messages: [ChatMessage],
+    tool_specs: [NativeToolSpec],
+    move pool: NativeHttpPool,
+    client_fd: view std.os.Fd,
+    mut wrote_any_text: bool,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let body = build_request_body_with_tools(config, messages, tool_specs)
+    let endpoint = provider_endpoint(config)
+    match (parse_http_url(endpoint)) {
+        .Ok(url) if native_http_supports_scheme(url.is_https) => {
+            return run_server_round_native_http(config, url, body, move pool, client_fd, mut wrote_any_text, sig_watcher, mut shutdown_requested)
+        }
+        _ => {}
+    }
+
+    let child = match (spawn_curl(config, body)) {
+        .Ok(c) => c
+        .Err(msg) => { return (failed_round_outcome(msg, wrote_any_text), pool) }
+    }
+
+    let decoder = new_http_sse_decoder()
+    let pstate = new_provider_stream_state()
+    let reply_buf = ""
+    let tool_calls: Vec<ToolCall> = []
+    let err_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let err_chunk = std.bytes.Bytes.new()
+    let client_gone = false
+    let aborted_early = false
+    let io_failed = false
+    let io_error = ""
+
+    loop {
+        if (check_shutdown(sig_watcher, mut shutdown_requested) || is_client_disconnected(client_fd)) {
+            client_gone = true
+            break
+        }
+        err_chunk.clear()
+        let _en = child.read_stderr_within(mut err_chunk, 0) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if (err_chunk.len() > 0 && err_buf.len() < 16384) {
+            err_buf.push_bytes(err_chunk.view_of())
+        }
+        chunk.clear()
+        let timed_out = false
+        let n = child.read_stdout_within(mut chunk, 20000000) catch {
+            err => {
+                if (err.kind is .TimedOut) {
+                    timed_out = true
+                    0
+                } else {
+                    io_failed = true
+                    io_error = format_curl_io_error(err)
+                    break
+                }
+            }
+        }
+        if (timed_out) {
+            continue
+        }
+        if (n == 0) {
+            break
+        }
+        let sse_msgs = feed_http_sse(mut decoder, chunk.view_of())
+        if (decoder.failed) {
+            child.abort()
+            return (failed_round_outcome(decoder.error_message, wrote_any_text || pstate.wrote_text), pool)
+        }
+        for sm in sse_msgs {
+            let events = decode_provider_sse(config.provider, sm, mut pstate)
+            if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text) is .Err(_)) {
+                client_gone = true
+                break
+            }
+            if (pstate.failed) {
+                aborted_early = true
+                break
+            }
+        }
+        if (client_gone || aborted_early) {
+            break
+        }
+    }
+
+    if (client_gone) {
+        child.abort()
+        return (cancelled_round_outcome(), pool)
+    }
+    if (aborted_early) {
+        child.abort()
+        return (failed_round_outcome("", wrote_any_text || pstate.wrote_text), pool)
+    }
+    if (io_failed) {
+        child.abort()
+        return (failed_round_outcome(io_error, wrote_any_text || pstate.wrote_text), pool)
+    }
+
+    drain_stderr_now(mut child, mut err_buf)
+    let exit_status = child.close_exit() catch {
+        err => {
+            return (failed_round_outcome(format_curl_io_error(err), wrote_any_text || pstate.wrote_text), pool)
+        }
+    }
+    if (decoder.failed) {
+        return (failed_round_outcome(decoder.error_message, wrote_any_text || pstate.wrote_text), pool)
+    }
+    if (decoder.headers_done && (decoder.status_code < 200 || decoder.status_code >= 300)) {
+        let body_text = std.text.from_utf8_lossy(decoder.error_body.view_of())
+        return (failed_round_outcome(extract_http_error_message(decoder.status_code, body_text), wrote_any_text || pstate.wrote_text), pool)
+    }
+    let tail_msgs = finish_http_sse(mut decoder)
+    if (decoder.failed) {
+        return (failed_round_outcome(decoder.error_message, wrote_any_text || pstate.wrote_text), pool)
+    }
+    for sm in tail_msgs {
+        let events = decode_provider_sse(config.provider, sm, mut pstate)
+        if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text) is .Err(_)) {
+            return (cancelled_round_outcome(), pool)
+        }
+        if (pstate.failed) {
+            return (failed_round_outcome("", wrote_any_text || pstate.wrote_text), pool)
+        }
+    }
+    (finalize_round_transport(decoder, exit_status, err_buf, mut pstate, reply_buf, mut tool_calls, wrote_any_text), pool)
+}
+
+fn persist_interrupted_batch(
+    config: NativeConfig,
+    active_session: NativeSession,
+    mut history: Vec<ChatMessage>,
+    results_idx: u64,
+    calls: [ToolCall],
+    from_idx: u64,
+    mut results: Vec<ToolResult>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let j = from_idx
+    while (j < calls.len()) {
+        let rem = calls[j]
+        results.push(ToolResult {
+            id: rem.id.clone(),
+            name: rem.name.clone(),
+            content: "Interrupted before execution: client disconnected.",
+            is_error: true,
+        })
+        j += 1
+    }
+    history[results_idx] = tool_message(results.clone())
+    match (save_active_session(config.sessions_dir, active_session, history.view_of())) {
+        .Ok(_) => {}
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("Failed to save interrupted Session batch: ${msg}")
+        }
+    }
+}
+
+fn handle_post_session_message(
+    config: NativeConfig,
+    session_id: str,
+    body: str,
+    allow_origin: Option<str>,
+    move http_pool: NativeHttpPool,
+    mut mem_store: MemoryStore,
+    mem_path: str,
+    mut mcp_reg: McpRegistry,
+    client_fd: view std.os.Fd,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> NativeHttpPool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    if (!is_valid_session_id(session_id)) {
+        let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${session_id}\".", allow_origin))
+        return http_pool
+    }
+    let prompt = match (parse_message_prompt(body)) {
+        .Ok(p) => p
+        .Err(msg) => {
+            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+            return http_pool
+        }
+    }
+    let active_session = match (session_load(config.sessions_dir, session_id)) {
+        .Ok(s) => s
+        .Err(msg) => {
+            let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
+            let reason = if (status == 404) { "Not Found" } else { "Internal Server Error" }
+            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+            return http_pool
+        }
+    }
+
+    if (!server_send_all(client_fd, format_sse_headers(allow_origin))) {
+        return http_pool
+    }
+
+    let history = clone_chat_history(active_session.messages.view_of())
+    history.push(user_message(prompt))
+
+    let turn_system_prompt = effective_system_prompt(config.system_prompt, mem_store, prompt)
+    let tool_specs = active_native_tool_specs(config.tools)
+    append_mcp_tool_specs(mut tool_specs, mcp_reg.tools.view_of())
+    let budget = default_loop_budget()
+    let perm_store = new_permission_store()
+    let wrote_any_text = false
+    let pool = move http_pool
+
+    loop {
+        maybe_compact_history(mut history, turn_system_prompt)
+        let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
+        let (round, next_pool) = run_server_round(config, req_messages.view_of(), tool_specs.view_of(), move pool, client_fd, mut wrote_any_text, sig_watcher, mut shutdown_requested)
+        pool = next_pool
+        wrote_any_text = round.wrote_text
+
+        if (round.status is .Cancelled) {
+            return pool
+        }
+        if (round.status is .Failed) {
+            if (!round.error_message.is_empty()) {
+                let _ = server_send_all(client_fd, format_provider_sse_event(.Error { message: round.error_message }))
+            }
+            return pool
+        }
+
+        if (round.status is .Incomplete || round.tool_calls.len() == 0) {
+            if (!round.reply_text.is_empty()) {
+                history.push(assistant_message(round.reply_text, []))
+            }
+            match (save_active_session(config.sessions_dir, active_session, history.view_of())) {
+                .Ok(saved) => { active_session = saved }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_provider_sse_event(.Error { message: msg }))
+                    return pool
+                }
+            }
+            let _ = server_send_all(client_fd, format_provider_sse_event(.Done { finish_reason: round.finish_reason }))
+            return pool
+        }
+
+        let calls = normalize_tool_calls(round.tool_calls.view_of())
+        history.push(assistant_message(round.reply_text, calls.clone()))
+        let results_idx = history.len()
+        history.push(tool_message([]))
+        let results: Vec<ToolResult> = []
+        let hit_limit = false
+        let i: u64 = 0
+        while (i < calls.len()) {
+            let call = calls[i]
+            let did_side_effect = false
+            if (!server_send_all(client_fd, format_provider_sse_event(.ToolStart {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                raw_args: call.raw_args.clone(),
+            }))) {
+                persist_interrupted_batch(config, active_session, mut history, results_idx, calls.view_of(), i, mut results)
+                return pool
+            }
+
+            let (res, limited): (ToolExecutionResult, bool) = if (is_memory_tool_name(call.name)) {
+                match (check_native_tool_enabled(config.tools, call.name)) {
+                    .Some(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
+                    .None => match (check_tool_object_args(call.raw_args)) {
+                        .Err(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
+                        .Ok(_) => {
+                            let (tool_res, lim) = execute_memory_and_save(mut mem_store, mem_path, call.name, call.raw_args, mut budget)
+                            if (!tool_res.is_error && call.name != "recall") {
+                                did_side_effect = true
+                            }
+                            (tool_res, lim)
+                        }
+                    }
+                }
+            } else {
+                match (find_mcp_tool(mcp_reg.tools.view_of(), call.name)) {
+                    .Some(mcp_entry) => match (check_tool_object_args(call.raw_args)) {
+                        .Err(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
+                        .Ok(_) => {
+                            let decision = evaluate_mcp_permission(config.permission_mode, perm_store, mcp_entry.remote_tool, call.raw_args)
+                            match (decision) {
+                                .Allow => {
+                                    let (tool_res, lim) = execute_mcp_tool_call(mut mcp_reg, mcp_entry, call.raw_args, mut budget)
+                                    if (!tool_res.is_error && !mcp_entry.remote_tool.is_read_only) {
+                                        did_side_effect = true
+                                    }
+                                    (tool_res, lim)
+                                }
+                                .Deny { reason } => {
+                                    (ToolExecutionResult { content: "Permission denied: ${reason}", is_error: true }, false)
+                                }
+                                .Ask { .. } => {
+                                    let mode_label = permission_mode_label(config.permission_mode)
+                                    (
+                                        ToolExecutionResult {
+                                            content: "MCP tool \"${call.name}\" requires interactive approval in ${mode_label} mode. Restart the server with --yolo to allow it.",
+                                            is_error: true,
+                                        },
+                                        false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .None => match (check_native_tool_enabled(config.tools, call.name)) {
+                        .Some(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
+                        .None => match (check_tool_object_args(call.raw_args)) {
+                            .Err(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
+                            .Ok(_) => {
+                                let decision = evaluate_permission(config.permission_mode, perm_store, call.name, call.raw_args, config.tools.root)
+                                match (decision) {
+                                    .Allow => {
+                                        let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                        if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
+                                            did_side_effect = true
+                                        }
+                                        (tool_res, lim)
+                                    }
+                                    .Deny { reason } => {
+                                        (ToolExecutionResult { content: "Permission denied: ${reason}", is_error: true }, false)
+                                    }
+                                    .Ask { .. } => {
+                                        let mode_label = permission_mode_label(config.permission_mode)
+                                        (
+                                            ToolExecutionResult {
+                                                content: "Tool \"${call.name}\" requires interactive approval in ${mode_label} mode. Restart the server with --mode auto or --yolo to allow it.",
+                                                is_error: true,
+                                            },
+                                            false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (limited) {
+                hit_limit = true
+            }
+            // Persist tool results (and side-effecting/memory writes) before emitting tool-end.
+            results.push(ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                content: res.content.clone(),
+                is_error: res.is_error,
+            })
+            history[results_idx] = tool_message(results.clone())
+            if (did_side_effect) {
+                match (save_active_session(config.sessions_dir, active_session, history.view_of())) {
+                    .Ok(saved) => { active_session = saved }
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_provider_sse_event(.Error { message: msg }))
+                        return pool
+                    }
+                }
+            }
+            if (!server_send_all(client_fd, format_provider_sse_event(.ToolEnd {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                result: res.content,
+                is_error: res.is_error,
+            }))) {
+                persist_interrupted_batch(config, active_session, mut history, results_idx, calls.view_of(), i + 1, mut results)
+                return pool
+            }
+            i += 1
+        }
+
+        match (check_round_pause(mut budget, calls.view_of(), results.view_of(), hit_limit)) {
+            .Paused { reason, message } => {
+                match (save_active_session(config.sessions_dir, active_session, history.view_of())) {
+                    .Ok(saved) => { active_session = saved }
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_provider_sse_event(.Error { message: msg }))
+                        return pool
+                    }
+                }
+                let _ = server_send_all(client_fd, format_provider_sse_event(.Paused { message, pause_reason: reason }))
+                return pool
+            }
+            .Warn => {
+                history.push(user_message(repeat_warning_message()))
+            }
+            .Continue => {}
+        }
+    }
+}
+
+fn handle_client_connection(
+    config: NativeConfig,
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
+    move http_pool: NativeHttpPool,
+    mut mem_store: MemoryStore,
+    mem_path: str,
+    mut mcp_reg: McpRegistry,
+    client_fd: view std.os.Fd,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> NativeHttpPool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    let req = match (read_http_request(client_fd, sig_watcher, mut shutdown_requested)) {
+        .Ok(r) => r
+        .Err(err) => {
+            let _ = server_send_all(client_fd, format_json_error(err.status, err.reason, err.message, .None))
+            return http_pool
+        }
+    }
+    let allow_origin = match (validate_request_security(req, bound_port, extra_allow_origin)) {
+        .Ok(o) => o
+        .Err(err) => {
+            let _ = server_send_all(client_fd, format_json_error(err.status, err.reason, err.message, .None))
+            return http_pool
+        }
+    }
+
+    match (match_server_route(req.method, req.path)) {
+        .OptionsPreflight => {
+            let extra = "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 600\r\n"
+            let _ = server_send_all(client_fd, format_http_response(204, "No Content", "text/plain", "", allow_origin, extra))
+            http_pool
+        }
+        .Health => {
+            let body = "{\"ok\":true,\"runtime\":\"blood\",\"version\":${std.json.encode(SERVER_VERSION)}}"
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            http_pool
+        }
+        .Status => {
+            let body = format_status_json(config, mcp_reg.tools.view_of())
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            http_pool
+        }
+        .ListSessions => {
+            match (session_list(config.sessions_dir)) {
+                .Ok(list_res) => {
+                    let body = format_sessions_list_json(list_res.summaries.view_of())
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            http_pool
+        }
+        .CreateSession => {
+            match (session_create(config.sessions_dir, .None, wall_now_ms())) {
+                .Ok(session) => {
+                    let body = format_session_wrapped_json(session)
+                    let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            http_pool
+        }
+        .GetSession { id } => {
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return http_pool
+            }
+            match (session_load(config.sessions_dir, id)) {
+                .Ok(session) => {
+                    let body = format_session_wrapped_json(session)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
+                    let reason = if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
+            http_pool
+        }
+        .PostSessionMessage { id } => {
+            let ct = req.headers.get_str("content-type") catch {
+                std.NotFound { .. } => {
+                    let _ = server_send_all(client_fd, format_json_error(415, "Unsupported Media Type", "Content-Type must be application/json.", allow_origin))
+                    return http_pool
+                }
+            }
+            if (!is_json_content_type(ct)) {
+                let _ = server_send_all(client_fd, format_json_error(415, "Unsupported Media Type", "Content-Type must be application/json.", allow_origin))
+                return http_pool
+            }
+            handle_post_session_message(config, id, req.body, allow_origin, move http_pool, mut mem_store, mem_path, mut mcp_reg, client_fd, sig_watcher, mut shutdown_requested)
+        }
+        .MethodNotAllowed { allowed } => {
+            let extra = "Allow: ${allowed}\r\n"
+            let body = "{\"error\":\"Method not allowed.\"}"
+            let _ = server_send_all(client_fd, format_http_response(405, "Method Not Allowed", "application/json; charset=utf-8", body, allow_origin, extra))
+            http_pool
+        }
+        .NotFound => {
+            let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Endpoint not found.", allow_origin))
+            http_pool
+        }
+    }
+}
+
+fn bind_addr_for_serve(host: str, port: u16) -> Result<std.sys.SocketAddr, str> {
+    let lower = ascii_lower_str(host)
+    if (lower == "127.0.0.1" || lower == "localhost") {
+        .Ok(std.sys.SocketAddr.localhost(port))
+    } else if (lower == "::1") {
+        .Ok(std.sys.SocketAddr.localhost_v6(port))
+    } else {
+        .Err("Refusing non-loopback --host \"${host}\". Only loopback hosts are allowed: 127.0.0.1, localhost, ::1.")
+    }
+}
+
+fn display_host_for_url(host: str) -> str {
+    if (host == "::1") {
+        "[::1]"
+    } else {
+        host.clone()
+    }
+}
+
+pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.os.Libc } {
+    let addr = match (bind_addr_for_serve(opts.host, opts.port)) {
+        .Ok(a) => a
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 32,
+        v6_only: .None,
+    }) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to bind ${opts.host}:${opts.port}.")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let actual_port = std.sys.Net.local_port(listener) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to inspect bound port.")
+            return 1
+        }
+    }
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to configure non-blocking listener socket.")
+            return 1
+        }
+    }
+
+    let sig_list: Vec<std.sys.Signal> = [.Term, .Int]
+    let sig_watcher = std.sys.Signals.open(sig_list) catch {
+        _ => {
+            std.sys.Stdio.eprintln("Failed to register shutdown signal handlers.")
+            return 1
+        }
+    }
+    defer {
+        std.sys.Signals.close(move sig_watcher) catch {
+            err => {
+                std.sys.Stdio.eprintln("Failed to close signal watcher: ${format_fs_error(err)}")
+            }
+        }
+    }
+
+    let mem_path = if (!config.milo_home.is_empty()) {
+        memory_store_path(config.milo_home)
+    } else {
+        ""
+    }
+    let mem_store = if (!mem_path.is_empty()) {
+        match (memory_load(mem_path)) {
+            .Ok(s) => s
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("Failed to load memory store: ${msg}")
+                return 1
+            }
+        }
+    } else {
+        new_memory_store()
+    }
+
+    let mcp_reg = if (!config.milo_home.is_empty()) {
+        open_mcp_registry(config.milo_home)
+    } else {
+        empty_mcp_registry()
+    }
+    defer close_mcp_registry(move mcp_reg)
+
+    let wi: u64 = 0
+    while (wi < mcp_reg.warnings.len()) {
+        std.sys.Stdio.eprintln(mcp_reg.warnings[wi])
+        wi += 1
+    }
+
+    let http_pool = new_native_http_pool()
+    defer native_http_pool_close(move http_pool)
+
+    let display_host = display_host_for_url(opts.host)
+    std.sys.Stdio.write_out("Milo Blood API listening on http://${display_host}:${actual_port}\n") catch {
+        std.sys.IoError { .. } => { return 1 }
+    }
+
+    let listener_raw_fd = raw_fd_of(listener)
+    let shutdown_requested = false
+    loop {
+        if (check_shutdown(sig_watcher, mut shutdown_requested)) {
+            break
+        }
+
+        let client_fd = std.sys.Net.accept_nonblocking(listener) catch {
+            err => {
+                if (err.kind is .WouldBlock) {
+                    let _p = std.os.term_poll(listener_raw_fd, std.os.POLLIN, 100)
+                    continue
+                }
+                continue
+            }
+        }
+        std.sys.Net.set_nonblocking(client_fd, true) catch {
+            err => {
+                std.sys.Stdio.eprintln("Failed to set client socket non-blocking: ${format_fs_error(err)}")
+                std.sys.Net.close_quiet(move client_fd)
+                continue
+            }
+        }
+        http_pool = handle_client_connection(
+            config,
+            actual_port,
+            opts.allow_origin,
+            move http_pool,
+            mut mem_store,
+            mem_path,
+            mut mcp_reg,
+            client_fd,
+            sig_watcher,
+            mut shutdown_requested,
+        )
+        std.sys.Net.shutdown_write(client_fd) catch {
+            err => {
+                if (!(err.kind is .BrokenPipe)) {
+                    std.sys.Stdio.eprintln("Client socket shutdown warning: ${format_fs_error(err)}")
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move client_fd)
+        if (shutdown_requested) {
+            break
+        }
+    }
+    0
+}
