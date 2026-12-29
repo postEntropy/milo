@@ -17,9 +17,12 @@ pub struct MiloProviderEntry {
 pub struct MiloParsedConfig {
     provider: Option<str>
     model: Option<str>
+    reasoning_effort: Option<str>
+    permission_mode: Option<str>
     system_prompt: Option<str>
     max_tokens: Option<u64>
     max_steps: Option<u64>
+    compaction: Option<CompactionConfig>
     providers: Map<str, MiloProviderEntry>
 }
 
@@ -60,9 +63,12 @@ pub fn empty_milo_parsed_config() -> MiloParsedConfig {
     MiloParsedConfig {
         provider: .None,
         model: .None,
+        reasoning_effort: .None,
+        permission_mode: .None,
         system_prompt: .None,
         max_tokens: .None,
         max_steps: .None,
+        compaction: .None,
         providers: Map.new<str, MiloProviderEntry>(),
     }
 }
@@ -760,6 +766,54 @@ fn mc_json_parse_providers_map(mut r: McJsonReader) -> Result<Map<str, MiloProvi
     }
 }
 
+fn mc_json_parse_compaction(mut r: McJsonReader) -> Result<CompactionConfig, str> {
+    match (mc_json_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("\"compaction\" must be a JSON object") }
+    }
+    let cfg = default_compaction_config()
+    if (mc_json_peek(mut r) is .Some('}')) {
+        r.pos += 1
+        return .Ok(cfg)
+    }
+    loop {
+        let key = mc_json_parse_string(mut r)?
+        match (mc_json_peek(mut r)) {
+            .Some(':') => { r.pos += 1 }
+            _ => { return .Err("expected ':' in \"compaction\"") }
+        }
+        if (key == "contextWindow") {
+            let n = mc_json_parse_u64(mut r)?
+            if (n == 0) {
+                return .Err("\"compaction.contextWindow\" must be greater than zero")
+            }
+            cfg.context_window = n
+        } else if (key == "compactAtPct") {
+            let n = mc_json_parse_u64(mut r)?
+            if (n == 0 || n > 100) {
+                return .Err("\"compaction.compactAtPct\" must be between 1 and 100")
+            }
+            cfg.compact_at_pct = n
+        } else if (key == "keepTurns") {
+            let n = mc_json_parse_u64(mut r)?
+            if (n == 0) {
+                return .Err("\"compaction.keepTurns\" must be greater than zero")
+            }
+            cfg.keep_turns = n
+        } else {
+            mc_json_skip_value(mut r, 1)?
+        }
+        match (mc_json_peek(mut r)) {
+            .Some(',') => { r.pos += 1 }
+            .Some('}') => {
+                r.pos += 1
+                return .Ok(cfg)
+            }
+            _ => { return .Err("expected ',' or '}' in \"compaction\"") }
+        }
+    }
+}
+
 fn mc_parse_config_json(src: str) -> Result<MiloParsedConfig, str> {
     let r = McJsonReader { src: src.clone(), pos: 0 }
     match (mc_json_peek(mut r)) {
@@ -850,6 +904,42 @@ fn mc_parse_config_json(src: str) -> Result<MiloParsedConfig, str> {
                     return .Err("Malformed JSON in config.yml: \"maxSteps\" must be greater than zero.")
                 }
                 cfg.max_steps = .Some(n)
+            }
+        } else if (key == "reasoningEffort") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.reasoning_effort = .Some(match (mc_json_parse_string(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"reasoningEffort\" ${e}.") }
+                })
+            }
+        } else if (key == "permissionMode") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.permission_mode = .Some(match (mc_json_parse_string(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"permissionMode\" ${e}.") }
+                })
+            }
+        } else if (key == "compaction") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.compaction = .Some(match (mc_json_parse_compaction(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                })
             }
         } else if (key == "providers") {
             cfg.providers = match (mc_json_parse_providers_map(mut r)) {
@@ -1197,9 +1287,10 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
     let lines = normalized.split("\n")
     let cfg = empty_milo_parsed_config()
 
-    // Section state: 0 = top, 1 = providers, 2 = provider entry, 3 = headers, 9 = skipping unknown block
+    // Section state: 0 = top, 1 = providers, 2 = provider entry, 3 = headers, 4 = compaction, 9 = skipping unknown block
     let section: u64 = 0
     let providers_indent: u64 = 0
+    let compaction_indent: u64 = 0
     let entry_indent: u64 = 0
     let headers_indent: u64 = 0
     let skip_indent: u64 = 0
@@ -1224,6 +1315,54 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
 
         if (section == 9) {
             if (indent > skip_indent) {
+                idx += 1
+                continue
+            }
+            section = 0
+        }
+
+        if (section == 4) {
+            if (indent > compaction_indent) {
+                let (ck, cv_raw) = mc_yaml_split_kv(content, line_no)?
+                let cc = match (cfg.compaction) {
+                    .Some(existing) => existing
+                    .None => default_compaction_config()
+                }
+                if (ck == "contextWindow") {
+                    if (mc_yaml_parse_scalar(cv_raw, line_no)? is .Some(s)) {
+                        let n = match (mc_parse_u64(s)) {
+                            .Ok(v) => v
+                            .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.contextWindow\" ${e}.") }
+                        }
+                        if (n == 0) {
+                            return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.contextWindow\" must be greater than zero.")
+                        }
+                        cc.context_window = n
+                    }
+                } else if (ck == "compactAtPct") {
+                    if (mc_yaml_parse_scalar(cv_raw, line_no)? is .Some(s)) {
+                        let n = match (mc_parse_u64(s)) {
+                            .Ok(v) => v
+                            .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.compactAtPct\" ${e}.") }
+                        }
+                        if (n == 0 || n > 100) {
+                            return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.compactAtPct\" must be between 1 and 100.")
+                        }
+                        cc.compact_at_pct = n
+                    }
+                } else if (ck == "keepTurns") {
+                    if (mc_yaml_parse_scalar(cv_raw, line_no)? is .Some(s)) {
+                        let n = match (mc_parse_u64(s)) {
+                            .Ok(v) => v
+                            .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.keepTurns\" ${e}.") }
+                        }
+                        if (n == 0) {
+                            return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.keepTurns\" must be greater than zero.")
+                        }
+                        cc.keep_turns = n
+                    }
+                }
+                cfg.compaction = .Some(cc)
                 idx += 1
                 continue
             }
@@ -1377,6 +1516,17 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
                     cfg.max_steps = .None
                 }
             }
+        } else if (key == "reasoningEffort") {
+            cfg.reasoning_effort = mc_yaml_parse_scalar(val_raw, line_no)?
+        } else if (key == "permissionMode") {
+            cfg.permission_mode = mc_yaml_parse_scalar(val_raw, line_no)?
+        } else if (key == "compaction") {
+            if (!val_raw.is_empty()) {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction\" must be a mapping.")
+            }
+            cfg.compaction = .Some(default_compaction_config())
+            compaction_indent = indent
+            section = 4
         } else if (key == "providers") {
             if (!val_raw.is_empty()) {
                 return .Err("Malformed YAML in config.yml (line ${line_no}): \"providers\" must be a mapping.")

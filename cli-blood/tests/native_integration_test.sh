@@ -881,6 +881,34 @@ try:
             status_obj = json.loads(data) if st == 200 else {}
             check("serve status 200", st == 200 and status_obj.get("provider") == "openai" and status_obj.get("model") == "mock-model" and status_obj.get("permissionMode") == "Auto", (st, data))
 
+            st, _, data = api_req("GET", "/api/settings")
+            set_obj = json.loads(data) if st == 200 else {}
+            check("serve settings GET 200", st == 200 and set_obj.get("provider", {}).get("model") == "mock-model" and "apiKey" not in set_obj.get("provider", {}) and "api_key" not in data, (st, data))
+
+            st, hdrs, _ = api_req("DELETE", "/api/settings")
+            check("serve settings DELETE 405", st == 405 and "GET" in hdrs.get("allow", "") and "POST" in hdrs.get("allow", ""), (st, hdrs))
+
+            st, _, data = api_req("POST", "/api/settings", body=json.dumps({"permissionMode": "invalid"}))
+            check("serve settings rejects invalid permissionMode 400", st == 400, (st, data))
+
+            st, _, data = api_req("POST", "/api/settings", body=json.dumps({"tools": {"bogus_tool": True}}))
+            check("serve settings rejects unknown tool 400", st == 400, (st, data))
+
+            st, _, data = api_req("POST", "/api/settings", body=json.dumps({"model": "live-model"}), headers={"Content-Type": "text/plain"})
+            check("serve settings rejects wrong Content-Type 415", st == 415, (st, data))
+
+            st, _, data = api_req("POST", "/api/settings", body=json.dumps({"model": "live-model", "permissionMode": "yolo"}))
+            upd_obj = json.loads(data) if st == 200 else {}
+            check("serve settings POST updates live", st == 200 and upd_obj.get("provider", {}).get("model") == "live-model" and upd_obj.get("permissions", {}).get("label") == "Unrestricted", (st, data))
+
+            st, _, data = api_req("GET", "/api/status")
+            status_after = json.loads(data) if st == 200 else {}
+            check("serve status reflects live settings update", st == 200 and status_after.get("model") == "live-model" and status_after.get("permissionMode") == "Unrestricted", (st, data))
+
+            # Restore model and Auto mode for subsequent SSE tool test.
+            st, _, _ = api_req("POST", "/api/settings", body=json.dumps({"model": "mock-model", "permissionMode": "auto"}))
+            check("serve settings restore ok", st == 200, st)
+
             st, _, data = api_req("GET", "/api/health", headers={"Origin": "https://evil.example"})
             check("serve rejects cross-site Origin with 403", st == 403, (st, data))
 
@@ -914,7 +942,35 @@ try:
             check("serve rejects bare LF header termination with 400", r_bare_lf.startswith("HTTP/1.1 400 "), r_bare_lf[:120])
 
             st, hdrs, _ = api_req("OPTIONS", "/api/sessions", headers={"Origin": own_origin})
-            check("serve 204 OPTIONS omits Content-Length", st == 204 and "content-length" not in hdrs, (st, hdrs))
+            check("serve 204 OPTIONS omits Content-Length and allows DELETE", st == 204 and "content-length" not in hdrs and "DELETE" in hdrs.get("access-control-allow-methods", ""), (st, hdrs))
+
+            # Providers & secrets CRUD (never leak secret values)
+            st, _, data = api_req("GET", "/api/providers")
+            prov_obj = json.loads(data) if st == 200 else {}
+            check("serve providers GET 200", st == 200 and isinstance(prov_obj.get("providers"), list) and len(prov_obj.get("providers", [])) >= 7, (st, data))
+
+            st, _, data = api_req("POST", "/api/secrets/save", body=json.dumps({"provider": "openrouter", "apiKey": "sk-never-echo-xyz"}))
+            check("serve secrets save 200 without echo", st == 200 and "sk-never-echo-xyz" not in data and json.loads(data).get("hasApiKey") is True, (st, data))
+
+            st, _, data = api_req("GET", "/api/settings")
+            check("serve settings never echoes saved secret", st == 200 and "sk-never-echo-xyz" not in data, (st, data[:200]))
+
+            st, _, data = api_req("POST", "/api/secrets/remove", body=json.dumps({"provider": "openrouter"}))
+            check("serve secrets remove 200", st == 200 and json.loads(data).get("removed") is True, (st, data))
+
+            # Memory CRUD: add -> update -> forget
+            st, _, data = api_req("POST", "/api/memory/add", body=json.dumps({"text": "Integration test fact", "category": "semantic", "tags": ["test"]}))
+            mem_add = json.loads(data) if st == 201 else {}
+            mid = mem_add.get("entry", {}).get("id", "")
+            check("serve memory add 201", st == 201 and bool(mid), (st, data))
+
+            st, _, data = api_req("POST", "/api/memory/update", body=json.dumps({"id": mid, "text": "Updated integration fact"}))
+            mem_upd = json.loads(data) if st == 200 else {}
+            check("serve memory update 200", st == 200 and mem_upd.get("entry", {}).get("text") == "Updated integration fact", (st, data))
+
+            st, _, data = api_req("POST", "/api/memory/forget", body=json.dumps({"id": mid}))
+            mem_rm = json.loads(data) if st == 200 else {}
+            check("serve memory forget 200", st == 200 and mem_rm.get("count") == 0, (st, data))
 
             st, _, data = api_req("GET", "/api/sessions/..%2Ffoo")
             check("serve rejects invalid session id with 400", st == 400, (st, data))
@@ -923,6 +979,26 @@ try:
             created = json.loads(data) if st == 201 else {}
             sid = created.get("session", {}).get("id", "")
             check("serve creates session 201", st == 201 and bool(sid), (st, data))
+
+            # Session rename + delete on a scratch session
+            st, _, data = api_req("POST", "/api/sessions")
+            tmp_sid = json.loads(data).get("session", {}).get("id", "") if st == 201 else ""
+            st, _, data = api_req("POST", f"/api/sessions/{tmp_sid}/rename", body=json.dumps({"title": "Renamed Session"}))
+            check("serve renames session 200", st == 200 and json.loads(data).get("session", {}).get("title") == "Renamed Session", (st, data))
+            st, _, data = api_req("DELETE", f"/api/sessions/{tmp_sid}")
+            check("serve deletes session 200", st == 200 and json.loads(data).get("ok") is True, (st, data))
+            st, _, _ = api_req("GET", f"/api/sessions/{tmp_sid}")
+            check("serve deleted session returns 404", st == 404, st)
+
+            # Persist settings across server restart
+            st, _, data = api_req("POST", "/api/settings", body=json.dumps({
+                "reasoningEffort": "high",
+                "systemPrompt": "Stay concise.",
+                "maxTokens": 2048,
+                "maxSteps": 15,
+                "compaction": {"contextWindow": 64000, "compactAtPct": 80, "keepTurns": 6},
+            }))
+            check("serve persists full settings 200", st == 200 and json.loads(data).get("provider", {}).get("reasoningEffort") == "high", (st, data))
 
             st, _, data = api_req("GET", "/api/sessions")
             slist = json.loads(data).get("sessions", []) if st == 200 else []
@@ -975,6 +1051,41 @@ try:
                 check("serve shuts down cleanly and promptly on SIGTERM while socket is stalled", rc == 0 and elapsed < 1.0, (rc, elapsed))
             finally:
                 idle_sock.close()
+
+            # Restart server and verify persisted settings survived restart.
+            srv_proc2 = subprocess.Popen(
+                [BIN, "serve", "--host", "127.0.0.1", "--port", "0", "--mode", "auto"],
+                env=serve_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                startup_line2 = srv_proc2.stdout.readline().strip()
+                url_part2 = startup_line2.split("http://", 1)[1] if "http://" in startup_line2 else ""
+                api_host2, api_port_str2 = url_part2.rsplit(":", 1) if ":" in url_part2 else ("", "0")
+                api_port2 = int(api_port_str2)
+                conn2 = http.client.HTTPConnection(api_host2, api_port2, timeout=10)
+                conn2.request("GET", "/api/settings")
+                resp2 = conn2.getresponse()
+                data2 = resp2.read().decode("utf-8")
+                conn2.close()
+                persisted = json.loads(data2) if resp2.status == 200 else {}
+                check(
+                    "serve persists settings across restart",
+                    resp2.status == 200
+                    and persisted.get("provider", {}).get("reasoningEffort") == "high"
+                    and persisted.get("provider", {}).get("maxTokens") == 2048
+                    and persisted.get("provider", {}).get("maxSteps") == 15
+                    and persisted.get("provider", {}).get("systemPrompt", "").startswith("Stay concise.")
+                    and persisted.get("sessions", {}).get("compaction", {}).get("contextWindow") == 64000
+                    and persisted.get("sessions", {}).get("compaction", {}).get("compactAtPct") == 80
+                    and persisted.get("sessions", {}).get("compaction", {}).get("keepTurns") == 6,
+                    (resp2.status, data2[:300]),
+                )
+            finally:
+                srv_proc2.terminate()
+                srv_proc2.wait(timeout=5)
         finally:
             if srv_proc.poll() is None:
                 srv_proc.kill()

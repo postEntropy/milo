@@ -456,6 +456,64 @@ pub fn memory_remember(
     .Ok((entry, true))
 }
 
+pub fn memory_update(
+    mut store: MemoryStore,
+    id: str,
+    text: str,
+    now_ms: u64,
+) -> Result<MemoryEntry, str> {
+    let cleaned_id = id.trim()
+    if (cleaned_id.is_empty()) {
+        return .Err("Memory id must not be empty.")
+    }
+    let cleaned_text = text.trim()
+    if (cleaned_text.is_empty()) {
+        return .Err("Memory text must not be empty.")
+    }
+    let i: u64 = 0
+    while (i < store.entries.len()) {
+        if (store.entries[i].id == cleaned_id) {
+            let updated = MemoryEntry {
+                id: store.entries[i].id.clone(),
+                text: cleaned_text.clone(),
+                category: store.entries[i].category.clone(),
+                tags: clone_str_vec(store.entries[i].tags.view_of()),
+                created_at: store.entries[i].created_at,
+                updated_at: now_ms,
+            }
+            store.entries[i] = clone_memory_entry(updated)
+            return .Ok(updated)
+        }
+        i += 1
+    }
+    .Err("Memory entry \"${cleaned_id}\" not found.")
+}
+
+pub fn memory_forget(mut store: MemoryStore, id: str) -> Result<MemoryEntry, str> {
+    let cleaned_id = id.trim()
+    if (cleaned_id.is_empty()) {
+        return .Err("Memory id must not be empty.")
+    }
+    let i: u64 = 0
+    while (i < store.entries.len()) {
+        if (store.entries[i].id == cleaned_id) {
+            let removed = clone_memory_entry(store.entries[i])
+            let next: Vec<MemoryEntry> = []
+            let j: u64 = 0
+            while (j < store.entries.len()) {
+                if (j != i) {
+                    next.push(clone_memory_entry(store.entries[j]))
+                }
+                j += 1
+            }
+            store.entries = next
+            return .Ok(removed)
+        }
+        i += 1
+    }
+    .Err("Memory entry \"${cleaned_id}\" not found.")
+}
+
 fn entry_comes_before_scored(
     score_a: u64,
     time_a: u64,
