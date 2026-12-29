@@ -1,0 +1,340 @@
+namespace milo_blood
+
+fn test_has_substr(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if (nlen == 0) { return true }
+    if (nlen > hlen) { return false }
+    let i: u64 = 0
+    while (i + nlen <= hlen) {
+        let j: u64 = 0
+        let matched = true
+        while (j < nlen) {
+            if (haystack.byte(i + j) != needle.byte(j)) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if (matched) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn test_has_ansi(s: str) -> bool {
+    test_has_substr(s, "\x1b[")
+}
+
+// ---- Markdown tests ----
+
+test "renders headings without raw hash markers in color and plain modes" {
+    let md = "# Title\n## Section\n### Detail"
+    let plain = render_markdown_lines(md, 40, false)
+    assert plain.len() == 3
+    assert plain[0] == "Title"
+    assert plain[1] == "Section"
+    assert plain[2] == "Detail"
+
+    let colored = render_markdown_lines(md, 40, true)
+    assert colored.len() == 3
+    assert test_has_ansi(colored[0])
+    assert test_has_substr(colored[0], "196;84;28")
+    assert test_has_substr(colored[0], "Title")
+    assert !test_has_substr(colored[0], "# ")
+    assert test_has_substr(colored[1], "\x1b[1m")
+    assert test_has_substr(colored[1], "Section")
+    assert test_has_substr(colored[2], "Detail")
+}
+
+test "wraps bullet and ordered lists with hanging indents" {
+    let md = "- alpha beta gamma delta\n1. one two three four five"
+    let lines = render_markdown_lines(md, 14, false)
+    assert lines.len() >= 4
+    assert lines[0].starts_with("- ")
+    assert lines[1].starts_with("  ")
+    let ord_idx: u64 = 0
+    let found_ord = false
+    let i: u64 = 0
+    while (i < lines.len()) {
+        if (lines[i].starts_with("1. ")) {
+            ord_idx = i
+            found_ord = true
+            break
+        }
+        i += 1
+    }
+    assert found_ord
+    assert ord_idx + 1 < lines.len()
+    assert lines[ord_idx + 1].starts_with("   ")
+
+    let colored = render_markdown_lines("- item", 20, true)
+    assert colored.len() == 1
+    assert test_has_substr(colored[0], "• ")
+    assert test_has_substr(colored[0], "196;84;28")
+}
+
+test "renders blockquotes and horizontal rules" {
+    let md = "> quoted line that wraps across rows\n---"
+    let plain = render_markdown_lines(md, 20, false)
+    assert plain.len() >= 3
+    assert plain[0].starts_with("> ")
+    assert plain[1].starts_with("> ")
+    assert plain[plain.len() - 1].starts_with("----")
+
+    let colored = render_markdown_lines(md, 20, true)
+    assert test_has_substr(colored[0], "│ ")
+    assert test_has_substr(colored[colored.len() - 1], "─")
+}
+
+test "renders inline bold, italic, code, and links" {
+    let md = "Use `let x = 1`, **bold**, *italic*, and [Milo](https://milo.dev)"
+    let plain = render_markdown_lines(md, 80, false)
+    assert plain.len() == 1
+    assert plain[0] == "Use let x = 1, bold, italic, and Milo (https://milo.dev)"
+    assert !test_has_ansi(plain[0])
+
+    let colored = render_markdown_lines(md, 80, true)
+    assert colored.len() == 1
+    assert test_has_substr(colored[0], "\x1b[1mbold\x1b[22m")
+    assert test_has_substr(colored[0], "\x1b[3mitalic\x1b[23m")
+    assert test_has_substr(colored[0], "let x = 1")
+    assert test_has_substr(colored[0], "Milo")
+    assert test_has_substr(colored[0], "https://milo.dev")
+}
+
+test "keeps unclosed inline markers intact during streaming" {
+    let md = "Typing **partial bold and `open code"
+    let plain = render_markdown_lines(md, 80, false)
+    assert plain.len() == 1
+    assert test_has_substr(plain[0], "**partial bold")
+    assert test_has_substr(plain[0], "`open code")
+}
+
+test "renders fenced code blocks with syntax highlighting and unclosed fences" {
+    let md = "```blood\n// greet\nfn hi() {\n    let n = 42\n    let s = \"ok\"\n}\n```"
+    let colored = render_markdown_lines(md, 40, true)
+    assert colored.len() >= 6
+    assert test_has_substr(colored[0], "blood")
+    assert test_has_substr(colored[0], "48;2;62;58;52m")
+    assert test_has_substr(colored[1], "// greet")
+    assert test_has_substr(colored[2], "\x1b[1mfn\x1b[22m")
+    assert test_has_substr(colored[3], "42")
+    assert test_has_substr(colored[3], "151;108;12")
+    assert test_has_substr(colored[4], "\"ok\"")
+    assert test_has_substr(colored[4], "88;126;32")
+
+    // Unclosed streaming fence should still render cleanly without dropping lines.
+    let streaming = "```python\n# note\ndef run():\n    return \"hi\""
+    let plain = render_markdown_lines(streaming, 40, false)
+    assert plain.len() == 4
+    assert plain[0] == "[python]"
+    assert plain[1] == "  # note"
+    assert plain[2] == "  def run():"
+    assert plain[3] == "      return \"hi\""
+}
+
+test "wraps multi-byte UTF-8 text and respects NO_COLOR without splitting sequences" {
+    let md = "Café naïve 🚀 **über** résumé — done"
+    let plain = render_markdown_lines(md, 14, false)
+    assert plain.len() >= 3
+    for line in plain {
+        assert !test_has_ansi(line)
+        assert char_count(line) <= 14
+    }
+
+    let colored = render_markdown_lines(md, 14, true)
+    assert colored.len() >= 3
+    for line in colored {
+        // Every escape sequence started with ESC must end with 'm' inside the same line.
+        let i: u64 = 0
+        while (i < line.len()) {
+            if (line.byte(i) == 27) {
+                assert i + 1 < line.len()
+                assert line.byte(i + 1) == '['
+                let j = i + 2
+                let closed = false
+                while (j < line.len()) {
+                    if (line.byte(j) == 'm') {
+                        closed = true
+                        i = j + 1
+                        break
+                    }
+                    j += 1
+                }
+                assert closed
+            } else {
+                i = next_char_boundary(line, i)
+            }
+        }
+    }
+}
+
+test "strips untrusted control bytes from markdown input" {
+    let md = "hello \x1b[31mworld\x1b[0m"
+    let plain = render_markdown_lines(md, 40, false)
+    assert plain.len() == 1
+    assert !test_has_ansi(plain[0])
+    assert test_has_substr(plain[0], "hello ")
+    assert test_has_substr(plain[0], "world")
+}
+
+// ---- ScrollViewport tests ----
+
+test "pins scroll viewport to bottom and updates indicator on scroll" {
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while (i < 20) {
+        lines.push("line ${i}")
+        i += 1
+    }
+
+    let vp = new_scroll_viewport()
+    let (v0, ind0) = slice_visible_lines(mut vp, lines, 5)
+    assert v0.len() == 5
+    assert v0[0] == "line 15"
+    assert v0[4] == "line 19"
+    assert ind0 is .AtBottom
+
+    scroll_up(mut vp, 1)
+    let (v1, ind1) = slice_visible_lines(mut vp, lines, 5)
+    assert v1[0] == "line 14"
+    assert v1[4] == "line 18"
+    match (ind1) {
+        .ScrolledUp { lines_below, label } => {
+            assert lines_below == 1
+            assert label == "Scrolled up · 1 line below"
+        }
+        .AtBottom => assert false
+    }
+
+    scroll_up(mut vp, 3)
+    let (v2, ind2) = slice_visible_lines(mut vp, lines, 5)
+    assert v2[0] == "line 11"
+    assert v2[4] == "line 15"
+    match (ind2) {
+        .ScrolledUp { lines_below, label } => {
+            assert lines_below == 4
+            assert label == "Scrolled up · 4 lines below"
+        }
+        .AtBottom => assert false
+    }
+
+    scroll_to_bottom(mut vp)
+    let (v3, ind3) = slice_visible_lines(mut vp, lines, 5)
+    assert v3[4] == "line 19"
+    assert ind3 is .AtBottom
+}
+
+test "clamps scroll viewport offset on page scroll and resize" {
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while (i < 10) {
+        lines.push("row ${i}")
+        i += 1
+    }
+
+    let vp = new_scroll_viewport()
+    scroll_page_up(mut vp, 4)
+    scroll_page_up(mut vp, 4)
+    scroll_page_up(mut vp, 4)
+    let (v0, _) = slice_visible_lines(mut vp, lines, 4)
+    assert v0.len() == 4
+    assert v0[0] == "row 0"
+    assert v0[3] == "row 3"
+    assert vp.offset_from_bottom == 6
+
+    // Terminal grows taller -> offset must clamp safely.
+    let (v1, ind1) = slice_visible_lines(mut vp, lines, 12)
+    assert v1.len() == 10
+    assert vp.offset_from_bottom == 0
+    assert ind1 is .AtBottom
+
+    // Page down past bottom clamps to 0.
+    scroll_page_down(mut vp, 4)
+    assert vp.offset_from_bottom == 0
+}
+
+// ---- PickerState tests ----
+
+fn sample_picker_items() -> Vec<PickerItem> {
+    [
+        PickerItem { id: "disabled-top", label: "Unavailable model", detail: "offline", disabled: true, active: false },
+        PickerItem { id: "claude-opus", label: "Claude Opus", detail: "reasoning", disabled: false, active: false },
+        PickerItem { id: "disabled-mid", label: "Legacy model", detail: "retired", disabled: true, active: false },
+        PickerItem { id: "gemini-flash", label: "Gemini Flash", detail: "fast", disabled: false, active: true },
+        PickerItem { id: "gpt-mini", label: "GPT Mini", detail: "compact", disabled: false, active: false },
+    ]
+}
+
+test "filters picker items case-insensitively and skips disabled items" {
+    let p = new_picker("Model", sample_picker_items())
+    // Initial selection prefers the active enabled item (gemini-flash at index 3).
+    assert p.selected == 3
+
+    // Up should skip disabled-mid (2) and land on claude-opus (1).
+    let a1 = picker_handle_key(mut p, .Up)
+    assert a1 is .Continue
+    assert p.selected == 1
+
+    // Up from claude-opus should NOT land on disabled-top (0).
+    let _ = picker_handle_key(mut p, .Up)
+    assert p.selected == 1
+
+    // Down skips disabled-mid and lands on gemini-flash (3).
+    let _ = picker_handle_key(mut p, .Down)
+    assert p.selected == 3
+
+    let a2 = picker_handle_key(mut p, .Enter)
+    match (a2) {
+        .Selected { id } => assert id == "gemini-flash"
+        _ => assert false
+    }
+}
+
+test "supports typing, backspace, escape, and empty filter state in picker" {
+    let p = new_picker("Sessions", sample_picker_items())
+    let _ = picker_handle_key(mut p, .Char { text: "g" })
+    let _ = picker_handle_key(mut p, .Char { text: "m" })
+    let _ = picker_handle_key(mut p, .Char { text: "n" })
+    let filtered = picker_filtered_indices(p)
+    assert filtered.len() >= 1
+    assert p.items[filtered[0]].id == "gemini-flash"
+
+    let _ = picker_handle_key(mut p, .Backspace)
+    assert p.query == "gm"
+
+    let _ = picker_handle_key(mut p, .Char { text: "zzzz" })
+    assert picker_filtered_indices(p).is_empty()
+    let empty_rows = render_picker(p, 50, 5, false)
+    let saw_empty = false
+    for row in empty_rows {
+        if (test_has_substr(row, "No matching items")) {
+            saw_empty = true
+        }
+    }
+    assert saw_empty
+
+    let esc = picker_handle_key(mut p, .Escape)
+    assert esc is .Cancelled
+}
+
+test "renders picker with filled selection row, single footer, and accent only on pointer" {
+    let p = new_picker("Folder", sample_picker_items())
+    let rows = render_picker(p, 60, 4, true)
+    assert rows.len() >= 4
+    // Footer hint appears once at the end.
+    assert test_has_substr(rows[rows.len() - 1], "↑/↓ select")
+    assert test_has_substr(rows[rows.len() - 1], "Enter confirm")
+    assert test_has_substr(rows[rows.len() - 1], "Esc cancel")
+
+    let accent_rows: u64 = 0
+    for row in rows {
+        if (test_has_substr(row, "196;84;28")) {
+            accent_rows += 1
+        }
+    }
+    assert accent_rows == 1
+}

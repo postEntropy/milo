@@ -1,0 +1,217 @@
+namespace milo_blood
+
+@derive(Copy)
+pub struct StreamState {
+    wrote_text: bool
+    failed: bool
+    aborted: bool
+    verified_failed: bool
+}
+
+pub fn new_stream_state() -> StreamState {
+    StreamState {
+        wrote_text: false,
+        failed: false,
+        aborted: false,
+        verified_failed: false,
+    }
+}
+
+pub struct LineEffect {
+    out_text: str
+    err_text: str
+}
+
+pub enum TuiEvent {
+    Session { id: str }
+    Ignore
+    Invalid { message: str }
+    TextDelta { delta: str }
+    ToolStart { name: str }
+    ToolEnd { name: str, is_error: bool }
+    Error { message: str }
+    Aborted
+    Verification { ok: bool, text: str }
+    TurnEnd { ok: bool, aborted: bool }
+    Done { finish_reason: str, pause_reason: str, pause_message: str }
+}
+
+pub fn encode_prompt_request(text: str) -> str {
+    let encoded = std.json.encode(text)
+    "{\"type\":\"prompt\",\"text\":${encoded}}\n"
+}
+
+pub fn encode_control_request(kind: str) -> str {
+    let encoded = std.json.encode(kind)
+    "{\"type\":${encoded}}\n"
+}
+
+fn no_effect() -> LineEffect {
+    LineEffect { out_text: "", err_text: "" }
+}
+
+pub fn parse_tui_event(raw_line: str, mut state: StreamState) -> TuiEvent {
+    let line = raw_line.trim()
+    if (line.is_empty()) {
+        return .Ignore
+    }
+
+    let cursor = std.json.Cursor.new(line)
+    let event_type = cursor.opt_str("type") catch {
+        std.json.Bad { .. } => {
+            state.failed = true
+            return .Invalid { message: "Invalid JSON event from backend: ${line}" }
+        }
+    }
+
+    let kind = match (event_type) {
+        .Some(t) => t
+        .None => {
+            state.failed = true
+            return .Invalid { message: "Backend event missing \"type\" field: ${line}" }
+        }
+    }
+
+    if (kind == "session") {
+        let id = cursor.opt_str("id") catch {
+            std.json.Bad { .. } => .None
+        }
+        match (id) {
+            .Some(value) if !value.is_empty() => .Session { id: value }
+            _ => {
+                state.failed = true
+                .Invalid { message: "Backend returned an invalid Session id." }
+            }
+        }
+    } else if (kind == "text-delta") {
+        let delta = cursor.opt_str("delta") catch {
+            std.json.Bad { .. } => {
+                state.failed = true
+                return .Invalid { message: "Invalid \"text-delta\" event from backend: ${line}" }
+            }
+        }
+        match (delta) {
+            .Some(d) => {
+                if (d.is_empty()) {
+                    .Ignore
+                } else {
+                    state.wrote_text = true
+                    .TextDelta { delta: d }
+                }
+            }
+            .None => .Ignore
+        }
+    } else if (kind == "tool-start") {
+        let name = cursor.opt_str("name") catch {
+            std.json.Bad { .. } => .None
+        }
+        .ToolStart { name: name ?? "tool" }
+    } else if (kind == "tool-end") {
+        let name = cursor.opt_str("name") catch {
+            std.json.Bad { .. } => .None
+        }
+        let is_error = cursor.opt_bool("isError") catch {
+            std.json.Bad { .. } => .None
+        }
+        .ToolEnd { name: name ?? "tool", is_error: is_error ?? false }
+    } else if (kind == "error") {
+        state.failed = true
+        let msg = cursor.opt_str("message") catch {
+            std.json.Bad { .. } => .None
+        }
+        .Error { message: msg ?? "Backend reported an error." }
+    } else if (kind == "aborted") {
+        state.aborted = true
+        .Aborted
+    } else if (kind == "verification") {
+        let ok = cursor.opt_bool("ok") catch {
+            std.json.Bad { .. } => .None
+        }
+        let text = cursor.opt_str("text") catch {
+            std.json.Bad { .. } => .None
+        }
+        if (ok is .Some(false)) {
+            state.verified_failed = true
+        }
+        .Verification {
+            ok: ok ?? true,
+            text: text ?? "",
+        }
+    } else if (kind == "turn-end") {
+        let ok = cursor.opt_bool("ok") catch {
+            std.json.Bad { .. } => .None
+        }
+        let aborted = cursor.opt_bool("aborted") catch {
+            std.json.Bad { .. } => .None
+        }
+        if (aborted is .Some(true)) {
+            state.aborted = true
+        } else if (ok is .Some(false)) {
+            state.failed = true
+        }
+        .TurnEnd {
+            ok: ok ?? true,
+            aborted: aborted ?? false,
+        }
+    } else if (kind == "done") {
+        let finish_reason = (cursor.opt_str("finishReason") catch {
+            std.json.Bad { .. } => .None
+        }) ?? ""
+        let pause_reason = (cursor.opt_str("pauseReason") catch {
+            std.json.Bad { .. } => .None
+        }) ?? ""
+        let pause_message = (cursor.opt_str("message") catch {
+            std.json.Bad { .. } => .None
+        }) ?? ""
+        .Done { finish_reason, pause_reason, pause_message }
+    } else {
+        .Ignore
+    }
+}
+
+pub fn process_event_line(raw_line: str, json_mode: bool, mut state: StreamState) -> LineEffect {
+    let line = raw_line.trim()
+    if (line.is_empty()) {
+        return no_effect()
+    }
+
+    let event = parse_tui_event(line, mut state)
+    let prefix = if (state.wrote_text && !json_mode) { "\n" } else { "" }
+    if (event is .Invalid { message }) {
+        return LineEffect { out_text: "", err_text: "${prefix}${message}\n" }
+    }
+    if (json_mode) {
+        return LineEffect { out_text: "${line}\n", err_text: "" }
+    }
+    match (event) {
+        .TextDelta { delta } => LineEffect { out_text: delta.clone(), err_text: "" }
+        .Error { message } => LineEffect { out_text: "", err_text: "${prefix}${message}\n" }
+        .Verification { text, .. } if !text.is_empty() => LineEffect { out_text: "", err_text: "${text}\n" }
+        .Done { finish_reason, pause_message, .. } if finish_reason == "paused" && !pause_message.is_empty() => {
+            LineEffect { out_text: "", err_text: "${prefix}${pause_message}\n" }
+        }
+        _ => no_effect()
+    }
+}
+
+pub fn final_exit_code(state: StreamState, child_exit: std.sys.Exit) -> u8 {
+    match (child_exit) {
+        .Code { code } => {
+            if (code != 0) {
+                code
+            } else if (state.failed || state.aborted || state.verified_failed) {
+                1
+            } else {
+                0
+            }
+        }
+        .Signal { number } => {
+            if (number < 128) {
+                128 + number
+            } else {
+                1
+            }
+        }
+        .Unknown => 1
+    }
+}

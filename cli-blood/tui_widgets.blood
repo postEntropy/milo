@@ -1,0 +1,527 @@
+namespace milo_blood
+
+// Milo palette (matches src/gateways/cli/theme.ts and tui_state.blood).
+fn wg_fg_accent() -> str { "\x1b[38;2;196;84;28m" }        // #C4541C (pointer only)
+fn wg_fg_primary() -> str { "\x1b[38;2;232;227;216m" }     // #E8E3D8
+fn wg_fg_secondary() -> str { "\x1b[38;2;80;128;128m" }    // #508080
+fn wg_fg_muted() -> str { "\x1b[38;2;125;115;115m" }       // #7D7373
+fn wg_bg_surface() -> str { "\x1b[48;2;124;117;104m" }     // #7C7568
+fn wg_bg_selected() -> str { "\x1b[48;2;62;58;52m" }       // #3E3A34 filled selection row
+fn wg_reset() -> str { "\x1b[0m" }
+
+fn wg_push_spaces(mut out: str, count: u64) {
+    let i: u64 = 0
+    while (i < count) {
+        out.push(" ")
+        i += 1
+    }
+}
+
+fn wg_ascii_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let len = s.len()
+    while (i < len) {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            out.push(std.text.from_utf8_lossy([b + 32]))
+            i += 1
+        } else {
+            let end = next_char_boundary(s, i)
+            out.push(s[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+// ---- Scrollback viewport ----
+
+@derive(Copy)
+pub struct ScrollViewport {
+    offset_from_bottom: u64
+}
+
+pub enum ScrollIndicator {
+    AtBottom
+    ScrolledUp { lines_below: u64, label: str }
+}
+
+pub fn new_scroll_viewport() -> ScrollViewport {
+    ScrollViewport { offset_from_bottom: 0 }
+}
+
+pub fn scroll_up(mut vp: ScrollViewport, lines: u64) {
+    vp.offset_from_bottom += lines
+}
+
+pub fn scroll_down(mut vp: ScrollViewport, lines: u64) {
+    if (lines >= vp.offset_from_bottom) {
+        vp.offset_from_bottom = 0
+    } else {
+        vp.offset_from_bottom -= lines
+    }
+}
+
+pub fn scroll_page_up(mut vp: ScrollViewport, viewport_height: u64) {
+    let step = if (viewport_height > 1) { viewport_height - 1 } else { 1 }
+    scroll_up(mut vp, step)
+}
+
+pub fn scroll_page_down(mut vp: ScrollViewport, viewport_height: u64) {
+    let step = if (viewport_height > 1) { viewport_height - 1 } else { 1 }
+    scroll_down(mut vp, step)
+}
+
+pub fn scroll_to_bottom(mut vp: ScrollViewport) {
+    vp.offset_from_bottom = 0
+}
+
+pub fn slice_visible_lines(
+    mut vp: ScrollViewport,
+    all_lines: Vec<str>,
+    viewport_height: u64,
+) -> (Vec<str>, ScrollIndicator) {
+    let total = all_lines.len()
+    let max_offset = if (total > viewport_height) { total - viewport_height } else { 0 }
+    if (vp.offset_from_bottom > max_offset) {
+        vp.offset_from_bottom = max_offset
+    }
+
+    let end = total - vp.offset_from_bottom
+    let start = if (end > viewport_height) { end - viewport_height } else { 0 }
+    let visible: Vec<str> = []
+    let i = start
+    while (i < end) {
+        visible.push(all_lines[i].clone())
+        i += 1
+    }
+
+    let indicator: ScrollIndicator = if (vp.offset_from_bottom == 0) {
+        .AtBottom
+    } else {
+        let n = vp.offset_from_bottom
+        let word = if (n == 1) { "line" } else { "lines" }
+        .ScrolledUp {
+            lines_below: n,
+            label: "Scrolled up · ${n} ${word} below",
+        }
+    }
+    (visible, indicator)
+}
+
+// ---- Interactive fuzzy picker ----
+
+pub struct PickerItem {
+    id: str
+    label: str
+    detail: str
+    disabled: bool
+    active: bool
+}
+
+pub struct PickerState {
+    title: str
+    items: Vec<PickerItem>
+    query: str
+    selected: u64
+}
+
+@derive(Eq)
+pub enum PickerAction {
+    Continue
+    Selected { id: str }
+    Cancelled
+}
+
+fn fuzzy_contains_substr(haystack: str, needle: str) -> bool {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if (nlen == 0) { return true }
+    if (nlen > hlen) { return false }
+    let i: u64 = 0
+    while (i + nlen <= hlen) {
+        let j: u64 = 0
+        let matched = true
+        while (j < nlen) {
+            if (haystack.byte(i + j) != needle.byte(j)) {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if (matched) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn fuzzy_is_subsequence(haystack: str, needle: str) -> bool {
+    if (needle.is_empty()) { return true }
+    let hi: u64 = 0
+    let ni: u64 = 0
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    while (hi < hlen && ni < nlen) {
+        let hend = next_char_boundary(haystack, hi)
+        let nend = next_char_boundary(needle, ni)
+        if (haystack[hi..hend] == needle[ni..nend]) {
+            ni = nend
+        }
+        hi = hend
+    }
+    ni >= nlen
+}
+
+// Return score: 2 = substring match, 1 = subsequence match, 0 = no match.
+fn fuzzy_match_score(item: PickerItem, query_lower: str) -> u64 {
+    if (query_lower.is_empty()) {
+        return 2
+    }
+    let label_l = wg_ascii_lower(item.label)
+    let detail_l = wg_ascii_lower(item.detail)
+    if (fuzzy_contains_substr(label_l, query_lower) || fuzzy_contains_substr(detail_l, query_lower)) {
+        return 2
+    }
+    let combined = "${label_l} ${detail_l}"
+    if (fuzzy_is_subsequence(combined, query_lower)) {
+        return 1
+    }
+    0
+}
+
+pub fn picker_filtered_indices(picker: PickerState) -> Vec<u64> {
+    let q = wg_ascii_lower(picker.query.trim())
+    let exact: Vec<u64> = []
+    let subseq: Vec<u64> = []
+    let i: u64 = 0
+    while (i < picker.items.len()) {
+        let score = fuzzy_match_score(picker.items[i], q)
+        if (score == 2) {
+            exact.push(i)
+        } else if (score == 1) {
+            subseq.push(i)
+        }
+        i += 1
+    }
+    for idx in subseq {
+        exact.push(idx)
+    }
+    exact
+}
+
+fn picker_first_enabled(picker: PickerState, filtered: Vec<u64>) -> u64 {
+    let pos: u64 = 0
+    while (pos < filtered.len()) {
+        if (!picker.items[filtered[pos]].disabled) {
+            return pos
+        }
+        pos += 1
+    }
+    0
+}
+
+fn picker_last_enabled(picker: PickerState, filtered: Vec<u64>) -> u64 {
+    if (filtered.is_empty()) {
+        return 0
+    }
+    let pos = filtered.len()
+    while (pos > 0) {
+        pos -= 1
+        if (!picker.items[filtered[pos]].disabled) {
+            return pos
+        }
+    }
+    0
+}
+
+fn picker_snap_selected(mut picker: PickerState) {
+    let filtered = picker_filtered_indices(picker)
+    if (filtered.is_empty()) {
+        picker.selected = 0
+        return
+    }
+    if (picker.selected < filtered.len() && !picker.items[filtered[picker.selected]].disabled) {
+        return
+    }
+    picker.selected = picker_first_enabled(picker, filtered)
+}
+
+pub fn new_picker(title: str, items: Vec<PickerItem>) -> PickerState {
+    let initial: u64 = 0
+    let found_active = false
+    let found_enabled = false
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (!items[i].disabled) {
+            if (!found_enabled) {
+                initial = i
+                found_enabled = true
+            }
+            if (items[i].active && !found_active) {
+                initial = i
+                found_active = true
+            }
+        }
+        i += 1
+    }
+    PickerState {
+        title: title.clone(),
+        items: items.clone(),
+        query: "",
+        selected: initial,
+    }
+}
+
+fn picker_backspace_query(mut picker: PickerState) {
+    if (picker.query.is_empty()) {
+        return
+    }
+    let prev = prev_char_boundary(picker.query, picker.query.len())
+    picker.query = picker.query[0..prev].clone()
+}
+
+fn picker_kill_word_query(mut picker: PickerState) {
+    let len = picker.query.len()
+    if (len == 0) {
+        return
+    }
+    let start = len
+    while (start > 0 && picker.query.byte(start - 1) == ' ') {
+        start -= 1
+    }
+    while (start > 0 && picker.query.byte(start - 1) != ' ') {
+        start = prev_char_boundary(picker.query, start)
+    }
+    picker.query = picker.query[0..start].clone()
+}
+
+pub fn picker_handle_key(mut picker: PickerState, ev: KeyEvent) -> PickerAction {
+    match (ev) {
+        .Escape | .CtrlC => .Cancelled
+        .Up => {
+            let filtered = picker_filtered_indices(picker)
+            if (filtered.is_empty()) {
+                return .Continue
+            }
+            let pos = if (picker.selected < filtered.len()) { picker.selected } else { filtered.len() - 1 }
+            while (pos > 0) {
+                pos -= 1
+                if (!picker.items[filtered[pos]].disabled) {
+                    picker.selected = pos
+                    break
+                }
+            }
+            .Continue
+        }
+        .Down => {
+            let filtered = picker_filtered_indices(picker)
+            if (filtered.is_empty()) {
+                return .Continue
+            }
+            let pos = if (picker.selected < filtered.len()) { picker.selected } else { 0 }
+            let next = pos + 1
+            while (next < filtered.len()) {
+                if (!picker.items[filtered[next]].disabled) {
+                    picker.selected = next
+                    break
+                }
+                next += 1
+            }
+            .Continue
+        }
+        .Home | .CtrlA => {
+            let filtered = picker_filtered_indices(picker)
+            picker.selected = picker_first_enabled(picker, filtered)
+            .Continue
+        }
+        .End | .CtrlE => {
+            let filtered = picker_filtered_indices(picker)
+            picker.selected = picker_last_enabled(picker, filtered)
+            .Continue
+        }
+        .Enter => {
+            let filtered = picker_filtered_indices(picker)
+            if (picker.selected < filtered.len()) {
+                let item = picker.items[filtered[picker.selected]]
+                if (!item.disabled) {
+                    return .Selected { id: item.id.clone() }
+                }
+            }
+            .Continue
+        }
+        .Backspace => {
+            picker_backspace_query(mut picker)
+            picker_snap_selected(mut picker)
+            .Continue
+        }
+        .CtrlU => {
+            picker.query = ""
+            picker_snap_selected(mut picker)
+            .Continue
+        }
+        .CtrlW => {
+            picker_kill_word_query(mut picker)
+            picker_snap_selected(mut picker)
+            .Continue
+        }
+        .Char { text } => {
+            picker.query.push(text)
+            picker.selected = 0
+            picker_snap_selected(mut picker)
+            .Continue
+        }
+        _ => .Continue
+    }
+}
+
+pub fn render_picker(
+    picker: PickerState,
+    width: u64,
+    max_rows: u64,
+    use_color: bool,
+) -> Vec<str> {
+    let safe_w = if (width < 12) { 12 } else { width }
+    let list_cap = if (max_rows < 1) { 1 } else { max_rows }
+    let out: Vec<str> = []
+
+    // Header row (title)
+    let title = truncate_chars(picker.title, safe_w - 2)
+    if (use_color) {
+        let row = " "
+        row.push("\x1b[1m")
+        row.push(title)
+        row.push(wg_reset())
+        out.push(row)
+    } else {
+        out.push(" ${title}")
+    }
+
+    // Filter input bar (filled surface, no outlined border)
+    let query_text = if (picker.query.is_empty()) {
+        "Type to filter…"
+    } else {
+        picker.query.clone()
+    }
+    let query_shown = truncate_chars(query_text, if (safe_w > 5) { safe_w - 5 } else { 1 })
+    if (use_color) {
+        let qrow = wg_bg_surface()
+        qrow.push(wg_fg_primary())
+        qrow.push(" / ")
+        qrow.push(query_shown)
+        let vw = 3 + char_count(query_shown)
+        if (safe_w > vw) {
+            wg_push_spaces(mut qrow, safe_w - vw)
+        }
+        qrow.push(wg_reset())
+        out.push(qrow)
+    } else {
+        out.push(" / ${query_shown}")
+    }
+
+    // Filtered items window
+    let filtered = picker_filtered_indices(picker)
+    if (filtered.is_empty()) {
+        let empty = " No matching items"
+        if (use_color) {
+            let row = wg_fg_muted()
+            row.push(truncate_chars(empty, safe_w))
+            row.push(wg_reset())
+            out.push(row)
+        } else {
+            out.push(truncate_chars(empty, safe_w))
+        }
+    } else {
+        let sel = if (picker.selected < filtered.len()) { picker.selected } else { 0 }
+        let start: u64 = 0
+        if (sel >= list_cap) {
+            start = sel - list_cap + 1
+        }
+        let end = start + list_cap
+        if (end > filtered.len()) {
+            end = filtered.len()
+        }
+
+        let pos = start
+        while (pos < end) {
+            let item = picker.items[filtered[pos]]
+            let is_selected = pos == sel && !item.disabled
+            let pointer_plain = if (is_selected) { "❯ " } else { "  " }
+            let active_mark = if (item.active) { " (current)" } else { "" }
+            let label_part = "${item.label}${active_mark}"
+            let detail_part = if (item.detail.is_empty()) { "" } else { " · ${item.detail}" }
+            let avail_text = if (safe_w > 3) { safe_w - 3 } else { 1 }
+            let combined = truncate_chars("${label_part}${detail_part}", avail_text)
+
+            if (use_color) {
+                let row = ""
+                if (is_selected) {
+                    row.push(wg_bg_selected())
+                    row.push(" ")
+                    row.push(wg_fg_accent())
+                    row.push("❯ ")
+                    row.push(wg_fg_primary())
+                    row.push("\x1b[1m")
+                    row.push(combined)
+                    row.push("\x1b[22m")
+                    let vw = 3 + char_count(combined)
+                    if (safe_w > vw) {
+                        wg_push_spaces(mut row, safe_w - vw)
+                    }
+                    row.push(wg_reset())
+                } else if (item.disabled) {
+                    row.push(wg_fg_muted())
+                    row.push(" ")
+                    row.push(pointer_plain)
+                    row.push(combined)
+                    row.push(wg_reset())
+                } else {
+                    row.push(" ")
+                    row.push(pointer_plain)
+                    if (item.active) {
+                        row.push(wg_fg_secondary())
+                        row.push(truncate_chars(label_part, avail_text))
+                        if (!detail_part.is_empty()) {
+                            let used = char_count(truncate_chars(label_part, avail_text))
+                            if (avail_text > used) {
+                                row.push(wg_fg_muted())
+                                row.push(truncate_chars(detail_part, avail_text - used))
+                            }
+                        }
+                        row.push(wg_reset())
+                    } else {
+                        row.push(truncate_chars(label_part, avail_text))
+                        if (!detail_part.is_empty()) {
+                            let used = char_count(truncate_chars(label_part, avail_text))
+                            if (avail_text > used) {
+                                row.push(wg_fg_muted())
+                                row.push(truncate_chars(detail_part, avail_text - used))
+                                row.push(wg_reset())
+                            }
+                        }
+                    }
+                }
+                out.push(row)
+            } else {
+                let plain = " ${pointer_plain}${combined}"
+                out.push(plain)
+            }
+            pos += 1
+        }
+    }
+
+    // Single-line footer hint (explained once, never repeated per row)
+    let footer = truncate_chars(" ↑/↓ select · Enter confirm · Esc cancel", safe_w)
+    if (use_color) {
+        let frow = wg_fg_muted()
+        frow.push(footer)
+        frow.push(wg_reset())
+        out.push(frow)
+    } else {
+        out.push(footer)
+    }
+
+    out
+}

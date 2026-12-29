@@ -1,0 +1,1003 @@
+namespace milo_blood
+
+test "parses help and version flags" {
+    assert parse_args([]) is .Help
+    assert parse_args(["--help"]) is .Help
+    assert parse_args(["-h"]) is .Help
+    assert parse_args(["--version"]) is .Version
+    assert parse_args(["-v"]) is .Version
+    assert parse_args(["version"]) is .Version
+    assert parse_args(["run", "--help"]) is .RunHelp
+    assert parse_args(["run", "-h"]) is .RunHelp
+}
+
+test "rejects unknown commands and flags with valid options" {
+    let bad_cmd = parse_args(["bogus"])
+    let .Error { message: msg1 } = bad_cmd else { assert false }
+    assert msg1.contains("Valid commands")
+
+    let bad_flag = parse_args(["run", "--nope", "hi"])
+    let .Error { message: msg2 } = bad_flag else { assert false }
+    assert msg2.contains("Valid flags")
+
+    let bad_mode = parse_args(["run", "--mode", "invalid", "hi"])
+    let .Error { message: msg3 } = bad_mode else { assert false }
+    assert msg3.contains("ask, auto, yolo")
+
+    let missing_val = parse_args(["run", "--model"])
+    let .Error { message: msg4 } = missing_val else { assert false }
+    assert msg4.contains("Missing value for --model")
+
+    let conflict = parse_args(["run", "--project", "app", "--cwd", "/tmp", "hi"])
+    let .Error { message: msg5 } = conflict else { assert false }
+    assert msg5.contains("not both")
+}
+
+test "resolves backend executable from MILO_BACKEND" {
+    assert resolve_backend(.None) == "milo"
+    assert resolve_backend(.Some("")) == "milo"
+    assert resolve_backend(.Some("   ")) == "milo"
+    assert resolve_backend(.Some("  /opt/milo/bin/milo  ")) == "/opt/milo/bin/milo"
+}
+
+test "builds backend argv with run --json and forwarded flags" {
+    let cmd = parse_args([
+        "run",
+        "--yolo",
+        "--continue",
+        "--session", "s-1",
+        "--cwd", "/work/repo",
+        "--provider", "openai",
+        "-m", "gpt-5",
+        "--mode", "auto",
+        "--allow", "read, write",
+        "hello", "world",
+    ])
+    let .Run { options } = cmd else { assert false }
+    let argv = build_backend_args(options)
+    assert argv.len() == 17
+    assert argv[0] == "run"
+    assert argv[1] == "--json"
+    assert argv[2] == "--yolo"
+    assert argv[3] == "--continue"
+    assert argv[4] == "--session"
+    assert argv[5] == "s-1"
+    assert argv[6] == "--cwd"
+    assert argv[7] == "/work/repo"
+    assert argv[8] == "--provider"
+    assert argv[9] == "openai"
+    assert argv[10] == "--model"
+    assert argv[11] == "gpt-5"
+    assert argv[12] == "--mode"
+    assert argv[13] == "auto"
+    assert argv[14] == "--allow"
+    assert argv[15] == "read,write"
+    assert argv[16] == "hello world"
+}
+
+test "accepts prompt starting with dash after double dash" {
+    let cmd = parse_args(["run", "--", "--not-a-flag", "value"])
+    let .Run { options } = cmd else { assert false }
+    assert options.prompt == "--not-a-flag value"
+    assert build_backend_args(options)[2] == " --not-a-flag value"
+}
+
+test "streams text deltas and ignores non-text events in plain mode" {
+    let state = new_stream_state()
+
+    let e0 = process_event_line("{\"type\":\"tool-start\",\"id\":\"1\",\"name\":\"ls\",\"args\":{}}", false, mut state)
+    assert e0.out_text == ""
+    assert e0.err_text == ""
+    assert !state.wrote_text
+
+    let e1 = process_event_line("{\"type\":\"text-delta\",\"delta\":\"Hello, \"}", false, mut state)
+    assert e1.out_text == "Hello, "
+    assert e1.err_text == ""
+    assert state.wrote_text
+
+    let e2 = process_event_line("{\"type\":\"text-delta\",\"delta\":\"world!\"}", false, mut state)
+    assert e2.out_text == "world!"
+    assert e2.err_text == ""
+
+    let e3 = process_event_line("{\"type\":\"done\",\"finishReason\":\"stop\"}", false, mut state)
+    assert e3.out_text == ""
+    assert e3.err_text == ""
+    assert !state.failed
+    assert !state.aborted
+    assert !state.verified_failed
+}
+
+test "tracks error, aborted, and verification outcomes" {
+    let s1 = new_stream_state()
+    let _ = process_event_line("{\"type\":\"text-delta\",\"delta\":\"partial\"}", false, mut s1)
+    let err_eff = process_event_line("{\"type\":\"error\",\"message\":\"boom\"}", false, mut s1)
+    assert err_eff.err_text == "\nboom\n"
+    assert s1.failed
+    assert final_exit_code(s1, .Code { code: 0 }) == 1
+
+    let s2 = new_stream_state()
+    let _ = process_event_line("{\"type\":\"aborted\"}", false, mut s2)
+    assert s2.aborted
+    assert final_exit_code(s2, .Code { code: 0 }) == 1
+
+    let s3 = new_stream_state()
+    let v_ok = process_event_line("{\"type\":\"verification\",\"ok\":true,\"text\":\"checks passed\"}", false, mut s3)
+    assert v_ok.err_text == "checks passed\n"
+    assert !s3.verified_failed
+    assert final_exit_code(s3, .Code { code: 0 }) == 0
+
+    let v_fail = process_event_line("{\"type\":\"verification\",\"ok\":false,\"text\":\"checks failed\"}", false, mut s3)
+    assert v_fail.err_text == "checks failed\n"
+    assert s3.verified_failed
+    assert final_exit_code(s3, .Code { code: 0 }) == 1
+}
+
+test "passes through json lines in json mode while tracking exit state" {
+    let state = new_stream_state()
+    let line = "{\"type\":\"error\",\"message\":\"rate limited\"}"
+    let eff = process_event_line(line, true, mut state)
+    assert eff.out_text == "${line}\n"
+    assert eff.err_text == ""
+    assert state.failed
+    assert final_exit_code(state, .Code { code: 0 }) == 1
+}
+
+test "reports malformed json and missing type field as errors" {
+    let s1 = new_stream_state()
+    let e1 = process_event_line("{not-json", false, mut s1)
+    assert e1.err_text.contains("Invalid JSON event")
+    assert s1.failed
+
+    let s2 = new_stream_state()
+    let e2 = process_event_line("{\"delta\":\"missing type\"}", false, mut s2)
+    assert e2.err_text.contains("missing \"type\" field")
+    assert s2.failed
+}
+
+test "propagates nonzero child exit codes and signals" {
+    let clean = new_stream_state()
+    assert final_exit_code(clean, .Code { code: 0 }) == 0
+    assert final_exit_code(clean, .Code { code: 42 }) == 42
+    assert final_exit_code(clean, .Signal { number: 15 }) == 143
+    assert final_exit_code(clean, .Unknown) == 1
+}
+
+test "launches interactive tui only with no args on tty" {
+    assert should_launch_tui([], true, true)
+    assert !should_launch_tui([], false, true)
+    assert !should_launch_tui([], true, false)
+    assert !should_launch_tui([], false, false)
+    assert !should_launch_tui(["--help"], true, true)
+    assert !should_launch_tui(["run", "hi"], true, true)
+}
+
+test "decodes keyboard events including arrows, ctrl keys, and split escape sequences" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("hi\x1b[D\x1b[C\x1b[A\x1b[B\x1b[H\x1b[F\x1b[3~\x7f\x01\x05\x15\x0b\x17\x03\x04\r")
+    let keys = decode_keys(mut buf, false)
+    assert keys.len() == 17
+    assert keys[0] == .Char { text: "hi" }
+    assert keys[1] == .Left
+    assert keys[2] == .Right
+    assert keys[3] == .Up
+    assert keys[4] == .Down
+    assert keys[5] == .Home
+    assert keys[6] == .End
+    assert keys[7] == .Delete
+    assert keys[8] == .Backspace
+    assert keys[9] == .CtrlA
+    assert keys[10] == .CtrlE
+    assert keys[11] == .CtrlU
+    assert keys[12] == .CtrlK
+    assert keys[13] == .CtrlW
+    assert keys[14] == .CtrlC
+    assert keys[15] == .CtrlD
+    assert keys[16] == .Enter
+    assert buf.len() == 0
+
+    // Incomplete escape sequence stays buffered until next chunk arrives.
+    let split = std.bytes.Bytes.new()
+    split.push_str("\x1b[")
+    let first = decode_keys(mut split, false)
+    assert first.len() == 0
+    assert split.len() == 2
+
+    split.push_str("A")
+    let second = decode_keys(mut split, false)
+    assert second.len() == 1
+    assert second[0] == .Up
+    assert split.len() == 0
+}
+
+test "decodes utf-8 multibyte text and buffers split sequences" {
+    let buf = std.bytes.Bytes.new()
+    let full = std.bytes.of_str("é")
+    assert full.len() == 2
+    buf.push_byte(full[0])
+    let partial = decode_keys(mut buf, false)
+    assert partial.len() == 0
+    assert buf.len() == 1
+
+    buf.push_byte(full[1])
+    let done = decode_keys(mut buf, false)
+    assert done.len() == 1
+    assert done[0] == .Char { text: "é" }
+    assert buf.len() == 0
+}
+
+test "edits input across utf-8 character boundaries and kill commands" {
+    let st = new_tui_state("s-1", "milo", 80, 24)
+    input_insert(mut st, "café bar")
+    assert st.input == "café bar"
+    assert st.cursor == st.input.len()
+
+    // Kill last word ("bar")
+    input_kill_word_back(mut st)
+    assert st.input == "café "
+    // Backspace space and multibyte 'é'
+    input_backspace(mut st)
+    input_backspace(mut st)
+    assert st.input == "caf"
+    input_insert(mut st, "!")
+    assert st.input == "caf!"
+
+    // Move left twice and delete 'f'
+    let _ = tui_handle_key(mut st, .Left)
+    let _ = tui_handle_key(mut st, .Left)
+    let _ = tui_handle_key(mut st, .Delete)
+    assert st.input == "ca!"
+
+    let _ = tui_handle_key(mut st, .Home)
+    input_insert(mut st, "X")
+    assert st.input == "Xca!"
+    let _ = tui_handle_key(mut st, .CtrlK)
+    assert st.input == "X"
+    let _ = tui_handle_key(mut st, .End)
+    input_insert(mut st, "YZ")
+    let _ = tui_handle_key(mut st, .CtrlU)
+    assert st.input == ""
+}
+
+test "walks input history while preserving draft and skipping duplicate consecutive entries" {
+    let st = new_tui_state("s-1", "milo", 80, 24)
+    history_push(mut st, "first")
+    history_push(mut st, "first")
+    history_push(mut st, "second")
+    assert st.history.len() == 2
+
+    input_insert(mut st, "draft")
+    history_prev(mut st)
+    assert st.input == "second"
+    history_prev(mut st)
+    assert st.input == "first"
+    history_prev(mut st)
+    assert st.input == "first"
+    history_next(mut st)
+    assert st.input == "second"
+    history_next(mut st)
+    assert st.input == "draft"
+}
+
+test "handles send, stream deltas, errors, ctrl-c, and slash commands" {
+    let st = new_tui_state("milo-tui-1", "milo", 80, 24)
+
+    // Empty Enter does not send
+    let empty_act = tui_handle_key(mut st, .Enter)
+    assert empty_act is .Redraw
+    assert !st.busy
+
+    // Ctrl+C on empty idle prompt exits immediately
+    let exit_idle = tui_handle_key(mut st, .CtrlC)
+    assert exit_idle is .Exit
+
+    // Non-empty input -> Enter sends prompt
+    input_insert(mut st, "hello milo")
+    let send_act = tui_handle_key(mut st, .Enter)
+    let .SendPrompt { prompt } = send_act else { assert false }
+    assert prompt == "hello milo"
+    assert st.busy
+
+    // Ctrl+C while streaming requests abort
+    let abort_act = tui_handle_key(mut st, .CtrlC)
+    assert abort_act is .AbortTurn
+
+    // Stream events accumulate into one assistant item
+    let stream = new_stream_state()
+    tui_handle_event(mut st, parse_tui_event("{\"type\":\"tool-start\",\"name\":\"read\"}", mut stream))
+    tui_handle_event(mut st, parse_tui_event("{\"type\":\"text-delta\",\"delta\":\"Hi \"}", mut stream))
+    tui_handle_event(mut st, parse_tui_event("{\"type\":\"text-delta\",\"delta\":\"there\"}", mut stream))
+    tui_handle_event(mut st, parse_tui_event("{\"type\":\"done\"}", mut stream))
+    tui_finish_turn(mut st)
+    assert !st.busy
+    assert st.items.len() == 3
+    assert st.items[2].text == "Hi there"
+
+    // Non-empty Ctrl+C clears first, exits on second
+    input_insert(mut st, "typed")
+    assert tui_handle_key(mut st, .CtrlC) is .Redraw
+    assert st.input == ""
+    assert st.exit_armed
+    assert tui_handle_key(mut st, .CtrlC) is .Exit
+
+    // /clear rotates session id, marks pending clear, and resets transcript
+    input_insert(mut st, "/clear")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.session_id.is_empty()
+    assert st.pending_clear
+    assert st.items.len() == 1
+
+    // /exit quits cleanly
+    input_insert(mut st, "/exit")
+    assert tui_handle_key(mut st, .Enter) is .Exit
+}
+
+test "builds persistent stdio args and encodes ndjson requests" {
+    let fresh = build_stdio_args("")
+    assert fresh.len() == 2
+    assert fresh[0] == "run"
+    assert fresh[1] == "--stdio"
+
+    let resumed = build_stdio_args("calm-otter-7")
+    assert resumed.len() == 4
+    assert resumed[0] == "run"
+    assert resumed[1] == "--stdio"
+    assert resumed[2] == "--session"
+    assert resumed[3] == "calm-otter-7"
+
+    let prompt_line = encode_prompt_request("say \"hi\"\nnow")
+    assert prompt_line == "{\"type\":\"prompt\",\"text\":\"say \\\"hi\\\"\\nnow\"}\n"
+    assert encode_control_request("cancel") == "{\"type\":\"cancel\"}\n"
+    assert encode_control_request("clear") == "{\"type\":\"clear\"}\n"
+    assert encode_control_request("shutdown") == "{\"type\":\"shutdown\"}\n"
+}
+
+test "parses session and turn-end events from the persistent stdio core" {
+    let st = new_tui_state("", "milo", 80, 24)
+    let stream = new_stream_state()
+
+    let session_ev = parse_tui_event("{\"type\":\"session\",\"id\":\"calm-otter-7\"}", mut stream)
+    tui_handle_event(mut st, session_ev)
+    assert st.session_id == "calm-otter-7"
+
+    let ok_end = parse_tui_event("{\"type\":\"turn-end\",\"ok\":true,\"aborted\":false}", mut stream)
+    assert ok_end is .TurnEnd { ok: true, aborted: false }
+    assert !stream.failed
+    assert !stream.aborted
+    tui_handle_event(mut st, ok_end)
+
+    let abort_stream = new_stream_state()
+    let abort_end = parse_tui_event("{\"type\":\"turn-end\",\"ok\":false,\"aborted\":true}", mut abort_stream)
+    assert abort_end is .TurnEnd { ok: false, aborted: true }
+    assert abort_stream.aborted
+
+    let fail_stream = new_stream_state()
+    let fail_end = parse_tui_event("{\"type\":\"turn-end\",\"ok\":false,\"aborted\":false}", mut fail_stream)
+    assert fail_end is .TurnEnd { ok: false, aborted: false }
+    assert fail_stream.failed
+}
+
+test "wraps text and renders frame with visible prompt on wide and narrow terminals" {
+    let lines = wrap_text("hello world from milo", 10)
+    assert lines.len() == 3
+    assert lines[0] == "hello"
+    assert lines[1] == "world from"
+    assert lines[2] == "milo"
+
+    let st = new_tui_state("milo-tui-7", "milo", 80, 24)
+    let frame = render_frame(st)
+    assert frame.contains("MILO")
+    assert frame.contains("❯")
+    assert frame.contains("milo-tui-7")
+    assert frame.contains("\x1b[0m")
+
+    // Narrow resize should still render cleanly with prompt and footer
+    assert tui_resize(mut st, 24, 7)
+    let narrow = render_frame(st)
+    assert narrow.contains("❯")
+    assert narrow.contains("MILO")
+}
+
+test "renders backend output without executing embedded terminal commands" {
+    let st = new_tui_state("", "milo", 80, 24)
+    tui_handle_event(mut st, .TextDelta { delta: "Olá\x1b[5i" })
+    let frame = render_frame(st)
+    assert frame.contains("Olá")
+    assert !frame.contains("\x1b[5i")
+}
+
+test "resolves native provider config and enforces loopback http policy" {
+    assert resolve_native_config(.None, .None, .None, .None, .None) is .Disabled
+    assert resolve_native_config(.Some("   "), .None, .None, .None, .None) is .Disabled
+
+    let bad_prov = resolve_native_config(.Some("bedrock"), .Some("https://example.com"), .Some("m1"), .None, .None)
+    let .Error { message: m1 } = bad_prov else { assert false }
+    assert m1.contains("openai, anthropic, responses")
+
+    let missing_url = resolve_native_config(.Some("openai"), .None, .Some("gpt-5"), .None, .None)
+    assert missing_url is .Error { .. }
+
+    let missing_model = resolve_native_config(.Some("openai"), .Some("https://api.openai.com/v1"), .None, .None, .None)
+    assert missing_model is .Error { .. }
+
+    let remote_http = resolve_native_config(.Some("openai"), .Some("http://api.openai.com/v1"), .Some("gpt-5"), .None, .None)
+    let .Error { message: m2 } = remote_http else { assert false }
+    assert m2.contains("loopback")
+
+    let spoof_http = resolve_native_config(.Some("openai"), .Some("http://localhost.evil.com/v1"), .Some("gpt-5"), .None, .None)
+    assert spoof_http is .Error { .. }
+
+    let userinfo = resolve_native_config(.Some("openai"), .Some("https://user:pass@api.openai.com/v1"), .Some("gpt-5"), .None, .None)
+    assert userinfo is .Error { .. }
+
+    let query = resolve_native_config(.Some("openai"), .Some("https://api.openai.com/v1?x=1"), .Some("gpt-5"), .None, .None)
+    assert query is .Error { .. }
+
+    let loopback_v4 = resolve_native_config(.Some("openai"), .Some("http://127.0.0.1:8080/v1///"), .Some("m-env"), .Some("  secret  "), .Some("m-cli"))
+    let .Enabled { config: c1 } = loopback_v4 else { assert false }
+    assert c1.base_url == "http://127.0.0.1:8080/v1"
+    assert c1.model == "m-cli"
+    assert c1.is_http
+    assert c1.api_key == .Some("secret")
+    assert provider_endpoint(c1) == "http://127.0.0.1:8080/v1/chat/completions"
+
+    let loopback_v6 = resolve_native_config(.Some("anthropic"), .Some("http://[::1]:9000/v1/"), .Some("claude"), .None, .None)
+    let .Enabled { config: c2 } = loopback_v6 else { assert false }
+    assert c2.base_url == "http://[::1]:9000/v1"
+    assert c2.is_http
+    assert c2.api_key is .None
+    assert provider_endpoint(c2) == "http://[::1]:9000/v1/messages"
+
+    let https_resp = resolve_native_config(.Some("responses"), .Some("https://api.openai.com/v1"), .Some("gpt-5"), .Some("k"), .None)
+    let .Enabled { config: c3 } = https_resp else { assert false }
+    assert !c3.is_http
+    assert provider_endpoint(c3) == "https://api.openai.com/v1/responses"
+}
+
+test "rejects unsupported flags in native run mode" {
+    let .Run { options: ok_opts } = parse_args(["run", "--json", "-m", "gpt-5", "hi"]) else { assert false }
+    assert validate_native_run_options(ok_opts, false) is .Ok(_)
+
+    let .Run { options: sess_opts } = parse_args(["run", "--session", "s-1", "hi"]) else { assert false }
+    assert validate_native_run_options(sess_opts, false) is .Ok(_)
+
+    let .Run { options: cont_opts } = parse_args(["run", "--continue", "hi"]) else { assert false }
+    assert validate_native_run_options(cont_opts, false) is .Ok(_)
+
+    let .Run { options: yolo_opts } = parse_args(["run", "--yolo", "hi"]) else { assert false }
+    assert validate_native_run_options(yolo_opts, false) is .Ok(_)
+
+    let .Run { options: mode_opts } = parse_args(["run", "--mode", "auto", "hi"]) else { assert false }
+    assert validate_native_run_options(mode_opts, false) is .Ok(_)
+
+    let .Run { options: cwd_opts } = parse_args(["run", "--cwd", "/tmp", "hi"]) else { assert false }
+    assert validate_native_run_options(cwd_opts, false) is .Ok(_)
+
+    let .Run { options: prov_opts } = parse_args(["run", "--provider", "openai", "hi"]) else { assert false }
+    assert validate_native_run_options(prov_opts, false) is .Err(_)
+    assert validate_native_run_options(prov_opts, true) is .Ok(_)
+
+    let .Run { options: proj_opts } = parse_args(["run", "--project", "p1", "hi"]) else { assert false }
+    assert validate_native_run_options(proj_opts, true) is .Err(_)
+
+    let .Run { options: allow_opts } = parse_args(["run", "--allow", "gmail", "hi"]) else { assert false }
+    assert validate_native_run_options(allow_opts, true) is .Err(_)
+}
+
+test "builds provider request bodies and stdin-only curl config" {
+    let msgs: Vec<ChatMessage> = [
+        user_message("hi \"café\" @file"),
+        assistant_message("hello", []),
+        user_message("again"),
+    ]
+    let .Enabled { config: openai } = resolve_native_config(.Some("openai"), .Some("http://127.0.0.1:4000/v1"), .Some("m1"), .Some("tok-123"), .None) else { assert false }
+    let empty_tools: Vec<NativeToolSpec> = []
+    let ob = build_request_body_with_tools(openai, msgs.view_of(), empty_tools.view_of())
+    assert ob.contains("\"stream\":true")
+    assert ob.contains("\"include_usage\":true")
+    assert ob.contains("hi \\\"café\\\" @file")
+
+    let .Ok(cfg) = build_curl_config(openai, ob) else { assert false }
+    assert cfg.contains("proto = \"=http\"")
+    assert cfg.contains("noproxy = \"*\"")
+    assert cfg.contains("Authorization: Bearer tok-123")
+    assert cfg.contains("data-raw = \"")
+    let argv = curl_argv()
+    assert argv[0] == "-q"
+    assert argv.contains("--max-redirs")
+    assert !argv.contains("tok-123")
+
+    let .Enabled { config: anth } = resolve_native_config(.Some("anthropic"), .Some("https://api.anthropic.com/v1"), .Some("claude"), .Some("ak-1"), .None) else { assert false }
+    let ab = build_request_body_with_tools(anth, msgs.view_of(), empty_tools.view_of())
+    assert ab.contains("\"max_tokens\":4096")
+    let .Ok(acfg) = build_curl_config(anth, ab) else { assert false }
+    assert acfg.contains("proto = \"=https\"")
+    assert acfg.contains("anthropic-version: 2023-06-01")
+    assert acfg.contains("x-api-key: ak-1")
+
+    let .Enabled { config: resp } = resolve_native_config(.Some("responses"), .Some("https://api.openai.com/v1"), .Some("gpt-5"), .None, .None) else { assert false }
+    let rb = build_request_body_with_tools(resp, msgs.view_of(), empty_tools.view_of())
+    assert rb.contains("\"input\":[")
+    assert rb.contains("\"type\":\"input_text\"")
+    assert rb.contains("{\"role\":\"assistant\",\"content\":\"hello\"}")
+}
+
+test "decodes fragmented http headers and split multi-byte utf-8 sse chunks" {
+    let dec = new_http_sse_decoder()
+    let part1 = std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r")
+    assert feed_http_sse(mut dec, part1.view_of()).len() == 0
+    assert !dec.headers_done
+
+    let rocket = std.bytes.of_str("🚀")
+    assert rocket.len() == 4
+    let part2 = std.bytes.Bytes.new()
+    part2.push_str("\ndata: {\"type\":\"delta\",\"text\":\"")
+    part2.push_byte(rocket[0])
+    part2.push_byte(rocket[1])
+    assert feed_http_sse(mut dec, part2.view_of()).len() == 0
+    assert dec.headers_done
+    assert dec.status_code == 200
+
+    let part3 = std.bytes.Bytes.new()
+    part3.push_byte(rocket[2])
+    part3.push_byte(rocket[3])
+    part3.push_str("\"}\n\n")
+    let msgs = feed_http_sse(mut dec, part3.view_of())
+    assert msgs.len() == 1
+    assert msgs[0].data.contains("🚀")
+}
+
+test "refuses http redirects and extracts provider error messages" {
+    let dec = new_http_sse_decoder()
+    let redir = std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: https://evil.example/\r\n\r\n")
+    assert feed_http_sse(mut dec, redir.view_of()).len() == 0
+    assert dec.failed
+    assert dec.error_message.contains("302")
+
+    assert extract_http_error_message(401, "{\"error\":{\"message\":\"invalid api key\"}}") == "HTTP 401: invalid api key"
+    assert extract_http_error_message(429, "{\"message\":\"rate limited\"}") == "HTTP 429: rate limited"
+    assert extract_http_error_message(500, "internal boom") == "HTTP 500: internal boom"
+    assert extract_http_error_message(503, "") == "HTTP 503"
+}
+
+test "decodes openai, anthropic, and responses sse streams and catches truncation" {
+    let os = new_provider_stream_state()
+    let o1 = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "{\"choices\":[{\"delta\":{\"content\":\"Olá \"}}]}" }, mut os)
+    assert o1.len() == 1
+    assert o1[0] is .TextDelta { delta: "Olá " }
+    assert finalize_provider_stream_events(mut os) is .Err(_)
+
+    let o2 = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "{\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}" }, mut os)
+    assert o2.len() == 1
+    assert o2[0] is .Usage { input_tokens: 5, output_tokens: 3 }
+    let o3 = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "[DONE]" }, mut os)
+    assert o3.len() == 1
+    assert o3[0] is .Done { finish_reason: "stop" }
+    let .Ok(done_evs) = finalize_provider_stream_events(mut os) else { assert false }
+    assert done_evs.len() == 0
+
+    let as_ = new_provider_stream_state()
+    let _ = decode_provider_sse(.Anthropic, SseMessage { event: "message_start", data: "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":2}}}" }, mut as_)
+    let a1 = decode_provider_sse(.Anthropic, SseMessage { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}" }, mut as_)
+    assert a1.len() == 1
+    assert a1[0] is .TextDelta { delta: "Hi" }
+    let a2 = decode_provider_sse(.Anthropic, SseMessage { event: "message_delta", data: "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":7}}" }, mut as_)
+    assert a2.len() == 1
+    assert a2[0] is .Usage { input_tokens: 12, output_tokens: 7 }
+    let a3 = decode_provider_sse(.Anthropic, SseMessage { event: "message_stop", data: "{\"type\":\"message_stop\"}" }, mut as_)
+    assert a3.len() == 1
+    assert a3[0] is .Done { finish_reason: "length" }
+
+    let rs = new_provider_stream_state()
+    let r1 = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.output_text.delta\",\"delta\":\"世界\"}" }, mut rs)
+    assert r1.len() == 1
+    assert r1[0] is .TextDelta { delta: "世界" }
+    let r2 = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}" }, mut rs)
+    assert r2.len() == 2
+    assert r2[0] is .Usage { input_tokens: 4, output_tokens: 2 }
+    assert r2[1] is .Done { finish_reason: "stop" }
+
+    assert format_agent_event_json(.TextDelta { delta: "a\"b" }) == "{\"type\":\"text-delta\",\"delta\":\"a\\\"b\"}\n"
+    assert format_agent_event_json(.Error { message: "bad" }) == "{\"type\":\"error\",\"message\":\"bad\"}\n"
+}
+
+test "decodes one SSE event across data fields and split CRLF boundaries" {
+    let dec = new_http_sse_decoder()
+    let first = std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nevent: delta\r\ndata: first\r")
+    assert feed_http_sse(mut dec, first.view_of()).len() == 0
+    let last = std.bytes.of_str("\n: heartbeat\r\ndata: second\r\n\r\ndata: tail\r\r")
+    let events = feed_http_sse(mut dec, last.view_of())
+    assert events.len() == 2
+    assert events[0].data == "first\nsecond"
+    assert events[0].event == "delta"
+    assert events[1].event.is_empty()
+    assert events[1].data == "tail"
+}
+
+test "validates native tool allowlist and root configuration" {
+    provide { std.sys.MemFs } {
+        let none = resolve_native_tool_config(.None, .None)
+        assert none is .Ok(_)
+        if (none is .Ok(cfg)) {
+            assert !cfg.allow_read_file
+            assert !cfg.allow_list_dir
+        }
+
+        let bad_tool = resolve_native_tool_config(.Some("read_file,shell"), .Some("/work"))
+        assert bad_tool is .Err(_)
+        if (bad_tool is .Err(msg)) {
+            assert msg.contains("read_file, list_dir")
+        }
+
+        let missing_root = resolve_native_tool_config(.Some("read_file"), .None)
+        assert missing_root is .Err(_)
+        if (missing_root is .Err(msg)) {
+            assert msg.contains("MILO_NATIVE_ROOT")
+        }
+
+        let rel_root = resolve_native_tool_config(.Some("list_dir"), .Some("relative/dir"))
+        assert rel_root is .Err(_)
+
+        std.sys.Fs.create_dir("/work") catch { std.sys.IoError { .. } => { assert false } }
+        let ok = resolve_native_tool_config(.Some("read_file, list_dir"), .Some("/work/"))
+        assert ok is .Ok(_)
+        if (ok is .Ok(cfg)) {
+            assert cfg.root == "/work"
+            assert cfg.allow_read_file
+            assert cfg.allow_list_dir
+        }
+    }
+}
+
+test "scopes read_file and list_dir to root and blocks escapes and binaries" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.create_dir("/root") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.Fs.create_dir("/root/sub") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/root/hello.txt", "alpha\nbeta\ngamma\n") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/root/empty.txt", "") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/root/sub/nested.txt", "inside") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/outside.txt", "secret") catch { std.sys.IoError { .. } => { assert false } }
+        let bin: Vec<u8> = [65, 0, 66]
+        std.sys.Fs.write("/root/bin.dat", bin) catch { std.sys.IoError { .. } => { assert false } }
+
+        let .Ok(cfg) = resolve_native_tool_config(.Some("read_file,list_dir"), .Some("/root")) else { assert false }
+
+        let r1 = execute_native_tool(cfg, "read_file", "{\"path\":\"hello.txt\",\"offset\":2,\"limit\":1}")
+        assert !r1.is_error
+        assert r1.content.contains("2\tbeta")
+        assert r1.content.contains("offset=3")
+
+        let r_empty = execute_native_tool(cfg, "read_file", "{\"path\":\"empty.txt\"}")
+        assert !r_empty.is_error
+        assert r_empty.content == "(empty file)"
+
+        let r_esc = execute_native_tool(cfg, "read_file", "{\"path\":\"../outside.txt\"}")
+        assert r_esc.is_error
+        assert r_esc.content.contains("escapes")
+
+        let r_abs_out = execute_native_tool(cfg, "read_file", "{\"path\":\"/outside.txt\"}")
+        assert r_abs_out.is_error
+        assert r_abs_out.content.contains("outside")
+
+        let r_bin = execute_native_tool(cfg, "read_file", "{\"path\":\"bin.dat\"}")
+        assert r_bin.is_error
+        assert r_bin.content.contains("binary")
+
+        let l1 = execute_native_tool(cfg, "list_dir", "{}")
+        assert !l1.is_error
+        assert l1.content.contains("sub/")
+        assert l1.content.contains("hello.txt")
+
+        let l_esc = execute_native_tool(cfg, "list_dir", "{\"path\":\"..\"}")
+        assert l_esc.is_error
+
+        let denied = execute_native_tool(cfg, "shell", "{\"command\":\"id\"}")
+        assert denied.is_error
+        assert denied.content.contains("not supported")
+
+        let only_list = empty_native_tool_config()
+        only_list.root = "/root"
+        only_list.allow_list_dir = true
+        let unauth = execute_native_tool(only_list, "read_file", "{\"path\":\"hello.txt\"}")
+        assert unauth.is_error
+        assert unauth.content.contains("not authorized")
+    }
+}
+
+test "serializes tool specs, calls, and results for openai, anthropic, and responses" {
+    let tool_cfg = empty_native_tool_config()
+    tool_cfg.root = "/root"
+    tool_cfg.allow_read_file = true
+    tool_cfg.allow_list_dir = true
+    let tools = active_native_tool_specs(tool_cfg)
+    let calls: Vec<ToolCall> = [
+        ToolCall { id: "c1", name: "list_dir", raw_args: "{}" },
+        ToolCall { id: "c2", name: "read_file", raw_args: "{\"path\":\"a.txt\"}" },
+    ]
+    let results: Vec<ToolResult> = [
+        ToolResult { id: "c1", name: "list_dir", content: "a.txt  5 B", is_error: false },
+        ToolResult { id: "c2", name: "read_file", content: "missing", is_error: true },
+    ]
+    let msgs: Vec<ChatMessage> = [
+        user_message("inspect"),
+        assistant_message("", calls),
+        tool_message(results),
+    ]
+
+    let .Enabled { config: openai } = resolve_native_config(.Some("openai"), .Some("http://127.0.0.1:4000/v1"), .Some("m1"), .None, .None) else { assert false }
+    let ob = build_request_body_with_tools(openai, msgs.view_of(), tools.view_of())
+    assert ob.contains("\"tools\":[")
+    assert ob.contains("\"tool_choice\":\"auto\"")
+    assert ob.contains("\"tool_calls\":[")
+    assert ob.contains("\"role\":\"tool\",\"tool_call_id\":\"c1\"")
+    assert ob.contains("\"role\":\"tool\",\"tool_call_id\":\"c2\"")
+
+    let .Enabled { config: anth } = resolve_native_config(.Some("anthropic"), .Some("https://api.anthropic.com/v1"), .Some("claude"), .None, .None) else { assert false }
+    let ab = build_request_body_with_tools(anth, msgs.view_of(), tools.view_of())
+    assert ab.contains("\"input_schema\":")
+    assert ab.contains("\"type\":\"tool_use\",\"id\":\"c1\"")
+    assert ab.contains("\"type\":\"tool_result\",\"tool_use_id\":\"c2\"")
+    assert ab.contains("\"is_error\":true")
+
+    let .Enabled { config: resp } = resolve_native_config(.Some("responses"), .Some("https://api.openai.com/v1"), .Some("gpt-5"), .None, .None) else { assert false }
+    let rb = build_request_body_with_tools(resp, msgs.view_of(), tools.view_of())
+    assert rb.contains("\"parallel_tool_calls\":true")
+    assert rb.contains("\"type\":\"function_call\",\"call_id\":\"c1\"")
+    assert rb.contains("\"type\":\"function_call_output\",\"call_id\":\"c2\"")
+}
+
+test "assembles fragmented multi-call streams across openai, anthropic, and responses" {
+    // OpenAI: two interleaved calls with fragmented arguments
+    let os = new_provider_stream_state()
+    let _ = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"o1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"pa\"}},{\"index\":1,\"id\":\"o2\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\"}}]}}]}" }, mut os)
+    let _ = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"a.txt\\\"}\"}},{\"index\":1,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}" }, mut os)
+    let o_done = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "[DONE]" }, mut os)
+    assert o_done.len() == 3
+    assert o_done[0] is .ToolCall { id: "o1", name: "read_file", raw_args: "{\"path\":\"a.txt\"}" }
+    assert o_done[1] is .ToolCall { id: "o2", name: "list_dir", raw_args: "{}" }
+    assert o_done[2] is .Done { finish_reason: "tool_calls" }
+
+    // Anthropic: two tool_use blocks with input_json_delta
+    let as_ = new_provider_stream_state()
+    let _ = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a1\",\"name\":\"read_file\"}}" }, mut as_)
+    let _ = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}" }, mut as_)
+    let _ = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"b.txt\\\"}\"}}" }, mut as_)
+    let a_stop1 = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_stop\",\"index\":0}" }, mut as_)
+    assert a_stop1.len() == 1
+    assert a_stop1[0] is .ToolCall { id: "a1", name: "read_file", raw_args: "{\"path\":\"b.txt\"}" }
+    let _ = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a2\",\"name\":\"list_dir\"}}" }, mut as_)
+    let a_stop2 = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_stop\",\"index\":1}" }, mut as_)
+    assert a_stop2.len() == 1
+    assert a_stop2[0] is .ToolCall { id: "a2", name: "list_dir", raw_args: "" }
+    let _ = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}" }, mut as_)
+    let a_end = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"message_stop\"}" }, mut as_)
+    assert a_end.len() == 1
+    assert a_end[0] is .Done { finish_reason: "tool_calls" }
+
+    // Responses: streamed arguments + deduplication against response.completed output
+    let rs = new_provider_stream_state()
+    let _ = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"r1\",\"name\":\"read_file\",\"arguments\":\"\"}}" }, mut rs)
+    let _ = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\"}" }, mut rs)
+    let _ = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"\\\"c.txt\\\"}\"}" }, mut rs)
+    let r_item = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"r1\",\"name\":\"read_file\"}}" }, mut rs)
+    assert r_item.len() == 1
+    assert r_item[0] is .ToolCall { id: "r1", name: "read_file", raw_args: "{\"path\":\"c.txt\"}" }
+    let r_done = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"r1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"c.txt\\\"}\"}]}}" }, mut rs)
+    assert r_done.len() == 1
+    assert r_done[0] is .Done { finish_reason: "tool_calls" }
+}
+
+test "enforces loop budget repetition guard and formats tool events" {
+    let budget = new_loop_budget(12, 32)
+    let calls: Vec<ToolCall> = [ToolCall { id: "1", name: "read_file", raw_args: "{\"path\":\"a.txt\"}" }]
+    let results: Vec<ToolResult> = [ToolResult { id: "1", name: "read_file", content: "same", is_error: false }]
+    assert record_round_budget(mut budget, calls.view_of(), results.view_of()) is .Continue
+    assert record_round_budget(mut budget, calls.view_of(), results.view_of()) is .Continue
+    assert record_round_budget(mut budget, calls.view_of(), results.view_of()) is .Warn
+    assert record_round_budget(mut budget, calls.view_of(), results.view_of()) is .Continue
+    assert record_round_budget(mut budget, calls.view_of(), results.view_of()) is .Continue
+    assert record_round_budget(mut budget, calls.view_of(), results.view_of()) is .Stop
+
+    assert format_agent_event_json(.ToolStart { id: "c1", name: "read_file", raw_args: "{\"path\":\"a.txt\"}" }) == "{\"type\":\"tool-start\",\"id\":\"c1\",\"name\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}\n"
+    assert format_agent_event_json(.ToolEnd { id: "c1", name: "read_file", result: "ok", is_error: false }) == "{\"type\":\"tool-end\",\"id\":\"c1\",\"name\":\"read_file\",\"result\":\"ok\",\"isError\":false}\n"
+    assert format_agent_event_json(.Paused { message: "limit", pause_reason: "max_steps" }) == "{\"type\":\"done\",\"finishReason\":\"paused\",\"message\":\"limit\",\"pauseReason\":\"max_steps\"}\n"
+
+    let st = new_tui_state("native:openai", "milo", 80, 24)
+    tui_handle_event(mut st, .ToolStart { name: "read_file" })
+    assert st.active_tool is .Some("read_file")
+    tui_handle_event(mut st, .ToolEnd { name: "read_file", is_error: true })
+    assert st.active_tool is .None
+    assert st.items[0].text == "read_file (error)"
+}
+
+test "does not execute tools on incomplete length, content_filter, or response.incomplete" {
+    let os = new_provider_stream_state()
+    let _ = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"o1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"length\"}]}" }, mut os)
+    let o_done = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "[DONE]" }, mut os)
+    assert o_done.len() == 1
+    assert o_done[0] is .Done { finish_reason: "length" }
+    assert classify_round_status(os.failed, os.finish_reason) is .Incomplete
+
+    let os_cf = new_provider_stream_state()
+    let _ = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"o2\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"content_filter\"}]}" }, mut os_cf)
+    let cf_done = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "[DONE]" }, mut os_cf)
+    assert cf_done.len() == 1
+    assert cf_done[0] is .Done { finish_reason: "content_filter" }
+    assert classify_round_status(os_cf.failed, os_cf.finish_reason) is .Incomplete
+
+    let rs = new_provider_stream_state()
+    let r_inc = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"r1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}]}}" }, mut rs)
+    assert r_inc.len() == 1
+    assert r_inc[0] is .Done { finish_reason: "length" }
+    assert classify_round_status(rs.failed, rs.finish_reason) is .Incomplete
+
+    let rs_no_reason = new_provider_stream_state()
+    let r_inc2 = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.incomplete\",\"response\":{}}" }, mut rs_no_reason)
+    assert r_inc2.len() == 1
+    assert r_inc2[0] is .Done { finish_reason: "length" }
+    assert classify_round_status(rs_no_reason.failed, rs_no_reason.finish_reason) is .Incomplete
+}
+
+test "fails the round on malformed sse json across all providers" {
+    let os = new_provider_stream_state()
+    let o_bad = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "{\"choices\":[bad" }, mut os)
+    assert os.failed
+    assert o_bad.len() == 1
+    assert o_bad[0] is .Error { .. }
+    let o_after = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "[DONE]" }, mut os)
+    assert o_after.len() == 0
+
+    let as_ = new_provider_stream_state()
+    let a_bad = decode_provider_sse(.Anthropic, SseMessage { event: "content_block_delta", data: "not-json" }, mut as_)
+    assert as_.failed
+    assert a_bad.len() == 1
+    assert a_bad[0] is .Error { .. }
+
+    let rs = new_provider_stream_state()
+    let r_bad = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"ok\"} trailing" }, mut rs)
+    assert rs.failed
+    assert r_bad.len() == 1
+    assert r_bad[0] is .Error { .. }
+}
+
+test "validates and compacts multiline and malformed tool arguments into valid single-line ndjson" {
+    let multiline = "{\n  \"path\": \"a.txt\",\n  \"limit\": 5\n}"
+    let ev_multi = format_agent_event_json(.ToolStart { id: "c1", name: "read_file", raw_args: multiline })
+    assert ev_multi == "{\"type\":\"tool-start\",\"id\":\"c1\",\"name\":\"read_file\",\"args\":{\"path\":\"a.txt\",\"limit\":5}}\n"
+    let line_multi = ev_multi[0..ev_multi.len() - 1]
+    assert !line_multi.contains("\n")
+
+    let malformed = "{\"path\": \"a.txt\", broken"
+    let ev_bad = format_agent_event_json(.ToolStart { id: "c2", name: "read_file", raw_args: malformed })
+    assert ev_bad.ends_with("\n")
+    let line_bad = ev_bad[0..ev_bad.len() - 1]
+    assert !line_bad.contains("\n")
+    assert compact_json(line_bad) is .Ok(_)
+
+    assert compact_json("{\"a\":1} garbage") is .Err(_)
+    assert compact_json("{\"a\":1,}") is .Err(_)
+}
+
+test "serializes anthropic system prompt and preserves content_block_start input" {
+    let sys_msg = ChatMessage {
+        role: "system",
+        content: "You are Milo.",
+        tool_calls: [],
+        tool_results: [],
+    }
+    let msgs: Vec<ChatMessage> = [sys_msg, user_message("hello")]
+    let empty_tools: Vec<NativeToolSpec> = []
+    let .Enabled { config: anth } = resolve_native_config(.Some("anthropic"), .Some("https://api.anthropic.com/v1"), .Some("claude"), .Some("k"), .None) else { assert false }
+    let body = build_request_body_with_tools(anth, msgs.view_of(), empty_tools.view_of())
+    assert body.contains("\"system\":\"You are Milo.\"")
+    assert !body.contains("\"role\":\"system\"")
+
+    // content_block_start with non-empty input and no deltas preserves input.
+    let as_ = new_provider_stream_state()
+    let _ = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a1\",\"name\":\"read_file\",\"input\":{\"path\":\"init.txt\"}}}" }, mut as_)
+    let stop1 = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_stop\",\"index\":0}" }, mut as_)
+    assert stop1.len() == 1
+    assert stop1[0] is .ToolCall { id: "a1", name: "read_file", raw_args: "{\"path\":\"init.txt\"}" }
+
+    // content_block_start with empty placeholder input followed by deltas uses deltas.
+    let _ = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"a2\",\"name\":\"read_file\",\"input\":{}}}" }, mut as_)
+    let _ = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"delta.txt\\\"}\"}}" }, mut as_)
+    let stop2 = decode_provider_sse(.Anthropic, SseMessage { event: "", data: "{\"type\":\"content_block_stop\",\"index\":1}" }, mut as_)
+    assert stop2.len() == 1
+    assert stop2[0] is .ToolCall { id: "a2", name: "read_file", raw_args: "{\"path\":\"delta.txt\"}" }
+}
+
+test "tracks responses text items individually instead of suppressing later completed items" {
+    let rs = new_provider_stream_state()
+    let d1 = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"first\"}" }, mut rs)
+    assert d1.len() == 1
+    assert d1[0] is .TextDelta { delta: "first" }
+
+    let done = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"first\"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]}]}}" }, mut rs)
+    assert done.len() == 2
+    assert done[0] is .TextDelta { delta: "second" }
+    assert done[1] is .Done { finish_reason: "stop" }
+}
+
+test "normalizes empty tool call ids and preserves pause events and curl timeouts" {
+    let raw: Vec<ToolCall> = [
+        ToolCall { id: "", name: "list_dir", raw_args: "{}" },
+        ToolCall { id: "keep", name: "read_file", raw_args: "{\"path\":\"a\"}" },
+    ]
+    let norm = normalize_tool_calls(raw.view_of())
+    assert norm.len() == 2
+    assert norm[0].id == "call_0"
+    assert norm[1].id == "keep"
+
+    let st = new_stream_state()
+    let ev = parse_tui_event("{\"type\":\"done\",\"finishReason\":\"paused\",\"pauseReason\":\"max_steps\",\"message\":\"Paused: limit reached.\"}", mut st)
+    assert ev is .Done { finish_reason: "paused", pause_reason: "max_steps", pause_message: "Paused: limit reached." }
+    let eff = process_event_line("{\"type\":\"done\",\"finishReason\":\"paused\",\"pauseReason\":\"stalled\",\"message\":\"Paused: stalled.\"}", false, mut st)
+    assert eff.err_text == "Paused: stalled.\n"
+
+    let .Enabled { config: openai } = resolve_native_config(.Some("openai"), .Some("http://127.0.0.1:4000/v1"), .Some("m1"), .None, .None) else { assert false }
+    let .Ok(cfg) = build_curl_config(openai, "{}") else { assert false }
+    assert cfg.contains("speed-time = 60")
+    assert cfg.contains("speed-limit = 1")
+    assert cfg.contains("max-time = 600")
+}
+
+test "rejects non-object and malformed trailing json tool args" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.create_dir("/root") catch { std.sys.IoError { .. } => { assert false } }
+        let .Ok(cfg) = resolve_native_tool_config(.Some("list_dir,write_file,edit_file,glob,grep,shell_command"), .Some("/root")) else { assert false }
+        let bad = execute_native_tool(cfg, "list_dir", "{} trailing")
+        assert bad.is_error
+        assert bad.content.contains("valid JSON")
+
+        let bad_w = execute_native_tool(cfg, "write_file", "{\"path\":\"a.txt\",\"content\":\"x\"} trailing")
+        assert bad_w.is_error
+        assert bad_w.content.contains("valid JSON")
+
+        let bad_e = execute_native_tool(cfg, "edit_file", "{\"path\":\"a.txt\",\"old_string\":\"a\",\"new_string\":\"b\"} trailing")
+        assert bad_e.is_error
+        assert bad_e.content.contains("valid JSON")
+
+        let bad_g = execute_native_tool(cfg, "glob", "{\"pattern\":\"*\"} trailing")
+        assert bad_g.is_error
+        assert bad_g.content.contains("valid JSON")
+
+        let bad_gr = execute_native_tool(cfg, "grep", "{\"pattern\":\"a\"} trailing")
+        assert bad_gr.is_error
+        assert bad_gr.content.contains("valid JSON")
+
+        let bad_s = execute_native_tool(cfg, "shell_command", "{\"command\":\"echo hi\"} trailing")
+        assert bad_s.is_error
+        assert bad_s.content.contains("valid JSON")
+    }
+}
+
+test "rejects openai tool calls when finish_reason is absent before DONE" {
+    let os = new_provider_stream_state()
+    let _ = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"o1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}" }, mut os)
+    let o_done = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "[DONE]" }, mut os)
+    assert o_done.len() == 1
+    assert o_done[0] is .Done { finish_reason: "incomplete" }
+    assert classify_round_status(os.failed, os.finish_reason) is .Incomplete
+}
+
+test "renders assistant markdown respecting NO_COLOR and supports PageUp/PageDown scrollback" {
+    let st = new_tui_state("s-1", "milo", 60, 8)
+    push_item(mut st, .Assistant, "**bold** and `code`")
+    let colored = render_frame(st)
+    assert colored.contains("\x1b[1mbold")
+    st.use_color = false
+    let plain = render_frame(st)
+    assert !plain.contains("bold\x1b[22m")
+
+    let i: u64 = 0
+    while (i < 20) {
+        push_item(mut st, .Info, "Line ${i}")
+        i += 1
+    }
+    assert tui_handle_key(mut st, .PageUp) is .Redraw
+    assert st.viewport.offset_from_bottom > 0
+    let scrolled_frame = render_frame(st)
+    assert scrolled_frame.contains("Scrolled up")
+    assert tui_handle_key(mut st, .PageDown) is .Redraw
+    assert st.viewport.offset_from_bottom == 0
+}

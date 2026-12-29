@@ -1,0 +1,908 @@
+namespace milo_blood
+
+@derive(Copy)
+pub enum TranscriptKind {
+    User
+    Assistant
+    Tool
+    Error
+    Info
+}
+
+pub struct TranscriptItem {
+    kind: TranscriptKind
+    text: str
+}
+
+pub enum TuiAction {
+    None
+    Redraw
+    SendPrompt { prompt: str }
+    ListSessions
+    SelectSession { id: str }
+    AbortTurn
+    Exit
+}
+
+pub struct TuiState {
+    session_id: str
+    backend: str
+    cols: u64
+    rows: u64
+    items: Vec<TranscriptItem>
+    input: str
+    cursor: u64
+    history: Vec<str>
+    history_index: Option<u64>
+    history_draft: str
+    busy: bool
+    active_assistant_index: Option<u64>
+    active_tool: Option<str>
+    status_note: str
+    exit_armed: bool
+    pending_clear: bool
+    use_color: bool
+    viewport: ScrollViewport
+    picker: Option<PickerState>
+}
+
+pub fn new_tui_state(session_id: str, backend: str, cols: u64, rows: u64) -> TuiState {
+    let safe_cols = if (cols < 12) { 12 } else { cols }
+    let safe_rows = if (rows < 5) { 5 } else { rows }
+    TuiState {
+        session_id: session_id.clone(),
+        backend: backend.clone(),
+        cols: safe_cols,
+        rows: safe_rows,
+        items: [],
+        input: "",
+        cursor: 0,
+        history: [],
+        history_index: .None,
+        history_draft: "",
+        busy: false,
+        active_assistant_index: .None,
+        active_tool: .None,
+        status_note: "",
+        exit_armed: false,
+        pending_clear: false,
+        use_color: true,
+        viewport: new_scroll_viewport(),
+        picker: .None,
+    }
+}
+
+pub fn tui_resize(mut state: TuiState, cols: u64, rows: u64) -> bool {
+    let next_cols = if (cols < 12) { 12 } else { cols }
+    let next_rows = if (rows < 5) { 5 } else { rows }
+    let changed = state.cols != next_cols || state.rows != next_rows
+    state.cols = next_cols
+    state.rows = next_rows
+    changed
+}
+
+pub fn prev_char_boundary(s: str, byte_idx: u64) -> u64 {
+    if (byte_idx == 0) {
+        return 0
+    }
+    let pos = byte_idx - 1
+    while (pos > 0 && !s.is_char_boundary(pos)) {
+        pos -= 1
+    }
+    pos
+}
+
+pub fn next_char_boundary(s: str, byte_idx: u64) -> u64 {
+    let len = s.len()
+    if (byte_idx >= len) {
+        return len
+    }
+    let pos = byte_idx + 1
+    while (pos < len && !s.is_char_boundary(pos)) {
+        pos += 1
+    }
+    pos
+}
+
+pub fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for _c in s.chars() {
+        count += 1
+    }
+    count
+}
+
+fn byte_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn input_insert(mut state: TuiState, text: str) {
+    if (text.is_empty()) {
+        return
+    }
+    let len = state.input.len()
+    let cur = if (state.cursor > len) { len } else { state.cursor }
+    let before = state.input[0..cur]
+    let after = state.input[cur..len]
+    let next = ""
+    next.push(before)
+    next.push(text)
+    next.push(after)
+    state.input = next
+    state.cursor = cur + text.len()
+    state.exit_armed = false
+    state.status_note = ""
+}
+
+pub fn input_backspace(mut state: TuiState) {
+    if (state.cursor == 0 || state.input.is_empty()) {
+        return
+    }
+    let len = state.input.len()
+    let cur = if (state.cursor > len) { len } else { state.cursor }
+    let prev = prev_char_boundary(state.input, cur)
+    let next = ""
+    next.push(state.input[0..prev])
+    next.push(state.input[cur..len])
+    state.input = next
+    state.cursor = prev
+    state.exit_armed = false
+}
+
+pub fn input_delete(mut state: TuiState) {
+    let len = state.input.len()
+    if (state.cursor >= len) {
+        return
+    }
+    let end = next_char_boundary(state.input, state.cursor)
+    let next = ""
+    next.push(state.input[0..state.cursor])
+    next.push(state.input[end..len])
+    state.input = next
+    state.exit_armed = false
+}
+
+pub fn input_kill_to_start(mut state: TuiState) {
+    let len = state.input.len()
+    if (state.cursor == 0) {
+        return
+    }
+    let cur = if (state.cursor > len) { len } else { state.cursor }
+    state.input = state.input[cur..len].clone()
+    state.cursor = 0
+    state.exit_armed = false
+}
+
+pub fn input_kill_to_end(mut state: TuiState) {
+    let len = state.input.len()
+    if (state.cursor >= len) {
+        return
+    }
+    state.input = state.input[0..state.cursor].clone()
+    state.exit_armed = false
+}
+
+pub fn input_kill_word_back(mut state: TuiState) {
+    if (state.cursor == 0 || state.input.is_empty()) {
+        return
+    }
+    let len = state.input.len()
+    let cur = if (state.cursor > len) { len } else { state.cursor }
+    let start = cur
+    while (start > 0 && byte_is_space(state.input.byte(start - 1))) {
+        start -= 1
+    }
+    while (start > 0 && !byte_is_space(state.input.byte(start - 1))) {
+        start = prev_char_boundary(state.input, start)
+    }
+    let next = ""
+    next.push(state.input[0..start])
+    next.push(state.input[cur..len])
+    state.input = next
+    state.cursor = start
+    state.exit_armed = false
+}
+
+pub fn history_push(mut state: TuiState, entry: str) {
+    let len = state.history.len()
+    if (len > 0) {
+        if (state.history[len - 1] == entry) {
+            return
+        }
+    }
+    state.history.push(entry.clone())
+}
+
+pub fn history_prev(mut state: TuiState) {
+    let len = state.history.len()
+    if (len == 0) {
+        return
+    }
+    match (state.history_index) {
+        .None => {
+            state.history_draft = state.input.clone()
+            let idx = len - 1
+            state.history_index = .Some(idx)
+            state.input = state.history[idx].clone()
+            state.cursor = state.input.len()
+        }
+        .Some(idx) => {
+            if (idx > 0) {
+                let next_idx = idx - 1
+                state.history_index = .Some(next_idx)
+                state.input = state.history[next_idx].clone()
+                state.cursor = state.input.len()
+            }
+        }
+    }
+}
+
+pub fn history_next(mut state: TuiState) {
+    let len = state.history.len()
+    match (state.history_index) {
+        .None => {}
+        .Some(idx) => {
+            if (idx + 1 < len) {
+                let next_idx = idx + 1
+                state.history_index = .Some(next_idx)
+                state.input = state.history[next_idx].clone()
+                state.cursor = state.input.len()
+            } else {
+                state.history_index = .None
+                state.input = state.history_draft.clone()
+                state.history_draft = ""
+                state.cursor = state.input.len()
+            }
+        }
+    }
+}
+
+pub fn push_item(mut state: TuiState, move kind: TranscriptKind, text: str) {
+    state.items.push(TranscriptItem { kind, text: text.clone() })
+}
+
+pub fn tui_handle_event(mut state: TuiState, event: TuiEvent) {
+    match (event) {
+        .Session { id } => { state.session_id = id.clone() }
+        .Ignore => {}
+        .TextDelta { delta } => {
+            state.active_tool = .None
+            match (state.active_assistant_index) {
+                .Some(idx) => {
+                    if (idx < state.items.len()) {
+                        let cur = state.items[idx].text.clone()
+                        cur.push(delta)
+                        state.items[idx].text = cur
+                    }
+                }
+                .None => {
+                    let idx = state.items.len()
+                    state.items.push(TranscriptItem { kind: .Assistant, text: delta.clone() })
+                    state.active_assistant_index = .Some(idx)
+                }
+            }
+        }
+        .ToolStart { name } => {
+            state.active_assistant_index = .None
+            state.active_tool = .Some(name.clone())
+            state.items.push(TranscriptItem { kind: .Tool, text: name.clone() })
+        }
+        .ToolEnd { name, is_error } => {
+            state.active_tool = .None
+            if (is_error) {
+                let last_idx = state.items.len()
+                if (last_idx > 0 && state.items[last_idx - 1].kind is .Tool) {
+                    state.items[last_idx - 1].text = "${name} (error)"
+                } else {
+                    state.items.push(TranscriptItem { kind: .Tool, text: "${name} (error)" })
+                }
+            }
+        }
+        .Invalid { message } => push_item(mut state, .Error, message)
+        .Error { message } => {
+            state.active_tool = .None
+            state.active_assistant_index = .None
+            state.items.push(TranscriptItem { kind: .Error, text: message.clone() })
+        }
+        .Aborted => {
+            state.active_tool = .None
+            state.active_assistant_index = .None
+            state.items.push(TranscriptItem { kind: .Info, text: "Turn interrupted." })
+        }
+        .Verification { ok, text } => {
+            if (!text.is_empty()) {
+                let kind: TranscriptKind = if (ok) { .Info } else { .Error }
+                state.items.push(TranscriptItem { kind, text: text.clone() })
+            }
+        }
+        .TurnEnd { .. } => {
+            state.active_tool = .None
+            state.active_assistant_index = .None
+        }
+        .Done { pause_message, .. } => {
+            state.active_tool = .None
+            if (!pause_message.is_empty()) {
+                state.items.push(TranscriptItem { kind: .Info, text: pause_message.clone() })
+            }
+        }
+    }
+}
+
+pub fn tui_finish_turn(mut state: TuiState) {
+    state.busy = false
+    state.active_tool = .None
+    state.active_assistant_index = .None
+}
+
+pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
+    if (state.busy) {
+        return match (key) {
+            .CtrlC => .AbortTurn
+            .PageUp => {
+                let body_rows = if (state.rows > 3) { state.rows - 3 } else { 1 }
+                scroll_page_up(mut state.viewport, body_rows)
+                .Redraw
+            }
+            .PageDown => {
+                let body_rows = if (state.rows > 3) { state.rows - 3 } else { 1 }
+                scroll_page_down(mut state.viewport, body_rows)
+                .Redraw
+            }
+            _ => .None
+        }
+    }
+
+    if (state.picker is .Some(picker)) {
+        let mut_picker = picker.clone()
+        let action = picker_handle_key(mut mut_picker, key)
+        return match (action) {
+            .Continue => {
+                state.picker = .Some(mut_picker)
+                .Redraw
+            }
+            .Cancelled => {
+                state.picker = .None
+                .Redraw
+            }
+            .Selected { id } => {
+                state.picker = .None
+                .SelectSession { id }
+            }
+        }
+    }
+
+    match (key) {
+        .CtrlC => {
+            if (state.input.is_empty() || state.exit_armed) {
+                .Exit
+            } else {
+                state.input = ""
+                state.cursor = 0
+                state.history_index = .None
+                state.history_draft = ""
+                state.exit_armed = true
+                state.status_note = "Press Ctrl+C again to exit"
+                .Redraw
+            }
+        }
+        .CtrlD => {
+            if (state.input.is_empty()) {
+                .Exit
+            } else {
+                input_delete(mut state)
+                .Redraw
+            }
+        }
+        .Enter => {
+            let trimmed = state.input.trim()
+            if (trimmed.is_empty()) {
+                state.input = ""
+                state.cursor = 0
+                return .Redraw
+            }
+            history_push(mut state, trimmed)
+            state.input = ""
+            state.cursor = 0
+            state.history_index = .None
+            state.history_draft = ""
+            state.exit_armed = false
+            state.status_note = ""
+
+            if (trimmed == "/exit" || trimmed == "/quit") {
+                return .Exit
+            }
+            if (trimmed == "/clear") {
+                state.items.clear()
+                state.session_id = ""
+                state.pending_clear = true
+                scroll_to_bottom(mut state.viewport)
+                state.items.push(TranscriptItem { kind: .Info, text: "Started a new Session." })
+                return .Redraw
+            }
+            if (trimmed == "/sessions") {
+                return .ListSessions
+            }
+            if (trimmed == "/help") {
+                state.items.push(TranscriptItem {
+                    kind: .Info,
+                    text: "Commands: /help, /sessions, /clear, /exit (or /quit). Keys: arrows edit/history, PageUp/PageDown scroll, Ctrl+A/E/U/K/W, Ctrl+C interrupt or exit, Ctrl+D exit.",
+                })
+                return .Redraw
+            }
+
+            state.items.push(TranscriptItem { kind: .User, text: trimmed.clone() })
+            scroll_to_bottom(mut state.viewport)
+            state.busy = true
+            state.active_assistant_index = .None
+            state.active_tool = .None
+            .SendPrompt { prompt: trimmed }
+        }
+        .Backspace => {
+            input_backspace(mut state)
+            .Redraw
+        }
+        .Delete => {
+            input_delete(mut state)
+            .Redraw
+        }
+        .Left => {
+            state.cursor = prev_char_boundary(state.input, state.cursor)
+            .Redraw
+        }
+        .Right => {
+            state.cursor = next_char_boundary(state.input, state.cursor)
+            .Redraw
+        }
+        .Home | .CtrlA => {
+            state.cursor = 0
+            .Redraw
+        }
+        .End | .CtrlE => {
+            state.cursor = state.input.len()
+            .Redraw
+        }
+        .Up => {
+            history_prev(mut state)
+            .Redraw
+        }
+        .Down => {
+            history_next(mut state)
+            .Redraw
+        }
+        .PageUp => {
+            let body_rows = if (state.rows > 3) { state.rows - 3 } else { 1 }
+            scroll_page_up(mut state.viewport, body_rows)
+            .Redraw
+        }
+        .PageDown => {
+            let body_rows = if (state.rows > 3) { state.rows - 3 } else { 1 }
+            scroll_page_down(mut state.viewport, body_rows)
+            .Redraw
+        }
+        .CtrlU => {
+            input_kill_to_start(mut state)
+            .Redraw
+        }
+        .CtrlK => {
+            input_kill_to_end(mut state)
+            .Redraw
+        }
+        .CtrlW => {
+            input_kill_word_back(mut state)
+            .Redraw
+        }
+        .Escape => {
+            state.exit_armed = false
+            state.status_note = ""
+            .Redraw
+        }
+        .Char { text } => {
+            input_insert(mut state, text)
+            .Redraw
+        }
+    }
+}
+
+pub fn build_stdio_args(session_id: str) -> Vec<str> {
+    let argv: Vec<str> = ["run", "--stdio"]
+    if (!session_id.is_empty()) {
+        argv.push("--session")
+        argv.push(session_id.clone())
+    }
+    argv
+}
+
+pub fn truncate_chars(text: str, max_chars: u64) -> str {
+    if (max_chars == 0) {
+        return ""
+    }
+    let total = char_count(text)
+    if (total <= max_chars) {
+        return text.clone()
+    }
+    if (max_chars == 1) {
+        return "…"
+    }
+    let target = max_chars - 1
+    let seen: u64 = 0
+    let idx: u64 = 0
+    let len = text.len()
+    while (idx < len && seen < target) {
+        idx = next_char_boundary(text, idx)
+        seen += 1
+    }
+    let out = text[0..idx].clone()
+    out.push("…")
+    out
+}
+
+pub fn wrap_text(text: str, max_width: u64) -> Vec<str> {
+    let width = if (max_width < 1) { 1 } else { max_width }
+    let lines: Vec<str> = []
+    let raw_lines = text.split("\n")
+    for raw in raw_lines {
+        let len = raw.len()
+        if (len == 0) {
+            lines.push("")
+            continue
+        }
+        let pos: u64 = 0
+        while (pos < len) {
+            let cur = pos
+            let count: u64 = 0
+            let last_space: Option<u64> = .None
+            while (cur < len && count < width) {
+                let b = raw.byte(cur)
+                if (b == ' ' || b == '\t') {
+                    last_space = .Some(cur)
+                }
+                cur = next_char_boundary(raw, cur)
+                count += 1
+            }
+            if (cur >= len) {
+                lines.push(raw[pos..len].clone())
+                break
+            }
+            if (raw.byte(cur) == ' ' || raw.byte(cur) == '\t') {
+                lines.push(raw[pos..cur].clone())
+                pos = cur + 1
+                while (pos < len && raw.byte(pos) == ' ') {
+                    pos += 1
+                }
+                continue
+            }
+            match (last_space) {
+                .Some(sp) if sp > pos => {
+                    lines.push(raw[pos..sp].clone())
+                    pos = sp + 1
+                    while (pos < len && raw.byte(pos) == ' ') {
+                        pos += 1
+                    }
+                }
+                _ => {
+                    lines.push(raw[pos..cur].clone())
+                    pos = cur
+                }
+            }
+        }
+    }
+    if (lines.is_empty()) {
+        lines.push("")
+    }
+    lines
+}
+
+fn push_spaces(mut out: str, count: u64) {
+    let i: u64 = 0
+    while (i < count) {
+        out.push(" ")
+        i += 1
+    }
+}
+
+fn push_ansi_reset(mut out: str) {
+    out.push("\x1b[0m")
+}
+
+// Milo TUI palette (matches src/gateways/cli/theme.ts).
+fn fg_accent() -> str { "\x1b[38;2;196;84;28m" }      // #C4541C
+fn fg_logo_top() -> str { "\x1b[38;2;196;84;28m" }    // #C4541C
+fn fg_logo_bot() -> str { "\x1b[38;2;185;92;50m" }    // #B95C32
+fn fg_secondary() -> str { "\x1b[38;2;80;128;128m" }  // #508080
+fn fg_success() -> str { "\x1b[38;2;88;126;32m" }     // #587E20
+fn fg_warning() -> str { "\x1b[38;2;151;108;12m" }    // #976C0C
+fn fg_danger() -> str { "\x1b[38;2;218;57;47m" }      // #DA392F
+fn fg_muted() -> str { "\x1b[38;2;125;115;115m" }     // #7D7373
+fn bg_surface() -> str { "\x1b[48;2;124;117;104m" }   // #7C7568
+fn fg_surface_text() -> str { "\x1b[38;2;232;227;216m" } // #E8E3D8
+
+// Backend text is data. Only the renderer can issue terminal commands.
+fn display_text(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < text.len()) {
+        let b = text.byte(i)
+        if ((b < 32 && b != '\n') || b == 127) {
+            out.push(text[start..i])
+            if (b == '\t') { out.push("    ") }
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(text[start..text.len()])
+    out
+}
+
+fn build_transcript_rows(state: TuiState, content_width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if (state.items.is_empty()) {
+        if (state.rows >= 10 && content_width >= 20) {
+            rows.push("")
+            let m1 = "   "
+            m1.push(fg_logo_top())
+            m1.push(" ▄▄█████▄")
+            push_ansi_reset(mut m1)
+            rows.push(m1)
+            let m2 = "   "
+            m2.push(fg_logo_bot())
+            m2.push("▄████████")
+            m2.push(fg_logo_top())
+            m2.push("▀")
+            push_ansi_reset(mut m2)
+            rows.push(m2)
+            let m3 = "   "
+            m3.push(fg_logo_bot())
+            m3.push("▀█████▀")
+            push_ansi_reset(mut m3)
+            rows.push(m3)
+            rows.push("")
+        }
+        let welcome = "  "
+        welcome.push(fg_muted())
+        welcome.push(truncate_chars("What can I help with?", content_width))
+        push_ansi_reset(mut welcome)
+        rows.push(welcome)
+        return rows
+    }
+
+    let wrap_w = if (content_width > 4) { content_width - 2 } else { 1 }
+    for item in state.items {
+        match (item.kind) {
+            .User => {
+                let wrapped = wrap_text(display_text(item.text), wrap_w)
+                let li: u64 = 0
+                for line in wrapped {
+                    let row = "  "
+                    if (li == 0) {
+                        row.push(fg_accent())
+                        row.push("❯ ")
+                        row.push("\x1b[1m")
+                    } else {
+                        row.push("  ")
+                    }
+                    row.push(line)
+                    push_ansi_reset(mut row)
+                    rows.push(row)
+                    li += 1
+                }
+                rows.push("")
+            }
+            .Assistant => {
+                let rendered = render_markdown_lines(item.text, wrap_w, state.use_color)
+                for line in rendered {
+                    let row = "  "
+                    row.push(line)
+                    rows.push(row)
+                }
+                rows.push("")
+            }
+            .Tool => {
+                let row = "  "
+                row.push(fg_secondary())
+                row.push("· ")
+                row.push(truncate_chars(display_text(item.text), wrap_w))
+                push_ansi_reset(mut row)
+                rows.push(row)
+            }
+            .Error => {
+                let wrapped = wrap_text(display_text(item.text), wrap_w)
+                let li: u64 = 0
+                for line in wrapped {
+                    let row = "  "
+                    row.push(fg_danger())
+                    if (li == 0) {
+                        row.push("! ")
+                    } else {
+                        row.push("  ")
+                    }
+                    row.push(line)
+                    push_ansi_reset(mut row)
+                    rows.push(row)
+                    li += 1
+                }
+                rows.push("")
+            }
+            .Info => {
+                let wrapped = wrap_text(display_text(item.text), wrap_w)
+                for line in wrapped {
+                    let row = "  "
+                    row.push(fg_muted())
+                    row.push(line)
+                    push_ansi_reset(mut row)
+                    rows.push(row)
+                }
+                rows.push("")
+            }
+        }
+    }
+
+    if (state.busy && state.active_assistant_index is .None) {
+        let status = match (state.active_tool) {
+            .Some(tool) => "Running ${tool}…"
+            .None => "Thinking…"
+        }
+        let row = "  "
+        row.push(fg_warning())
+        row.push(truncate_chars(display_text(status), wrap_w))
+        push_ansi_reset(mut row)
+        rows.push(row)
+    }
+
+    rows
+}
+
+fn composer_slice(input: str, cursor: u64, avail: u64) -> (str, u64) {
+    let width = if (avail < 1) { 1 } else { avail }
+    let len = input.len()
+    let cur = if (cursor > len) { len } else { cursor }
+    let cursor_chars = char_count(input[0..cur])
+
+    let start_chars: u64 = 0
+    if (cursor_chars >= width) {
+        start_chars = cursor_chars - width + 1
+    }
+
+    let idx: u64 = 0
+    let skipped: u64 = 0
+    while (idx < len && skipped < start_chars) {
+        idx = next_char_boundary(input, idx)
+        skipped += 1
+    }
+    let start_byte = idx
+
+    let taken: u64 = 0
+    while (idx < len && taken < width) {
+        idx = next_char_boundary(input, idx)
+        taken += 1
+    }
+    (input[start_byte..idx].clone(), cursor_chars - start_chars)
+}
+
+pub fn render_frame(state: TuiState) -> str {
+    let cols = if (state.cols < 12) { 12 } else { state.cols }
+    let rows = if (state.rows < 5) { 5 } else { state.rows }
+    let content_w = if (cols > 2) { cols - 2 } else { cols }
+
+    let out = "\x1b[?25l\x1b[H"
+
+    // Row 1: header (compact Milo mark + status dot + session id)
+    let dot_color = if (state.busy) { fg_warning() } else { fg_success() }
+    let header_left_plain = "● ▀▄ MILO"
+    let left_w = char_count(header_left_plain)
+    let right_text = if (cols > left_w + 6) {
+        truncate_chars(display_text(state.session_id), cols - left_w - 6)
+    } else {
+        ""
+    }
+    let right_w = char_count(right_text)
+    out.push("\x1b[2K")
+    out.push(" ")
+    out.push(dot_color)
+    out.push("● ")
+    out.push(fg_logo_top())
+    out.push("▀")
+    out.push(fg_logo_bot())
+    out.push("▄ ")
+    out.push(fg_logo_top())
+    out.push("\x1b[1mMILO")
+    push_ansi_reset(mut out)
+    if (right_w > 0) {
+        let gap = if (cols > 2 + left_w + right_w) { cols - 2 - left_w - right_w } else { 1 }
+        push_spaces(mut out, gap)
+        out.push(fg_secondary())
+        out.push(right_text)
+        push_ansi_reset(mut out)
+    }
+    out.push("\r\n")
+
+    // Transcript viewport: rows - 3 (header + composer + footer)
+    let body_rows = rows - 3
+    let scroll_label = ""
+    let visible_rows: Vec<str> = match (state.picker) {
+        .Some(picker) => {
+            let max_items = if (body_rows > 3) { body_rows - 3 } else { 1 }
+            render_picker(picker, cols, max_items, state.use_color)
+        }
+        .None => {
+            let all_rows = build_transcript_rows(state, content_w)
+            let vp = state.viewport
+            let (vis, indicator) = slice_visible_lines(mut vp, all_rows, body_rows)
+            if (indicator is .ScrolledUp { label, .. }) {
+                scroll_label = label
+            }
+            vis
+        }
+    }
+
+    let r: u64 = 0
+    while (r < body_rows) {
+        out.push("\x1b[2K")
+        if (r < visible_rows.len()) {
+            out.push(visible_rows[r])
+        }
+        out.push("\r\n")
+        r += 1
+    }
+
+    // Composer row (filled surface bar matching src/gateways/cli)
+    let prefix_w: u64 = 3
+    let input_avail = if (cols > prefix_w + 1) { cols - prefix_w - 1 } else { 1 }
+    let (visible_input, cursor_col_offset) = composer_slice(state.input, state.cursor, input_avail)
+
+    out.push("\x1b[2K")
+    out.push(bg_surface())
+    out.push(fg_surface_text())
+    if (state.busy) {
+        out.push(" ❯ ")
+    } else {
+        out.push(" ")
+        out.push(fg_surface_text())
+        out.push("\x1b[1m❯")
+        out.push("\x1b[22m")
+        out.push(" ")
+    }
+    let drawn_w: u64 = 0
+    if (state.input.is_empty()) {
+        let placeholder = if (state.busy) { "Streaming…" } else { "Type a message…" }
+        let p = truncate_chars(placeholder, input_avail)
+        out.push(fg_surface_text())
+        out.push(p)
+        drawn_w = char_count(p)
+    } else {
+        out.push("\x1b[39m")
+        out.push(visible_input)
+        drawn_w = char_count(visible_input)
+    }
+    if (cols > prefix_w + drawn_w) {
+        push_spaces(mut out, cols - prefix_w - drawn_w)
+    }
+    push_ansi_reset(mut out)
+    out.push("\r\n")
+
+    // Footer row
+    let footer_row = if (!state.status_note.is_empty()) {
+        state.status_note.clone()
+    } else if (!scroll_label.is_empty()) {
+        "${scroll_label} · PageUp/PageDown"
+    } else if (state.busy) {
+        "Streaming · Ctrl+C stop"
+    } else {
+        "/help  Explore commands"
+    }
+    out.push("\x1b[2K")
+    out.push(" ")
+    out.push(fg_muted())
+    out.push(truncate_chars(footer_row, if (cols > 2) { cols - 2 } else { cols }))
+    push_ansi_reset(mut out)
+
+    // Place terminal cursor inside composer when idle
+    if (!state.busy) {
+        let composer_row = rows - 1
+        let cursor_col = prefix_w + cursor_col_offset + 1
+        let clamped_col = if (cursor_col > cols) { cols } else { cursor_col }
+        out.push("\x1b[${composer_row};${clamped_col}H\x1b[?25h")
+    }
+
+    out
+}

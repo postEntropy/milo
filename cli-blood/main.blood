@@ -1,0 +1,224 @@
+namespace milo_blood
+
+fn is_milo_native_flag(v: Option<str>) -> bool {
+    match (v) {
+        .Some(raw) => raw.trim() == "1"
+        .None => false
+    }
+}
+
+priv fn native_environment(
+    provider_override: Option<str>,
+    model_override: Option<str>,
+    cwd_override: Option<str>,
+    enable_sessions_if_explicit: bool,
+    force_native: bool,
+) -> NativeConfigResult needs { std.sys.Env, std.sys.Fs } {
+    let tools_env = std.sys.Env.var("MILO_NATIVE_TOOLS")
+    let raw_root_env = std.sys.Env.var("MILO_NATIVE_ROOT")
+    let pwd_env = std.sys.Env.var("PWD")
+    let effective_root = resolve_effective_root_env(raw_root_env, cwd_override, pwd_env)
+
+    let provider_env = std.sys.Env.var("MILO_NATIVE_PROVIDER")
+    let has_provider_env = match (provider_env) {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+
+    if (has_provider_env) {
+        let direct_root = resolve_effective_root_env(raw_root_env, cwd_override, .None)
+        let base_res = resolve_native_config_with_tools(
+            provider_env,
+            std.sys.Env.var("MILO_NATIVE_BASE_URL"),
+            std.sys.Env.var("MILO_NATIVE_MODEL"),
+            std.sys.Env.var("MILO_NATIVE_API_KEY"),
+            model_override,
+            tools_env,
+            direct_root,
+        )
+        return match (base_res) {
+            .Enabled { config } => {
+                let next = config
+                if (enable_sessions_if_explicit) {
+                    match (resolve_native_sessions_dir()) {
+                        .Ok(dir) => {
+                            next.use_sessions = true
+                            next.sessions_dir = dir
+                        }
+                        .Err(message) => { return .Error { message } }
+                    }
+                }
+                .Enabled { config: next }
+            }
+            other => other
+        }
+    }
+
+    if (!force_native && !is_milo_native_flag(std.sys.Env.var("MILO_NATIVE"))) {
+        return .Disabled
+    }
+
+    match (load_milo_config(provider_override, model_override)) {
+        .Err { message } => .Error { message }
+        .Ok { config, system_prompt, .. } => {
+            let tools = match (resolve_native_tool_config(tools_env, effective_root)) {
+                .Ok(t) => t
+                .Err(message) => { return .Error { message } }
+            }
+            tools.allow_memory = true
+            let home_dir = match (milo_home_dir()) {
+                .Ok(h) => h
+                .Err(message) => { return .Error { message } }
+            }
+            let workspace_root: Option<str> = if (!tools.root.is_empty()) {
+                .Some(tools.root.clone())
+            } else {
+                match (cwd_override) {
+                    .Some(c) if !c.trim().is_empty() => .Some(c.trim())
+                    _ => match (pwd_env) {
+                        .Some(p) if !p.trim().is_empty() => .Some(p.trim())
+                        _ => .None
+                    }
+                }
+            }
+            let resolved_prompt = match (load_milo_system_prompt(system_prompt, workspace_root)) {
+                .Ok(p) => p
+                .Err(message) => { return .Error { message } }
+            }
+            let sessions_dir = match (resolve_native_sessions_dir()) {
+                .Ok(d) => d
+                .Err(message) => { return .Error { message } }
+            }
+            let next = config
+            next.tools = tools
+            next.system_prompt = .Some(resolved_prompt)
+            next.use_sessions = true
+            next.sessions_dir = sessions_dir
+            next.milo_home = home_dir
+            next.from_milo_config = true
+            .Enabled { config: next }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.os.Libc } {
+    let args = std.os.args()
+    if (should_launch_tui(args, std.sys.Stdio.is_tty(0), std.sys.Stdio.is_tty(1))) {
+        match (native_environment(.None, .None, .None, false, false)) {
+            .Enabled { config } => {
+                return run_tui("", .Some(config.clone()))
+            }
+            .Error { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+            .Disabled => {
+                let backend = resolve_backend(std.sys.Env.var("MILO_BACKEND"))
+                return run_tui(backend, .None)
+            }
+        }
+    }
+    match (parse_args(args)) {
+        .Help => {
+            std.sys.Stdio.write_out("${help_text()}\n") catch {
+                std.sys.IoError { .. } => { return 1 }
+            }
+            0
+        }
+        .RunHelp => {
+            std.sys.Stdio.write_out("${run_help_text()}\n") catch {
+                std.sys.IoError { .. } => { return 1 }
+            }
+            0
+        }
+        .ServeHelp => {
+            std.sys.Stdio.write_out("${serve_help_text()}\n") catch {
+                std.sys.IoError { .. } => { return 1 }
+            }
+            0
+        }
+        .Serve { options } => {
+            match (native_environment(options.provider, options.model, options.cwd, true, true)) {
+                .Enabled { config } => {
+                    match (resolve_serve_permission_mode(options)) {
+                        .Ok(mode) => {
+                            let next = config
+                            next.permission_mode = mode
+                            run_native_server(next, options)
+                        }
+                        .Err(message) => {
+                            std.sys.Stdio.eprintln(message)
+                            1
+                        }
+                    }
+                }
+                .Error { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    1
+                }
+                .Disabled => {
+                    std.sys.Stdio.eprintln("Failed to initialize native configuration for `serve`.")
+                    1
+                }
+            }
+        }
+        .Version => {
+            std.sys.Stdio.write_out(version_text()) catch {
+                std.sys.IoError { .. } => { return 1 }
+            }
+            0
+        }
+        .Error { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        }
+        .Run { options } => {
+            let opts = options
+            if (opts.prompt.is_empty()) {
+                opts.prompt = match (read_stdin_prompt()) {
+                    .Ok(p) => p
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln(msg)
+                        return 1
+                    }
+                }
+            }
+            if (opts.prompt.is_empty()) {
+                std.sys.Stdio.eprintln("Nothing to do: give a prompt, or pipe one in on stdin.")
+                return 1
+            }
+            let explicit_session = opts.session is .Some(_) || opts.continue_session
+            match (native_environment(opts.provider, opts.model, opts.cwd, explicit_session, false)) {
+                .Enabled { config } => {
+                    match (validate_native_run_options(opts, config.from_milo_config)) {
+                        .Ok(_) => {
+                            match (resolve_native_permission_mode(opts)) {
+                                .Ok(mode) => {
+                                    let next = config
+                                    next.permission_mode = mode
+                                    run_native_oneshot(next, opts)
+                                }
+                                .Err(message) => {
+                                    std.sys.Stdio.eprintln(message)
+                                    1
+                                }
+                            }
+                        }
+                        .Err(message) => {
+                            std.sys.Stdio.eprintln(message)
+                            1
+                        }
+                    }
+                }
+                .Error { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    1
+                }
+                .Disabled => {
+                    let backend = resolve_backend(std.sys.Env.var("MILO_BACKEND"))
+                    run_backend(backend, opts)
+                }
+            }
+        }
+    }
+}

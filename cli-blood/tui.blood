@@ -1,0 +1,624 @@
+namespace milo_blood
+
+layer TermExitBridgeLive: std.os.TermExitBridge needs { std.os.Libc } {
+    fn enter_raw(input: i32, output: i32) -> i32 {
+        std.os.term_exit_enter_raw(input, output)
+    }
+    fn abort_enter() -> i32 {
+        std.os.term_exit_abort_enter()
+    }
+    fn write_owned_once(fd: i32, buf: [u8]) -> (i64, i32) {
+        std.os.term_exit_write_owned_once(fd, buf)
+    }
+    fn read_owned_once(fd: i32, mut buf: [u8]) -> (i64, i32) {
+        std.os.term_exit_read_owned_once(fd, mut buf)
+    }
+}
+
+layer TermWaitBridgeLive: std.os.TermWaitBridge needs { std.os.Libc } {
+    fn take_resumed() -> i32 {
+        std.os.term_exit_take_resumed()
+    }
+    fn resume_err_for(fd: i32) -> i32 {
+        std.os.term_exit_resume_err_for(fd)
+    }
+    fn resume_err_for_wait(fd: i32, extra_fd: i32) -> i32 {
+        std.os.term_exit_resume_err_for_wait(fd, extra_fd)
+    }
+    fn wait_watch_tty(fd: i32, extra_fd: i32, owner_in: i32, owner_out: i32) -> i32 {
+        std.os.term_exit_wait_watch_tty(fd, extra_fd, owner_in, owner_out)
+    }
+}
+
+fn query_winsize() -> (u64, u64) needs { std.os.Libc } {
+    let ws = std.os.term_winsize(1) catch {
+        std.os.Errno { .. } => {
+            return (80, 24)
+        }
+    }
+    let cols = ws.cols.to_u64()
+    let rows = ws.rows.to_u64()
+    if (cols == 0 || rows == 0) {
+        (80, 24)
+    } else {
+        (cols, rows)
+    }
+}
+
+fn write_raw_all(fd: i32, text: str) needs { std.os.Libc, std.os.TermExitBridge } {
+    let bytes = std.bytes.of_str(text)
+    let view = bytes.view_of()
+    let written: u64 = 0
+    while (written < view.len()) {
+        let rc = std.os.term_write_once(fd, view[written..view.len()])
+        if (rc > 0) {
+            written += rc.to_u64()
+        } else if (rc == -std.os.EINTR.to_i64()) {
+            continue
+        } else {
+            break
+        }
+    }
+}
+
+fn read_input_into(mut pending: std.bytes.Bytes) -> bool needs { std.os.Libc, std.os.TermExitBridge } {
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n = std.os.term_read_once(0, mut buf.items.slice_mut(0, 256))
+    if (n > 0) {
+        let count = n.to_u64()
+        pending.push_bytes(buf.view_of()[0..count])
+        true
+    } else {
+        false
+    }
+}
+
+fn extract_tui_lines(mut pending: std.bytes.Bytes, mut state: TuiState, mut stream: StreamState) -> bool {
+    let view = pending.view_of()
+    let start: u64 = 0
+    let i: u64 = 0
+    let turn_ended = false
+    while (i < view.len()) {
+        if (view[i] == '\n') {
+            let line = std.text.from_utf8_lossy(view[start..i])
+            let ev = parse_tui_event(line, mut stream)
+            if (ev is .TurnEnd { .. }) {
+                turn_ended = true
+            }
+            tui_handle_event(mut state, ev)
+            start = i + 1
+        }
+        i += 1
+    }
+    if (start > 0) {
+        let rest = std.bytes.Bytes.new()
+        if (start < view.len()) {
+            rest.push_bytes(view[start..view.len()])
+        }
+        pending = rest
+    }
+    turn_ended
+}
+
+fn spawn_core(backend: str, session_id: str) -> Result<std.sys.IoChild, std.sys.IoError> needs { std.sys.Process } {
+    let cmd = std.sys.command(backend)
+    cmd.args = build_stdio_args(session_id)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        err => { return .Err(err) }
+    }
+    .Ok(child)
+}
+
+fn write_core_line(mut child: std.sys.IoChild, line: str) -> Result<(), std.sys.IoError> {
+    let bytes = std.bytes.of_str(line)
+    child.write_all(bytes.view_of()) catch {
+        err => { return .Err(err) }
+    }
+    .Ok(())
+}
+
+fn drain_stderr_now(mut child: std.sys.IoChild, mut err_buf: std.bytes.Bytes) {
+    let err_chunk = std.bytes.Bytes.new()
+    loop {
+        err_chunk.clear()
+        let en = child.read_stderr_within(mut err_chunk, 0) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if (en == 0) {
+            break
+        }
+        err_buf.push_bytes(err_chunk.view_of())
+    }
+}
+
+fn reap_dead_core(
+    move child: std.sys.IoChild,
+    backend: str,
+    mut state: TuiState,
+    stream: StreamState,
+    mut err_buf: std.bytes.Bytes,
+) needs { std.sys.Process } {
+    drain_stderr_now(mut child, mut err_buf)
+    let exit_status = child.close_exit() catch {
+        err => {
+            push_item(mut state, .Error, format_io_error(backend, err))
+            return
+        }
+    }
+    if (err_buf.len() > 0) {
+        let stderr_text = std.text.from_utf8_lossy(err_buf.view_of()).trim()
+        if (!stderr_text.is_empty()) {
+            push_item(mut state, .Error, stderr_text)
+        }
+    }
+    let code = final_exit_code(stream, exit_status)
+    if (code != 0) {
+        push_item(mut state, .Error, "Backend exited with status ${code}.")
+    } else if (!stream.failed && !stream.aborted && !stream.verified_failed) {
+        push_item(mut state, .Error, "Backend exited unexpectedly before finishing the turn.")
+    }
+}
+
+fn shutdown_core(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = write_core_line(mut child, encode_control_request("shutdown"))
+    child.close_stdin()
+
+    let scratch = std.bytes.Bytes.new()
+    let saw_eof = false
+    let attempts: u64 = 0
+    while (attempts < 25) {
+        scratch.clear()
+        let timed_out = false
+        let n = child.read_stdout_within(mut scratch, 20000000) catch {
+            err => {
+                if (err.kind is .TimedOut) {
+                    timed_out = true
+                    0
+                } else {
+                    0
+                }
+            }
+        }
+        if (n == 0 && !timed_out) {
+            saw_eof = true
+            break
+        }
+        attempts += 1
+    }
+
+    if (saw_eof) {
+        let _ = child.close_exit() catch {
+            std.sys.IoError { .. } => std.sys.Exit.Unknown
+        }
+    } else {
+        child.abort()
+    }
+}
+
+const CANCEL_DEADLINE_NS: u64 = 1500000000
+
+fn run_persistent_turn(
+    backend: str,
+    prompt: str,
+    mut state: TuiState,
+    mut input_pending: std.bytes.Bytes,
+    move existing: Option<std.sys.IoChild>,
+    mut out_pending: std.bytes.Bytes,
+) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Clock, std.os.Libc, std.os.TermExitBridge } {
+    write_raw_all(1, render_frame(state))
+
+    let reused = existing is .Some(_)
+    let child = match (existing) {
+        .Some(c) => c
+        .None => {
+            out_pending = std.bytes.Bytes.new()
+            match (spawn_core(backend, state.session_id)) {
+                .Ok(c) => c
+                .Err(err) => {
+                    push_item(mut state, .Error, format_io_error(backend, err))
+                    tui_finish_turn(mut state)
+                    write_raw_all(1, render_frame(state))
+                    return .None
+                }
+            }
+        }
+    }
+
+    let send_clear = state.pending_clear && reused
+    state.pending_clear = false
+
+    let payload = if (send_clear) {
+        let both = encode_control_request("clear")
+        both.push(encode_prompt_request(prompt))
+        both
+    } else {
+        encode_prompt_request(prompt)
+    }
+
+    let active_child: Option<std.sys.IoChild> = match (write_core_line(mut child, payload)) {
+        .Ok(_) => .Some(child)
+        .Err(err) => {
+            child.abort()
+            if (reused) {
+                push_item(mut state, .Error, "${format_io_error(backend, err)} Restarting backend…")
+                write_raw_all(1, render_frame(state))
+                out_pending = std.bytes.Bytes.new()
+                match (spawn_core(backend, state.session_id)) {
+                    .Ok(fresh) => {
+                        match (write_core_line(mut fresh, encode_prompt_request(prompt))) {
+                            .Ok(_) => .Some(fresh)
+                            .Err(err2) => {
+                                fresh.abort()
+                                push_item(mut state, .Error, format_io_error(backend, err2))
+                                .None
+                            }
+                        }
+                    }
+                    .Err(err2) => {
+                        push_item(mut state, .Error, format_io_error(backend, err2))
+                        .None
+                    }
+                }
+            } else {
+                push_item(mut state, .Error, format_io_error(backend, err))
+                .None
+            }
+        }
+    }
+
+    let child = match (active_child) {
+        .Some(c) => c
+        .None => {
+            tui_finish_turn(mut state)
+            write_raw_all(1, render_frame(state))
+            return .None
+        }
+    }
+
+    let stream = new_stream_state()
+    let err_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let err_chunk = std.bytes.Bytes.new()
+    let cancel_sent = false
+    let cancel_deadline_ns: u64 = 0
+    let force_abort = false
+    let turn_ended = false
+    let eof_seen = false
+    let read_failed = false
+
+    loop {
+        let (cols, rows) = query_winsize()
+        let dirty = tui_resize(mut state, cols, rows)
+
+        if (cancel_sent && std.sys.Clock.now() >= cancel_deadline_ns) {
+            force_abort = true
+            break
+        }
+
+        // Check stdin non-blocking so Ctrl+C cancels immediately.
+        let p = std.os.term_poll(0, std.os.POLLIN, 0)
+        if (p > 0) {
+            if (read_input_into(mut input_pending)) {
+                let keys = decode_keys(mut input_pending, false)
+                for k in keys {
+                    if (k is .CtrlC) {
+                        if (!cancel_sent) {
+                            cancel_sent = true
+                            cancel_deadline_ns = std.sys.Clock.now() + CANCEL_DEADLINE_NS
+                            match (write_core_line(mut child, encode_control_request("cancel"))) {
+                                .Ok(_) => {}
+                                .Err(_) => {
+                                    force_abort = true
+                                }
+                            }
+                        } else {
+                            force_abort = true
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        if (force_abort) {
+            break
+        }
+
+        // Drain stderr without blocking so backend cannot stall on a full pipe.
+        err_chunk.clear()
+        let _en = child.read_stderr_within(mut err_chunk, 0) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if (err_chunk.len() > 0) {
+            err_buf.push_bytes(err_chunk.view_of())
+        }
+
+        // Read stdout with short timeout for responsive streaming and Ctrl+C.
+        chunk.clear()
+        let timed_out = false
+        let n = child.read_stdout_within(mut chunk, 20000000) catch {
+            err => {
+                if (err.kind is .TimedOut) {
+                    timed_out = true
+                    0
+                } else {
+                    push_item(mut state, .Error, format_io_error(backend, err))
+                    read_failed = true
+                    break
+                }
+            }
+        }
+        if (n > 0) {
+            out_pending.push_bytes(chunk.view_of())
+            if (extract_tui_lines(mut out_pending, mut state, mut stream)) {
+                turn_ended = true
+                dirty = true
+                break
+            }
+            dirty = true
+        } else if (!timed_out) {
+            eof_seen = true
+            break
+        }
+
+        if (dirty) {
+            write_raw_all(1, render_frame(state))
+        }
+    }
+
+    if (force_abort) {
+        child.abort()
+        out_pending = std.bytes.Bytes.new()
+        push_item(mut state, .Info, "Turn interrupted.")
+        tui_finish_turn(mut state)
+        write_raw_all(1, render_frame(state))
+        return .None
+    }
+
+    if (turn_ended) {
+        drain_stderr_now(mut child, mut err_buf)
+        if (err_buf.len() > 0) {
+            let stderr_text = std.text.from_utf8_lossy(err_buf.view_of()).trim()
+            if (!stderr_text.is_empty()) {
+                push_item(mut state, .Error, stderr_text)
+            }
+        }
+        tui_finish_turn(mut state)
+        write_raw_all(1, render_frame(state))
+        return .Some(child)
+    }
+
+    if (!read_failed && out_pending.len() > 0) {
+        let tail = std.text.from_utf8_lossy(out_pending.view_of())
+        let ev = parse_tui_event(tail, mut stream)
+        tui_handle_event(mut state, ev)
+        out_pending = std.bytes.Bytes.new()
+    }
+
+    if (eof_seen || read_failed) {
+        reap_dead_core(move child, backend, mut state, stream, mut err_buf)
+        out_pending = std.bytes.Bytes.new()
+        tui_finish_turn(mut state)
+        write_raw_all(1, render_frame(state))
+        return .None
+    }
+
+    child.abort()
+    out_pending = std.bytes.Bytes.new()
+    tui_finish_turn(mut state)
+    write_raw_all(1, render_frame(state))
+    .None
+}
+
+fn restore_terminal() needs { std.os.Libc } {
+    let _ = std.os.term_leave(0)
+    let _ = std.os.term_exit_finish_for(1, 1)
+}
+
+pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.os.Libc } {
+    provide { TermExitBridgeLive, TermWaitBridgeLive } {
+        let enter_rc = std.os.term_enter(0, 1)
+        if (enter_rc != 0) {
+            std.sys.Stdio.eprintln("Failed to enter raw terminal mode (errno ${enter_rc}).")
+            return 1
+        }
+        defer restore_terminal()
+
+        let on = std.bytes.of_str("\x1b[?1049h\x1b[2J\x1b[H")
+        let off = std.bytes.of_str("\x1b[0m\x1b[?25h\x1b[?1049l")
+        if (std.os.term_exit_step_for(1, 1, on.view_of(), off.view_of()) != 0) {
+            std.sys.Stdio.eprintln("Could not open the terminal screen.")
+            return 1
+        }
+
+        let (cols, rows) = query_winsize()
+        let label = match (native) {
+            .Some(config) => "native:${provider_name(config.provider)}"
+            .None => ""
+        }
+        let state = new_tui_state(label, backend, cols, rows)
+        let no_color = match (std.sys.Env.var("NO_COLOR")) {
+            .Some(v) => !v.is_empty()
+            .None => false
+        }
+        state.use_color = !no_color
+        let history: Vec<ChatMessage> = []
+        let perm_store = new_permission_store()
+        let active_session: Option<NativeSession> = .None
+        let mem_path = match (native) {
+            .Some(config) if !config.milo_home.is_empty() => memory_store_path(config.milo_home)
+            _ => ""
+        }
+        let mem_store = if (!mem_path.is_empty()) {
+            match (memory_load(mem_path)) {
+                .Ok(s) => s
+                .Err(msg) => {
+                    push_item(mut state, .Error, "Failed to load memory store: ${msg}")
+                    new_memory_store()
+                }
+            }
+        } else {
+            new_memory_store()
+        }
+        let mcp_reg = match (native) {
+            .Some(config) if !config.milo_home.is_empty() => open_mcp_registry(config.milo_home)
+            _ => empty_mcp_registry()
+        }
+        defer close_mcp_registry(move mcp_reg)
+        let wi: u64 = 0
+        while (wi < mcp_reg.warnings.len()) {
+            push_item(mut state, .Error, mcp_reg.warnings[wi])
+            wi += 1
+        }
+        let input_pending = std.bytes.Bytes.new()
+        let core_out_pending = std.bytes.Bytes.new()
+        let core_child: Option<std.sys.IoChild> = .None
+
+        write_raw_all(1, render_frame(state))
+
+        loop {
+            // Wait up to 250ms for stdin input or SIGWINCH resize wake.
+            let _w = std.os.term_wait(0, 250000000)
+
+            let (nc, nr) = query_winsize()
+            let dirty = tui_resize(mut state, nc, nr)
+
+            let p = std.os.term_poll(0, std.os.POLLIN, 0)
+            let got_bytes = false
+            if (p > 0) {
+                got_bytes = read_input_into(mut input_pending)
+            }
+
+            if (got_bytes || input_pending.len() > 0) {
+                let flush_esc = !got_bytes
+                let keys = decode_keys(mut input_pending, flush_esc)
+                for key in keys {
+                    match (tui_handle_key(mut state, key)) {
+                        .None => {}
+                        .Redraw => {
+                            if (state.pending_clear && native is .Some(_)) {
+                                history.clear()
+                                active_session = .None
+                                perm_store = new_permission_store()
+                                scroll_to_bottom(mut state.viewport)
+                                state.pending_clear = false
+                                state.session_id = label.clone()
+                            }
+                            dirty = true
+                        }
+                        .ListSessions => {
+                            if (native is .Some(config) && config.use_sessions) {
+                                match (session_list(config.sessions_dir)) {
+                                    .Ok(list_res) => {
+                                        let active_id: Option<str> = match (active_session) {
+                                            .Some(s) => .Some(s.id.clone())
+                                            .None => .None
+                                        }
+                                        if (list_res.summaries.len() > 0) {
+                                            let picker_items: Vec<PickerItem> = []
+                                            let si: u64 = 0
+                                            while (si < list_res.summaries.len()) {
+                                                let s = list_res.summaries[si]
+                                                let is_active = match (active_id) {
+                                                    .Some(aid) => aid == s.id
+                                                    .None => false
+                                                }
+                                                let title_text = match (s.title) {
+                                                    .Some(t) if !t.is_empty() => t.clone()
+                                                    _ => s.preview.clone()
+                                                }
+                                                let detail = "${s.message_count} msg(s)"
+                                                picker_items.push(PickerItem {
+                                                    id: s.id.clone(),
+                                                    label: if (title_text.is_empty()) { s.id.clone() } else { "${s.id} — ${title_text}" },
+                                                    detail,
+                                                    disabled: false,
+                                                    active: is_active,
+                                                })
+                                                si += 1
+                                            }
+                                            state.picker = .Some(new_picker("Sessions", picker_items))
+                                        } else {
+                                            push_item(mut state, .Info, format_sessions_list(list_res.summaries.view_of(), active_id))
+                                        }
+                                    }
+                                    .Err(msg) => {
+                                        push_item(mut state, .Error, msg)
+                                    }
+                                }
+                            } else {
+                                push_item(mut state, .Info, "Persistent Sessions are enabled when MILO_NATIVE=1 is set.")
+                            }
+                            dirty = true
+                        }
+                        .SelectSession { id } => {
+                            if (native is .Some(config) && config.use_sessions) {
+                                match (session_load(config.sessions_dir, id)) {
+                                    .Ok(session) => {
+                                        history = clone_chat_history(session.messages.view_of())
+                                        state.session_id = session.id.clone()
+                                        active_session = .Some(session)
+                                        perm_store = new_permission_store()
+                                        state.items.clear()
+                                        let mi: u64 = 0
+                                        while (mi < history.len()) {
+                                            let msg = history[mi]
+                                            if (msg.role == "user" && !msg.content.is_empty()) {
+                                                push_item(mut state, .User, msg.content)
+                                            } else if (msg.role == "assistant" && !msg.content.is_empty()) {
+                                                push_item(mut state, .Assistant, msg.content)
+                                            }
+                                            mi += 1
+                                        }
+                                        scroll_to_bottom(mut state.viewport)
+                                        push_item(mut state, .Info, "Switched to Session ${state.session_id}.")
+                                    }
+                                    .Err(msg) => {
+                                        push_item(mut state, .Error, msg)
+                                    }
+                                }
+                            } else {
+                                push_item(mut state, .Info, "Persistent Sessions are enabled when MILO_NATIVE=1 is set.")
+                            }
+                            dirty = true
+                        }
+                        .SendPrompt { prompt } => {
+                            if (native is .Some(config)) {
+                                run_native_turn(config, prompt, mut history, mut state, mut input_pending, mut perm_store, mut active_session, mut mem_store, mem_path, mut mcp_reg)
+                            } else {
+                                core_child = run_persistent_turn(
+                                    backend, prompt, mut state, mut input_pending,
+                                    move core_child, mut core_out_pending,
+                                )
+                            }
+                            dirty = false
+                        }
+                        .AbortTurn => {}
+                        .Exit => {
+                            match (core_child) {
+                                .Some(c) => shutdown_core(move c)
+                                .None => {}
+                            }
+                            return 0
+                        }
+                    }
+                }
+            }
+
+            if (dirty) {
+                write_raw_all(1, render_frame(state))
+            }
+        }
+    }
+}
