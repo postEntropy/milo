@@ -236,3 +236,100 @@ test "computer.enabled false in config.yml clears all allow_computer flags on lo
         assert !cleared.allow_computer_run
     }
 }
+
+test "validates computer_run max_steps bounds and launch requiring app" {
+    let .Ok(ok_run) = validate_computer_run_args("{\"goal\":\"Open settings\",\"app\":\"kitty\",\"launch\":true,\"max_steps\":15}") else { assert false }
+    assert ok_run.goal == "Open settings"
+    assert ok_run.has_selector
+
+    let .Ok(reuse_run) = validate_computer_run_args("{\"goal\":\"Click save\",\"max_steps\":1}") else { assert false }
+    assert !reuse_run.has_selector
+
+    assert validate_computer_run_args("{\"goal\":\"   \"}") is .Err(_)
+    assert validate_computer_run_args("{\"goal\":\"Launch\",\"launch\":true}") is .Err(_)
+    assert validate_computer_run_args("{\"goal\":\"Launch\",\"launch\":true,\"app\":\"   \"}") is .Err(_)
+    assert validate_computer_run_args("{\"goal\":\"Step zero\",\"max_steps\":0}") is .Err(_)
+    assert validate_computer_run_args("{\"goal\":\"Too many\",\"max_steps\":31}") is .Err(_)
+    assert validate_computer_run_args("{\"goal\":\"Bad wid\",\"windowId\":\"\"}") is .Err(_)
+}
+
+test "formats computer snapshot since deltas for title, bounds, and unchanged states" {
+    let prev = ComputerBoundState {
+        window_id: "0xabc",
+        pid: 100,
+        app_name: "kitty",
+        title: "Editor",
+        x: 10,
+        y: 20,
+        width: 800,
+        height: 600,
+        capture_id: "cap-1",
+        captured_at_ms: 1,
+        has_zoom: false,
+        zoom_x1: 0,
+        zoom_y1: 0,
+        zoom_x2: 0,
+        zoom_y2: 0,
+    }
+    let same = ComputerWindow {
+        window_id: "0xabc",
+        pid: 100,
+        app_name: "kitty",
+        title: "Editor",
+        x: 10,
+        y: 20,
+        width: 800,
+        height: 600,
+        on_screen: true,
+    }
+    assert format_computer_snapshot_delta(prev.clone(), same) == "Changed since previous snapshot: no change."
+
+    let title_changed = ComputerWindow {
+        window_id: "0xabc",
+        pid: 100,
+        app_name: "kitty",
+        title: "Editor — café",
+        x: 10,
+        y: 20,
+        width: 800,
+        height: 600,
+        on_screen: true,
+    }
+    let d_title = format_computer_snapshot_delta(prev.clone(), title_changed)
+    assert d_title.contains("Changed since previous snapshot:")
+    assert d_title.contains("title \"Editor\" -> \"Editor — café\"")
+
+    let bounds_changed = ComputerWindow {
+        window_id: "0xabc",
+        pid: 100,
+        app_name: "kitty",
+        title: "Editor",
+        x: 50,
+        y: 20,
+        width: 1000,
+        height: 700,
+        on_screen: true,
+    }
+    let d_bounds = format_computer_snapshot_delta(prev.clone(), bounds_changed)
+    assert d_bounds.contains("bounds 800x600@(10,20) -> 1000x700@(50,20)")
+
+    let other_win = ComputerWindow {
+        window_id: "0xdef",
+        pid: 101,
+        app_name: "kitty",
+        title: "Other",
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 480,
+        on_screen: true,
+    }
+    assert format_computer_snapshot_delta(prev, other_win) == ""
+}
+
+test "truncates long multibyte utf8 titles safely in snapshot deltas" {
+    let long_title = "ação-ação-ação-ação-ação-ação-ação-ação-ação-ação-ação-ação-ação-ação-ação-ação-ação-ação-ação"
+    let truncated = comp_truncate_utf8(long_title, 20)
+    assert truncated.ends_with("…")
+    assert truncated.len() <= 24
+}

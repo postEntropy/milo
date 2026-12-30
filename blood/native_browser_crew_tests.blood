@@ -200,3 +200,31 @@ test "formats actionable CDP disconnect hint and rejects invalid browser open an
         assert bad_cdp.content.contains("non-loopback")
     }
 }
+
+test "validates browser URLs and formats honest CDP snapshots without fake DOM refs" {
+    let .Ok(u) = validate_browser_url("https://example.com/docs") else { assert false }
+    assert u == "https://example.com/docs"
+    assert validate_browser_url("") is .Err(_)
+    assert validate_browser_url("ftp://example.com/file") is .Err(_)
+    assert validate_browser_url("https://example.com/\nline") is .Err(_)
+
+    let snap = format_browser_snapshot(CdpTarget {
+        id: "tab-42",
+        target_type: "page",
+        title: "Milo Docs",
+        url: "https://example.com/docs",
+    })
+    assert snap.contains("Type: page")
+    assert snap.contains("Title: Milo Docs")
+    assert snap.contains("URL: https://example.com/docs")
+    assert snap.contains("Target ID: tab-42")
+    assert snap.contains("no DOM refs were extracted")
+
+    let untitled = format_browser_snapshot(CdpTarget {
+        id: "tab-99",
+        target_type: "page",
+        title: "",
+        url: "https://example.com",
+    })
+    assert untitled.contains("Title: (untitled)")
+}
