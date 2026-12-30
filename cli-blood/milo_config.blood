@@ -8,6 +8,7 @@ pub struct MiloProviderEntry {
     name: Option<str>
     base_url: Option<str>
     wire: Option<str>
+    oauth: Option<str>
     api_key: Option<str>
     api_key_env: Option<str>
     keyless: bool
@@ -19,10 +20,12 @@ pub struct MiloParsedConfig {
     model: Option<str>
     reasoning_effort: Option<str>
     permission_mode: Option<str>
+    sandbox: Option<str>
     system_prompt: Option<str>
     max_tokens: Option<u64>
     max_steps: Option<u64>
     compaction: Option<CompactionConfig>
+    memory_derive: Option<bool>
     providers: Map<str, MiloProviderEntry>
 }
 
@@ -31,6 +34,7 @@ pub struct MiloProviderPreset {
     name: str
     base_url: str
     wire: str
+    oauth: Option<str>
     key_env: Option<str>
     keyless: bool
 }
@@ -52,6 +56,7 @@ pub fn empty_milo_provider_entry(id: str) -> MiloProviderEntry {
         name: .None,
         base_url: .None,
         wire: .None,
+        oauth: .None,
         api_key: .None,
         api_key_env: .None,
         keyless: false,
@@ -65,10 +70,12 @@ pub fn empty_milo_parsed_config() -> MiloParsedConfig {
         model: .None,
         reasoning_effort: .None,
         permission_mode: .None,
+        sandbox: .None,
         system_prompt: .None,
         max_tokens: .None,
         max_steps: .None,
         compaction: .None,
+        memory_derive: .None,
         providers: Map.new<str, MiloProviderEntry>(),
     }
 }
@@ -250,6 +257,7 @@ pub fn find_milo_preset(id: str) -> Option<MiloProviderPreset> {
             name: "Command Code",
             base_url: "https://api.commandcode.ai/provider/v1",
             wire: "auto",
+            oauth: .None,
             key_env: .Some("COMMANDCODE_API_KEY"),
             keyless: false,
         })
@@ -259,6 +267,7 @@ pub fn find_milo_preset(id: str) -> Option<MiloProviderPreset> {
             name: "OpenCode Zen",
             base_url: "https://opencode.ai/zen/v1",
             wire: "auto",
+            oauth: .None,
             key_env: .Some("OPENCODE_API_KEY"),
             keyless: false,
         })
@@ -268,6 +277,7 @@ pub fn find_milo_preset(id: str) -> Option<MiloProviderPreset> {
             name: "OpenRouter",
             base_url: "https://openrouter.ai/api/v1",
             wire: "openai",
+            oauth: .None,
             key_env: .Some("OPENROUTER_API_KEY"),
             keyless: false,
         })
@@ -277,6 +287,7 @@ pub fn find_milo_preset(id: str) -> Option<MiloProviderPreset> {
             name: "OpenAI",
             base_url: "https://api.openai.com/v1",
             wire: "openai",
+            oauth: .None,
             key_env: .Some("OPENAI_API_KEY"),
             keyless: false,
         })
@@ -286,6 +297,7 @@ pub fn find_milo_preset(id: str) -> Option<MiloProviderPreset> {
             name: "ChatGPT (Codex)",
             base_url: "https://chatgpt.com/backend-api/codex",
             wire: "responses",
+            oauth: .Some("chatgpt"),
             key_env: .None,
             keyless: false,
         })
@@ -295,6 +307,7 @@ pub fn find_milo_preset(id: str) -> Option<MiloProviderPreset> {
             name: "Anthropic",
             base_url: "https://api.anthropic.com/v1",
             wire: "anthropic",
+            oauth: .None,
             key_env: .Some("ANTHROPIC_API_KEY"),
             keyless: false,
         })
@@ -304,6 +317,7 @@ pub fn find_milo_preset(id: str) -> Option<MiloProviderPreset> {
             name: "Ollama (local)",
             base_url: "http://localhost:11434/v1",
             wire: "openai",
+            oauth: .None,
             key_env: .None,
             keyless: true,
         })
@@ -703,6 +717,12 @@ fn mc_json_parse_provider_entry(mut r: McJsonReader, id: str) -> Result<MiloProv
             } else {
                 entry.wire = .Some(mc_json_parse_string(mut r)?)
             }
+        } else if (key == "oauth") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                mc_json_expect_literal(mut r, "null")?
+            } else {
+                entry.oauth = .Some(mc_json_parse_string(mut r)?)
+            }
         } else if (key == "apiKey") {
             if (mc_json_peek(mut r) is .Some('n')) {
                 mc_json_expect_literal(mut r, "null")?
@@ -810,6 +830,39 @@ fn mc_json_parse_compaction(mut r: McJsonReader) -> Result<CompactionConfig, str
                 return .Ok(cfg)
             }
             _ => { return .Err("expected ',' or '}' in \"compaction\"") }
+        }
+    }
+}
+
+fn mc_json_parse_memory(mut r: McJsonReader) -> Result<Option<bool>, str> {
+    match (mc_json_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("\"memory\" must be a JSON object") }
+    }
+    let derive: Option<bool> = .None
+    if (mc_json_peek(mut r) is .Some('}')) {
+        r.pos += 1
+        return .Ok(derive)
+    }
+    loop {
+        let key = mc_json_parse_string(mut r)?
+        match (mc_json_peek(mut r)) {
+            .Some(':') => { r.pos += 1 }
+            _ => { return .Err("expected ':' in \"memory\"") }
+        }
+        if (key == "derive") {
+            let b = mc_json_parse_bool(mut r)?
+            derive = .Some(b)
+        } else {
+            mc_json_skip_value(mut r, 1)?
+        }
+        match (mc_json_peek(mut r)) {
+            .Some(',') => { r.pos += 1 }
+            .Some('}') => {
+                r.pos += 1
+                return .Ok(derive)
+            }
+            _ => { return .Err("expected ',' or '}' in \"memory\"") }
         }
     }
 }
@@ -929,6 +982,23 @@ fn mc_parse_config_json(src: str) -> Result<MiloParsedConfig, str> {
                     .Err(e) => { return .Err("Malformed JSON in config.yml: \"permissionMode\" ${e}.") }
                 })
             }
+        } else if (key == "sandbox") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                let raw_sb = match (mc_json_parse_string(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"sandbox\" ${e}.") }
+                }
+                let valid_sb = match (parse_sandbox_mode(raw_sb)) {
+                    .Ok(m) => sandbox_mode_value(m)
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}") }
+                }
+                cfg.sandbox = .Some(valid_sb)
+            }
         } else if (key == "compaction") {
             if (mc_json_peek(mut r) is .Some('n')) {
                 match (mc_json_expect_literal(mut r, "null")) {
@@ -940,6 +1010,18 @@ fn mc_parse_config_json(src: str) -> Result<MiloParsedConfig, str> {
                     .Ok(v) => v
                     .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
                 })
+            }
+        } else if (key == "memory") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.memory_derive = match (mc_json_parse_memory(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
             }
         } else if (key == "providers") {
             cfg.providers = match (mc_json_parse_providers_map(mut r)) {
@@ -1287,10 +1369,11 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
     let lines = normalized.split("\n")
     let cfg = empty_milo_parsed_config()
 
-    // Section state: 0 = top, 1 = providers, 2 = provider entry, 3 = headers, 4 = compaction, 9 = skipping unknown block
+    // Section state: 0 = top, 1 = providers, 2 = provider entry, 3 = headers, 4 = compaction, 5 = memory, 9 = skipping unknown block
     let section: u64 = 0
     let providers_indent: u64 = 0
     let compaction_indent: u64 = 0
+    let memory_indent: u64 = 0
     let entry_indent: u64 = 0
     let headers_indent: u64 = 0
     let skip_indent: u64 = 0
@@ -1315,6 +1398,24 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
 
         if (section == 9) {
             if (indent > skip_indent) {
+                idx += 1
+                continue
+            }
+            section = 0
+        }
+
+        if (section == 5) {
+            if (indent > memory_indent) {
+                let (mk, mv_raw) = mc_yaml_split_kv(content, line_no)?
+                if (mk == "derive") {
+                    if (mc_yaml_parse_scalar(mv_raw, line_no)? is .Some(s)) {
+                        let b = match (mc_parse_bool(s)) {
+                            .Ok(v) => v
+                            .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"memory.derive\" ${e}.") }
+                        }
+                        cfg.memory_derive = .Some(b)
+                    }
+                }
                 idx += 1
                 continue
             }
@@ -1407,6 +1508,8 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
                         e.base_url = mc_yaml_parse_scalar(ev_raw, line_no)?
                     } else if (ek == "wire") {
                         e.wire = mc_yaml_parse_scalar(ev_raw, line_no)?
+                    } else if (ek == "oauth") {
+                        e.oauth = mc_yaml_parse_scalar(ev_raw, line_no)?
                     } else if (ek == "apiKey") {
                         e.api_key = mc_yaml_parse_scalar(ev_raw, line_no)?
                     } else if (ek == "apiKeyEnv" || ek == "keyEnv") {
@@ -1520,6 +1623,19 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
             cfg.reasoning_effort = mc_yaml_parse_scalar(val_raw, line_no)?
         } else if (key == "permissionMode") {
             cfg.permission_mode = mc_yaml_parse_scalar(val_raw, line_no)?
+        } else if (key == "sandbox") {
+            match (mc_yaml_parse_scalar(val_raw, line_no)?) {
+                .Some(s) => {
+                    let valid_sb = match (parse_sandbox_mode(s)) {
+                        .Ok(m) => sandbox_mode_value(m)
+                        .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): ${e}") }
+                    }
+                    cfg.sandbox = .Some(valid_sb)
+                }
+                .None => {
+                    cfg.sandbox = .None
+                }
+            }
         } else if (key == "compaction") {
             if (!val_raw.is_empty()) {
                 return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction\" must be a mapping.")
@@ -1527,6 +1643,12 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
             cfg.compaction = .Some(default_compaction_config())
             compaction_indent = indent
             section = 4
+        } else if (key == "memory") {
+            if (!val_raw.is_empty()) {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): \"memory\" must be a mapping.")
+            }
+            memory_indent = indent
+            section = 5
         } else if (key == "providers") {
             if (!val_raw.is_empty()) {
                 return .Err("Malformed YAML in config.yml (line ${line_no}): \"providers\" must be a mapping.")
@@ -1777,9 +1899,31 @@ pub fn resolve_milo_config_from_parsed(
         }
     }
 
-    let api_key = match (mc_resolve_api_key(provider_id, explicit_key, api_key_env, keyless, secrets, env_vars)) {
-        .Ok(k) => k
-        .Err(msg) => { return .Err { message: msg } }
+    let oauth_mode: Option<str> = match (entry_opt) {
+        .Some(e) => match (e.oauth) {
+            .Some(o) if !o.trim().is_empty() => .Some(o.trim())
+            _ => match (preset_opt) {
+                .Some(p) => p.oauth.clone()
+                .None => .None
+            }
+        }
+        .None => match (preset_opt) {
+            .Some(p) => p.oauth.clone()
+            .None => .None
+        }
+    }
+    let is_chatgpt_oauth = match (oauth_mode) {
+        .Some("chatgpt") => true
+        _ => false
+    }
+
+    let api_key: Option<str> = if (is_chatgpt_oauth) {
+        Option<str>.None
+    } else {
+        match (mc_resolve_api_key(provider_id, explicit_key, api_key_env, keyless, secrets, env_vars)) {
+            .Ok(k) => k
+            .Err(msg) => { return .Err { message: msg } }
+        }
     }
 
     .Ok {
@@ -1788,6 +1932,8 @@ pub fn resolve_milo_config_from_parsed(
             base_url,
             model,
             api_key,
+            oauth: oauth_mode,
+            chatgpt_account_id: .None,
             is_http,
             tools: empty_native_tool_config(),
             system_prompt: .None,
@@ -1911,7 +2057,60 @@ pub fn load_milo_config_from_home_with_env(
         .Err(msg) => { return .Err { message: msg } }
     }
 
-    resolve_milo_config_from_parsed(parsed, provider_override, model_override, secrets, env_vars)
+    let resolved = resolve_milo_config_from_parsed(parsed, provider_override, model_override, secrets, env_vars)
+    match (resolved) {
+        .Ok { config, system_prompt, max_tokens, max_steps, provider_id } => {
+            if (config.oauth is .Some("chatgpt")) {
+                let auth_state = match (load_chatgpt_auth_from_home(milo_home)) {
+                    .Ok(s) => s
+                    .Err(msg) => { return .Err { message: msg } }
+                }
+                match (auth_state.active) {
+                    .Some(acct) => {
+                        let next = config
+                        next.api_key = .Some(acct.access_token.clone())
+                        next.chatgpt_account_id = .Some(acct.account_id.clone())
+                        .Ok { config: next, system_prompt, max_tokens, max_steps, provider_id }
+                    }
+                    .None => .Err {
+                        message: "ChatGPT is not signed in. Sign in from Providers or run `milo chatgpt login`.",
+                    }
+                }
+            } else {
+                .Ok { config, system_prompt, max_tokens, max_steps, provider_id }
+            }
+        }
+        other => other
+    }
+}
+
+pub fn load_milo_config_with_oauth_refresh(
+    provider_override: Option<str>,
+    model_override: Option<str>,
+    now_ms: u64,
+) -> MiloResolvedConfigResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = match (milo_home_dir()) {
+        .Ok(h) => h
+        .Err(msg) => { return .Err { message: msg } }
+    }
+    match (load_milo_config_from_home(home, provider_override, model_override)) {
+        .Ok { config, system_prompt, max_tokens, max_steps, provider_id } => {
+            if (config.oauth is .Some("chatgpt")) {
+                match (resolve_chatgpt_access_token(home, now_ms)) {
+                    .Ok(tok) => {
+                        let next = config
+                        next.api_key = .Some(tok.access_token)
+                        next.chatgpt_account_id = .Some(tok.account_id)
+                        .Ok { config: next, system_prompt, max_tokens, max_steps, provider_id }
+                    }
+                    .Err(msg) => .Err { message: msg }
+                }
+            } else {
+                .Ok { config, system_prompt, max_tokens, max_steps, provider_id }
+            }
+        }
+        other => other
+    }
 }
 
 pub fn load_milo_config_from_home(

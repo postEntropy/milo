@@ -12,6 +12,8 @@ pub struct NativeConfig {
     base_url: str
     model: str
     api_key: Option<str>
+    oauth: Option<str>
+    chatgpt_account_id: Option<str>
     is_http: bool
     tools: NativeToolConfig
     system_prompt: Option<str>
@@ -333,6 +335,8 @@ pub fn resolve_native_config(
             base_url,
             model,
             api_key,
+            oauth: .None,
+            chatgpt_account_id: .None,
             is_http,
             tools: empty_native_tool_config(),
             system_prompt: .None,

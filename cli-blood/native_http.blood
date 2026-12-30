@@ -163,6 +163,16 @@ pub fn build_http_post_request(
                 }
                 out.push("Authorization: Bearer ${key}\r\n")
             }
+            if (config.chatgpt_account_id is .Some(acct_id)) {
+                let trimmed_id = acct_id.trim()
+                if (!trimmed_id.is_empty()) {
+                    if (has_control_or_nul(trimmed_id)) {
+                        return .Err("ChatGPT account id must not contain control characters.")
+                    }
+                    out.push("ChatGPT-Account-Id: ${trimmed_id}\r\n")
+                    out.push("originator: codex_cli_rs\r\n")
+                }
+            }
         }
     }
     out.push("\r\n")

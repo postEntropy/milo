@@ -604,12 +604,28 @@ pub fn build_request_body_with_tools(
         }
         .Responses => {
             let out = "{\"model\":${model_json},\"stream\":true,\"store\":false"
+            let system_parts: Vec<str> = []
+            let si: u64 = 0
+            while (si < messages.len()) {
+                if (messages[si].role == "system" && !messages[si].content.is_empty()) {
+                    system_parts.push(messages[si].content.clone())
+                }
+                si += 1
+            }
+            if (system_parts.len() > 0) {
+                let sys_text = std.text.join(system_parts, "\n\n")
+                out.push(",\"instructions\":${std.json.encode(sys_text)}")
+            }
             push_responses_tools(mut out, tools)
             out.push(",\"input\":[")
             let emitted: u64 = 0
             let i: u64 = 0
             while (i < messages.len()) {
                 let msg = messages[i]
+                if (msg.role == "system") {
+                    i += 1
+                    continue
+                }
                 if (msg.role == "tool") {
                     let j: u64 = 0
                     while (j < msg.tool_results.len()) {
@@ -734,6 +750,16 @@ pub fn build_curl_config(config: NativeConfig, body: str) -> Result<str, str> {
                     return .Err("MILO_NATIVE_API_KEY must not contain control characters.")
                 }
                 out.push("header = \"Authorization: Bearer ${escape_curl_config_value(key)}\"\n")
+            }
+            if (config.chatgpt_account_id is .Some(acct_id)) {
+                let trimmed_id = acct_id.trim()
+                if (!trimmed_id.is_empty()) {
+                    if (has_control_or_nul(trimmed_id)) {
+                        return .Err("ChatGPT account id must not contain control characters.")
+                    }
+                    out.push("header = \"ChatGPT-Account-Id: ${escape_curl_config_value(trimmed_id)}\"\n")
+                    out.push("header = \"originator: codex_cli_rs\"\n")
+                }
             }
         }
     }
