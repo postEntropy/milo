@@ -1,0 +1,133 @@
+namespace milo_blood
+
+test "converts html to readable text and strips scripts and styles" {
+    let html = "<!doctype html><html><head><title>Ignored</title><style>body { color: red; }</style></head><body><h1>Hello &amp; Welcome</h1><script>alert('bad')</script><noscript>enable js</noscript><p>Line &lt;one&gt; &quot;quoted&quot; &#39;ok&#39;&nbsp;here.</p><ul><li>First</li><li>Second</li></ul><p>Visit <a href=\"https://example.com/docs\">Docs</a></p></body></html>"
+    let text = html_to_readable_text(html, 5000)
+    assert text.contains("# Hello & Welcome")
+    assert text.contains("Line <one> \"quoted\" 'ok' here.")
+    assert text.contains("- First")
+    assert text.contains("- Second")
+    assert text.contains("Docs (https://example.com/docs)")
+    assert !text.contains("alert")
+    assert !text.contains("color: red")
+    assert !text.contains("enable js")
+
+    let capped = html_to_readable_text("<p>abcdefghijklmnopqrstuvwxyz</p>", 10)
+    assert capped.contains("truncated at 10 chars")
+}
+
+test "validates fetch_url schemes userinfo and ssrf targets" {
+    assert validate_fetch_url("https://example.com/page") is .Ok(_)
+    assert validate_fetch_url("http://127.0.0.1:8080/health") is .Ok(_)
+    assert validate_fetch_url("http://localhost:3000/") is .Ok(_)
+    assert validate_fetch_url("http://[::1]:9000/test") is .Ok(_)
+
+    assert validate_fetch_url("file:///etc/passwd") is .Err(_)
+    assert validate_fetch_url("ftp://example.com/file") is .Err(_)
+    assert validate_fetch_url("http://example.com/") is .Err(_)
+    assert validate_fetch_url("https://user:pass@example.com/") is .Err(_)
+    assert validate_fetch_url("https://169.254.169.254/latest/meta-data/") is .Err(_)
+    assert validate_fetch_url("https://10.0.0.1/internal") is .Err(_)
+    assert validate_fetch_url("https://192.168.1.10/") is .Err(_)
+    assert validate_fetch_url("https://172.16.0.5/") is .Err(_)
+    assert validate_fetch_url("https://0.0.0.0/") is .Err(_)
+}
+
+test "parses image metadata and rejects non-images and symlinks" {
+    // Minimal 1x1 PNG bytes (header + IHDR chunk)
+    let png = std.bytes.Bytes.new()
+    let png_vals: [u8; 24] = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D,
+        'I', 'H', 'D', 'R',
+        0x00, 0x00, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x03,
+    ]
+    let i: u64 = 0
+    while (i < png_vals.len()) {
+        png.push_byte(png_vals[i])
+        i += 1
+    }
+    let .Ok(meta) = parse_image_metadata(png.view_of()) else { assert false }
+    assert meta.format == "PNG"
+    assert meta.bytes == 24
+    assert meta.width is .Some(2)
+    assert meta.height is .Some(3)
+
+    // Minimal GIF89a header (4x5)
+    let gif = std.bytes.Bytes.new()
+    let gif_vals: [u8; 10] = [
+        'G', 'I', 'F', '8', '9', 'a',
+        0x04, 0x00,
+        0x05, 0x00,
+    ]
+    let j: u64 = 0
+    while (j < gif_vals.len()) {
+        gif.push_byte(gif_vals[j])
+        j += 1
+    }
+    let .Ok(gmeta) = parse_image_metadata(gif.view_of()) else { assert false }
+    assert gmeta.format == "GIF"
+    assert gmeta.width is .Some(4)
+    assert gmeta.height is .Some(5)
+
+    // Reject plain text
+    let txt = std.bytes.of_str("not an image")
+    assert parse_image_metadata(txt.view_of()) is .Err(_)
+
+    // Filesystem check: valid PNG + escape rejection + symlink rejection
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = "/work-m19-img"
+        std.sys.Fs.create_dir(dir) catch { std.sys.IoError { .. } => { assert false } }
+        let img_path = "${dir}/sample.png"
+        std.sys.Fs.write_atomic(img_path, png.view_of()) catch {
+            std.sys.IoError { .. } => { assert false }
+        }
+        let cfg = empty_native_tool_config()
+        cfg.root = dir.clone()
+        cfg.allow_view_image = true
+
+        let ok_res = execute_native_tool(cfg, "view_image", "{\"path\":\"sample.png\"}")
+        assert !ok_res.is_error
+        assert ok_res.content.contains("Format: PNG")
+        assert ok_res.content.contains("Dimensions: 2x3")
+
+        let esc_res = execute_native_tool(cfg, "view_image", "{\"path\":\"../outside.png\"}")
+        assert esc_res.is_error
+
+        let sym_path = "${dir}/link.png"
+        let sym_ok = true
+        std.sys.Fs.symlink(img_path, sym_path) catch {
+            std.sys.IoError { .. } => { sym_ok = false }
+        }
+        if (sym_ok) {
+            let sym_res = execute_native_tool(cfg, "view_image", "{\"path\":\"link.png\"}")
+            assert sym_res.is_error
+            assert sym_res.content.contains("symbolic link")
+        }
+    }
+}
+
+test "builds bwrap workspace sandbox arguments" {
+    let args = build_bwrap_args("/tmp/work", "/tmp/work/sub", "echo ok")
+    let joined = std.text.join(args, " ")
+    assert joined.contains("--unshare-net")
+    assert joined.contains("--die-with-parent")
+    assert joined.contains("--bind /tmp/work /tmp/work")
+    assert joined.contains("--chdir /tmp/work/sub")
+    assert joined.contains("-- /bin/sh -c echo ok")
+}
+
+test "parses and validates sandbox mode in config" {
+    assert parse_sandbox_mode("off") is .Ok(.Off)
+    assert parse_sandbox_mode("workspace") is .Ok(.Workspace)
+    assert parse_sandbox_mode("docker") is .Err(_)
+
+    let .Ok(cfg_ws) = parse_milo_config("provider: openai\nmodel: gpt-5\nsandbox: workspace\n") else { assert false }
+    assert cfg_ws.sandbox is .Some("workspace")
+
+    let .Ok(cfg_off) = parse_milo_config("{\"provider\":\"openai\",\"model\":\"gpt-5\",\"sandbox\":\"off\"}") else { assert false }
+    assert cfg_off.sandbox is .Some("off")
+
+    assert parse_milo_config("provider: openai\nmodel: gpt-5\nsandbox: invalid\n") is .Err(_)
+}

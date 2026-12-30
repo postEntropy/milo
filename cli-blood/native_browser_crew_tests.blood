@@ -1,0 +1,172 @@
+namespace milo_blood
+
+test "validates loopback-only CDP base URLs and rejects remote hosts" {
+    let .Ok(u1) = validate_cdp_loopback_url("http://127.0.0.1:9222") else { assert false }
+    assert u1 == "http://127.0.0.1:9222"
+
+    let .Ok(u2) = validate_cdp_loopback_url("http://localhost:9223/") else { assert false }
+    assert u2 == "http://localhost:9223"
+
+    let .Ok(u3) = validate_cdp_loopback_url("http://[::1]:9222") else { assert false }
+    assert u3 == "http://[::1]:9222"
+
+    assert validate_cdp_loopback_url("http://example.com:9222") is .Err(_)
+    assert validate_cdp_loopback_url("http://192.168.1.10:9222") is .Err(_)
+    assert validate_cdp_loopback_url("http://10.0.0.1:9222") is .Err(_)
+    assert validate_cdp_loopback_url("https://127.0.0.1:9222") is .Err(_)
+    assert validate_cdp_loopback_url("http://127.0.0.1:9222/json/list") is .Err(_)
+    assert validate_cdp_loopback_url("http://127.0.0.1:9222 bad") is .Err(_)
+    assert validate_cdp_loopback_url("") is .Err(_)
+}
+
+test "validates browser open URLs and percent-encodes query strings" {
+    let .Ok(ok_http) = validate_browser_open_url("http://127.0.0.1:8080/test") else { assert false }
+    assert ok_http == "http://127.0.0.1:8080/test"
+
+    let .Ok(ok_https) = validate_browser_open_url("https://example.com/a?b=1&c=2") else { assert false }
+    assert ok_https == "https://example.com/a?b=1&c=2"
+
+    assert validate_browser_open_url("file:///etc/passwd") is .Err(_)
+    assert validate_browser_open_url("javascript:alert(1)") is .Err(_)
+    assert validate_browser_open_url("https://example.com/bad url") is .Err(_)
+    assert validate_browser_open_url("") is .Err(_)
+
+    assert cdp_percent_encode("https://a.test/x?y=1&z=2") == "https%3A%2F%2Fa.test%2Fx%3Fy%3D1%26z%3D2"
+}
+
+test "parses CDP version, target list, and single target JSON payloads" {
+    let ver = "{\"Browser\":\"Chrome/125.0\",\"Protocol-Version\":\"1.3\"}"
+    let .Ok(v_str) = parse_cdp_version_json(ver) else { assert false }
+    assert v_str == "Chrome/125.0 (CDP 1.3)"
+
+    let list_json = "[{\"id\":\"tab-1\",\"type\":\"page\",\"title\":\"Home\",\"url\":\"https://example.com\"},{\"id\":\"sw-1\",\"type\":\"service_worker\",\"title\":\"SW\",\"url\":\"https://example.com/sw.js\"}]"
+    let .Ok(targets) = parse_cdp_targets_json(list_json) else { assert false }
+    assert targets.len() == 2
+    assert targets[0].id == "tab-1"
+    assert targets[0].target_type == "page"
+    assert targets[0].title == "Home"
+    assert targets[0].url == "https://example.com"
+    assert targets[1].id == "sw-1"
+
+    let single = "{\"id\":\"tab-2\",\"type\":\"page\",\"title\":\"Docs\",\"url\":\"https://docs.example.com\"}"
+    let .Ok(st) = parse_cdp_single_target_json(single) else { assert false }
+    assert st.id == "tab-2"
+    assert st.url == "https://docs.example.com"
+
+    assert parse_cdp_version_json("[]") is .Err(_)
+    assert parse_cdp_targets_json("{}") is .Err(_)
+    assert parse_cdp_single_target_json("not json") is .Err(_)
+}
+
+test "validates and slugifies crew handles according to naming rules" {
+    assert is_valid_crew_handle("reviewer")
+    assert is_valid_crew_handle("code_bot-2")
+    assert is_valid_crew_handle("a")
+    assert !is_valid_crew_handle("")
+    assert !is_valid_crew_handle("Reviewer")
+    assert !is_valid_crew_handle("-leading")
+    assert !is_valid_crew_handle("_leading")
+    assert !is_valid_crew_handle("bad space")
+    assert !is_valid_crew_handle("bad@handle")
+
+    assert slugify_crew_handle("Code Reviewer!") == "code-reviewer"
+    assert slugify_crew_handle("  AI_Helper  ") == "ai_helper"
+    assert slugify_crew_handle("!!!") == "bot"
+}
+
+test "supports crew store CRUD round-trip and JSON serialization" {
+    let store = empty_crew_store()
+    let .Ok(b1) = crew_create(mut store, CrewBotInput { name: "Code Reviewer", handle: "", role: "Reviews diffs", instructions: "Check edge cases.", model: "gpt-4.1", palette: "moss" }, 1000) else { assert false }
+    assert b1.id == "bot-1"
+    assert b1.handle == "code-reviewer"
+    assert b1.role == "Reviews diffs"
+    assert b1.model == "gpt-4.1"
+
+    // Duplicate explicit handle must fail
+    assert crew_create(mut store, CrewBotInput { name: "Another", handle: "code-reviewer", role: "", instructions: "", model: "", palette: "" }, 1001) is .Err(_)
+
+    // Auto-handle disambiguates colliding names
+    let .Ok(b2) = crew_create(mut store, CrewBotInput { name: "Code Reviewer", handle: "", role: "Second pass", instructions: "", model: "", palette: "" }, 1002) else { assert false }
+    assert b2.id == "bot-2"
+    assert b2.handle == "code-reviewer-2"
+
+    assert crew_find(store, "bot-1") is .Some(_)
+    assert crew_find(store, "@code-reviewer-2") is .Some(_)
+    assert crew_find(store, "missing") is .None
+
+    let encoded = format_crew_list_json(store)
+    assert encoded.contains("\"handle\":\"code-reviewer\"")
+    assert encoded.contains("\"handle\":\"code-reviewer-2\"")
+
+    let store_json = "{\"version\":1,\"nextSeq\":3,\"bots\":[{\"id\":\"bot-1\",\"name\":\"Code Reviewer\",\"handle\":\"code-reviewer\",\"role\":\"Reviews diffs\",\"instructions\":\"Check edge cases.\",\"model\":\"gpt-4.1\",\"palette\":\"moss\",\"createdAt\":1000,\"updatedAt\":1000}]}"
+    let .Ok(decoded) = decode_crew_store_json(store_json) else { assert false }
+    assert decoded.next_seq == 3
+    assert decoded.bots.len() == 1
+    assert decoded.bots[0].handle == "code-reviewer"
+
+    let .Ok(removed) = crew_delete(mut store, "@code-reviewer") else { assert false }
+    assert removed.id == "bot-1"
+    assert store.bots.len() == 1
+    assert crew_delete(mut store, "bot-1") is .Err(_)
+}
+
+test "executes crew tool actions against in-memory MILO_HOME" {
+    provide { std.sys.MemFs } {
+        let dir = "/milo-test"
+        let empty_res = exec_crew_tool(dir, "{\"action\":\"list\"}", 100)
+        assert !empty_res.is_error
+        assert empty_res.content.contains("No crew members yet.")
+
+        let create_res = exec_crew_tool(dir, "{\"action\":\"create\",\"name\":\"Planner\",\"handle\":\"planner\",\"role\":\"Plans work\"}", 200)
+        assert !create_res.is_error
+        assert create_res.content.contains("@planner")
+
+        let get_res = exec_crew_tool(dir, "{\"action\":\"get\",\"id\":\"planner\"}", 201)
+        assert !get_res.is_error
+        assert get_res.content.contains("\"handle\":\"planner\"")
+
+        let list_res = exec_crew_tool(dir, "{\"action\":\"list\"}", 202)
+        assert !list_res.is_error
+        assert list_res.content.contains("Planner (@planner")
+
+        let bad_res = exec_crew_tool(dir, "{\"action\":\"explode\"}", 203)
+        assert bad_res.is_error
+        assert bad_res.content.contains("list, get, create, delete")
+
+        let del_res = exec_crew_tool(dir, "{\"action\":\"delete\",\"id\":\"planner\"}", 204)
+        assert !del_res.is_error
+        assert del_res.content.contains("Deleted crew member Planner")
+    }
+}
+
+test "classifies browser, computer, and crew tool risks and resolves without root" {
+    assert classify_tool_risk("browser_status") is .ReadOnly
+    assert classify_tool_risk("browser_snapshot") is .ReadOnly
+    assert classify_tool_risk("computer_status") is .ReadOnly
+    assert classify_tool_risk("browser_open") is .Write
+    assert classify_tool_risk("browser_act") is .Write
+    assert classify_tool_risk("computer_screenshot") is .Write
+    assert classify_tool_risk("crew") is .Write
+
+    provide { std.sys.MemFs } {
+        let .Ok(cfg_b) = resolve_native_tool_config(.Some("browser,computer,crew"), .None) else { assert false }
+        assert cfg_b.allow_browser_status
+        assert cfg_b.allow_browser_open
+        assert cfg_b.allow_browser_snapshot
+        assert cfg_b.allow_browser_act
+        assert cfg_b.allow_computer_status
+        assert cfg_b.allow_computer_screenshot
+        assert cfg_b.allow_crew
+        assert cfg_b.root.is_empty()
+
+        std.sys.Fs.make_dir_all("/work") catch { _ => { assert false } }
+        let .Ok(cfg_ro) = resolve_native_tool_config(.Some("readonly"), .Some("/work")) else { assert false }
+        assert cfg_ro.allow_browser_status
+        assert cfg_ro.allow_browser_snapshot
+        assert cfg_ro.allow_computer_status
+        assert !cfg_ro.allow_browser_open
+        assert !cfg_ro.allow_browser_act
+        assert !cfg_ro.allow_computer_screenshot
+        assert !cfg_ro.allow_crew
+    }
+}

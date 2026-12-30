@@ -87,9 +87,9 @@ pub fn permission_mode_value(mode: PermissionMode) -> str {
 }
 
 pub fn classify_tool_risk(tool: str) -> ToolRisk {
-    if (tool == "read_file" || tool == "list_dir" || tool == "glob" || tool == "grep" || tool == "remember" || tool == "recall") {
+    if (tool == "read_file" || tool == "list_dir" || tool == "glob" || tool == "grep" || tool == "git" || tool == "remember" || tool == "recall" || tool == "fetch_url" || tool == "web_search" || tool == "view_image" || tool == "read_skill" || tool == "todo" || tool == "gmail_search" || tool == "gmail_read" || tool == "drive_search" || tool == "drive_read" || tool == "browser_status" || tool == "browser_snapshot" || tool == "computer_status") {
         .ReadOnly
-    } else if (tool == "write_file" || tool == "edit_file") {
+    } else if (tool == "write_file" || tool == "edit_file" || tool == "apply_patch" || tool == "gmail_modify" || tool == "gmail_draft" || tool == "mail_labels" || tool == "browser_open" || tool == "browser_act" || tool == "computer_screenshot" || tool == "crew") {
         .Write
     } else {
         .Shell
@@ -288,6 +288,9 @@ pub fn compute_approval_scope(tool: str, args_json: str, root: str) -> Option<st
         let resolved_cwd = perm_resolve_cwd(root, raw_cwd)
         return .Some("shell:${resolved_cwd}:${cmd}")
     }
+    if (tool == "gmail_send") {
+        return .None
+    }
     .Some("tool:${tool}")
 }
 
@@ -324,6 +327,29 @@ pub fn summarize_permission_request(tool: str, args_json: str) -> str {
             return "Edit file"
         }
         return "${path}\n- ${perm_preview(old_text, 160)}\n+ ${perm_preview(new_text, 160)}"
+    }
+    if (tool == "apply_patch") {
+        let patch = parse_json_str_field(args_json, "patch") ?? ""
+        if (patch.trim().is_empty()) {
+            return "Apply patch"
+        }
+        return "Apply patch\n${perm_preview(patch, PERMISSION_SUMMARY_PREVIEW)}"
+    }
+    if (tool == "gmail_send") {
+        let to = parse_json_str_field(args_json, "to") ?? "(no recipient)"
+        let subject = parse_json_str_field(args_json, "subject") ?? "(no subject)"
+        let body = parse_json_str_field(args_json, "body") ?? ""
+        return "Send email\nTo: ${to}\nSubject: ${subject}\nBody:\n${perm_preview(body, PERMISSION_SUMMARY_PREVIEW)}"
+    }
+    if (tool == "gmail_modify") {
+        let id = parse_json_str_field(args_json, "id") ?? ""
+        let op = parse_json_str_field(args_json, "op") ?? ""
+        return "Modify email ${id} (${op})"
+    }
+    if (tool == "gmail_draft") {
+        let to = parse_json_str_field(args_json, "to") ?? "(no recipient)"
+        let subject = parse_json_str_field(args_json, "subject") ?? "(no subject)"
+        return "Save draft to ${to} — \"${subject}\""
     }
     let trimmed = args_json.trim()
     if (trimmed.is_empty()) {
@@ -365,9 +391,9 @@ pub fn evaluate_permission(
         }
     }
 
-    // Shell commands and unknown tools ask in both Ask and Auto modes.
+    // Shell commands, gmail_send, and unknown tools ask in both Ask and Auto modes.
     let cmd = parse_json_str_field(args_json, "command") ?? ""
-    let dangerous = tool == "shell_command" && is_dangerous_shell_command(cmd)
+    let dangerous = tool == "gmail_send" || (tool == "shell_command" && is_dangerous_shell_command(cmd))
     let scope: Option<str> = if (dangerous) { .None } else { compute_approval_scope(tool, args_json, root) }
     if (!dangerous) {
         if (scope is .Some(key) && is_approval_remembered(store, key)) {

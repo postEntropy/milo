@@ -12,11 +12,33 @@ pub enum NativeToolKind {
     ListDir
     Glob
     Grep
+    Git
     WriteFile
     EditFile
+    ApplyPatch
     ShellCommand
     Remember
     Recall
+    FetchUrl
+    WebSearch
+    ViewImage
+    ReadSkill
+    Todo
+    GmailSearch
+    GmailRead
+    GmailModify
+    GmailDraft
+    GmailSend
+    MailLabels
+    DriveSearch
+    DriveRead
+    BrowserStatus
+    BrowserOpen
+    BrowserSnapshot
+    BrowserAct
+    ComputerStatus
+    ComputerScreenshot
+    Crew
     Mcp
 }
 
@@ -33,10 +55,34 @@ pub struct NativeToolConfig {
     allow_list_dir: bool
     allow_glob: bool
     allow_grep: bool
+    allow_git: bool
     allow_write_file: bool
     allow_edit_file: bool
+    allow_apply_patch: bool
     allow_shell_command: bool
     allow_memory: bool
+    allow_fetch_url: bool
+    allow_web_search: bool
+    allow_view_image: bool
+    allow_read_skill: bool
+    allow_todo: bool
+    allow_gmail_search: bool
+    allow_gmail_read: bool
+    allow_gmail_modify: bool
+    allow_gmail_draft: bool
+    allow_gmail_send: bool
+    allow_mail_labels: bool
+    allow_drive_search: bool
+    allow_drive_read: bool
+    allow_browser_status: bool
+    allow_browser_open: bool
+    allow_browser_snapshot: bool
+    allow_browser_act: bool
+    allow_computer_status: bool
+    allow_computer_screenshot: bool
+    allow_crew: bool
+    sandbox_mode: SandboxMode
+    milo_home: str
 }
 
 pub struct ToolExecutionResult {
@@ -51,10 +97,34 @@ pub fn empty_native_tool_config() -> NativeToolConfig {
         allow_list_dir: false,
         allow_glob: false,
         allow_grep: false,
+        allow_git: false,
         allow_write_file: false,
         allow_edit_file: false,
+        allow_apply_patch: false,
         allow_shell_command: false,
         allow_memory: false,
+        allow_fetch_url: false,
+        allow_web_search: false,
+        allow_view_image: false,
+        allow_read_skill: false,
+        allow_todo: false,
+        allow_gmail_search: false,
+        allow_gmail_read: false,
+        allow_gmail_modify: false,
+        allow_gmail_draft: false,
+        allow_gmail_send: false,
+        allow_mail_labels: false,
+        allow_drive_search: false,
+        allow_drive_read: false,
+        allow_browser_status: false,
+        allow_browser_open: false,
+        allow_browser_snapshot: false,
+        allow_browser_act: false,
+        allow_computer_status: false,
+        allow_computer_screenshot: false,
+        allow_crew: false,
+        sandbox_mode: .Off,
+        milo_home: "",
     }
 }
 
@@ -66,6 +136,7 @@ fn to_extended_tool_config(cfg: NativeToolConfig) -> ExtendedToolConfig {
         allow_glob: cfg.allow_glob,
         allow_grep: cfg.allow_grep,
         allow_shell_command: cfg.allow_shell_command,
+        sandbox_mode: cfg.sandbox_mode,
     }
 }
 
@@ -106,6 +177,16 @@ pub fn active_native_tool_specs(cfg: NativeToolConfig) -> Vec<NativeToolSpec> {
             parameters_json: s.parameters_json.clone(),
         })
     }
+    let ws_specs = workspace_tool_specs(cfg.allow_git, cfg.allow_apply_patch)
+    for ws in ws_specs {
+        let kind: NativeToolKind = if (ws.name == "git") { .Git } else { .ApplyPatch }
+        specs.push(NativeToolSpec {
+            kind,
+            name: ws.name.clone(),
+            description: ws.description.clone(),
+            parameters_json: ws.parameters_json.clone(),
+        })
+    }
     if (cfg.allow_memory) {
         let mem_specs = memory_tool_specs()
         for ms in mem_specs {
@@ -117,6 +198,57 @@ pub fn active_native_tool_specs(cfg: NativeToolConfig) -> Vec<NativeToolSpec> {
                 parameters_json: ms.parameters_json.clone(),
             })
         }
+    }
+    let w_specs = web_tool_specs(cfg.allow_fetch_url, cfg.allow_web_search, cfg.allow_view_image)
+    for w in w_specs {
+        let kind: NativeToolKind = if (w.name == "fetch_url") {
+            .FetchUrl
+        } else if (w.name == "web_search") {
+            .WebSearch
+        } else {
+            .ViewImage
+        }
+        specs.push(NativeToolSpec {
+            kind,
+            name: w.name.clone(),
+            description: w.description.clone(),
+            parameters_json: w.parameters_json.clone(),
+        })
+    }
+    let a_specs = automation_tool_specs(cfg.allow_read_skill, cfg.allow_todo)
+    for a in a_specs {
+        let kind: NativeToolKind = if (a.name == "read_skill") { .ReadSkill } else { .Todo }
+        specs.push(NativeToolSpec {
+            kind,
+            name: a.name.clone(),
+            description: a.description.clone(),
+            parameters_json: a.parameters_json.clone(),
+        })
+    }
+    let g_specs = google_tool_specs(
+        cfg.allow_gmail_search,
+        cfg.allow_gmail_read,
+        cfg.allow_gmail_modify,
+        cfg.allow_gmail_draft,
+        cfg.allow_gmail_send,
+        cfg.allow_mail_labels,
+        cfg.allow_drive_search,
+        cfg.allow_drive_read,
+    )
+    for g in g_specs {
+        specs.push(g.clone())
+    }
+    let bc_specs = browser_crew_tool_specs(
+        cfg.allow_browser_status,
+        cfg.allow_browser_open,
+        cfg.allow_browser_snapshot,
+        cfg.allow_browser_act,
+        cfg.allow_computer_status,
+        cfg.allow_computer_screenshot,
+        cfg.allow_crew,
+    )
+    for bc in bc_specs {
+        specs.push(bc.clone())
     }
     specs
 }
@@ -191,10 +323,32 @@ pub fn resolve_native_tool_config(
     let allow_list_dir = false
     let allow_glob = false
     let allow_grep = false
+    let allow_git = false
     let allow_write_file = false
     let allow_edit_file = false
+    let allow_apply_patch = false
     let allow_shell_command = false
     let allow_memory = false
+    let allow_fetch_url = false
+    let allow_web_search = false
+    let allow_view_image = false
+    let allow_read_skill = false
+    let allow_todo = false
+    let allow_gmail_search = false
+    let allow_gmail_read = false
+    let allow_gmail_modify = false
+    let allow_gmail_draft = false
+    let allow_gmail_send = false
+    let allow_mail_labels = false
+    let allow_drive_search = false
+    let allow_drive_read = false
+    let allow_browser_status = false
+    let allow_browser_open = false
+    let allow_browser_snapshot = false
+    let allow_browser_act = false
+    let allow_computer_status = false
+    let allow_computer_screenshot = false
+    let allow_crew = false
     let entries = raw_tools.split(",")
     for raw_entry in entries {
         let name = raw_entry.trim()
@@ -209,35 +363,132 @@ pub fn resolve_native_tool_config(
             allow_glob = true
         } else if (name == "grep") {
             allow_grep = true
+        } else if (name == "git") {
+            allow_git = true
         } else if (name == "write_file") {
             allow_write_file = true
         } else if (name == "edit_file") {
             allow_edit_file = true
+        } else if (name == "apply_patch") {
+            allow_apply_patch = true
         } else if (name == "shell_command") {
             allow_shell_command = true
         } else if (name == "remember" || name == "recall") {
             allow_memory = true
+        } else if (name == "fetch_url") {
+            allow_fetch_url = true
+        } else if (name == "web_search") {
+            allow_web_search = true
+        } else if (name == "view_image") {
+            allow_view_image = true
+        } else if (name == "read_skill") {
+            allow_read_skill = true
+        } else if (name == "todo") {
+            allow_todo = true
+        } else if (name == "gmail_search") {
+            allow_gmail_search = true
+        } else if (name == "gmail_read") {
+            allow_gmail_read = true
+        } else if (name == "gmail_modify") {
+            allow_gmail_modify = true
+        } else if (name == "gmail_draft") {
+            allow_gmail_draft = true
+        } else if (name == "gmail_send") {
+            allow_gmail_send = true
+        } else if (name == "mail_labels") {
+            allow_mail_labels = true
+        } else if (name == "drive_search") {
+            allow_drive_search = true
+        } else if (name == "drive_read") {
+            allow_drive_read = true
+        } else if (name == "browser_status") {
+            allow_browser_status = true
+        } else if (name == "browser_open") {
+            allow_browser_open = true
+        } else if (name == "browser_snapshot") {
+            allow_browser_snapshot = true
+        } else if (name == "browser_act") {
+            allow_browser_act = true
+        } else if (name == "computer_status") {
+            allow_computer_status = true
+        } else if (name == "computer_screenshot") {
+            allow_computer_screenshot = true
+        } else if (name == "crew") {
+            allow_crew = true
+        } else if (name == "browser") {
+            allow_browser_status = true
+            allow_browser_open = true
+            allow_browser_snapshot = true
+            allow_browser_act = true
+        } else if (name == "computer") {
+            allow_computer_status = true
+            allow_computer_screenshot = true
+        } else if (name == "google") {
+            allow_gmail_search = true
+            allow_gmail_read = true
+            allow_gmail_modify = true
+            allow_gmail_draft = true
+            allow_gmail_send = true
+            allow_mail_labels = true
+            allow_drive_search = true
+            allow_drive_read = true
         } else if (name == "readonly") {
             allow_read_file = true
             allow_list_dir = true
             allow_glob = true
             allow_grep = true
+            allow_git = true
+            allow_fetch_url = true
+            allow_web_search = true
+            allow_view_image = true
+            allow_read_skill = true
+            allow_gmail_search = true
+            allow_gmail_read = true
+            allow_drive_search = true
+            allow_drive_read = true
+            allow_browser_status = true
+            allow_browser_snapshot = true
+            allow_computer_status = true
         } else if (name == "all") {
             allow_read_file = true
             allow_list_dir = true
             allow_glob = true
             allow_grep = true
+            allow_git = true
             allow_write_file = true
             allow_edit_file = true
+            allow_apply_patch = true
             allow_shell_command = true
             allow_memory = true
+            allow_fetch_url = true
+            allow_web_search = true
+            allow_view_image = true
+            allow_read_skill = true
+            allow_todo = true
+            allow_gmail_search = true
+            allow_gmail_read = true
+            allow_gmail_modify = true
+            allow_gmail_draft = true
+            allow_gmail_send = true
+            allow_mail_labels = true
+            allow_drive_search = true
+            allow_drive_read = true
+            allow_browser_status = true
+            allow_browser_open = true
+            allow_browser_snapshot = true
+            allow_browser_act = true
+            allow_computer_status = true
+            allow_computer_screenshot = true
+            allow_crew = true
         } else {
-            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, write_file, edit_file, shell_command, remember, recall, readonly, all.")
+            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, google, browser_status, browser_open, browser_snapshot, browser_act, browser, computer_status, computer_screenshot, computer, crew, readonly, all.")
         }
     }
 
-    let needs_fs_root = allow_read_file || allow_list_dir || allow_glob || allow_grep || allow_write_file || allow_edit_file || allow_shell_command
-    if (!needs_fs_root && !allow_memory) {
+    let allow_any_google = allow_gmail_search || allow_gmail_read || allow_gmail_modify || allow_gmail_draft || allow_gmail_send || allow_mail_labels || allow_drive_search || allow_drive_read
+    let allow_any_browser_crew = allow_browser_status || allow_browser_open || allow_browser_snapshot || allow_browser_act || allow_computer_status || allow_computer_screenshot || allow_crew
+    let needs_fs_root = allow_read_file || allow_list_dir || allow_glob || allow_grep || allow_git || allow_write_file || allow_edit_file || allow_apply_patch || allow_shell_command || allow_view_image
+    if (!needs_fs_root && !allow_memory && !allow_fetch_url && !allow_web_search && !allow_read_skill && !allow_todo && !allow_any_google && !allow_any_browser_crew) {
         return .Ok(empty_native_tool_config())
     }
     if (!needs_fs_root) {
@@ -247,10 +498,34 @@ pub fn resolve_native_tool_config(
             allow_list_dir: false,
             allow_glob: false,
             allow_grep: false,
+            allow_git: false,
             allow_write_file: false,
             allow_edit_file: false,
+            allow_apply_patch: false,
             allow_shell_command: false,
             allow_memory,
+            allow_fetch_url,
+            allow_web_search,
+            allow_view_image: false,
+            allow_read_skill,
+            allow_todo,
+            allow_gmail_search,
+            allow_gmail_read,
+            allow_gmail_modify,
+            allow_gmail_draft,
+            allow_gmail_send,
+            allow_mail_labels,
+            allow_drive_search,
+            allow_drive_read,
+            allow_browser_status,
+            allow_browser_open,
+            allow_browser_snapshot,
+            allow_browser_act,
+            allow_computer_status,
+            allow_computer_screenshot,
+            allow_crew,
+            sandbox_mode: .Off,
+            milo_home: "",
         })
     }
 
@@ -316,10 +591,34 @@ pub fn resolve_native_tool_config(
         allow_list_dir,
         allow_glob,
         allow_grep,
+        allow_git,
         allow_write_file,
         allow_edit_file,
+        allow_apply_patch,
         allow_shell_command,
         allow_memory,
+        allow_fetch_url,
+        allow_web_search,
+        allow_view_image,
+        allow_read_skill,
+        allow_todo,
+        allow_gmail_search,
+        allow_gmail_read,
+        allow_gmail_modify,
+        allow_gmail_draft,
+        allow_gmail_send,
+        allow_mail_labels,
+        allow_drive_search,
+        allow_drive_read,
+        allow_browser_status,
+        allow_browser_open,
+        allow_browser_snapshot,
+        allow_browser_act,
+        allow_computer_status,
+        allow_computer_screenshot,
+        allow_crew,
+        sandbox_mode: .Off,
+        milo_home: "",
     })
 }
 
@@ -804,14 +1103,58 @@ pub fn check_native_tool_enabled(cfg: NativeToolConfig, name: str) -> Option<str
         if (!cfg.allow_glob) { .Some("Tool \"glob\" is not authorized.") } else { .None }
     } else if (name == "grep") {
         if (!cfg.allow_grep) { .Some("Tool \"grep\" is not authorized.") } else { .None }
+    } else if (name == "git") {
+        if (!cfg.allow_git) { .Some("Tool \"git\" is not authorized.") } else { .None }
     } else if (name == "write_file") {
         if (!cfg.allow_write_file) { .Some("Tool \"write_file\" is not authorized.") } else { .None }
     } else if (name == "edit_file") {
         if (!cfg.allow_edit_file) { .Some("Tool \"edit_file\" is not authorized.") } else { .None }
+    } else if (name == "apply_patch") {
+        if (!cfg.allow_apply_patch) { .Some("Tool \"apply_patch\" is not authorized.") } else { .None }
     } else if (name == "shell_command") {
         if (!cfg.allow_shell_command) { .Some("Tool \"shell_command\" is not authorized.") } else { .None }
     } else if (name == "remember" || name == "recall") {
         if (!cfg.allow_memory) { .Some("Tool \"${name}\" is not authorized.") } else { .None }
+    } else if (name == "fetch_url") {
+        if (!cfg.allow_fetch_url) { .Some("Tool \"fetch_url\" is not authorized.") } else { .None }
+    } else if (name == "web_search") {
+        if (!cfg.allow_web_search) { .Some("Tool \"web_search\" is not authorized.") } else { .None }
+    } else if (name == "view_image") {
+        if (!cfg.allow_view_image) { .Some("Tool \"view_image\" is not authorized.") } else { .None }
+    } else if (name == "read_skill") {
+        if (!cfg.allow_read_skill) { .Some("Tool \"read_skill\" is not authorized.") } else { .None }
+    } else if (name == "todo") {
+        if (!cfg.allow_todo) { .Some("Tool \"todo\" is not authorized.") } else { .None }
+    } else if (name == "gmail_search") {
+        if (!cfg.allow_gmail_search) { .Some("Tool \"gmail_search\" is not authorized.") } else { .None }
+    } else if (name == "gmail_read") {
+        if (!cfg.allow_gmail_read) { .Some("Tool \"gmail_read\" is not authorized.") } else { .None }
+    } else if (name == "gmail_modify") {
+        if (!cfg.allow_gmail_modify) { .Some("Tool \"gmail_modify\" is not authorized.") } else { .None }
+    } else if (name == "gmail_draft") {
+        if (!cfg.allow_gmail_draft) { .Some("Tool \"gmail_draft\" is not authorized.") } else { .None }
+    } else if (name == "gmail_send") {
+        if (!cfg.allow_gmail_send) { .Some("Tool \"gmail_send\" is not authorized.") } else { .None }
+    } else if (name == "mail_labels") {
+        if (!cfg.allow_mail_labels) { .Some("Tool \"mail_labels\" is not authorized.") } else { .None }
+    } else if (name == "drive_search") {
+        if (!cfg.allow_drive_search) { .Some("Tool \"drive_search\" is not authorized.") } else { .None }
+    } else if (name == "drive_read") {
+        if (!cfg.allow_drive_read) { .Some("Tool \"drive_read\" is not authorized.") } else { .None }
+    } else if (name == "browser_status") {
+        if (!cfg.allow_browser_status) { .Some("Tool \"browser_status\" is not authorized.") } else { .None }
+    } else if (name == "browser_open") {
+        if (!cfg.allow_browser_open) { .Some("Tool \"browser_open\" is not authorized.") } else { .None }
+    } else if (name == "browser_snapshot") {
+        if (!cfg.allow_browser_snapshot) { .Some("Tool \"browser_snapshot\" is not authorized.") } else { .None }
+    } else if (name == "browser_act") {
+        if (!cfg.allow_browser_act) { .Some("Tool \"browser_act\" is not authorized.") } else { .None }
+    } else if (name == "computer_status") {
+        if (!cfg.allow_computer_status) { .Some("Tool \"computer_status\" is not authorized.") } else { .None }
+    } else if (name == "computer_screenshot") {
+        if (!cfg.allow_computer_screenshot) { .Some("Tool \"computer_screenshot\" is not authorized.") } else { .None }
+    } else if (name == "crew") {
+        if (!cfg.allow_crew) { .Some("Tool \"crew\" is not authorized.") } else { .None }
     } else {
         .Some("Tool \"${name}\" is not supported in native mode.")
     }
@@ -821,7 +1164,7 @@ pub fn execute_native_tool(
     cfg: NativeToolConfig,
     name: str,
     raw_args: str,
-) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if (name == "read_file") {
         if (!cfg.allow_read_file) {
             return ToolExecutionResult {
@@ -838,6 +1181,172 @@ pub fn execute_native_tool(
             }
         }
         exec_list_dir(cfg.root, raw_args)
+    } else if (name == "git") {
+        if (!cfg.allow_git) {
+            return ToolExecutionResult {
+                content: "Tool \"git\" is not authorized.",
+                is_error: true,
+            }
+        }
+        exec_git_tool(cfg.root, raw_args)
+    } else if (name == "apply_patch") {
+        if (!cfg.allow_apply_patch) {
+            return ToolExecutionResult {
+                content: "Tool \"apply_patch\" is not authorized.",
+                is_error: true,
+            }
+        }
+        exec_apply_patch(cfg.root, raw_args)
+    } else if (name == "fetch_url") {
+        if (!cfg.allow_fetch_url) {
+            return ToolExecutionResult {
+                content: "Tool \"fetch_url\" is not authorized.",
+                is_error: true,
+            }
+        }
+        exec_fetch_url(raw_args)
+    } else if (name == "web_search") {
+        if (!cfg.allow_web_search) {
+            return ToolExecutionResult {
+                content: "Tool \"web_search\" is not authorized.",
+                is_error: true,
+            }
+        }
+        exec_web_search(cfg.milo_home, raw_args)
+    } else if (name == "view_image") {
+        if (!cfg.allow_view_image) {
+            return ToolExecutionResult {
+                content: "Tool \"view_image\" is not authorized.",
+                is_error: true,
+            }
+        }
+        exec_view_image(cfg.root, raw_args)
+    } else if (name == "read_skill") {
+        if (!cfg.allow_read_skill) {
+            return ToolExecutionResult {
+                content: "Tool \"read_skill\" is not authorized.",
+                is_error: true,
+            }
+        }
+        exec_read_skill(cfg.milo_home, cfg.root, raw_args)
+    } else if (name == "todo") {
+        if (!cfg.allow_todo) {
+            return ToolExecutionResult {
+                content: "Tool \"todo\" is not authorized.",
+                is_error: true,
+            }
+        }
+        exec_todo_tool(cfg.milo_home, raw_args, wall_now_ms())
+    } else if (name == "gmail_search") {
+        if (!cfg.allow_gmail_search) {
+            return ToolExecutionResult { content: "Tool \"gmail_search\" is not authorized.", is_error: true }
+        }
+        exec_gmail_search(cfg.milo_home, raw_args, wall_now_ms().to_i64())
+    } else if (name == "gmail_read") {
+        if (!cfg.allow_gmail_read) {
+            return ToolExecutionResult { content: "Tool \"gmail_read\" is not authorized.", is_error: true }
+        }
+        exec_gmail_read(cfg.milo_home, raw_args, wall_now_ms().to_i64())
+    } else if (name == "gmail_modify") {
+        if (!cfg.allow_gmail_modify) {
+            return ToolExecutionResult { content: "Tool \"gmail_modify\" is not authorized.", is_error: true }
+        }
+        exec_gmail_modify(cfg.milo_home, raw_args, wall_now_ms().to_i64())
+    } else if (name == "gmail_draft") {
+        if (!cfg.allow_gmail_draft) {
+            return ToolExecutionResult { content: "Tool \"gmail_draft\" is not authorized.", is_error: true }
+        }
+        exec_gmail_draft(cfg.milo_home, raw_args, wall_now_ms().to_i64())
+    } else if (name == "gmail_send") {
+        if (!cfg.allow_gmail_send) {
+            return ToolExecutionResult { content: "Tool \"gmail_send\" is not authorized.", is_error: true }
+        }
+        exec_gmail_send(cfg.milo_home, raw_args, wall_now_ms().to_i64())
+    } else if (name == "mail_labels") {
+        if (!cfg.allow_mail_labels) {
+            return ToolExecutionResult { content: "Tool \"mail_labels\" is not authorized.", is_error: true }
+        }
+        exec_mail_labels(cfg.milo_home, raw_args)
+    } else if (name == "drive_search") {
+        if (!cfg.allow_drive_search) {
+            return ToolExecutionResult { content: "Tool \"drive_search\" is not authorized.", is_error: true }
+        }
+        exec_drive_search(cfg.milo_home, raw_args, wall_now_ms().to_i64())
+    } else if (name == "drive_read") {
+        if (!cfg.allow_drive_read) {
+            return ToolExecutionResult { content: "Tool \"drive_read\" is not authorized.", is_error: true }
+        }
+        exec_drive_read(cfg.milo_home, raw_args, wall_now_ms().to_i64())
+    } else if (name == "browser_status") {
+        if (!cfg.allow_browser_status) {
+            return ToolExecutionResult { content: "Tool \"browser_status\" is not authorized.", is_error: true }
+        }
+        match (resolve_browser_cdp_url()) {
+            .Ok(base) => exec_browser_status(base)
+            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+        }
+    } else if (name == "browser_open") {
+        if (!cfg.allow_browser_open) {
+            return ToolExecutionResult { content: "Tool \"browser_open\" is not authorized.", is_error: true }
+        }
+        match (check_tool_object_args(if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() })) {
+            .Ok(_) => {
+                let cur = std.json.Cursor.new(if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() })
+                let url = (cur.opt_str("url") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                match (resolve_browser_cdp_url()) {
+                    .Ok(base) => exec_browser_open(base, url)
+                    .Err(err) => ToolExecutionResult { content: err, is_error: true }
+                }
+            }
+            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+        }
+    } else if (name == "browser_snapshot") {
+        if (!cfg.allow_browser_snapshot) {
+            return ToolExecutionResult { content: "Tool \"browser_snapshot\" is not authorized.", is_error: true }
+        }
+        match (check_tool_object_args(if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() })) {
+            .Ok(_) => {
+                let cur = std.json.Cursor.new(if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() })
+                let tid = (cur.opt_str("target_id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                match (resolve_browser_cdp_url()) {
+                    .Ok(base) => exec_browser_snapshot(base, tid)
+                    .Err(err) => ToolExecutionResult { content: err, is_error: true }
+                }
+            }
+            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+        }
+    } else if (name == "browser_act") {
+        if (!cfg.allow_browser_act) {
+            return ToolExecutionResult { content: "Tool \"browser_act\" is not authorized.", is_error: true }
+        }
+        match (check_tool_object_args(if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() })) {
+            .Ok(_) => {
+                let cur = std.json.Cursor.new(if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() })
+                let act = (cur.opt_str("action") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                let tid = (cur.opt_str("target_id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                let url = (cur.opt_str("url") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                match (resolve_browser_cdp_url()) {
+                    .Ok(base) => exec_browser_act(base, BrowserActArgs { action: act, target_id: tid, url })
+                    .Err(err) => ToolExecutionResult { content: err, is_error: true }
+                }
+            }
+            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+        }
+    } else if (name == "computer_status") {
+        if (!cfg.allow_computer_status) {
+            return ToolExecutionResult { content: "Tool \"computer_status\" is not authorized.", is_error: true }
+        }
+        exec_computer_status()
+    } else if (name == "computer_screenshot") {
+        if (!cfg.allow_computer_screenshot) {
+            return ToolExecutionResult { content: "Tool \"computer_screenshot\" is not authorized.", is_error: true }
+        }
+        exec_computer_screenshot(cfg.milo_home, wall_now_ms())
+    } else if (name == "crew") {
+        if (!cfg.allow_crew) {
+            return ToolExecutionResult { content: "Tool \"crew\" is not authorized.", is_error: true }
+        }
+        exec_crew_tool(cfg.milo_home, raw_args, wall_now_ms())
     } else if (name == "glob" || name == "grep" || name == "write_file" || name == "edit_file" || name == "shell_command") {
         execute_extended_tool(to_extended_tool_config(cfg), name, raw_args)
     } else {

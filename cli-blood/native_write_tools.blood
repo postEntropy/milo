@@ -33,6 +33,7 @@ pub struct ExtendedToolConfig {
     allow_glob: bool
     allow_grep: bool
     allow_shell_command: bool
+    sandbox_mode: SandboxMode
 }
 
 priv fn empty_extended_tool_config() -> ExtendedToolConfig {
@@ -43,6 +44,7 @@ priv fn empty_extended_tool_config() -> ExtendedToolConfig {
         allow_glob: false,
         allow_grep: false,
         allow_shell_command: false,
+        sandbox_mode: .Off,
     }
 }
 
@@ -54,6 +56,7 @@ priv fn default_extended_tool_config(root: str) -> ExtendedToolConfig {
         allow_glob: true,
         allow_grep: true,
         allow_shell_command: true,
+        sandbox_mode: .Off,
     }
 }
 
@@ -1151,7 +1154,7 @@ pub fn shell_command_safe_env() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-fn exec_shell_command(root: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn exec_shell_command(root: str, raw_args: str, sandbox_mode: SandboxMode) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let trimmed_args = raw_args.trim()
     let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
     match (wt_check_object_args(args_text)) {
@@ -1212,8 +1215,19 @@ fn exec_shell_command(root: str, raw_args: str) -> ToolExecutionResult needs { s
         requested_timeout
     }
 
-    let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", command]
+    let (norm_root, _root_disp, _root_segs) = match (wt_resolve_under_root(root, ".")) {
+        .Ok(t) => t
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cmd = if (sandbox_mode is .Workspace) {
+        let c = std.sys.command("bwrap")
+        c.args = build_bwrap_args(norm_root, abs_cwd, command)
+        c
+    } else {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c", command]
+        c
+    }
     cmd.cwd = abs_cwd
     cmd.env = .Some(shell_command_safe_env())
     cmd.stdout = .Capture
@@ -1243,6 +1257,12 @@ fn exec_shell_command(root: str, raw_args: str) -> ToolExecutionResult needs { s
             if (err.kind is .TimedOut) {
                 return ToolExecutionResult {
                     content: "Command timed out after ${timeout_ms}ms.",
+                    is_error: true,
+                }
+            }
+            if (sandbox_mode is .Workspace && err.kind is .NotFound) {
+                return ToolExecutionResult {
+                    content: "Workspace sandbox requires bubblewrap (bwrap), which is not installed or not on PATH.",
                     is_error: true,
                 }
             }
@@ -1289,7 +1309,7 @@ pub fn execute_extended_tool(
         if (!cfg.allow_shell_command) {
             return ToolExecutionResult { content: "Tool \"shell_command\" is not authorized.", is_error: true }
         }
-        exec_shell_command(cfg.root, raw_args)
+        exec_shell_command(cfg.root, raw_args, cfg.sandbox_mode)
     } else {
         ToolExecutionResult {
             content: "Tool \"${name}\" is not supported. Valid extended tools: write_file, edit_file, glob, grep, shell_command.",
