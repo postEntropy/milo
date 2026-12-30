@@ -2444,6 +2444,21 @@ try:
                   and isinstance(ready.get("model"), str),
                   (op, payload[:240]))
 
+            # While WebSocket is open and idle, HTTP requests must still succeed quickly (< 2s)
+            t_nb_start = time.monotonic()
+            st_health, body_health = m25_req("GET", "/api/health")
+            dt_health = time.monotonic() - t_nb_start
+            check("M26 GET /api/health returns 200 within 2s while /ws is open and idle",
+                  st_health == 200 and dt_health < 2.0,
+                  (st_health, dt_health, body_health[:160]))
+
+            t_ui_start = time.monotonic()
+            st_ui, body_ui = m25_req("GET", "/")
+            dt_ui = time.monotonic() - t_ui_start
+            check("M26 GET / returns 200 within 2s while /ws is open and idle",
+                  st_ui == 200 and dt_ui < 2.0,
+                  (st_ui, dt_ui, body_ui[:160]))
+
             ws_sock.sendall(ws_encode_masked(json.dumps({"type": "send", "text": "hello ws", "requestId": "req-m26"})))
             got_frames = []
             for _ in range(12):
@@ -2520,6 +2535,7 @@ try:
             (("google", "status"), "Status: not connected"),
             (("projects", "list"), "No saved projects."),
             (("log",), "No log file found."),
+            (("update", "--help"), "milo-blood update --check"),
             (("web", "--port", "7718"), "http://127.0.0.1:7718/"),
         ]:
             rc = run_m27(*cmd_args)

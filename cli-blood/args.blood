@@ -103,6 +103,7 @@ pub fn help_text() -> str {
       milo-blood google [status]          Show Google account status
       milo-blood projects [list]          List saved projects
       milo-blood log [-n|--lines <count>] Show recent lines from milo.log
+      milo-blood update [--check]         Pull latest commits and rebuild
       milo-blood completions <bash|zsh|fish>  Print a shell completion script
       milo-blood --help, -h               Show this help
       milo-blood --version, -v            Show the version
@@ -501,6 +502,7 @@ fn is_cli_subcommand(name: str) -> bool {
         || name == "google"
         || name == "projects"
         || name == "log"
+        || name == "update"
         || name == "completions"
 }
 
@@ -577,7 +579,7 @@ pub fn parse_args(args: [str]) -> Command {
     }
     if (first != "run") {
         return .Error {
-            message: "Unknown command \"${first}\". Valid commands: chat, run, serve, web, gateway, pair, devices, service, model, history, skills, routines, mcp, chatgpt, accounts, google, projects, log, completions, version, --help, --version.",
+            message: "Unknown command \"${first}\". Valid commands: chat, run, serve, web, gateway, pair, devices, service, model, history, skills, routines, mcp, chatgpt, accounts, google, projects, log, update, completions, version, --help, --version.",
         }
     }
 

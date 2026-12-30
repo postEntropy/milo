@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { constants, existsSync, promises as fs, readdirSync, readFileSync, statSync } from 'node:fs'
+import { constants, existsSync, lstatSync, promises as fs, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import lockfile from 'proper-lockfile'
@@ -52,10 +53,23 @@ export interface RunCommandOptions {
   onOutput?: (line: string, stream: 'stdout' | 'stderr') => void
 }
 
+export interface SwitchToBloodOptions {
+  homeDir?: string
+  pathEnv?: string
+  io?: Partial<UpdateIo>
+  run?: NonNullable<UpdateDeps['run']>
+  verbose?: boolean
+}
+
+export type SwitchToBloodResult =
+  | { switched: true; binaryPath: string; linkPath: string; backupPath?: string }
+  | { switched: false; reason: string }
+
 export interface UpdateDeps {
   installRoot?: string
   statusFile?: string
   runId?: string
+  switchToBlood?: boolean
   refreshCompletions?: () => unknown
   restart?: (installRoot: string, progress: RestartProgress) => RestartOutcome | Promise<RestartOutcome>
   run?: (
@@ -748,6 +762,123 @@ async function resetPreviousRun(
   return Boolean(needsRecovery)
 }
 
+function findBloodCompiler(installRoot: string, pathEnv: string): { bin: string; local: boolean } | null {
+  const localBin = path.join(installRoot, '.tools', 'blood', 'bin', 'blood')
+  if (existsSync(localBin) && statSync(localBin).isFile()) {
+    return { bin: localBin, local: true }
+  }
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue
+    const candidate = path.join(dir, 'blood')
+    if (existsSync(candidate) && statSync(candidate).isFile()) {
+      return { bin: candidate, local: false }
+    }
+  }
+  return null
+}
+
+export async function maybeSwitchToBlood(
+  installRoot: string,
+  options: SwitchToBloodOptions = {},
+): Promise<SwitchToBloodResult> {
+  const cliBloodDir = path.join(installRoot, 'cli-blood')
+  if (!existsSync(path.join(cliBloodDir, 'package.blood'))) {
+    return { switched: false, reason: 'cli-blood package not found' }
+  }
+
+  const pathEnv = options.pathEnv ?? process.env.PATH ?? ''
+  const compiler = findBloodCompiler(installRoot, pathEnv)
+  if (!compiler) {
+    return { switched: false, reason: 'blood compiler not installed' }
+  }
+
+  const run = options.run ?? defaultRun
+  const out = options.io?.out ?? (() => {})
+  const err = options.io?.err ?? (() => {})
+  const tempDb = await fs.mkdtemp(path.join(os.tmpdir(), 'milo-blood-db-'))
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    BLOOD_DB: tempDb,
+    PATH: compiler.local
+      ? [path.dirname(compiler.bin), '/usr/lib/swift/usr/bin', pathEnv].filter(Boolean).join(path.delimiter)
+      : pathEnv,
+  }
+  if (compiler.local) {
+    env.BLOOD_TOOLCHAIN = 'local'
+  }
+
+  try {
+    const result = await run(compiler.bin, ['build', '--release', '-o', 'milo-blood'], {
+      cwd: cliBloodDir,
+      env,
+      onOutput: options.verbose
+        ? (line, stream) => (stream === 'stdout' ? out : err)(`  ${line}`)
+        : undefined,
+    })
+    if (result.code !== 0) {
+      const detail = (result.stderr.trim() || result.stdout.trim()).split(/\r?\n/).filter(Boolean).slice(-3).join('\n')
+      err(`Could not build native Blood runtime (keeping Node CLI): ${detail || `exit code ${result.code}`}`)
+      return { switched: false, reason: detail || `exit code ${result.code}` }
+    }
+  } catch (error) {
+    const message = errorMessage(error)
+    err(`Could not build native Blood runtime (keeping Node CLI): ${message}`)
+    return { switched: false, reason: message }
+  } finally {
+    await fs.rm(tempDb, { recursive: true, force: true })
+  }
+
+  const binaryPath = path.join(cliBloodDir, 'milo-blood')
+  const homeDir = options.homeDir ?? os.homedir()
+  const binDir = path.join(homeDir, '.local', 'bin')
+  const linkPath = path.join(binDir, 'milo')
+  const backupPath = path.join(binDir, 'milo-node')
+  await fs.mkdir(binDir, { recursive: true })
+
+  let resolvedTarget = binaryPath
+  try {
+    resolvedTarget = await fs.realpath(binaryPath)
+  } catch {
+    resolvedTarget = path.resolve(binaryPath)
+  }
+
+  let alreadyLinked = false
+  let savedBackup: string | undefined
+  try {
+    const stat = lstatSync(linkPath)
+    if (stat.isSymbolicLink()) {
+      const currentTarget = path.resolve(path.dirname(linkPath), readlinkSync(linkPath))
+      let resolvedCurrent = currentTarget
+      try {
+        resolvedCurrent = await fs.realpath(currentTarget)
+      } catch {
+        // Keep path.resolve result when the previous target no longer exists.
+      }
+      if (resolvedCurrent === resolvedTarget) {
+        alreadyLinked = true
+      } else {
+        await fs.rename(linkPath, backupPath)
+        savedBackup = backupPath
+      }
+    } else {
+      await fs.rename(linkPath, backupPath)
+      savedBackup = backupPath
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      const message = errorMessage(error)
+      err(`Could not switch milo launcher to Blood (keeping Node CLI): ${message}`)
+      return { switched: false, reason: message }
+    }
+  }
+
+  if (!alreadyLinked) {
+    await fs.symlink(binaryPath, linkPath)
+  }
+  out('Switched milo to native Blood runtime (Node backup kept at milo-node).')
+  return { switched: true, binaryPath, linkPath, backupPath: savedBackup }
+}
+
 export async function runUpdate(
   argv: string[] = [],
   io: Partial<UpdateIo> = {},
@@ -925,6 +1056,9 @@ export async function runUpdate(
       (deps.refreshCompletions ?? installShellCompletions)()
     } catch (error) {
       err(`Could not refresh shell completions: ${errorMessage(error)}`)
+    }
+    if (!parsed.check && !parsed.rollback && (!deps.run || deps.switchToBlood)) {
+      await maybeSwitchToBlood(root, { io: { out, err }, run: deps.run, verbose: parsed.verbose })
     }
     exit = 0
     return exit

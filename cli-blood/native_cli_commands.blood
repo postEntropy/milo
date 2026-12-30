@@ -96,6 +96,12 @@ fn cli_subcommand_help(name: str) -> Option<str> {
             Usage:
               milo-blood log [-n|--lines <count>]  Show the last lines from milo.log (default: 50, max: 1000)
             """)
+        "update" => .Some("""
+            Usage:
+              milo-blood update            Pull latest commits, rebuild, and restart service if active
+              milo-blood update --check    Check for incoming commits without installing them
+              milo-blood update --help     Show this help
+            """)
         "completions" => .Some("""
             Usage:
               milo-blood completions <bash|zsh|fish>  Print a shell completion script
@@ -740,7 +746,7 @@ pub fn cli_completions_command(sub_args: [str]) -> Result<str, str> {
     }
     let shell = sub_args[0].trim()
     let d = "$"
-    let cmds = "chat run serve web gateway pair devices service model history skills routines mcp chatgpt accounts google projects log completions version"
+    let cmds = "chat run serve web gateway pair devices service model history skills routines mcp chatgpt accounts google projects log update completions version"
     match (shell) {
         "bash" => .Ok("""
             _milo_blood_completions() {
@@ -775,6 +781,7 @@ pub fn cli_completions_command(sub_args: [str]) -> Result<str, str> {
                     'google:Show connected Google account status'
                     'projects:List saved projects'
                     'log:Show recent lines from milo.log'
+                    'update:Pull latest commits and rebuild'
                     'completions:Print a shell completion script'
                     'version:Show the version'
                 )
@@ -792,9 +799,197 @@ pub fn cli_completions_command(sub_args: [str]) -> Result<str, str> {
     }
 }
 
+// --- update ---
+
+const CLI_UPDATE_DB_DIR: str = "/tmp/milo-blood-db-self-update"
+
+pub fn parse_update_args(sub_args: [str]) -> Result<bool, str> {
+    let check_only = false
+    let i: u64 = 0
+    while (i < sub_args.len()) {
+        let arg = sub_args[i]
+        if (arg == "--check") {
+            check_only = true
+        } else {
+            return .Err("Unknown option \"${arg}\" for `update`. Valid flags: --check, --help (-h).")
+        }
+        i += 1
+    }
+    .Ok(check_only)
+}
+
+pub fn resolve_update_install_root(
+    env_root: Option<str>,
+    home_dir: Option<str>,
+    exe_path: Option<str>,
+) -> Result<str, str> {
+    match (env_root) {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if (!trimmed.is_empty()) {
+                return .Ok(strip_trailing_slashes_path(trimmed))
+            }
+        }
+        .None => {}
+    }
+    let suffix = "/cli-blood/milo-blood"
+    match (exe_path) {
+        .Some(p) => {
+            let trimmed = p.trim()
+            if (trimmed.ends_with(suffix) && trimmed.len() > suffix.len()) {
+                return .Ok(trimmed[0..(trimmed.len() - suffix.len())].clone())
+            }
+        }
+        .None => {}
+    }
+    match (home_dir) {
+        .Some(h) => {
+            let trimmed = h.trim()
+            if (!trimmed.is_empty()) {
+                return .Ok(cli_join_path(trimmed, ".local/share/milo"))
+            }
+        }
+        .None => {}
+    }
+    .Err("Could not determine Milo install root. Set MILO_INSTALL_ROOT to your checkout path.")
+}
+
+pub fn format_update_check_output(count: u64) -> str {
+    if (count == 0) {
+        "Already up to date.\n"
+    } else if (count == 1) {
+        "1 commit available. Run `milo update` to install.\n"
+    } else {
+        "${count} commits available. Run `milo update` to install.\n"
+    }
+}
+
+fn cli_update_resolve_self_exe() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("readlink")
+    cmd.args = ["-f", "/proc/self/exe"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 5000 * 1000000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => { return .None }
+        std.sys.IoError { .. } => { return .None }
+    }
+    let text = out.stdout.trim()
+    if (text.is_empty()) { .None } else { .Some(text.clone()) }
+}
+
+fn cli_update_run_cmd(
+    program: str,
+    args: [str],
+    timeout_ms: u64,
+) -> Result<(i64, str, str), str> needs { std.sys.Process } {
+    let argv: Vec<str> = []
+    let i: u64 = 0
+    while (i < args.len()) {
+        argv.push(args[i].clone())
+        i += 1
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = argv
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_ms * 1000000
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code: i64 = match (output.status) {
+                .Code { code } => code.to_i64()
+                .Signal { number } => -(number.to_i64())
+                _ => -1
+            }
+            return .Ok((code, output.stdout.clone(), output.stderr.clone()))
+        }
+        err => {
+            return .Err("Failed to run ${program}: ${format_fs_error(err)}.")
+        }
+    }
+    .Ok((0, output.stdout.clone(), output.stderr.clone()))
+}
+
+pub fn cli_update_command(sub_args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let check_only = parse_update_args(sub_args)?
+    let env_root = std.sys.Env.var("MILO_INSTALL_ROOT")
+    let home_dir = std.sys.Env.var("HOME")
+    let exe_path = cli_update_resolve_self_exe()
+    let root = resolve_update_install_root(env_root, home_dir, exe_path)?
+
+    if (check_only) {
+        let (fetch_code, _fout, ferr) = cli_update_run_cmd("git", ["-C", root.clone(), "fetch", "--quiet"], 60000)?
+        if (fetch_code != 0) {
+            let detail = ferr.trim()
+            let reason = if (detail.is_empty()) { "exit ${fetch_code}" } else { detail }
+            return .Err("git fetch failed: ${reason}")
+        }
+        let (cnt_code, cout, cerr) = cli_update_run_cmd("git", ["-C", root, "rev-list", "--count", "HEAD..@{u}"], 30000)?
+        if (cnt_code != 0) {
+            let detail = cerr.trim()
+            let reason = if (detail.is_empty()) { "exit ${cnt_code}" } else { detail }
+            return .Err("git rev-list failed: ${reason}")
+        }
+        let count = cli_parse_bounded_u64(cout, 0, 1000000, "commit count")?
+        return .Ok(format_update_check_output(count))
+    }
+
+    let (pull_code, pout, perr) = cli_update_run_cmd("git", ["-C", root.clone(), "pull", "--ff-only"], 120000)?
+    if (pull_code != 0) {
+        let detail = if (!perr.trim().is_empty()) { perr.trim() } else { pout.trim() }
+        let reason = if (detail.is_empty()) { "exit ${pull_code}" } else { detail }
+        return .Err("git pull --ff-only failed: ${reason}")
+    }
+
+    let cli_dir = cli_join_path(root, "cli-blood")
+    let local_blood = cli_join_path(root, ".tools/blood/bin/blood")
+    let has_local_blood = std.sys.Fs.exists(local_blood) catch { std.sys.IoError { .. } => false }
+    let blood_bin = if (has_local_blood) { local_blood.clone() } else { "blood" }
+    let local_flag = if (has_local_blood) { "1" } else { "0" }
+    let local_bin_dir = cli_join_path(root, ".tools/blood/bin")
+    let build_script = "set -eu; db=\"$$1\"; trap 'rm -rf \"$$db\"' EXIT; cd \"$$2\"; if [ \"$$4\" = \"1\" ]; then export BLOOD_TOOLCHAIN=local; export PATH=\"$$5:/usr/lib/swift/usr/bin:$$PATH\"; fi; export BLOOD_DB=\"$$db\"; \"$$3\" build --release -o milo-blood"
+    let (build_code, bout, berr) = cli_update_run_cmd(
+        "/bin/sh",
+        ["-c", build_script, "milo-update-build", CLI_UPDATE_DB_DIR, cli_dir.clone(), blood_bin, local_flag, local_bin_dir],
+        300000,
+    )?
+    if (build_code != 0) {
+        let detail = if (!berr.trim().is_empty()) { berr.trim() } else { bout.trim() }
+        let reason = if (detail.is_empty()) { "exit ${build_code}" } else { detail }
+        return .Err("Blood build failed: ${reason}")
+    }
+
+    let built_bin = cli_join_path(cli_dir, "milo-blood")
+    match (home_dir) {
+        .Some(h) if !h.trim().is_empty() => {
+            let link_dir = cli_join_path(h.trim(), ".local/bin")
+            let link_path = cli_join_path(link_dir, "milo")
+            let backup_path = cli_join_path(link_dir, "milo-node")
+            let link_script = "set -eu; mkdir -p \"$$1\"; target=\"$$2\"; link=\"$$3\"; backup=\"$$4\"; if [ -e \"$$link\" ] && [ ! -L \"$$link\" ]; then mv \"$$link\" \"$$backup\"; fi; ln -sfn \"$$target\" \"$$link\""
+            let (link_code, _lout, lerr) = cli_update_run_cmd(
+                "/bin/sh",
+                ["-c", link_script, "milo-update-link", link_dir, built_bin, link_path, backup_path],
+                10000,
+            )?
+            if (link_code != 0) {
+                let detail = lerr.trim()
+                let reason = if (detail.is_empty()) { "exit ${link_code}" } else { detail }
+                return .Err("Failed to update milo symlink: ${reason}")
+            }
+        }
+        _ => {}
+    }
+
+    let service_note = match (run_systemctl_user(["try-restart", SYSTEMD_USER_UNIT_NAME])) {
+        .Ok(0) => " Restarted milo-blood.service."
+        _ => ""
+    }
+    .Ok("Updated milo-blood from ${root}.${service_note}\n")
+}
+
 // --- dispatch ---
 
-pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     if (cli_has_help_flag(sub_args)) {
         match (cli_subcommand_help(name)) {
             .Some(help) => {
@@ -808,6 +1003,20 @@ pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env,
     }
     if (name == "completions") {
         return match (cli_completions_command(sub_args)) {
+            .Ok(out) => {
+                std.sys.Stdio.write_out(out) catch {
+                    std.sys.IoError { .. } => { return 1 }
+                }
+                0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+        }
+    }
+    if (name == "update") {
+        return match (cli_update_command(sub_args)) {
             .Ok(out) => {
                 std.sys.Stdio.write_out(out) catch {
                     std.sys.IoError { .. } => { return 1 }

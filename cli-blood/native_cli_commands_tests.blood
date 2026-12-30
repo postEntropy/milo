@@ -30,6 +30,7 @@ test "parses chat and all roadmap 27 CLI subcommands" {
     assert parse_args(["google", "status"]) is .CliSub { name: "google", .. }
     assert parse_args(["projects", "list"]) is .CliSub { name: "projects", .. }
     assert parse_args(["log", "-n", "20"]) is .CliSub { name: "log", .. }
+    assert parse_args(["update", "--check"]) is .CliSub { name: "update", .. }
     assert parse_args(["completions", "bash"]) is .CliSub { name: "completions", .. }
 
     match (parse_args(["bogus"])) {
@@ -45,6 +46,7 @@ test "parses chat and all roadmap 27 CLI subcommands" {
             assert message.contains("google")
             assert message.contains("projects")
             assert message.contains("log")
+            assert message.contains("update")
             assert message.contains("completions")
         }
         _ => { assert false }
@@ -259,4 +261,25 @@ test "reads projects.json and tails milo.log with bounds" {
         assert cli_log_command(home, ["--lines", "1001"]) is .Err(_)
         assert cli_log_command(home, ["--bad"]) is .Err(_)
     }
+}
+
+test "parses update flags and resolves install root" {
+    assert parse_update_args([]) is .Ok(false)
+    assert parse_update_args(["--check"]) is .Ok(true)
+    match (parse_update_args(["--unknown"])) {
+        .Err(msg) => {
+            assert msg.contains("--check")
+            assert msg.contains("--help")
+        }
+        .Ok(_) => { assert false }
+    }
+
+    assert resolve_update_install_root(.Some("/custom/milo/"), .Some("/home/u"), .Some("/other/cli-blood/milo-blood")) is .Ok("/custom/milo")
+    assert resolve_update_install_root(.None, .Some("/home/u"), .Some("/opt/milo/cli-blood/milo-blood")) is .Ok("/opt/milo")
+    assert resolve_update_install_root(.None, .Some("/home/u"), .None) is .Ok("/home/u/.local/share/milo")
+    assert resolve_update_install_root(.None, .None, .None) is .Err(_)
+
+    assert format_update_check_output(0).contains("Already up to date")
+    assert format_update_check_output(1).contains("1 commit available")
+    assert format_update_check_output(3).contains("3 commits available")
 }
