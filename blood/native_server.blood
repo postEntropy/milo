@@ -77,6 +77,11 @@ pub enum ServerRoute {
     PostGatewayRemove
     GetEmailStatus
     PostEmailStatus
+    PostEmailSeen
+    PostEmailThread
+    PostWebEmailLabelCreate
+    PostWebEmailLabelDelete
+    PostWebEmailLabelAssign
     GetEmailMessages
     PostEmailInbox
     GetEmailMessage { message_id: str }
@@ -1180,6 +1185,36 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
+    if (path == "/api/email-seen") {
+        if (method == "POST") {
+            return .PostEmailSeen
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-thread") {
+        if (method == "POST") {
+            return .PostEmailThread
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-label-create") {
+        if (method == "POST") {
+            return .PostWebEmailLabelCreate
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-label-delete") {
+        if (method == "POST") {
+            return .PostWebEmailLabelDelete
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-label-assign") {
+        if (method == "POST") {
+            return .PostWebEmailLabelAssign
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
     if (path == "/api/email-inbox") {
         if (method == "POST") {
             return .PostEmailInbox
@@ -1514,7 +1549,26 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .NotFound
     }
+    if (is_react_spa_path(path)) {
+        if (method == "GET") {
+            return .WebUi
+        }
+        return .MethodNotAllowed { allowed: "GET" }
+    }
     .NotFound
+}
+
+pub fn is_react_spa_path(path: str) -> bool {
+    if (path.is_empty() || !path.starts_with("/") || path.starts_with("/api/") || path.starts_with("/assets/")) {
+        return false
+    }
+    path == "/email" || path.starts_with("/email/")
+        || path == "/tasks" || path.starts_with("/tasks/")
+        || path == "/routines" || path.starts_with("/routines/")
+        || path == "/folder" || path.starts_with("/folder/")
+        || path == "/crew" || path.starts_with("/crew/")
+        || path == "/analytics" || path == "/settings" || path.starts_with("/settings/")
+        || path.starts_with("/s/")
 }
 
 pub fn format_http_response(
@@ -3992,6 +4046,147 @@ fn handle_http_route(
         .PostEmailStatus => {
             let body = format_web_email_status_json(config.milo_home)
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostEmailSeen => {
+            match (mail_mark_seen(config.milo_home, wall_now_ms())) {
+                .Ok(at_ms) => {
+                    let body = "{\"seenAt\":${at_ms}}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostEmailThread => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let tid_opt = match (parse_ios_opt_str_field(req.body, "threadId")) {
+                .Ok(.Some(v)) => Option.Some(v)
+                .Ok(.None) => {
+                    match (parse_ios_opt_str_field(req.body, "id")) {
+                        .Ok(v2) => v2
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            return (http_pool, mcp_reg)
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let thread_id = match (tid_opt) {
+                .Some(t) if !t.trim().is_empty() => t.trim()
+                _ => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Field \"threadId\" is required.", allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (google_resolve_client(config.milo_home, .None)) {
+                .Ok(c) => {
+                    let client = c
+                    match (google_gmail_thread(mut client, thread_id, wall_now_ms().to_i64())) {
+                        .Ok(thread) => {
+                            let labels_store = mail_labels_load(config.milo_home)
+                            let body = format_gmail_thread_json(thread, labels_store)
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostWebEmailLabelCreate => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (compact_json(req.body)) {
+                .Ok(compacted) => {
+                    let cur = std.json.Cursor.new(compacted)
+                    let name = (cur.opt_str("name") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let color = (cur.opt_str("color") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    match (mail_label_create(config.milo_home, name, color)) {
+                        .Ok(store) => {
+                            let body = format_web_mail_labels_json(store)
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(err) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", err, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostWebEmailLabelDelete => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (parse_ios_opt_str_field(req.body, "id")) {
+                .Ok(.Some(id)) if !id.trim().is_empty() => {
+                    match (mail_label_delete(config.milo_home, id.trim())) {
+                        .Ok(store) => {
+                            let body = format_web_mail_labels_json(store)
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(err) => {
+                            let _ = server_send_all(client_fd, format_json_error(404, "Not Found", err, allow_origin))
+                        }
+                    }
+                }
+                .Ok(_) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Field \"id\" is required.", allow_origin))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostWebEmailLabelAssign => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (compact_json(req.body)) {
+                .Ok(compacted) => {
+                    let cur = std.json.Cursor.new(compacted)
+                    let id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let label = (cur.opt_str("label") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let on = (cur.opt_bool("on") catch { std.json.Bad { .. } => .None }).unwrap_or(true)
+                    if (id.trim().is_empty() || label.trim().is_empty()) {
+                        let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Fields \"id\" and \"label\" are required.", allow_origin))
+                        return (http_pool, mcp_reg)
+                    }
+                    match (mail_label_assign(config.milo_home, id.trim(), label.trim(), on)) {
+                        .Ok(store) => {
+                            let on_s = if (on) { "true" } else { "false" }
+                            let labels_part = format_web_mail_labels_json(store)
+                            let body = "{\"id\":${std.json.encode(id.trim())},\"label\":${std.json.encode(label.trim())},\"on\":${on_s},${labels_part[1..labels_part.len()]}"
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(err) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", err, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
             (http_pool, mcp_reg)
         }
         .GetEmailMessages => {

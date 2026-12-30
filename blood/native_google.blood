@@ -79,6 +79,11 @@ pub struct GmailMessage {
     next_offset: u64
 }
 
+pub struct GmailThread {
+    id: str
+    messages: Vec<GmailMessage>
+}
+
 pub struct GmailSearchResult {
     query: str
     messages: Vec<GmailMessageSummary>
@@ -1229,6 +1234,47 @@ pub fn google_gmail_read(
     google_parse_gmail_message_json(body, offset)
 }
 
+pub fn google_gmail_thread(
+    mut client: GoogleClient,
+    thread_id: str,
+    now_ms: i64,
+) -> Result<GmailThread, str> needs { std.sys.Fs, std.sys.Process } {
+    let tid = thread_id.trim()
+    if (tid.is_empty()) {
+        return .Err("Name the thread by its id.")
+    }
+    let tok = google_ensure_token(mut client, now_ms)?
+    let url = "${client.gmail_base}/gmail/v1/users/me/threads/${wt_url_encode(tid)}?format=full"
+    let auth_hdr = "Authorization: Bearer ${tok}"
+    let (status, body) = google_curl_request("GET", url, .Some(auth_hdr), .None, .None, GOOGLE_TIMEOUT_SEC)?
+    if (status < 200 || status >= 300) {
+        return .Err(google_api_error_message(status, body))
+    }
+    let compacted = compact_json(body)?
+    let cursor = std.json.Cursor.new(compacted)
+    let id = (cursor.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or(tid)
+    let messages: Vec<GmailMessage> = []
+    let msgs_opt = cursor.opt_field("messages") catch { std.json.Bad { .. } => .None }
+    if (msgs_opt is .Some(msgs_cur)) {
+        let mcur = msgs_cur
+        if ((mcur.kind() catch { std.json.Bad { .. } => .Null }) is .Array) {
+            loop {
+                let el_opt = mcur.next_elem() catch { std.json.Bad { .. } => { break } }
+                let el = match (el_opt) {
+                    .Some(e) => e
+                    .None => { break }
+                }
+                let raw_msg = el.raw() catch { std.json.Bad { .. } => { continue } }
+                let msg_json = std.text.from_utf8_slice(raw_msg) catch { _ => { continue } }
+                if (google_parse_gmail_message_json(msg_json, 0) is .Ok(m)) {
+                    messages.push(m)
+                }
+            }
+        }
+    }
+    .Ok(GmailThread { id, messages })
+}
+
 pub fn google_gmail_modify(
     mut client: GoogleClient,
     access: GoogleAccess,
@@ -1833,6 +1879,86 @@ pub fn format_gmail_message_json(m: GmailMessage) -> str {
     while (i < m.label_ids.len()) {
         if (i > 0) { out.push(",") }
         out.push(std.json.encode(m.label_ids[i]))
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
+pub fn mail_mark_seen(milo_home: str, at_ms: u64) -> Result<u64, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Err("MILO_HOME is not configured.")
+    }
+    std.sys.Fs.make_dir_all(milo_home) catch {
+        err => { return .Err("Failed to create Milo directory: ${format_fs_error(err)}.") }
+    }
+    let path = "${strip_trailing_slashes_path(milo_home)}/mail-seen.json"
+    let body = "{\"seenAt\":${at_ms}}\n"
+    write_text_atomic(path, body)?
+    .Ok(at_ms)
+}
+
+pub fn format_web_mail_labels_json(store: MailLabelStore) -> str {
+    let out = "{\"labels\":["
+    let i: u64 = 0
+    while (i < store.labels.len()) {
+        if (i > 0) { out.push(",") }
+        let l = store.labels[i]
+        out.push("{\"id\":${std.json.encode(l.id)},\"name\":${std.json.encode(l.name)},\"color\":${std.json.encode(l.color)}}")
+        i += 1
+    }
+    out.push("],\"colors\":[\"terracotta\",\"amber\",\"moss\",\"sage\",\"teal\",\"sky\",\"plum\",\"rose\"]}")
+    out
+}
+
+fn format_message_assigned_labels_json(message_id: str, store: MailLabelStore) -> str {
+    let out = "["
+    let first_lbl = true
+    let ai: u64 = 0
+    while (ai < store.assignments.len()) {
+        if (store.assignments[ai].message_id == message_id) {
+            let li: u64 = 0
+            while (li < store.assignments[ai].label_ids.len()) {
+                let lid = store.assignments[ai].label_ids[li]
+                let si: u64 = 0
+                while (si < store.labels.len()) {
+                    if (store.labels[si].id == lid) {
+                        if (!first_lbl) { out.push(",") }
+                        let l = store.labels[si]
+                        out.push("{\"id\":${std.json.encode(l.id)},\"name\":${std.json.encode(l.name)},\"color\":${std.json.encode(l.color)}}")
+                        first_lbl = false
+                        break
+                    }
+                    si += 1
+                }
+                li += 1
+            }
+            break
+        }
+        ai += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn format_gmail_thread_json(thread: GmailThread, store: MailLabelStore) -> str {
+    let out = "{\"id\":${std.json.encode(thread.id)},\"messages\":["
+    let i: u64 = 0
+    while (i < thread.messages.len()) {
+        if (i > 0) { out.push(",") }
+        let m = thread.messages[i]
+        out.push("{\"id\":${std.json.encode(m.id)},\"threadId\":${std.json.encode(m.thread_id)},\"date\":${std.json.encode(m.date)},\"from\":${std.json.encode(m.sender)},\"subject\":${std.json.encode(m.subject)},\"snippet\":${std.json.encode(m.snippet)},\"text\":${std.json.encode(m.body)},\"truncated\":${if (m.truncated) { "true" } else { "false" }},\"html\":${if (m.is_html) { "true" } else { "false" }}")
+        if (m.next_offset > 0) {
+            out.push(",\"nextOffset\":${m.next_offset}")
+        }
+        out.push(",\"labelIds\":[")
+        let li: u64 = 0
+        while (li < m.label_ids.len()) {
+            if (li > 0) { out.push(",") }
+            out.push(std.json.encode(m.label_ids[li]))
+            li += 1
+        }
+        out.push("],\"labels\":${format_message_assigned_labels_json(m.id, store)}}")
         i += 1
     }
     out.push("]}")

@@ -146,6 +146,19 @@ test "routes Web UI and API endpoints and rejects invalid methods and paths" {
     assert match_server_route("POST", "/api/memory/forget") is .PostMemoryForget
     assert match_server_route("POST", "/api/email-status") is .PostEmailStatus
     assert match_server_route("GET", "/api/email-status") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/email-seen") is .PostEmailSeen
+    assert match_server_route("GET", "/api/email-seen") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/email-thread") is .PostEmailThread
+    assert match_server_route("POST", "/api/email-label-create") is .PostWebEmailLabelCreate
+    assert match_server_route("POST", "/api/email-label-delete") is .PostWebEmailLabelDelete
+    assert match_server_route("POST", "/api/email-label-assign") is .PostWebEmailLabelAssign
+    assert match_server_route("GET", "/email") is .WebUi
+    assert match_server_route("GET", "/email/thread-123") is .WebUi
+    assert match_server_route("GET", "/analytics") is .WebUi
+    assert match_server_route("GET", "/settings/display") is .WebUi
+    assert match_server_route("GET", "/s/calm-otter-7") is .WebUi
+    assert match_server_route("POST", "/email") is .MethodNotAllowed { .. }
+    assert match_server_route("GET", "/api/does-not-exist") is .NotFound
     assert match_server_route("POST", "/api/email-inbox") is .PostEmailInbox
     assert match_server_route("GET", "/api/email-inbox") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/email-modify") is .PostEmailModify
@@ -426,4 +439,38 @@ test "parses React web email draft and inbox contracts" {
     assert inbox_json.contains("\"nextPageToken\":\"tok-2\"")
     assert inbox_json.contains("\"labels\":[]")
     assert inbox_json.contains("\"colors\":[")
+
+    // Thread JSON includes text, html, truncated, and assigned labels
+    let sample_store = MailLabelStore {
+        labels: [MailLabel { id: "work", name: "Work", color: "teal" }],
+        hidden: [],
+        assignments: [MailLabelAssignment { message_id: "m1", label_ids: ["work"] }],
+    }
+    let thread_json = format_gmail_thread_json(GmailThread {
+        id: "t1",
+        messages: [GmailMessage {
+            id: "m1",
+            thread_id: "t1",
+            date: "Mon, 1 Jan 2024 00:00:00 +0000",
+            sender: "ana@example.com",
+            subject: "Hello",
+            snippet: "Hi",
+            body: "Full body",
+            truncated: false,
+            is_html: false,
+            next_offset: 0,
+            label_ids: ["INBOX"],
+        }],
+    }, sample_store)
+    assert thread_json.contains("\"id\":\"t1\"")
+    assert thread_json.contains("\"text\":\"Full body\"")
+    assert thread_json.contains("\"html\":false")
+    assert thread_json.contains("\"labels\":[{\"id\":\"work\",\"name\":\"Work\",\"color\":\"teal\"}]")
+
+    // mail_mark_seen writes mail-seen.json
+    provide { std.sys.MemFs } {
+        assert mail_mark_seen("/tmp/mail-seen-home", 1700000000000) is .Ok(1700000000000)
+        let saved = std.sys.Fs.read_text("/tmp/mail-seen-home/mail-seen.json") catch { _ => "" }
+        assert saved.contains("\"seenAt\":1700000000000")
+    }
 }
