@@ -58,6 +58,33 @@ test "parses routine schedules and computes due routine ids" {
     assert due[0] == r1.id
 }
 
+test "fires 5-field cron routine in matching UTC minute and skips duplicate minute" {
+    // 2026-01-04 09:30:00 UTC is a Sunday (dow 0 / 7).
+    // Epoch days from 1970-01-01 to 2026-01-04: 20457 days.
+    let match_ms: u64 = (20457 * 86400 + 9 * 3600 + 30 * 60) * 1000
+    let wrong_min_ms: u64 = match_ms + 60000
+    assert cron_matches_epoch_ms("30 9 4 1 0", match_ms)
+    assert cron_matches_epoch_ms("30 9 4 1 7", match_ms)
+    assert cron_matches_epoch_ms("*/15 8-10 * * 0,3", match_ms)
+    assert !cron_matches_epoch_ms("30 9 4 1 1", match_ms)
+    assert !cron_matches_epoch_ms("30 9 4 1 0", wrong_min_ms)
+
+    let routines: Vec<RoutineRecord> = []
+    let .Ok((routines, cron_r)) = routine_create(routines, "Sunday digest", "30 9 * * 7", "digest", [], 1000) else { assert false }
+
+    let none_due = due_routine_ids(routines.view_of(), wrong_min_ms)
+    assert none_due.len() == 0
+
+    let fired = due_routine_ids(routines.view_of(), match_ms)
+    assert fired.len() == 1
+    assert fired[0] == cron_r.id
+
+    // Recording a run within the same UTC minute skips firing again.
+    let .Ok((routines, _)) = routine_record_run(routines, cron_r.id, "ok", "done", match_ms + 15000) else { assert false }
+    let skipped = due_routine_ids(routines.view_of(), match_ms + 45000)
+    assert skipped.len() == 0
+}
+
 test "persists routine crud and recorded run metadata" {
     provide { std.sys.MemFs } {
         let store = "/m20-routines/native.json"

@@ -447,6 +447,9 @@ pub fn build_request_body_with_tools(
     match (config.provider) {
         .OpenAI => {
             let out = "{\"model\":${model_json},\"stream\":true,\"stream_options\":{\"include_usage\":true}"
+            if (config.max_tokens is .Some(mt) && mt > 0) {
+                out.push(",\"max_tokens\":${mt}")
+            }
             push_openai_tools(mut out, tools)
             out.push(",\"messages\":[")
             let emitted: u64 = 0
@@ -510,7 +513,11 @@ pub fn build_request_body_with_tools(
             out
         }
         .Anthropic => {
-            let out = "{\"model\":${model_json},\"max_tokens\":4096,\"stream\":true"
+            let anthropic_max: u64 = match (config.max_tokens) {
+                .Some(mt) if mt > 0 => mt
+                _ => 4096
+            }
+            let out = "{\"model\":${model_json},\"max_tokens\":${anthropic_max},\"stream\":true"
             let system_parts: Vec<str> = []
             let si: u64 = 0
             while (si < messages.len()) {
@@ -604,6 +611,9 @@ pub fn build_request_body_with_tools(
         }
         .Responses => {
             let out = "{\"model\":${model_json},\"stream\":true,\"store\":false"
+            if (config.max_tokens is .Some(mt) && mt > 0) {
+                out.push(",\"max_output_tokens\":${mt}")
+            }
             let system_parts: Vec<str> = []
             let si: u64 = 0
             while (si < messages.len()) {

@@ -489,11 +489,54 @@ fn execute_mcp_tool_call(
     (mcp_call_tool(mut reg.clients[entry.client_index], entry.remote_tool.remote_name, raw_args), false)
 }
 
-fn effective_system_prompt(base_prompt: Option<str>, mem_store: MemoryStore, user_prompt: str) -> Option<str> {
+fn configured_embed_model(config: NativeConfig) -> Option<str> needs { std.sys.Env } {
+    if (config.provider is .Anthropic) {
+        return .None
+    }
+    match (config.api_key) {
+        .Some(k) if !k.trim().is_empty() => {}
+        _ => { return .None }
+    }
+    match (std.sys.Env.var("MILO_EMBED_MODEL")) {
+        .Some(m) if !m.trim().is_empty() => .Some(m.trim())
+        _ => .None
+    }
+}
+
+fn memory_store_has_embeddings(store: MemoryStore) -> bool {
+    let i: u64 = 0
+    while (i < store.entries.len()) {
+        if (store.entries[i].embedding.len() > 0) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn effective_system_prompt(
+    config: NativeConfig,
+    base_prompt: Option<str>,
+    mem_store: MemoryStore,
+    user_prompt: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Process } {
     if (mem_store.entries.len() == 0) {
         return base_prompt.clone()
     }
-    let recalled = memory_recall_hybrid(mem_store, user_prompt, .None, DEFAULT_RECALL_LIMIT)
+    let query_vec: Option<Vec<i64>> = if (memory_store_has_embeddings(mem_store)) {
+        match (configured_embed_model(config)) {
+            .Some(embed_model) => {
+                match (fetch_embedding_vector(config.base_url, config.api_key, embed_model, user_prompt)) {
+                    .Ok(vec) => .Some(vec)
+                    .Err(_) => .None
+                }
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let recalled = memory_recall_hybrid(mem_store, user_prompt, query_vec, DEFAULT_RECALL_LIMIT)
     match (format_recalled_memories_block(recalled.view_of())) {
         .None => base_prompt.clone()
         .Some(block) => match (base_prompt) {
@@ -514,12 +557,13 @@ fn maybe_compact_history(mut history: Vec<ChatMessage>, system_prompt: Option<st
 }
 
 fn execute_memory_and_save(
+    config: NativeConfig,
     mut mem_store: MemoryStore,
     mem_path: str,
     name: str,
     raw_args: str,
     mut budget: LoopBudget,
-) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Clock } {
+) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     if (budget.total_tool_calls >= budget.max_tool_calls) {
         return (
             ToolExecutionResult {
@@ -531,6 +575,15 @@ fn execute_memory_and_save(
     }
     budget.total_tool_calls += 1
     let (res, dirty) = execute_memory_tool(mut mem_store, name, raw_args, wall_now_ms())
+    if (dirty && name == "remember" && !res.is_error && mem_store.entries.len() > 0) {
+        if (configured_embed_model(config) is .Some(embed_model)) {
+            let last_idx = mem_store.entries.len() - 1
+            let entry_text = mem_store.entries[last_idx].text.clone()
+            if (fetch_embedding_vector(config.base_url, config.api_key, embed_model, entry_text) is .Ok(vec)) {
+                mem_store.entries[last_idx].embedding = vec
+            }
+        }
+    }
     if (dirty && !mem_path.is_empty()) {
         match (memory_save(mem_path, mem_store)) {
             .Ok(_) => {}
@@ -994,10 +1047,10 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
         wi += 1
     }
 
-    let turn_system_prompt = effective_system_prompt(config.system_prompt, mem_store, opts.prompt)
+    let turn_system_prompt = effective_system_prompt(config, config.system_prompt, mem_store, opts.prompt)
     let tool_specs = active_native_tool_specs(config.tools)
     append_mcp_tool_specs(mut tool_specs, mcp_reg.tools.view_of())
-    let budget = default_loop_budget()
+    let budget = loop_budget_for_config(config)
     let perm_store = new_permission_store()
     let wrote_any_text = false
     let http_pool = new_native_http_pool()
@@ -1073,7 +1126,7 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
                     .Some(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
                     .None => match (check_tool_object_args(call.raw_args)) {
                         .Err(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
-                        .Ok(_) => execute_memory_and_save(mut mem_store, mem_path, call.name, call.raw_args, mut budget)
+                        .Ok(_) => execute_memory_and_save(config, mut mem_store, mem_path, call.name, call.raw_args, mut budget)
                     }
                 }
             } else {
@@ -1550,17 +1603,26 @@ pub fn run_native_turn(
     history.push(user_message(prompt))
     write_raw_all(1, render_frame(state))
 
-    let turn_system_prompt = effective_system_prompt(config.system_prompt, mem_store, prompt)
-    let tool_specs = active_native_tool_specs(config.tools)
+    let live_config = config.clone()
+    if (refresh_live_chatgpt_oauth(mut live_config, wall_now_ms()) is .Err(msg)) {
+        truncate_history_to(mut history, history_checkpoint)
+        push_item(mut state, .Error, msg)
+        tui_finish_turn(mut state)
+        write_raw_all(1, render_frame(state))
+        return
+    }
+
+    let turn_system_prompt = effective_system_prompt(live_config, live_config.system_prompt, mem_store, prompt)
+    let tool_specs = active_native_tool_specs(live_config.tools)
     append_mcp_tool_specs(mut tool_specs, mcp_reg.tools.view_of())
-    let budget = default_loop_budget()
+    let budget = loop_budget_for_config(live_config)
     let http_pool = new_native_http_pool()
     defer native_http_pool_close(move http_pool)
 
     loop {
         maybe_compact_history(mut history, turn_system_prompt)
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
-        let (round, next_pool) = run_tui_round(config, req_messages.view_of(), tool_specs.view_of(), move http_pool, mut state, mut input_pending)
+        let (round, next_pool) = run_tui_round(live_config, req_messages.view_of(), tool_specs.view_of(), move http_pool, mut state, mut input_pending)
         http_pool = next_pool
         if (round.status is .Cancelled) {
             truncate_history_to(mut history, history_checkpoint)
@@ -1631,11 +1693,11 @@ pub fn run_native_turn(
             write_raw_all(1, render_frame(state))
 
             let (res, limited): (ToolExecutionResult, bool) = if (is_memory_tool_name(call.name)) {
-                match (check_native_tool_enabled(config.tools, call.name)) {
+                match (check_native_tool_enabled(live_config.tools, call.name)) {
                     .Some(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
                     .None => match (check_tool_object_args(call.raw_args)) {
                         .Err(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
-                        .Ok(_) => execute_memory_and_save(mut mem_store, mem_path, call.name, call.raw_args, mut budget)
+                        .Ok(_) => execute_memory_and_save(live_config, mut mem_store, mem_path, call.name, call.raw_args, mut budget)
                     }
                 }
             } else {

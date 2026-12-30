@@ -419,8 +419,137 @@ pub fn parse_routine_interval_ms(schedule: str) -> Result<Option<u64>, str> {
     .Err("Invalid schedule \"${trimmed}\". Use \"every 5m\", \"every 1h\", \"every 24h\", or a 5-field cron expression.")
 }
 
+// Converts Unix epoch days (1970-01-01 = 0) to UTC (year, month 1..12, day 1..31, dow 0=Sun..6=Sat).
+fn utc_date_from_epoch_days(days_since_epoch: u64) -> (u64, u64, u64) {
+    let z = days_since_epoch + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month: u64 = if (mp < 10) { mp + 3 } else { mp - 9 }
+    // day-of-week: 1970-01-01 was Thursday (4).
+    let dow = (days_since_epoch + 4) % 7
+    (month, day, dow)
+}
+
+fn cron_atom_matches(atom: str, value: u64, min_val: u64, max_val: u64, is_dow: bool) -> bool {
+    let slash_pos: Option<u64> = .None
+    let i: u64 = 0
+    while (i < atom.len()) {
+        if (atom.byte(i) == '/') {
+            slash_pos = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let range_part = match (slash_pos) {
+        .Some(pos) => atom[0..pos]
+        .None => atom
+    }
+    let step: u64 = match (slash_pos) {
+        .Some(pos) => {
+            match (parse_positive_u64(atom[(pos + 1)..atom.len()])) {
+                .Some(s) => s
+                .None => { return false }
+            }
+        }
+        .None => 1
+    }
+    let (start_v, end_v) = if (range_part == "*") {
+        (min_val, max_val)
+    } else {
+        let dash_pos: Option<u64> = .None
+        let j: u64 = 0
+        while (j < range_part.len()) {
+            if (range_part.byte(j) == '-') {
+                dash_pos = .Some(j)
+                break
+            }
+            j += 1
+        }
+        match (dash_pos) {
+            .Some(pos) => {
+                let a = match (parse_nonneg_u64(range_part[0..pos])) {
+                    .Some(v) => v
+                    .None => { return false }
+                }
+                let b = match (parse_nonneg_u64(range_part[(pos + 1)..range_part.len()])) {
+                    .Some(v) => v
+                    .None => { return false }
+                }
+                if (a < min_val || b > max_val || a > b) {
+                    return false
+                }
+                (a, b)
+            }
+            .None => {
+                let v = match (parse_nonneg_u64(range_part)) {
+                    .Some(v) => v
+                    .None => { return false }
+                }
+                if (v < min_val || v > max_val) {
+                    return false
+                }
+                (v, v)
+            }
+        }
+    }
+    let check_val = if (is_dow && value == 0 && start_v <= 7 && end_v == 7 && start_v != 0) {
+        7
+    } else {
+        value
+    }
+    if (check_val >= start_v && check_val <= end_v && (check_val - start_v) % step == 0) {
+        return true
+    }
+    if (is_dow && value == 0) {
+        let alt: u64 = 7
+        if (alt >= start_v && alt <= end_v && (alt - start_v) % step == 0) {
+            return true
+        }
+    }
+    false
+}
+
+fn cron_field_matches(field: str, value: u64, min_val: u64, max_val: u64, is_dow: bool) -> bool {
+    if (field.is_empty()) {
+        return false
+    }
+    let parts = field.split(",")
+    for part in parts {
+        if (!part.is_empty() && cron_atom_matches(part, value, min_val, max_val, is_dow)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn cron_matches_epoch_ms(expr: str, now_ms: u64) -> bool {
+    let fields = split_non_empty_ws(expr.trim())
+    if (fields.len() != 5) {
+        return false
+    }
+    if (!is_valid_cron_expression(expr)) {
+        return false
+    }
+    let total_minutes = now_ms / 60000
+    let minute = total_minutes % 60
+    let total_hours = total_minutes / 60
+    let hour = total_hours % 24
+    let days = total_hours / 24
+    let (month, day, dow) = utc_date_from_epoch_days(days)
+    cron_field_matches(fields[0], minute, 0, 59, false)
+        && cron_field_matches(fields[1], hour, 0, 23, false)
+        && cron_field_matches(fields[2], day, 1, 31, false)
+        && cron_field_matches(fields[3], month, 1, 12, false)
+        && cron_field_matches(fields[4], dow, 0, 7, true)
+}
+
 pub fn due_routine_ids(routines: [RoutineRecord], now_ms: u64) -> Vec<str> {
     let due: Vec<str> = []
+    let now_min = now_ms / 60000
     let i: u64 = 0
     while (i < routines.len()) {
         let r = routines[i]
@@ -428,16 +557,26 @@ pub fn due_routine_ids(routines: [RoutineRecord], now_ms: u64) -> Vec<str> {
         if (!r.enabled) {
             continue
         }
-        let interval_ms = match (parse_routine_interval_ms(r.schedule)) {
-            .Ok(.Some(ms)) => ms
-            _ => { continue }
-        }
-        let last_ms: u64 = match (r.last_run_at) {
-            .Some(ts) => ts
-            .None => r.created_at
-        }
-        if (now_ms >= last_ms && (now_ms - last_ms) >= interval_ms) {
-            due.push(r.id.clone())
+        match (parse_routine_interval_ms(r.schedule)) {
+            .Ok(.Some(interval_ms)) => {
+                let last_ms: u64 = match (r.last_run_at) {
+                    .Some(ts) => ts
+                    .None => r.created_at
+                }
+                if (now_ms >= last_ms && (now_ms - last_ms) >= interval_ms) {
+                    due.push(r.id.clone())
+                }
+            }
+            .Ok(.None) => {
+                let already_ran_this_minute = match (r.last_run_at) {
+                    .Some(ts) => (ts / 60000) == now_min
+                    .None => false
+                }
+                if (!already_ran_this_minute && cron_matches_epoch_ms(r.schedule, now_ms)) {
+                    due.push(r.id.clone())
+                }
+            }
+            .Err(_) => { continue }
         }
     }
     due

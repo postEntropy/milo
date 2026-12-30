@@ -408,10 +408,6 @@ pub fn validate_request_security_for_mode(
     .Ok(.Some(origin.clone()))
 }
 
-pub fn validate_request_security(req: HttpRequest, bound_port: u16, extra_allow_origin: Option<str>) -> Result<Option<str>, HttpParseError> {
-    validate_request_security_for_mode(req, bound_port, extra_allow_origin, false)
-}
-
 pub fn match_server_route(method: str, path: str) -> ServerRoute {
     if (path == "/" || path == "/index.html") {
         if (method == "GET") {
@@ -1512,6 +1508,7 @@ fn get_session_perm_store(session_perms: Map<str, PermissionStore>, session_id: 
 
 fn dispatch_control_connection(
     config: NativeConfig,
+    live_state: ServerSettingsState,
     mcp_tools: [McpToolEntry],
     bound_port: u16,
     extra_allow_origin: Option<str>,
@@ -1519,7 +1516,7 @@ fn dispatch_control_connection(
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
     mut ctrl_state: TurnControlState,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let req = match (read_http_request(ctrl_fd, sig_watcher, mut shutdown_requested)) {
         .Ok(r) => r
         .Err(err) => {
@@ -1527,7 +1524,7 @@ fn dispatch_control_connection(
             return
         }
     }
-    let allow_origin = match (validate_request_security(req, bound_port, extra_allow_origin)) {
+    let allow_origin = match (validate_request_security_for_mode(req, bound_port, extra_allow_origin, live_state.allow_lan)) {
         .Ok(o) => o
         .Err(err) => {
             let _ = server_send_all(ctrl_fd, format_json_error(err.status, err.reason, err.message, .None))
@@ -1535,7 +1532,30 @@ fn dispatch_control_connection(
         }
     }
 
-    match (match_server_route(req.method, req.path)) {
+    let route = match_server_route(req.method, req.path)
+    if (live_state.auth_required && req.path.starts_with("/api/")) {
+        let is_public = (route is .Health) || (route is .PostPairClaim) || (route is .OptionsPreflight)
+        if (!is_public) {
+            let auth_hdr: Option<str> = try {
+                .Some(req.headers.get_str("authorization")?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            let query_tok: Option<str> = match (extract_query_param(req.target, "t")) {
+                .Ok(qt) => qt
+                .Err(_) => .None
+            }
+            let static_tok = resolve_static_web_token(config.milo_home)
+            if (!is_web_request_authorized(auth_hdr, query_tok, static_tok, config.milo_home)) {
+                let body = "{\"error\":\"Authentication required. Provide Authorization: Bearer <token> or pair a device.\"}"
+                let extra = "WWW-Authenticate: Bearer\r\n"
+                let _ = server_send_all(ctrl_fd, format_http_response(401, "Unauthorized", "application/json; charset=utf-8", body, allow_origin, extra))
+                return
+            }
+        }
+    }
+
+    match (route) {
         .OptionsPreflight => {
             let extra = "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 600\r\n"
             let _ = server_send_all(ctrl_fd, format_http_response(204, "No Content", "text/plain", "", allow_origin, extra))
@@ -1601,13 +1621,14 @@ fn dispatch_control_connection(
 fn poll_control_requests(
     listener: view std.os.Fd,
     config: NativeConfig,
+    live_state: ServerSettingsState,
     mcp_tools: [McpToolEntry],
     bound_port: u16,
     extra_allow_origin: Option<str>,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
     mut ctrl_state: TurnControlState,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
     loop {
         let ctrl_fd = std.sys.Net.accept_nonblocking(listener) catch {
             err => {
@@ -1626,6 +1647,7 @@ fn poll_control_requests(
         }
         dispatch_control_connection(
             config,
+            live_state,
             mcp_tools,
             bound_port,
             extra_allow_origin,
@@ -1649,6 +1671,7 @@ fn wait_for_interactive_approval(
     session_id: str,
     request: PermissionRequest,
     config: NativeConfig,
+    live_state: ServerSettingsState,
     mcp_tools: [McpToolEntry],
     bound_port: u16,
     extra_allow_origin: Option<str>,
@@ -1657,7 +1680,7 @@ fn wait_for_interactive_approval(
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
     mut ctrl_state: TurnControlState,
-) -> ApprovalOutcome needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> ApprovalOutcome needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let request_id = "perm_${ctrl_state.next_perm_seq}"
     ctrl_state.next_perm_seq += 1
     ctrl_state.pending_approval = .Some(PendingApproval {
@@ -1681,6 +1704,7 @@ fn wait_for_interactive_approval(
         poll_control_requests(
             listener,
             config,
+            live_state,
             mcp_tools,
             bound_port,
             extra_allow_origin,
@@ -1723,6 +1747,7 @@ fn wait_for_interactive_approval(
 
 priv fn run_server_round_native_http(
     config: NativeConfig,
+    live_state: ServerSettingsState,
     mcp_tools: [McpToolEntry],
     bound_port: u16,
     extra_allow_origin: Option<str>,
@@ -1737,7 +1762,7 @@ priv fn run_server_round_native_http(
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
     mut ctrl_state: TurnControlState,
-) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let stream = match (native_http_open_stream(
         move pool,
         url,
@@ -1763,6 +1788,7 @@ priv fn run_server_round_native_http(
         poll_control_requests(
             listener,
             config,
+            live_state,
             mcp_tools,
             bound_port,
             extra_allow_origin,
@@ -1839,6 +1865,7 @@ priv fn run_server_round_native_http(
 
 priv fn run_server_round(
     config: NativeConfig,
+    live_state: ServerSettingsState,
     mcp_tools: [McpToolEntry],
     bound_port: u16,
     extra_allow_origin: Option<str>,
@@ -1853,13 +1880,14 @@ priv fn run_server_round(
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
     mut ctrl_state: TurnControlState,
-) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
     let body = build_request_body_with_tools(config, messages, tool_specs)
     let endpoint = provider_endpoint(config)
     match (parse_http_url(endpoint)) {
         .Ok(url) if native_http_supports_scheme(url.is_https) => {
             return run_server_round_native_http(
                 config,
+                live_state,
                 mcp_tools,
                 bound_port,
                 extra_allow_origin,
@@ -1900,6 +1928,7 @@ priv fn run_server_round(
         poll_control_requests(
             listener,
             config,
+            live_state,
             mcp_tools,
             bound_port,
             extra_allow_origin,
@@ -2099,6 +2128,7 @@ fn record_server_turn_trace(
 
 priv fn handle_post_session_message(
     config: NativeConfig,
+    live_state: ServerSettingsState,
     compaction_cfg: CompactionConfig,
     memory_derive: bool,
     bound_port: u16,
@@ -2144,10 +2174,13 @@ priv fn handle_post_session_message(
     let history = clone_chat_history(active_session.messages.view_of())
     history.push(user_message(prompt))
 
-    let turn_system_prompt = effective_system_prompt(config.system_prompt, mem_store, prompt)
-    let tool_specs = active_native_tool_specs(config.tools)
+    let live_config = config.clone()
+    let _ = refresh_live_chatgpt_oauth(mut live_config, wall_now_ms())
+
+    let turn_system_prompt = effective_system_prompt(live_config, live_config.system_prompt, mem_store, prompt)
+    let tool_specs = active_native_tool_specs(live_config.tools)
     append_mcp_tool_specs(mut tool_specs, mcp_reg.tools.view_of())
-    let budget = default_loop_budget()
+    let budget = loop_budget_for_config(live_config)
     let perm_store = get_session_perm_store(session_perms, session_id)
     let ctrl_state = new_turn_control_state(session_id)
     let wrote_any_text = false
@@ -2162,7 +2195,8 @@ priv fn handle_post_session_message(
         maybe_compact_history_with_config(mut history, turn_system_prompt, compaction_cfg)
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
         let (round, next_pool) = run_server_round(
-            config,
+            live_config,
+            live_state,
             mcp_reg.tools.view_of(),
             bound_port,
             extra_allow_origin,
@@ -2246,6 +2280,7 @@ priv fn handle_post_session_message(
             poll_control_requests(
                 listener,
                 config,
+                live_state,
                 mcp_reg.tools.view_of(),
                 bound_port,
                 extra_allow_origin,
@@ -2278,7 +2313,7 @@ priv fn handle_post_session_message(
                     .None => match (check_tool_object_args(call.raw_args)) {
                         .Err(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
                         .Ok(_) => {
-                            let (tool_res, lim) = execute_memory_and_save(mut mem_store, mem_path, call.name, call.raw_args, mut budget)
+                            let (tool_res, lim) = execute_memory_and_save(live_config, mut mem_store, mem_path, call.name, call.raw_args, mut budget)
                             if (!tool_res.is_error && call.name != "recall") {
                                 did_side_effect = true
                             }
@@ -2308,6 +2343,7 @@ priv fn handle_post_session_message(
                                         session_id,
                                         request,
                                         config,
+                                        live_state,
                                         mcp_reg.tools.view_of(),
                                         bound_port,
                                         extra_allow_origin,
@@ -2370,6 +2406,7 @@ priv fn handle_post_session_message(
                                             session_id,
                                             request,
                                             config,
+                                            live_state,
                                             mcp_reg.tools.view_of(),
                                             bound_port,
                                             extra_allow_origin,
@@ -3339,6 +3376,7 @@ fn handle_client_connection(
             }
             let next_pool = handle_post_session_message(
                 config,
+                state,
                 state.compaction,
                 state.memory_derive,
                 bound_port,
@@ -4146,14 +4184,17 @@ fn run_routine_headless(
         let req_messages = with_system_prompt(routine_cfg.system_prompt, history.view_of())
         let body = build_request_body_with_tools(routine_cfg, req_messages.view_of(), tool_specs.view_of())
         let endpoint = provider_endpoint(routine_cfg)
-        let url = match (parse_http_url(endpoint)) {
-            .Ok(u) if native_http_supports_scheme(u.is_https) => u
-            _ => {
-                return (false, "Routine runner only supports HTTP/HTTPS endpoints supported by native HTTP.", pool)
+        let round: RoundOutcome = match (parse_http_url(endpoint)) {
+            .Ok(url) if native_http_supports_scheme(url.is_https) => {
+                let (r, next_pool) = run_routine_round_native_http(routine_cfg, url, body, move pool)
+                pool = next_pool
+                r
+            }
+            _ => match (gateway_run_round_curl(routine_cfg, body)) {
+                .Ok(r) => r
+                .Err(msg) => { return (false, msg, pool) }
             }
         }
-        let (round, next_pool) = run_routine_round_native_http(routine_cfg, url, body, move pool)
-        pool = next_pool
         if (round.status is .Failed) {
             let err = if (round.error_message.is_empty()) { "Routine failed." } else { round.error_message }
             return (false, err, pool)

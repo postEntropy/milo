@@ -36,6 +36,14 @@ pub fn default_loop_budget() -> LoopBudget {
     new_loop_budget(NATIVE_MAX_ROUNDS, NATIVE_MAX_TOOL_CALLS)
 }
 
+pub fn loop_budget_for_config(config: NativeConfig) -> LoopBudget {
+    let max_rounds: u64 = match (config.max_steps) {
+        .Some(n) if n > 0 => n
+        _ => NATIVE_MAX_ROUNDS
+    }
+    new_loop_budget(max_rounds, NATIVE_MAX_TOOL_CALLS)
+}
+
 pub fn compute_round_signature(calls: [ToolCall], results: [ToolResult]) -> str {
     if (calls.len() == 0 || calls.len() != results.len()) {
         return ""

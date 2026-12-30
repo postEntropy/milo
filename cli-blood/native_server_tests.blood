@@ -82,29 +82,29 @@ test "parses valid HTTP request heads and rejects malformed ones" {
 
 test "enforces loopback Host and Origin security checks" {
     let .Ok(good_no_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847") else { assert false }
-    assert validate_request_security(good_no_origin, 3847, .None) is .Ok(.None)
+    assert validate_request_security_for_mode(good_no_origin, 3847, .None, false) is .Ok(.None)
 
     let .Ok(same_port_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: localhost:3847\r\nOrigin: http://127.0.0.1:3847") else { assert false }
-    match (validate_request_security(same_port_origin, 3847, .None)) {
+    match (validate_request_security_for_mode(same_port_origin, 3847, .None, false)) {
         .Ok(.Some(o)) => { assert o == "http://127.0.0.1:3847" }
         _ => { assert false }
     }
 
     let .Ok(other_port_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: localhost:3847\r\nOrigin: http://127.0.0.1:5173") else { assert false }
-    assert validate_request_security(other_port_origin, 3847, .None) is .Err(e) && e.status == 403
-    match (validate_request_security(other_port_origin, 3847, .Some("http://127.0.0.1:5173"))) {
+    assert validate_request_security_for_mode(other_port_origin, 3847, .None, false) is .Err(e) && e.status == 403
+    match (validate_request_security_for_mode(other_port_origin, 3847, .Some("http://127.0.0.1:5173"), false)) {
         .Ok(.Some(o)) => { assert o == "http://127.0.0.1:5173" }
         _ => { assert false }
     }
 
     let .Ok(good_v6) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: [::1]:3847\r\nOrigin: http://[::1]:3847") else { assert false }
-    assert validate_request_security(good_v6, 3847, .None) is .Ok(.Some(_))
+    assert validate_request_security_for_mode(good_v6, 3847, .None, false) is .Ok(.Some(_))
 
     let .Ok(bad_host) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: evil.example") else { assert false }
-    assert validate_request_security(bad_host, 3847, .None) is .Err(e) && e.status == 403
+    assert validate_request_security_for_mode(bad_host, 3847, .None, false) is .Err(e) && e.status == 403
 
     let .Ok(bad_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example") else { assert false }
-    assert validate_request_security(bad_origin, 3847, .None) is .Err(e) && e.status == 403
+    assert validate_request_security_for_mode(bad_origin, 3847, .None, false) is .Err(e) && e.status == 403
 
     assert is_json_content_type("application/json")
     assert is_json_content_type("APPLICATION/JSON; charset=utf-8")
@@ -273,6 +273,8 @@ test "validates settings updates and never exposes api_key in settings JSON" {
             milo_home: "/tmp/milo",
             permission_mode: .Ask,
             from_milo_config: false,
+            max_tokens: .None,
+            max_steps: .None,
         }
         let state = init_server_settings_state(cfg_no_root, "127.0.0.1", 3847)
 

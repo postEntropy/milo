@@ -1255,3 +1255,16 @@ pub fn resolve_chatgpt_access_token(
         refreshed: true,
     })
 }
+
+pub fn refresh_live_chatgpt_oauth(
+    mut config: NativeConfig,
+    now_ms: u64,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if (!(config.oauth is .Some("chatgpt")) || config.milo_home.is_empty()) {
+        return .Ok(())
+    }
+    let tok = resolve_chatgpt_access_token(config.milo_home, now_ms)?
+    config.api_key = .Some(tok.access_token)
+    config.chatgpt_account_id = .Some(tok.account_id)
+    .Ok(())
+}

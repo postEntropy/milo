@@ -837,164 +837,204 @@ fn ws_run_agent_turn(
     mut rx_buf: Vec<u8>,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> (NativeSession, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.os.Libc } {
+) -> (NativeSession, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    let live_config = config.clone()
+    if (refresh_live_chatgpt_oauth(mut live_config, wall_now_ms()) is .Err(msg)) {
+        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
+        let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
+        return (session, http_pool, mcp_reg, false)
+    }
+
     let history = clone_chat_history(session.messages.view_of())
     history.push(user_message(prompt))
-    let turn_system_prompt = effective_system_prompt(config.system_prompt, mem_store, prompt)
-    let tool_specs = active_native_tool_specs(config.tools)
+    let turn_system_prompt = effective_system_prompt(live_config, live_config.system_prompt, mem_store, prompt)
+    let tool_specs = active_native_tool_specs(live_config.tools)
     append_mcp_tool_specs(mut tool_specs, mcp_reg.tools.view_of())
-    let budget = default_loop_budget()
+    let budget = loop_budget_for_config(live_config)
     let pool = move http_pool
 
     loop {
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
-        let body = build_request_body_with_tools(config, req_messages.view_of(), tool_specs.view_of())
-        let endpoint = provider_endpoint(config)
-        let url = match (parse_http_url(endpoint)) {
-            .Ok(u) => u
-            .Err(msg) => {
-                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
-                let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
-                return (session, pool, mcp_reg, false)
-            }
-        }
-        let stream = match (native_http_open_stream(
-            move pool,
-            url,
-            config,
-            body,
-            HTTP_DEFAULT_CONNECT_TIMEOUT_MS,
-            HTTP_DEFAULT_IDLE_TIMEOUT_MS,
-            HTTP_DEFAULT_TOTAL_TIMEOUT_MS,
-            true,
-        )) {
-            .Opened { stream } => stream
-            .Failed { pool: next_pool, message } => {
-                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message })))
-                let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
-                return (session, next_pool, mcp_reg, false)
-            }
-        }
-
-        let decoder = new_body_http_sse_decoder()
-        let pstate = new_provider_stream_state()
-        let reply_buf = ""
-        let tool_calls: Vec<ToolCall> = []
-        let cancelled = false
-        let disconnected = false
-        let failed = false
-        let err_msg = ""
-
-        loop {
-            let (c, d) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
-            if (c) {
-                cancelled = true
-                disconnected = d
-                pool = native_http_stream_abort(move stream)
-                break
-            }
-            match (native_http_stream_poll_body(mut stream, 20)) {
-                .Err(msg) => {
-                    failed = true
-                    err_msg = msg.clone()
-                    pool = native_http_stream_abort(move stream)
-                    break
-                }
-                .Ok(.Timeout) => {
-                    continue
-                }
-                .Ok(.Eof) => {
-                    let status_code = stream.decoder.status_code
-                    pool = native_http_stream_finish(move stream)
-                    if (status_code < 200 || status_code >= 300) {
-                        let body_text = std.text.from_utf8_lossy(decoder.error_body.view_of())
-                        failed = true
-                        err_msg = extract_http_error_message(status_code, body_text)
-                    } else {
-                        let tail = finish_http_sse(mut decoder)
-                        for sm in tail {
-                            let evs = decode_provider_sse(config.provider, sm, mut pstate)
-                            for ev in evs {
-                                match (ev) {
-                                    .TextDelta { delta } => {
-                                        reply_buf.push(delta)
-                                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })))
-                                    }
-                                    .ToolCall { id, name, raw_args } => {
-                                        tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
-                                    }
-                                    .Usage { input_tokens, output_tokens } => {
-                                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })))
-                                    }
-                                    .Error { message } => {
-                                        failed = true
-                                        err_msg = message.clone()
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
+        let body = build_request_body_with_tools(live_config, req_messages.view_of(), tool_specs.view_of())
+        let endpoint = provider_endpoint(live_config)
+        let round: RoundOutcome = match (parse_http_url(endpoint)) {
+            .Ok(url) if native_http_supports_scheme(url.is_https) => {
+                let stream = match (native_http_open_stream(
+                    move pool,
+                    url,
+                    live_config,
+                    body,
+                    HTTP_DEFAULT_CONNECT_TIMEOUT_MS,
+                    HTTP_DEFAULT_IDLE_TIMEOUT_MS,
+                    HTTP_DEFAULT_TOTAL_TIMEOUT_MS,
+                    true,
+                )) {
+                    .Opened { stream } => stream
+                    .Failed { pool: next_pool, message } => {
+                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message })))
+                        let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
+                        return (session, next_pool, mcp_reg, false)
                     }
-                    break
                 }
-                .Ok(.Data { bytes }) => {
-                    let status_code = stream.decoder.status_code
-                    if (status_code >= 200 && status_code < 300) {
-                        let sse_evs = feed_http_sse(mut decoder, bytes.view_of())
-                        for sm in sse_evs {
-                            let evs = decode_provider_sse(config.provider, sm, mut pstate)
-                            for ev in evs {
-                                match (ev) {
-                                    .TextDelta { delta } => {
-                                        reply_buf.push(delta)
-                                        if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })))) {
-                                            cancelled = true
-                                            disconnected = true
-                                        }
-                                    }
-                                    .ToolCall { id, name, raw_args } => {
-                                        tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
-                                    }
-                                    .Usage { input_tokens, output_tokens } => {
-                                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })))
-                                    }
-                                    .Error { message } => {
-                                        failed = true
-                                        err_msg = message.clone()
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if (cancelled) {
+
+                let decoder = new_body_http_sse_decoder()
+                let pstate = new_provider_stream_state()
+                let reply_buf = ""
+                let tool_calls: Vec<ToolCall> = []
+                let cancelled = false
+                let disconnected = false
+                let transport_failed = false
+                let transport_err = ""
+                let wrote_any_text = false
+                let final_status_code: u64 = 0
+
+                loop {
+                    let (c, d) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
+                    if (c) {
+                        cancelled = true
+                        disconnected = d
+                        pool = native_http_stream_abort(move stream)
+                        break
+                    }
+                    match (native_http_stream_poll_body(mut stream, 20)) {
+                        .Err(msg) => {
+                            transport_failed = true
+                            transport_err = msg.clone()
                             pool = native_http_stream_abort(move stream)
                             break
                         }
-                    } else {
-                        if (decoder.error_body.len() < 16384) {
-                            decoder.error_body.push_bytes(bytes.view_of())
+                        .Ok(.Timeout) => {
+                            continue
+                        }
+                        .Ok(.Eof) => {
+                            final_status_code = stream.decoder.status_code
+                            pool = native_http_stream_finish(move stream)
+                            if (final_status_code >= 200 && final_status_code < 300) {
+                                let tail = finish_http_sse(mut decoder)
+                                if (decoder.failed) {
+                                    transport_failed = true
+                                    transport_err = decoder.error_message.clone()
+                                } else {
+                                    for sm in tail {
+                                        let evs = decode_provider_sse(config.provider, sm, mut pstate)
+                                        for ev in evs {
+                                            match (ev) {
+                                                .TextDelta { delta } => {
+                                                    wrote_any_text = true
+                                                    reply_buf.push(delta)
+                                                    if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })))) {
+                                                        cancelled = true
+                                                        disconnected = true
+                                                    }
+                                                }
+                                                .ToolCall { id, name, raw_args } => {
+                                                    tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
+                                                }
+                                                .Usage { input_tokens, output_tokens } => {
+                                                    let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })))
+                                                }
+                                                .Error { message } => {
+                                                    pstate.failed = true
+                                                    pstate.error_message = message.clone()
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            break
+                        }
+                        .Ok(.Data { bytes }) => {
+                            let status_code = stream.decoder.status_code
+                            if (status_code >= 200 && status_code < 300) {
+                                let sse_evs = feed_http_sse(mut decoder, bytes.view_of())
+                                if (decoder.failed) {
+                                    transport_failed = true
+                                    transport_err = decoder.error_message.clone()
+                                    pool = native_http_stream_abort(move stream)
+                                    break
+                                }
+                                for sm in sse_evs {
+                                    let evs = decode_provider_sse(config.provider, sm, mut pstate)
+                                    for ev in evs {
+                                        match (ev) {
+                                            .TextDelta { delta } => {
+                                                wrote_any_text = true
+                                                reply_buf.push(delta)
+                                                if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })))) {
+                                                    cancelled = true
+                                                    disconnected = true
+                                                }
+                                            }
+                                            .ToolCall { id, name, raw_args } => {
+                                                tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
+                                            }
+                                            .Usage { input_tokens, output_tokens } => {
+                                                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })))
+                                            }
+                                            .Error { message } => {
+                                                pstate.failed = true
+                                                pstate.error_message = message.clone()
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if (cancelled) {
+                                    pool = native_http_stream_abort(move stream)
+                                    break
+                                }
+                            } else {
+                                if (decoder.error_body.len() < 16384) {
+                                    decoder.error_body.push_bytes(bytes.view_of())
+                                }
+                            }
                         }
                     }
+                }
+
+                if (cancelled) {
+                    if (!disconnected) {
+                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
+                        let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
+                    }
+                    return (session, pool, mcp_reg, disconnected)
+                }
+                if (transport_failed) {
+                    failed_round_outcome(transport_err, wrote_any_text || pstate.wrote_text)
+                } else {
+                    finalize_native_http_outcome(final_status_code, decoder, mut pstate, reply_buf, mut tool_calls, wrote_any_text)
+                }
+            }
+            _ => {
+                match (gateway_run_round_curl(config, body)) {
+                    .Ok(r) => {
+                        if (!r.reply_text.is_empty()) {
+                            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: r.reply_text.clone() })))
+                        }
+                        r
+                    }
+                    .Err(msg) => failed_round_outcome(msg, false)
                 }
             }
         }
 
-        if (cancelled) {
-            if (!disconnected) {
-                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
-                let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
-            }
-            return (session, pool, mcp_reg, disconnected)
+        if (round.status is .Cancelled) {
+            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
+            let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
+            return (session, pool, mcp_reg, false)
         }
-        if (failed) {
-            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: err_msg })))
+        if (round.status is .Failed) {
+            let err = if (round.error_message.is_empty()) { "Agent turn failed." } else { round.error_message }
+            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: err })))
             let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
             return (session, pool, mcp_reg, false)
         }
 
-        if (tool_calls.len() == 0) {
-            if (!reply_buf.is_empty()) {
-                history.push(assistant_message(reply_buf, []))
+        if (round.status is .Incomplete || round.tool_calls.len() == 0) {
+            if (!round.reply_text.is_empty()) {
+                history.push(assistant_message(round.reply_text, []))
             }
             match (save_active_session(config.sessions_dir, session, history.view_of())) {
                 .Ok(saved) => { session = saved }
@@ -1004,14 +1044,22 @@ fn ws_run_agent_turn(
                     return (session, pool, mcp_reg, false)
                 }
             }
-            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Done { finish_reason: "stop" })))
+            let done_reason = if (round.status is .Incomplete) {
+                if (round.finish_reason.is_empty()) { "incomplete" } else { round.finish_reason.clone() }
+            } else {
+                "stop"
+            }
+            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Done { finish_reason: done_reason })))
             let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "done"))
             return (session, pool, mcp_reg, false)
         }
 
-        let calls = normalize_tool_calls(tool_calls.view_of())
-        history.push(assistant_message(reply_buf, calls.clone()))
+        let calls = normalize_tool_calls(round.tool_calls.view_of())
+        history.push(assistant_message(round.reply_text, calls.clone()))
+        let results_idx = history.len()
+        history.push(tool_message([]))
         let results: Vec<ToolResult> = []
+        let hit_limit = false
         let ci: u64 = 0
         while (ci < calls.len()) {
             let call = calls[ci]
@@ -1021,25 +1069,24 @@ fn ws_run_agent_turn(
                 raw_args: call.raw_args.clone(),
             })))
             let allowed = true
+            let result_text = ""
+            let result_is_error = false
             let decision = evaluate_permission(config.permission_mode, perm_store, call.name, call.raw_args, config.tools.root)
             match (decision) {
                 .Allow => {}
                 .Deny { reason } => {
                     allowed = false
-                    results.push(ToolResult { id: call.id.clone(), name: call.name.clone(), content: "Permission denied: ${reason}", is_error: true })
-                    let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ToolEnd {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        result: "Permission denied: ${reason}",
-                        is_error: true,
-                    })))
+                    result_text = "Permission denied: ${reason}"
+                    result_is_error = true
                 }
                 .Ask { request } => {
                     let (ans, disc) = ws_wait_for_approval(fd, mut rx_buf, call.id, call.name, request.summary, sig_watcher, mut shutdown_requested)
                     if (disc) {
+                        persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci, mut results, "client disconnected.")
                         return (session, pool, mcp_reg, true)
                     }
                     if (ans == "cancel") {
+                        persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci, mut results, "turn cancelled.")
                         let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
                         return (session, pool, mcp_reg, false)
                     }
@@ -1049,36 +1096,69 @@ fn ws_run_agent_turn(
                         }
                     } else if (ans != "allow") {
                         allowed = false
-                        results.push(ToolResult { id: call.id.clone(), name: call.name.clone(), content: "Permission denied by user.", is_error: true })
-                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ToolEnd {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            result: "Permission denied by user.",
-                            is_error: true,
-                        })))
+                        result_text = "Permission denied by user."
+                        result_is_error = true
                     }
                 }
             }
             if (allowed) {
-                let (tool_res, _lim) = if (is_memory_tool_name(call.name)) {
-                    execute_memory_and_save(mut mem_store, mem_path, call.name, call.raw_args, mut budget)
+                let (tool_res, lim) = if (is_memory_tool_name(call.name)) {
+                    execute_memory_and_save(live_config, mut mem_store, mem_path, call.name, call.raw_args, mut budget)
                 } else {
                     match (find_mcp_tool(mcp_reg.tools.view_of(), call.name)) {
                         .Some(mcp_entry) => execute_mcp_tool_call(mut mcp_reg, mcp_entry, call.raw_args, mut budget)
                         .None => execute_single_tool_call(config.tools, call, mut budget)
                     }
                 }
-                results.push(ToolResult { id: call.id.clone(), name: call.name.clone(), content: tool_res.content.clone(), is_error: tool_res.is_error })
-                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ToolEnd {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    result: tool_res.content,
-                    is_error: tool_res.is_error,
-                })))
+                if (lim) {
+                    hit_limit = true
+                }
+                result_text = tool_res.content
+                result_is_error = tool_res.is_error
+            }
+            results.push(ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                content: result_text.clone(),
+                is_error: result_is_error,
+            })
+            history[results_idx] = tool_message(results.clone())
+            match (save_active_session(config.sessions_dir, session, history.view_of())) {
+                .Ok(saved) => { session = saved }
+                .Err(msg) => {
+                    let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
+                    let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
+                    return (session, pool, mcp_reg, false)
+                }
+            }
+            if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ToolEnd {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                result: result_text,
+                is_error: result_is_error,
+            })))) {
+                persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci + 1, mut results, "client disconnected.")
+                return (session, pool, mcp_reg, true)
             }
             ci += 1
         }
-        history.push(tool_message(results))
+        match (check_round_pause(mut budget, calls.view_of(), results.view_of(), hit_limit)) {
+            .Paused { reason, message } => {
+                match (save_active_session(config.sessions_dir, session, history.view_of())) {
+                    .Ok(saved) => { session = saved }
+                    .Err(msg) => {
+                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
+                        let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
+                        return (session, pool, mcp_reg, false)
+                    }
+                }
+                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Paused { message, pause_reason: reason })))
+                let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "done"))
+                return (session, pool, mcp_reg, false)
+            }
+            .Warn => {}
+            .Continue => {}
+        }
     }
 }
 
