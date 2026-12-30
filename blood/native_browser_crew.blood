@@ -414,7 +414,9 @@ fn fetch_cdp_status_summary(cdp_base: str) -> Result<str, str> needs { std.sys.P
 }
 
 pub fn format_cdp_disconnected_message(base: str, err: str) -> str {
-    "Browser CDP disconnected (${base}): ${err} Start Chromium with --remote-debugging-port=9222 (or set MILO_BROWSER_CDP_URL to your loopback CDP endpoint)."
+    let trimmed = err.trim()
+    let sep = if (trimmed.is_empty() || trimmed.ends_with(".") || trimmed.ends_with("!") || trimmed.ends_with("?")) { " " } else { ". " }
+    "Browser CDP disconnected (${base}): ${trimmed}${sep}Start Chromium with --remote-debugging-port=9222 (or set MILO_BROWSER_CDP_URL to your loopback CDP endpoint)."
 }
 
 pub fn exec_browser_status(cdp_base: str) -> ToolExecutionResult needs { std.sys.Process } {

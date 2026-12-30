@@ -92,7 +92,12 @@ priv fn native_environment(
             tools.milo_home = home_dir.clone()
             match (load_parsed_config_or_empty(home_dir)) {
                 .Ok(parsed) => {
-                    tools = apply_computer_enabled_override(tools, parsed_computer_enabled(parsed))
+                    match (parsed_computer_enabled(parsed)) {
+                        .Ok(comp_opt) => {
+                            tools = apply_computer_enabled_override(tools, comp_opt)
+                        }
+                        .Err(message) => { return .Error { message } }
+                    }
                 }
                 .Err(message) => { return .Error { message } }
             }

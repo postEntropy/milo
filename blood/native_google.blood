@@ -1726,18 +1726,7 @@ fn format_drive_file_text(f: DriveFileInfo) -> str {
     "${f.id} · ${f.name}\n    ${f.mime_type}${when}${size}"
 }
 
-pub fn google_arg_account_name(raw_args: str) -> str {
-    let cursor = std.json.Cursor.new(raw_args)
-    match (cursor.opt_str("account") catch { std.json.Bad { .. } => .None }) {
-        .Some(raw) => {
-            let trimmed = raw.trim()
-            if (trimmed.is_empty()) { "default" } else { trimmed }
-        }
-        .None => "default"
-    }
-}
-
-fn google_arg_account(cursor: std.json.Cursor) -> Option<str> {
+pub fn google_arg_account(cursor: std.json.Cursor) -> Option<str> {
     match (cursor.opt_str("account") catch { std.json.Bad { .. } => .None }) {
         .Some(raw) => {
             let trimmed = raw.trim()

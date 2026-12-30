@@ -267,12 +267,19 @@ test "mail_labels requires modify grant for mutating actions while list stays re
 }
 
 test "google account argument resolution respects named accounts and defaults to default" {
-    assert google_arg_account_name("{}") == "default"
-    assert google_arg_account_name("{\"query\":\"is:unread\"}") == "default"
-    assert google_arg_account_name("{\"account\":\"\"}") == "default"
-    assert google_arg_account_name("{\"account\":\"   \"}") == "default"
-    assert google_arg_account_name("{\"account\":\"work\"}") == "work"
-    assert google_arg_account_name("{\"account\":\" personal \"}") == "personal"
+    assert google_arg_account(std.json.Cursor.new("{}")) is .None
+    assert google_arg_account(std.json.Cursor.new("{\"query\":\"is:unread\"}")) is .None
+    assert google_arg_account(std.json.Cursor.new("{\"account\":\"\"}")) is .None
+    assert google_arg_account(std.json.Cursor.new("{\"account\":\"   \"}")) is .None
+    assert google_arg_account(std.json.Cursor.new("{\"account\":\"default\"}")) is .None
+    match (google_arg_account(std.json.Cursor.new("{\"account\":\"work\"}"))) {
+        .Some(v) => { assert v == "work" }
+        .None => { assert false }
+    }
+    match (google_arg_account(std.json.Cursor.new("{\"account\":\" personal \"}"))) {
+        .Some(v) => { assert v == "personal" }
+        .None => { assert false }
+    }
 
     provide { std.sys.MemFs } {
         let home = "/milo-google-multi-acct-test"
