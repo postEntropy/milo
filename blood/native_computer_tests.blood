@@ -144,6 +144,35 @@ test "runtime system prompt includes environment and active tool sections" {
     }
 }
 
+test "formats surface lines, plan mode guidance, and skills index section" {
+    assert surface_formatting_line("cli").contains("light markdown")
+    assert surface_formatting_line("telegram").contains("bold line")
+    assert surface_formatting_line("discord").contains("keep it light")
+    assert surface_formatting_line("web").contains("headings, bold, italics")
+    assert surface_formatting_line("ios") == surface_formatting_line("web")
+    assert surface_formatting_line("spotlight").contains("sparingly")
+    assert surface_formatting_line("unknown-surface") == ""
+
+    let plan = plan_mode_section()
+    assert plan.contains("## Plan mode")
+    assert plan.contains("read-only tools")
+    assert plan.contains("concrete plan")
+
+    provide { std.sys.MemFs } {
+        let home = "/mem-skills-prompt"
+        assert build_skills_index_section(home, "") == ""
+
+        let skill_dir = "${home}/skills/triage"
+        std.sys.Fs.make_dir_all(skill_dir) catch { _ => { assert false } }
+        let skill_body = std.bytes.of_str("---\nname: triage\ndescription: Triage incoming bugs\n---\nInstructions here.\n")
+        let _w = std.sys.Fs.write_atomic("${skill_dir}/SKILL.md", skill_body.view_of()) catch { _ => { assert false } }
+        let idx = build_skills_index_section(home, "")
+        assert idx.contains("## Skills")
+        assert idx.contains("`triage`")
+        assert idx.contains("Triage incoming bugs")
+    }
+}
+
 test "accepts node-compatible todos array in exec_todo_tool" {
     provide { std.sys.MemFs } {
         let res = exec_todo_tool("/mem-todo", "{\"todos\":[{\"content\":\"Check zip\",\"status\":\"completed\"},{\"content\":\"Free space\",\"status\":\"pending\"}]}", 1000)

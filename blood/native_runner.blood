@@ -541,6 +541,53 @@ fn detect_local_date() -> str needs { std.sys.Process } {
     std.text.from_utf8_lossy(out.stdout).trim().clone()
 }
 
+pub fn surface_formatting_line(surface: str) -> str {
+    let s = surface.trim().lower()
+    if (s == "cli") {
+        "light markdown — code fences, inline code, bold and headings render; avoid tables and nested lists"
+    } else if (s == "telegram") {
+        "Markdown renders (bold, italics, inline code, fenced code blocks, quotes, links); a heading comes out as a bold line, and lists and tables come out as plain text"
+    } else if (s == "discord") {
+        "Markdown renders (bold, italics, code blocks); keep it light"
+    } else if (s == "web" || s == "ios") {
+        "Markdown renders (headings, bold, italics, lists, code blocks, tables) — use it"
+    } else if (s == "spotlight") {
+        "Markdown renders, including bold and lists; use it sparingly to make key details easy to scan"
+    } else {
+        ""
+    }
+}
+
+pub fn plan_mode_section() -> str {
+    "## Plan mode\n- This turn is for a plan, not for changes. Investigate with the read-only tools you have; you cannot edit a file or run a command that changes anything.\n- End the turn with a concrete plan: the files to touch, the steps in order, the risks, and how the work will be checked. Do not say it is done; it has not started.\n- If the plan needs a decision from the person, ask it here rather than guessing."
+}
+
+pub fn build_skills_index_section(milo_home: str, workspace_root: str) -> str needs { std.sys.Fs } {
+    let skills = scan_installed_skills(milo_home, workspace_root)
+    if (skills.len() == 0) {
+        return ""
+    }
+    let lines: Vec<str> = ["## Skills"]
+    let i: u64 = 0
+    while (i < skills.len()) {
+        let sk = skills[i]
+        let name = sk.name.trim()
+        if (!name.is_empty()) {
+            let desc = sk.description.trim()
+            if (!desc.is_empty()) {
+                lines.push("- `${name}` — ${desc}")
+            } else {
+                lines.push("- `${name}`")
+            }
+        }
+        i += 1
+    }
+    if (lines.len() == 1) {
+        return ""
+    }
+    std.text.join(lines, "\n")
+}
+
 pub fn model_family_section(model: str) -> str {
     let m = model.lower()
     if (m.contains("claude") || m.contains("anthropic")) {
@@ -633,11 +680,15 @@ fn effective_system_prompt(
     base_prompt: Option<str>,
     mem_store: MemoryStore,
     user_prompt: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let runtime_ctx = build_runtime_prompt_context(config)
     let combined = match (base_prompt) {
         .Some(sp) if !sp.trim().is_empty() => "${sp.trim()}\n\n${runtime_ctx}"
         _ => "${milo_base_system_prompt()}\n\n${runtime_ctx}"
+    }
+    let skills_section = build_skills_index_section(config.milo_home, config.tools.root)
+    if (!skills_section.is_empty()) {
+        combined.push("\n\n${skills_section}")
     }
     if (mem_store.entries.len() == 0) {
         return .Some(combined)
