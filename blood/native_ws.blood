@@ -1241,19 +1241,28 @@ fn ws_run_agent_turn(
     let turn_prompt = prompt.clone()
     if (upload_ids.len() > 0 && !eff_home.trim().is_empty()) {
         let uploads_dir = "${mc_strip_trailing_slashes(eff_home.trim())}/uploads"
+        let seen_uploads = Set.new<str>()
+        let total_upload_bytes: u64 = 0
+        let max_upload_count: u64 = 8
+        let max_total_upload_bytes: u64 = 20971520
+        let attached_count: u64 = 0
         let ui: u64 = 0
-        while (ui < upload_ids.len()) {
+        while (ui < upload_ids.len() && attached_count < max_upload_count) {
             let uid = upload_ids[ui].trim()
-            if (is_valid_upload_id(uid)) {
+            if (is_valid_upload_id(uid) && !seen_uploads.contains(uid)) {
+                seen_uploads.insert(uid.clone())
                 let upath = "${uploads_dir}/${uid}"
                 let ubytes = std.sys.Fs.read_regular_bounded_nofollow(upath, IOS_UPLOAD_MAX_BYTES) catch {
                     std.sys.IoError { .. } => std.bytes.Bytes.new()
                 }
-                if (ubytes.len() > 0) {
+                if (ubytes.len() > 0 && total_upload_bytes + ubytes.len() <= max_total_upload_bytes) {
+                    total_upload_bytes += ubytes.len()
+                    attached_count += 1
                     if (parse_image_metadata(ubytes.view_of()) is .Ok(meta)) {
-                        let mime = if (meta.format == "jpeg" || meta.format == "jpg") { "image/jpeg" }
-                            else if (meta.format == "webp") { "image/webp" }
-                            else if (meta.format == "gif") { "image/gif" }
+                        let fmt = meta.format.lower()
+                        let mime = if (fmt == "jpeg" || fmt == "jpg") { "image/jpeg" }
+                            else if (fmt == "webp") { "image/webp" }
+                            else if (fmt == "gif") { "image/gif" }
                             else { "image/png" }
                         pending_images.push(EphemeralImage {
                             label: "Attached image (${uid}):",

@@ -194,8 +194,16 @@ pub fn parse_x_post_url(raw: str) -> Result<(str, str), str> {
         }
         wi += 1
     }
-    let prefix = if (trimmed.len() >= 8) { wt_url_ascii_lower(trimmed[0..8]) } else { "" }
-    if (prefix != "https://") {
+    let is_https = trimmed.len() >= 8
+        && (trimmed.byte(0) == 'h' || trimmed.byte(0) == 'H')
+        && (trimmed.byte(1) == 't' || trimmed.byte(1) == 'T')
+        && (trimmed.byte(2) == 't' || trimmed.byte(2) == 'T')
+        && (trimmed.byte(3) == 'p' || trimmed.byte(3) == 'P')
+        && (trimmed.byte(4) == 's' || trimmed.byte(4) == 'S')
+        && trimmed.byte(5) == ':'
+        && trimmed.byte(6) == '/'
+        && trimmed.byte(7) == '/'
+    if (!is_https) {
         return .Err("Only https://x.com or https://twitter.com post URLs are supported.")
     }
     let rest = trimmed[8..trimmed.len()]
