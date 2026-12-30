@@ -92,6 +92,22 @@ fn cli_subcommand_help(name: str) -> Option<str> {
             Usage:
               milo-blood projects [list]       List saved projects
             """)
+        "export" => .Some("""
+            Usage:
+              milo-blood export <session-id> [--json]  Export a Session as Markdown or JSON
+            """)
+        "devices" => .Some("""
+            Usage:
+              milo-blood devices               List paired devices
+            """)
+        "trim" => .Some("""
+            Usage:
+              milo-blood trim [--apply]        Find or delete empty Sessions
+            """)
+        "prune-memory" => .Some("""
+            Usage:
+              milo-blood prune-memory          Remove empty and duplicate notes from memory
+            """)
         "log" => .Some("""
             Usage:
               milo-blood log [-n|--lines <count>]  Show the last lines from milo.log (default: 50, max: 1000)
@@ -1094,6 +1110,26 @@ pub fn cli_trim_command(sessions_dir: str, sub_args: [str]) -> Result<str, str> 
     .Ok("Removed ${removed} empty Session(s).\n")
 }
 
+pub fn cli_prune_memory_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let i: u64 = 0
+    while (i < sub_args.len()) {
+        let arg = sub_args[i]
+        if (arg.starts_with("-")) {
+            return .Err("Unknown flag \"${arg}\" for `prune-memory`. Valid flags: --help (-h).")
+        }
+        return .Err("Unexpected argument \"${arg}\" for `prune-memory`. Valid flags: --help (-h).")
+    }
+    let path = memory_store_path(milo_home)
+    let store = memory_load(path)?
+    let removed = memory_prune(mut store)
+    if (removed == 0) {
+        return .Ok("No duplicate or empty memories found.\n")
+    }
+    memory_save(path, store)?
+    let noun = if (removed == 1) { "entry" } else { "entries" }
+    .Ok("Pruned ${removed} memory ${noun}.\n")
+}
+
 pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     if (cli_has_help_flag(sub_args)) {
         match (cli_subcommand_help(name)) {
@@ -1170,6 +1206,7 @@ pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env,
             .Ok(sdir) => cli_trim_command(sdir, sub_args)
             .Err(msg) => .Err(msg)
         }
+        "prune-memory" => cli_prune_memory_command(home_dir, sub_args)
         _ => .Err("Unknown command \"${name}\".")
     }
     match (result) {

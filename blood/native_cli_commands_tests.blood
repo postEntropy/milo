@@ -285,3 +285,61 @@ test "parses update flags and resolves install root" {
     assert format_update_check_output(1).contains("1 commit available")
     assert format_update_check_output(3).contains("3 commits available")
 }
+
+test "advertises export, devices, trim, and prune-memory in help_text and prunes memory store via CLI" {
+    let help = help_text()
+    assert help.contains("export")
+    assert help.contains("devices")
+    assert help.contains("trim")
+    assert help.contains("prune-memory")
+
+    assert parse_args(["prune-memory"]) is .CliSub { name: "prune-memory", .. }
+
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-prune-memory"
+        assert cli_prune_memory_command(home, ["--bogus"]) is .Err(_)
+        assert cli_prune_memory_command(home, ["extra"]) is .Err(_)
+
+        let .Ok(empty_msg) = cli_prune_memory_command(home, []) else { assert false }
+        assert empty_msg.contains("No duplicate or empty memories found.")
+
+        let store = new_memory_store()
+        store.entries.push(MemoryEntry {
+            id: "mem-1",
+            text: "Use tabs",
+            category: "preference",
+            tags: [],
+            embedding: [],
+            created_at: 100,
+            updated_at: 100,
+        })
+        store.entries.push(MemoryEntry {
+            id: "mem-2",
+            text: "use tabs",
+            category: "preference",
+            tags: [],
+            embedding: [],
+            created_at: 200,
+            updated_at: 200,
+        })
+        store.entries.push(MemoryEntry {
+            id: "mem-3",
+            text: "Keep tests green",
+            category: "procedural",
+            tags: [],
+            embedding: [],
+            created_at: 300,
+            updated_at: 300,
+        })
+        let path = memory_store_path(home)
+        assert memory_save(path, store) is .Ok(())
+
+        let .Ok(pruned_msg) = cli_prune_memory_command(home, []) else { assert false }
+        assert pruned_msg.contains("Pruned 1 memory entry.")
+
+        let .Ok(reloaded) = memory_load(path) else { assert false }
+        assert reloaded.entries.len() == 2
+        assert reloaded.entries[0].id == "mem-2"
+        assert reloaded.entries[1].id == "mem-3"
+    }
+}
