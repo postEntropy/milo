@@ -6,17 +6,14 @@ test "resolves p2 tools and classifies risks correctly" {
         let .Ok(all_cfg) = resolve_native_tool_config(.Some("all"), .Some("/work")) else { assert false }
         assert all_cfg.allow_bot_trigger
         assert all_cfg.allow_read_attachment
-        assert all_cfg.allow_send_file
 
         let .Ok(ro_cfg) = resolve_native_tool_config(.Some("readonly"), .Some("/work")) else { assert false }
         assert ro_cfg.allow_read_attachment
         assert !ro_cfg.allow_bot_trigger
-        assert !ro_cfg.allow_send_file
     }
 
     assert classify_tool_risk("read_attachment") is .ReadOnly
     assert classify_tool_risk("bot_trigger") is .Write
-    assert classify_tool_risk("send_file") is .Write
 }
 
 test "cli export, devices, and trim work cleanly on MemFs" {

@@ -1040,8 +1040,13 @@ pub fn cli_devices_command(milo_home: str, _sub_args: [str]) -> Result<str, str>
     let base = mc_strip_trailing_slashes(milo_home.trim())
     let path = "${base}/devices.json"
     let raw = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => { return .Ok("No paired devices.\n") }
         std.Malformed { .. } => { return .Err("devices.json contains invalid UTF-8.") }
+        err => {
+            if (err.kind is .NotFound) {
+                return .Ok("No paired devices.\n")
+            }
+            return .Err("Failed to read devices.json: ${format_fs_error(err)}.")
+        }
     }
     if (raw.trim().is_empty()) {
         return .Ok("No paired devices.\n")
@@ -1072,12 +1077,19 @@ pub fn cli_trim_command(sessions_dir: str, sub_args: [str]) -> Result<str, str> 
         return .Ok("Found ${empty_ids.len()} empty Session(s). Re-run with `milo trim --apply` to delete them.\n")
     }
     let removed: u64 = 0
+    let failed: Vec<str> = []
     for id in empty_ids {
         let p = "${mc_strip_trailing_slashes(sessions_dir)}/${id}.json"
         std.sys.Fs.remove(p) catch {
-            std.sys.IoError { .. } => { continue }
+            err => {
+                failed.push("${id}: ${format_fs_error(err)}")
+                continue
+            }
         }
         removed += 1
+    }
+    if (failed.len() > 0) {
+        return .Ok("Removed ${removed} empty Session(s); failed to remove ${failed.len()}:\n- ${std.text.join(failed, "\n- ")}\n")
     }
     .Ok("Removed ${removed} empty Session(s).\n")
 }
