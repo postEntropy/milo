@@ -41,6 +41,26 @@ test "cli export, devices, and trim work cleanly on MemFs" {
     }
 }
 
+test "exports tool calls and their results in both formats" {
+    provide { std.sys.MemFs } {
+        let dir = "/export-tools"
+        std.sys.Fs.make_dir_all(dir) catch { _ => { assert false } }
+        let .Ok(s) = session_create(dir, .None, 1000) else { assert false; return }
+        s.messages.push(assistant_message("", [ToolCall { id: "call-1", name: "read_file", raw_args: "{\"path\":\"a.txt\"}" }]))
+        s.messages.push(tool_message([ToolResult { id: "call-1", name: "read_file", content: "denied", is_error: true }]))
+        let .Ok(saved) = session_save(dir, s) else { assert false; return }
+        let .Ok(json) = cli_export_command(dir, [saved.id.clone(), "--json"]) else { assert false; return }
+        assert json.contains("tool-call")
+        assert json.contains("a.txt")
+        assert json.contains("\"isError\":true")
+        let .Ok(md) = cli_export_command(dir, [saved.id.clone()]) else { assert false; return }
+        assert md.contains("read_file")
+        assert md.contains("a.txt")
+        assert md.contains("denied")
+        assert md.contains("error")
+    }
+}
+
 test "bot_trigger and read_attachment list gracefully when empty" {
     provide { std.sys.MemFs } {
         let home = "/mem-p2-tools"

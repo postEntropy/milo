@@ -1034,7 +1034,7 @@ pub fn cli_export_command(sessions_dir: str, sub_args: [str]) -> Result<str, str
         while (i < sess.messages.len()) {
             if (i > 0) { out.push(",") }
             let m = sess.messages[i]
-            out.push("{\"role\":${std.json.encode(m.role)},\"content\":${std.json.encode(m.content)}}")
+            push_encoded_message(mut out, m)
             i += 1
         }
         out.push("]}\n")
@@ -1043,9 +1043,18 @@ pub fn cli_export_command(sessions_dir: str, sub_args: [str]) -> Result<str, str
     let title = sess.title.clone().unwrap_or(sess.id.clone())
     let lines: Vec<str> = ["# ${title}", ""]
     for m in sess.messages {
-        if (!m.content.trim().is_empty()) {
+        if (!m.content.trim().is_empty() || m.tool_calls.len() > 0 || m.tool_results.len() > 0) {
             lines.push("## ${m.role}")
-            lines.push(m.content.clone())
+            if (!m.content.trim().is_empty()) { lines.push(m.content.clone()) }
+            for call in m.tool_calls {
+                lines.push("Tool call: ${call.name} (${call.id})")
+                lines.push("Arguments: ${call.raw_args}")
+            }
+            for result in m.tool_results {
+                let status = if (result.is_error) { "error" } else { "success" }
+                lines.push("Tool result: ${result.name} (${result.id}, ${status})")
+                lines.push(result.content.clone())
+            }
             lines.push("")
         }
     }
