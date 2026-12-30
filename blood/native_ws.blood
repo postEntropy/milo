@@ -1373,6 +1373,12 @@ fn ws_run_agent_turn(
                                         let evs = decode_provider_sse(config.provider, sm, mut pstate)
                                         for ev in evs {
                                             match (ev) {
+                                                .ReasoningDelta { delta } => {
+                                                    if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })))) {
+                                                        cancelled = true
+                                                        disconnected = true
+                                                    }
+                                                }
                                                 .TextDelta { delta } => {
                                                     wrote_any_text = true
                                                     reply_buf.push(delta)
@@ -1413,6 +1419,12 @@ fn ws_run_agent_turn(
                                     let evs = decode_provider_sse(config.provider, sm, mut pstate)
                                     for ev in evs {
                                         match (ev) {
+                                            .ReasoningDelta { delta } => {
+                                                if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })))) {
+                                                    cancelled = true
+                                                    disconnected = true
+                                                }
+                                            }
                                             .TextDelta { delta } => {
                                                 wrote_any_text = true
                                                 reply_buf.push(delta)
@@ -1462,7 +1474,7 @@ fn ws_run_agent_turn(
                 }
             }
             _ => {
-                match (gateway_run_round_curl(config, body)) {
+                match (gateway_run_round_curl(config, body, .Some((raw_fd_of(fd), turn_id.clone())))) {
                     .Ok(r) => {
                         if (!r.reply_text.is_empty()) {
                             let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: r.reply_text.clone() })))

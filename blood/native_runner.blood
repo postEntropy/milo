@@ -868,6 +868,11 @@ priv fn apply_oneshot_provider_events(
 ) -> Result<(), str> needs { std.sys.Stdio } {
     for ev in events {
         match (ev) {
+            .ReasoningDelta { delta } => {
+                emit_oneshot_event(.ReasoningDelta { delta: delta.clone() }, json_mode, mut wrote_any_text) catch {
+                    err => { return .Err(format_curl_io_error(err)) }
+                }
+            }
             .TextDelta { delta } => {
                 reply_buf.push(delta)
                 wrote_any_text = true

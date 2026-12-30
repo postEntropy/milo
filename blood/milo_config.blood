@@ -2134,6 +2134,13 @@ pub fn resolve_milo_config_from_parsed(
             tools.sandbox_mode = mode
         }
     }
+    let reasoning_effort: Option<str> = match (parsed.reasoning_effort) {
+        .Some(raw) => match (validate_reasoning_effort(raw)) {
+            .Ok(effort) => .Some(effort)
+            .Err(msg) => { return .Err { message: msg } }
+        }
+        .None => .None
+    }
     let resolved_permission_mode: PermissionMode = match (parsed.permission_mode) {
         .Some(pm) => match (parse_permission_mode(pm)) {
             .Ok(mode) => mode
@@ -2148,7 +2155,7 @@ pub fn resolve_milo_config_from_parsed(
             provider_id: provider_id.clone(),
             base_url,
             model,
-            reasoning_effort: .None,
+            reasoning_effort,
             api_key,
             oauth: oauth_mode,
             chatgpt_account_id: .None,

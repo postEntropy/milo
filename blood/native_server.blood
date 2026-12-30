@@ -2283,6 +2283,11 @@ fn apply_server_provider_events(
 ) -> Result<(), bool> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     for ev in events {
         match (ev) {
+            .ReasoningDelta { delta } => {
+                if (!server_send_all(client_fd, format_provider_sse_event(.ReasoningDelta { delta: delta.clone() }))) {
+                    return .Err(true)
+                }
+            }
             .TextDelta { delta } => {
                 reply_buf.push(delta)
                 wrote_any_text = true
@@ -7249,7 +7254,7 @@ fn run_routine_headless(
                 pool = next_pool
                 r
             }
-            _ => match (gateway_run_round_curl(routine_cfg, body)) {
+            _ => match (gateway_run_round_curl(routine_cfg, body, .None)) {
                 .Ok(r) => r
                 .Err(msg) => { return (false, msg, pool) }
             }

@@ -1326,10 +1326,25 @@ pub fn gateway_tool_config(base: NativeToolConfig, is_private: bool) -> NativeTo
     next
 }
 
+fn forward_ws_reasoning(events: [ProviderEvent], target: Option<(i32, str)>) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (target is .Some(pair)) {
+        let (fd, turn_id) = pair
+        for event in events {
+            if (event is .ReasoningDelta { .. }) {
+                if (!ws_raw_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(event)))) {
+                    return .Err("Client disconnected while streaming reasoning.")
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
 fn gateway_run_round_curl(
     config: NativeConfig,
     body: str,
-) -> Result<RoundOutcome, str> needs { std.sys.Process } {
+    ws_target: Option<(i32, str)>,
+) -> Result<RoundOutcome, str> needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let child = spawn_curl(config, body)?
     let decoder = new_http_sse_decoder()
     let pstate = new_provider_stream_state()
@@ -1356,6 +1371,10 @@ fn gateway_run_round_curl(
         }
         for sm in sse_msgs {
             let events = decode_provider_sse(config.provider, sm, mut pstate)
+            if (forward_ws_reasoning(events.view_of(), ws_target) is .Err(msg)) {
+                child.abort()
+                return .Err(msg)
+            }
             apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
             if (pstate.failed) {
                 child.abort()
@@ -1372,6 +1391,7 @@ fn gateway_run_round_curl(
     }
     for sm in tail_msgs {
         let events = decode_provider_sse(config.provider, sm, mut pstate)
+        forward_ws_reasoning(events.view_of(), ws_target)?
         apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
         if (pstate.failed) {
             return .Err("Provider stream failed.")
@@ -1474,7 +1494,7 @@ pub fn gateway_process_message(
                 pool = next_pool
                 r
             }
-            _ => gateway_run_round_curl(gw_cfg, body)?
+            _ => gateway_run_round_curl(gw_cfg, body, .None)?
         }
         if (round.status is .Failed) {
             let err = if (round.error_message.is_empty()) { "Agent turn failed." } else { round.error_message }

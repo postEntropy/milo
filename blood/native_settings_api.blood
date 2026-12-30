@@ -65,6 +65,7 @@ pub fn hydrate_server_settings_state(
     }
     if (parsed.reasoning_effort is .Some(eff)) {
         if (validate_reasoning_effort(eff) is .Ok(valid_eff)) {
+            config.reasoning_effort = .Some(valid_eff.clone())
             state.reasoning_effort = valid_eff
         }
     }
