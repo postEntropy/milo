@@ -175,9 +175,50 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
                     return 1
                 }
             }
+            let (cfg_host, port) = read_web_pair_config(home_dir)
+            let hosts = resolve_pair_hosts(cfg_host)
+            let reachable: Option<str> = .None
+            let hi: u64 = 0
+            while (hi < hosts.len()) {
+                if (!is_loopback_host(hosts[hi])) {
+                    reachable = .Some(hosts[hi].clone())
+                    break
+                }
+                hi += 1
+            }
             match (pairing_open(home_dir, wall_now_ms())) {
                 .Ok(open) => {
-                    std.sys.Stdio.write_out("Pairing code: ${open.code}\nExpires at (epoch ms): ${open.expires_at}\n") catch {
+                    let out = "Pair a device with Milo\n\n"
+                    match (reachable) {
+                        .Some(address) => {
+                            let url = pairing_url(address, port, open.code)
+                            match (qr_matrix(url)) {
+                                .Ok(matrix) => {
+                                    let lines = qr_text(matrix.view_of())
+                                    let li: u64 = 0
+                                    while (li < lines.len()) {
+                                        out.push("${lines[li]}\n")
+                                        li += 1
+                                    }
+                                    out.push("\nScan this in the Milo app, or type the address and the code below.\n")
+                                }
+                                .Err(err) => {
+                                    out.push("(no QR: ${err}) — type the address and the code below.\n")
+                                }
+                            }
+                        }
+                        .None => {
+                            out.push("This machine offers only a loopback address, which no phone can reach.\n")
+                            out.push("Set `web.host` to 0.0.0.0 (or its tailnet address) in ~/.milo/config.yml,\n")
+                            out.push("restart `milo serve`, then run this again.\n")
+                        }
+                    }
+                    let expires_min = PAIRING_TTL_MS / 60000
+                    out.push("\n  Address   ${describe_pair_addresses(hosts.view_of(), port)}\n")
+                    out.push("  Code      ${format_spaced_code(open.code)}\n")
+                    out.push("  Expires   in ${expires_min} minutes, once\n\n")
+                    out.push("The daemon must be running to redeem the code. (Codes live in ${home_dir}.)\n")
+                    std.sys.Stdio.write_out(out) catch {
                         std.sys.IoError { .. } => { return 1 }
                     }
                     0
