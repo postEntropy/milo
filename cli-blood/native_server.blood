@@ -2476,6 +2476,12 @@ priv fn handle_post_session_message(
     }
 }
 
+@derive(Copy)
+pub enum WsUpgradePolicy {
+    Allow
+    Busy
+}
+
 fn handle_client_connection(
     mut config: NativeConfig,
     mut state: ServerSettingsState,
@@ -2491,6 +2497,7 @@ fn handle_client_connection(
     client_fd: view std.os.Fd,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
+    ws_policy: WsUpgradePolicy,
 ) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let req = match (read_http_request(client_fd, sig_watcher, mut shutdown_requested)) {
         .Ok(r) => r
@@ -3935,13 +3942,22 @@ fn handle_client_connection(
                 let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid WebSocket upgrade headers.", allow_origin))
                 return (http_pool, mcp_reg)
             }
+            if (ws_policy is .Busy) {
+                let _ = server_send_all(client_fd, format_json_error(503, "Service Unavailable", "WebSocket busy.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
             handle_ws_connection(
-                config,
+                mut config,
+                mut state,
+                bound_port,
+                extra_allow_origin,
                 move http_pool,
                 mut mem_store,
                 mem_path,
                 move mcp_reg,
                 mut session_perms,
+                mut claim_limiter,
+                listener,
                 client_fd,
                 ws_key,
                 sig_watcher,
@@ -4386,6 +4402,7 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             client_fd,
             sig_watcher,
             mut shutdown_requested,
+            .Allow,
         )
         http_pool = next_pool
         mcp_reg = next_mcp

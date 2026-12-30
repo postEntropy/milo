@@ -3,7 +3,7 @@ namespace milo_blood
 pub const WS_PROTOCOL_VERSION: i64 = 21
 pub const WS_MAX_FRAME_BYTES: u64 = 1048576
 const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-const WS_POLL_SLICE_MS: u64 = 50
+const WS_POLL_SLICE_MS: u64 = 25
 const WS_FRAME_TIMEOUT_MS: u64 = 300000
 const WS_PERMISSION_TIMEOUT_MS: u64 = 300000
 
@@ -1082,18 +1082,236 @@ fn ws_run_agent_turn(
     }
 }
 
-pub fn handle_ws_connection(
-    config: NativeConfig,
+fn ws_service_pending_http(
+    mut config: NativeConfig,
+    mut state: ServerSettingsState,
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
     move http_pool: NativeHttpPool,
     mut mem_store: MemoryStore,
     mem_path: str,
     move mcp_reg: McpRegistry,
     mut session_perms: Map<str, PermissionStore>,
+    mut claim_limiter: ClaimLimiter,
+    listener: view std.os.Fd,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    let listener_raw_fd = raw_fd_of(listener)
+    let pool = move http_pool
+    let reg = move mcp_reg
+    while (std.os.term_poll(listener_raw_fd, std.os.POLLIN, 0) > 0) {
+        let http_fd = std.sys.Net.accept_nonblocking(listener) catch {
+            err => {
+                if (err.kind is .WouldBlock) {
+                    break
+                }
+                break
+            }
+        }
+        std.sys.Net.set_nonblocking(http_fd, true) catch {
+            err => {
+                std.sys.Stdio.eprintln("Failed to set client socket non-blocking: ${format_fs_error(err)}")
+                std.sys.Net.close_quiet(move http_fd)
+                continue
+            }
+        }
+        let (next_pool, next_mcp) = handle_client_connection(
+            mut config,
+            mut state,
+            bound_port,
+            extra_allow_origin,
+            move pool,
+            mut mem_store,
+            mem_path,
+            move reg,
+            mut session_perms,
+            mut claim_limiter,
+            listener,
+            http_fd,
+            sig_watcher,
+            mut shutdown_requested,
+            .Busy,
+        )
+        pool = next_pool
+        reg = next_mcp
+        std.sys.Net.shutdown_write(http_fd) catch {
+            err => {
+                if (!(err.kind is .BrokenPipe)) {
+                    std.sys.Stdio.eprintln("Client socket shutdown warning: ${format_fs_error(err)}")
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move http_fd)
+        if (shutdown_requested) {
+            break
+        }
+    }
+    (pool, reg)
+}
+
+fn ws_read_frame_serving_http(
+    mut config: NativeConfig,
+    mut state: ServerSettingsState,
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
+    move http_pool: NativeHttpPool,
+    mut mem_store: MemoryStore,
+    mem_path: str,
+    move mcp_reg: McpRegistry,
+    mut session_perms: Map<str, PermissionStore>,
+    mut claim_limiter: ClaimLimiter,
+    listener: view std.os.Fd,
+    fd: view std.os.Fd,
+    mut rx_buf: Vec<u8>,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+    timeout_ms: u64,
+) -> (Result<WsFrame, str>, NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * SERVER_NS_PER_MS
+    let raw_fd = raw_fd_of(fd)
+    let frag_active = false
+    let frag_opcode: u8 = WS_OP_TEXT
+    let frag_payload: Vec<u8> = []
+    let pool = move http_pool
+    let reg = move mcp_reg
+
+    loop {
+        match (ws_decode_client_frame(rx_buf.view_of())) {
+            .Err(msg) => {
+                ws_send_close(fd, 1002, msg)
+                return (.Err(msg), pool, reg)
+            }
+            .Ok(.Some((frame, consumed))) => {
+                ws_drop_prefix(mut rx_buf, consumed)
+                if (frame.opcode == WS_OP_PING) {
+                    let pong = ws_encode_pong(frame.payload.view_of())
+                    let _ = ws_send_bytes(fd, pong.view_of())
+                    continue
+                }
+                if (frame.opcode == WS_OP_PONG) {
+                    continue
+                }
+                if (frame.opcode == WS_OP_CLOSE) {
+                    ws_send_close(fd, 1000, "")
+                    return (.Err("closed"), pool, reg)
+                }
+                if (frame.opcode == WS_OP_CONT) {
+                    if (!frag_active) {
+                        ws_send_close(fd, 1002, "Unexpected continuation frame.")
+                        return (.Err("Unexpected continuation frame."), pool, reg)
+                    }
+                    if (frag_payload.len() + frame.payload.len() > WS_MAX_FRAME_BYTES) {
+                        ws_send_close(fd, 1009, "Message too big.")
+                        return (.Err("WebSocket message exceeds maximum size."), pool, reg)
+                    }
+                    let i: u64 = 0
+                    while (i < frame.payload.len()) {
+                        frag_payload.push(frame.payload[i])
+                        i += 1
+                    }
+                    if (frame.fin) {
+                        return (.Ok(WsFrame { fin: true, opcode: frag_opcode, payload: frag_payload }), pool, reg)
+                    }
+                    continue
+                }
+                if (!frame.fin) {
+                    frag_active = true
+                    frag_opcode = frame.opcode
+                    frag_payload = frame.payload
+                    continue
+                }
+                return (.Ok(frame), pool, reg)
+            }
+            .Ok(.None) => {}
+        }
+
+        if (check_shutdown(sig_watcher, mut shutdown_requested)) {
+            ws_send_close(fd, 1001, "Server shutting down.")
+            return (.Err("shutdown"), pool, reg)
+        }
+
+        let (next_pool, next_reg) = ws_service_pending_http(
+            mut config,
+            mut state,
+            bound_port,
+            extra_allow_origin,
+            move pool,
+            mut mem_store,
+            mem_path,
+            move reg,
+            mut session_perms,
+            mut claim_limiter,
+            listener,
+            sig_watcher,
+            mut shutdown_requested,
+        )
+        pool = next_pool
+        reg = next_reg
+
+        if (check_shutdown(sig_watcher, mut shutdown_requested)) {
+            ws_send_close(fd, 1001, "Server shutting down.")
+            return (.Err("shutdown"), pool, reg)
+        }
+
+        let cur = std.sys.Clock.now()
+        if (cur >= deadline_ns) {
+            return (.Err("timeout"), pool, reg)
+        }
+        let rem_ms = remaining_ms_ceil(cur, deadline_ns)
+        let slice_ms = if (rem_ms > WS_POLL_SLICE_MS) { WS_POLL_SLICE_MS } else { rem_ms }
+        let p = std.os.term_poll(raw_fd, std.os.POLLIN, slice_ms.to_i32())
+        if (p < 0) {
+            if (check_shutdown(sig_watcher, mut shutdown_requested)) {
+                ws_send_close(fd, 1001, "Server shutting down.")
+                return (.Err("shutdown"), pool, reg)
+            }
+            return (.Err("poll failed"), pool, reg)
+        }
+        if (p == 0) {
+            continue
+        }
+        let chunk = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(fd, mut chunk, 16384) catch {
+            err => {
+                if (err.kind is .WouldBlock) {
+                    continue
+                }
+                return (.Err("disconnected"), pool, reg)
+            }
+        }
+        if (n == 0) {
+            return (.Err("disconnected"), pool, reg)
+        }
+        if (rx_buf.len() + n > WS_MAX_FRAME_BYTES + 14) {
+            ws_send_close(fd, 1009, "Frame too big.")
+            return (.Err("WebSocket frame exceeds maximum size."), pool, reg)
+        }
+        let i: u64 = 0
+        while (i < n) {
+            rx_buf.push(chunk.byte(i))
+            i += 1
+        }
+    }
+}
+
+pub fn handle_ws_connection(
+    mut config: NativeConfig,
+    mut state: ServerSettingsState,
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
+    move http_pool: NativeHttpPool,
+    mut mem_store: MemoryStore,
+    mem_path: str,
+    move mcp_reg: McpRegistry,
+    mut session_perms: Map<str, PermissionStore>,
+    mut claim_limiter: ClaimLimiter,
+    listener: view std.os.Fd,
     client_fd: view std.os.Fd,
     sec_websocket_key: str,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.os.Libc } {
+) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let upgrade_resp = ws_handshake_response(sec_websocket_key)
     if (!server_send_all(client_fd, upgrade_resp)) {
         return (http_pool, mcp_reg)
@@ -1106,7 +1324,27 @@ pub fn handle_ws_connection(
     let reg = move mcp_reg
 
     loop {
-        let frame = match (ws_read_frame(client_fd, mut rx_buf, sig_watcher, mut shutdown_requested, WS_FRAME_TIMEOUT_MS)) {
+        let (frame_res, next_pool, next_reg) = ws_read_frame_serving_http(
+            mut config,
+            mut state,
+            bound_port,
+            extra_allow_origin,
+            move pool,
+            mut mem_store,
+            mem_path,
+            move reg,
+            mut session_perms,
+            mut claim_limiter,
+            listener,
+            client_fd,
+            mut rx_buf,
+            sig_watcher,
+            mut shutdown_requested,
+            WS_FRAME_TIMEOUT_MS,
+        )
+        pool = next_pool
+        reg = next_reg
+        let frame = match (frame_res) {
             .Ok(f) => f
             .Err(_) => { break }
         }
