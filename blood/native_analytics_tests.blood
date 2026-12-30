@@ -176,3 +176,65 @@ test "records, loads, clears, and summarizes turn analytics traces" {
         assert cleared.len() == 0
     }
 }
+
+test "formats analytics series matching React contract with query and days filters" {
+    let day1_a = TurnTrace {
+        id: "tr-1",
+        session_id: "sess-a",
+        provider: "openai",
+        model: "gpt-4.1",
+        started_at: 1704067200000, // 2024-01-01T00:00:00.000Z
+        duration_ms: 100,
+        input_tokens: 100,
+        output_tokens: 50,
+        tool_calls: 1,
+        status: "ok",
+    }
+    let day1_b = TurnTrace {
+        id: "tr-2",
+        session_id: "sess-a",
+        provider: "openai",
+        model: "gpt-4.1",
+        started_at: 1704110400000, // 2024-01-01T12:00:00.000Z
+        duration_ms: 200,
+        input_tokens: 200,
+        output_tokens: 40,
+        tool_calls: 0,
+        status: "error",
+    }
+    let day2 = TurnTrace {
+        id: "tr-3",
+        session_id: "sess-b",
+        provider: "anthropic",
+        model: "claude-sonnet",
+        started_at: 1704153600000, // 2024-01-02T00:00:00.000Z
+        duration_ms: 150,
+        input_tokens: 80,
+        output_tokens: 20,
+        tool_calls: 2,
+        status: "ok",
+    }
+
+    let now_day2: u64 = 1704196800000 // 2024-01-02T12:00:00.000Z
+    let traces: Vec<TurnTrace> = [day2, day1_a, day1_b]
+    let json = format_analytics_series_json(traces.view_of(), .None, .Some(2), now_day2)
+    assert json.contains("\"unit\":\"day\"")
+    assert json.contains("\"at\":\"2024-01-01T00:00:00.000Z\",\"requests\":2,\"failures\":1,\"inputTokens\":300,\"outputTokens\":90")
+    assert json.contains("\"at\":\"2024-01-02T00:00:00.000Z\",\"requests\":1,\"failures\":0,\"inputTokens\":80,\"outputTokens\":20")
+    assert json.contains("\"latency\":{\"count\":3,\"p50\":150,\"p90\":200,\"p99\":200}")
+
+    // Query filter narrows to matching provider/model.
+    let filtered = format_analytics_series_json(traces.view_of(), .Some("anthropic"), .Some(2), now_day2)
+    assert filtered.contains("\"at\":\"2024-01-01T00:00:00.000Z\",\"requests\":0,\"failures\":0,\"inputTokens\":0,\"outputTokens\":0")
+    assert filtered.contains("\"at\":\"2024-01-02T00:00:00.000Z\",\"requests\":1,\"failures\":0,\"inputTokens\":80,\"outputTokens\":20")
+    assert filtered.contains("\"latency\":{\"count\":1,\"p50\":150,\"p90\":150,\"p99\":150}")
+
+    // days=1 switches unit to hour with 24 buckets.
+    let hourly = format_analytics_series_json(traces.view_of(), .None, .Some(1), now_day2)
+    assert hourly.contains("\"unit\":\"hour\"")
+
+    let empty: Vec<TurnTrace> = []
+    let empty_json = format_analytics_series_json(empty.view_of(), .None, .Some(2), now_day2)
+    assert empty_json.contains("\"unit\":\"day\"")
+    assert empty_json.contains("\"latency\":{\"count\":0,\"p50\":null,\"p90\":null,\"p99\":null}")
+}

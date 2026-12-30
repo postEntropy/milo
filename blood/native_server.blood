@@ -2,6 +2,7 @@ namespace milo_blood
 
 const SERVER_MAX_HEADER_BYTES: u64 = 65536
 const SERVER_MAX_BODY_BYTES: u64 = 1048576
+const SERVER_MAX_STATIC_BYTES: u64 = 16777216
 const SERVER_READ_TIMEOUT_MS: u64 = 10000
 const SERVER_WRITE_TIMEOUT_MS: u64 = 10000
 const SERVER_RECV_POLL_SLICE_MS: u64 = 100
@@ -58,6 +59,7 @@ pub struct HttpParseError {
 
 pub enum ServerRoute {
     WebUi
+    WebStatic { req_path: str }
     OptionsPreflight
     Health
     Status
@@ -74,7 +76,9 @@ pub enum ServerRoute {
     PostGatewayToken
     PostGatewayRemove
     GetEmailStatus
+    PostEmailStatus
     GetEmailMessages
+    PostEmailInbox
     GetEmailMessage { message_id: str }
     PostEmailModify
     PostEmailDraft
@@ -111,6 +115,7 @@ pub enum ServerRoute {
     DeleteTaskItem { list_id: str, item_id: str }
     DeleteTaskList { list_id: str }
     GetAnalytics
+    PostAnalyticsSeries
     DeleteAnalytics
     ListCrew
     CreateCrewBot
@@ -513,6 +518,20 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "GET" }
     }
+    if (path.starts_with("/assets/")
+        || path == "/theme.js"
+        || path == "/favicon.ico"
+        || path == "/favicon.png"
+        || path == "/apple-touch-icon.png"
+        || path == "/manifest.webmanifest"
+        || path == "/icon-192.png"
+        || path == "/icon-512.png"
+        || path == "/icon-maskable-512.png") {
+        if (method == "GET") {
+            return .WebStatic { req_path: path.clone() }
+        }
+        return .MethodNotAllowed { allowed: "GET" }
+    }
     if (method == "OPTIONS" && path.starts_with("/api/")) {
         return .OptionsPreflight
     }
@@ -873,6 +892,12 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "GET, OPTIONS" }
     }
+    if (path == "/api/analytics-series") {
+        if (method == "POST") {
+            return .PostAnalyticsSeries
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
     if (path == "/api/analytics-turns") {
         if (method == "POST") {
             return .PostIosAnalyticsTurns
@@ -1146,6 +1171,36 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
     if (path == "/api/gateways/remove") {
         if (method == "POST") {
             return .PostGatewayRemove
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-status") {
+        if (method == "POST") {
+            return .PostEmailStatus
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-inbox") {
+        if (method == "POST") {
+            return .PostEmailInbox
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-modify") {
+        if (method == "POST") {
+            return .PostEmailModify
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-draft") {
+        if (method == "POST") {
+            return .PostEmailDraft
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-send") {
+        if (method == "POST") {
+            return .PostEmailSend
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
@@ -2059,12 +2114,13 @@ fn format_binary_http_headers(
     content_type: str,
     content_len: u64,
     allow_origin: Option<str>,
+    extra_headers: str,
 ) -> str {
     let cors = match (allow_origin) {
         .Some(origin) => "Access-Control-Allow-Origin: ${origin}\r\nVary: Origin\r\n"
         .None => ""
     }
-    "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${content_len}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n${cors}\r\n"
+    "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${content_len}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n${cors}${extra_headers}\r\n"
 }
 
 fn server_send_all(fd: view std.os.Fd, text: str) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
@@ -3401,6 +3457,136 @@ priv fn handle_client_connection(
     (next_pool, next_mcp, .HttpDone)
 }
 
+fn web_dist_content_type(path: str) -> str {
+    let lower = ascii_lower_str(path)
+    if (lower.ends_with(".html")) { return "text/html; charset=utf-8" }
+    if (lower.ends_with(".js") || lower.ends_with(".mjs")) { return "application/javascript; charset=utf-8" }
+    if (lower.ends_with(".css")) { return "text/css; charset=utf-8" }
+    if (lower.ends_with(".svg")) { return "image/svg+xml" }
+    if (lower.ends_with(".png")) { return "image/png" }
+    if (lower.ends_with(".woff2")) { return "font/woff2" }
+    if (lower.ends_with(".json")) { return "application/json; charset=utf-8" }
+    if (lower.ends_with(".ico")) { return "image/x-icon" }
+    if (lower.ends_with(".webmanifest")) { return "application/manifest+json; charset=utf-8" }
+    "application/octet-stream"
+}
+
+pub fn resolve_web_dist_asset(dist_dir: str, req_path: str) -> Result<Option<(str, str)>, str> needs { std.sys.Fs } {
+    let clean_dist = strip_trailing_slashes_path(dist_dir.trim())
+    if (clean_dist.is_empty() || has_control_or_nul(clean_dist)) {
+        return .Err("MILO_WEB_DIST must be a valid directory path.")
+    }
+    if (has_control_or_nul(req_path) || !req_path.starts_with("/")) {
+        return .Err("Invalid static asset path.")
+    }
+    let rel = if (req_path == "/" || req_path == "/index.html") {
+        "index.html"
+    } else {
+        req_path[1..req_path.len()].clone()
+    }
+    if (rel.is_empty() || rel.ends_with("/")) {
+        return .Err("Invalid static asset path.")
+    }
+    // Reject any path containing ".." segments outright before normalizing.
+    let raw_parts = rel.split("/")
+    for part in raw_parts {
+        if (part == "..") {
+            return .Err("Static asset path must not contain traversal segments.")
+        }
+    }
+    let (abs_path, _, rel_segs) = resolve_relative_under_root(clean_dist, rel)?
+    match (check_no_symlink_walk(clean_dist, rel_segs.view_of(), false)) {
+        .Ok(_) => {
+            .Ok(.Some((abs_path, web_dist_content_type(rel))))
+        }
+        .Err(msg) => {
+            if (msg.starts_with("Failed to access ") && msg.ends_with(": not found")) {
+                return .Ok(.None)
+            }
+            .Err(msg)
+        }
+    }
+}
+
+fn configured_web_dist() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = match (std.sys.Env.var("MILO_WEB_DIST")) {
+        .Some(v) => v.trim()
+        .None => { return .None }
+    }
+    if (raw.is_empty()) {
+        return .None
+    }
+    match (resolve_web_dist_asset(raw, "/")) {
+        .Ok(.Some(_)) => .Some(strip_trailing_slashes_path(raw))
+        _ => .None
+    }
+}
+
+fn serve_web_dist_file(
+    abs_path: str,
+    content_type: str,
+    allow_origin: Option<str>,
+    extra_headers: str,
+    client_fd: view std.os.Fd,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(abs_path, SERVER_MAX_STATIC_BYTES) catch {
+        err => {
+            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", "Failed to read static asset: ${format_fs_error(err)}.", allow_origin))
+            return
+        }
+    }
+    let hdr = format_binary_http_headers(200, "OK", content_type, bytes.len(), allow_origin, extra_headers)
+    if (server_send_all(client_fd, hdr)) {
+        let _ = server_send_raw_bytes(client_fd, bytes.view_of())
+    }
+}
+
+pub fn parse_email_outgoing_body(body: str) -> Result<GoogleMailOutgoing, str> {
+    let compacted = compact_json(body)?
+    let root = std.json.Cursor.new(compacted)
+    let target = match (root.opt_field("draft") catch { std.json.Bad { .. } => .None }) {
+        .Some(d) => {
+            if ((d.kind() catch { std.json.Bad { .. } => .Null }) is .Object) {
+                d
+            } else {
+                root
+            }
+        }
+        .None => root
+    }
+    let to = (target.opt_str("to") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+    let subject = (target.opt_str("subject") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+    let msg_body = (target.opt_str("body") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+    let thread_id = (target.opt_str("threadId") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+    .Ok(GoogleMailOutgoing { to, subject, body: msg_body, thread_id })
+}
+
+fn handle_email_messages_query(
+    milo_home: str,
+    q: str,
+    limit_val: u64,
+    allow_origin: Option<str>,
+    client_fd: view std.os.Fd,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc } {
+    match (google_resolve_client(milo_home, .None)) {
+        .Ok(c) => {
+            let client = c
+            match (google_gmail_search(mut client, q, limit_val, wall_now_ms().to_i64())) {
+                .Ok(found) => {
+                    let body = format_gmail_search_json(found)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", msg, allow_origin))
+                }
+            }
+        }
+        .Err(msg) => {
+            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+        }
+    }
+}
+
 fn handle_http_route(
     mut config: NativeConfig,
     mut state: ServerSettingsState,
@@ -3422,9 +3608,50 @@ fn handle_http_route(
 ) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     match (route) {
         .WebUi => {
-            let extra = "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'\r\n"
-            let body = render_web_ui_html()
-            let _ = server_send_all(client_fd, format_http_response(200, "OK", "text/html; charset=utf-8", body, allow_origin, extra))
+            match (configured_web_dist()) {
+                .Some(dist_dir) => {
+                    match (resolve_web_dist_asset(dist_dir, "/")) {
+                        .Ok(.Some((abs_path, content_type))) => {
+                            let csp = "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; font-src 'self' data:; base-uri 'none'; frame-ancestors 'none'\r\n"
+                            serve_web_dist_file(abs_path, content_type, allow_origin, csp, client_fd)
+                        }
+                        .Ok(.None) => {
+                            let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Static index.html not found.", allow_origin))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(403, "Forbidden", msg, allow_origin))
+                        }
+                    }
+                }
+                .None => {
+                    let extra = "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'\r\n"
+                    let body = render_web_ui_html()
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "text/html; charset=utf-8", body, allow_origin, extra))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .WebStatic { req_path } => {
+            match (configured_web_dist()) {
+                .Some(dist_dir) => {
+                    match (resolve_web_dist_asset(dist_dir, req_path)) {
+                        .Ok(.Some((abs_path, content_type))) => {
+                            serve_web_dist_file(abs_path, content_type, allow_origin, "", client_fd)
+                        }
+                        .Ok(.None) => {
+                            let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Static asset not found.", allow_origin))
+                        }
+                        .Err(msg) => {
+                            let status = if (msg.contains("symbolic link") || msg.contains("traversal") || msg.contains("outside")) { 403 } else { 400 }
+                            let reason = if (status == 403) { "Forbidden" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .None => {
+                    let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Static asset not found.", allow_origin))
+                }
+            }
             (http_pool, mcp_reg)
         }
         .OptionsPreflight => {
@@ -3749,6 +3976,11 @@ fn handle_http_route(
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }
+        .PostEmailStatus => {
+            let body = format_web_email_status_json(config.milo_home)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
         .GetEmailMessages => {
             let q = match (extract_query_param(req.target, "q")) {
                 .Ok(.Some(v)) => v
@@ -3760,12 +3992,86 @@ fn handle_http_route(
             }
             let parsed_limit = gateway_parse_u64_str(limit_raw)
             let limit_val: u64 = if (parsed_limit == 0) { 10 } else { parsed_limit }
+            handle_email_messages_query(config.milo_home, q, limit_val, allow_origin, client_fd)
+            (http_pool, mcp_reg)
+        }
+        .PostEmailInbox => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let search_opt = match (parse_ios_opt_str_field(req.body, "search")) {
+                .Ok(.Some(v)) => Option.Some(v)
+                .Ok(.None) => {
+                    match (parse_ios_opt_str_field(req.body, "query")) {
+                        .Ok(.Some(v2)) => Option.Some(v2)
+                        .Ok(.None) => {
+                            match (parse_ios_opt_str_field(req.body, "q")) {
+                                .Ok(v3) => v3
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                                    return (http_pool, mcp_reg)
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            return (http_pool, mcp_reg)
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let filter_opt = match (parse_ios_opt_str_field(req.body, "filter")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let page_token_opt = match (parse_ios_opt_str_field(req.body, "pageToken")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let limit_opt = match (ios_parse_opt_u64_field(req.body, "limit")) {
+                .Ok(.Some(n)) => Option.Some(n)
+                .Ok(.None) => {
+                    match (ios_parse_opt_u64_field(req.body, "maxResults")) {
+                        .Ok(v) => v
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            return (http_pool, mcp_reg)
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let limit_val: u64 = match (limit_opt) {
+                .Some(n) if n > 0 => if (n > 50) { 50 } else { n }
+                _ => 20
+            }
+            let q = match (build_gmail_inbox_query(filter_opt, search_opt)) {
+                .Ok(built) => built
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
             match (google_resolve_client(config.milo_home, .None)) {
                 .Ok(c) => {
                     let client = c
-                    match (google_gmail_search(mut client, q, limit_val, wall_now_ms().to_i64())) {
+                    match (google_gmail_search_page(mut client, q, limit_val, page_token_opt, wall_now_ms().to_i64())) {
                         .Ok(found) => {
-                            let body = format_gmail_search_json(found)
+                            let labels_store = mail_labels_load(config.milo_home)
+                            let body = format_gmail_inbox_json(found, labels_store)
                             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
@@ -3818,7 +4124,7 @@ fn handle_http_route(
                             let client = c
                             match (google_gmail_modify(mut client, client.access, id, op, wall_now_ms().to_i64())) {
                                 .Ok(message) => {
-                                    let body = "{\"ok\":true,\"message\":${std.json.encode(message)}}"
+                                    let body = "{\"ok\":true,\"done\":${std.json.encode(message)},\"message\":${std.json.encode(message)}}"
                                     let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                                 }
                                 .Err(err) => {
@@ -3845,17 +4151,11 @@ fn handle_http_route(
             if (!require_json_content_type(req, allow_origin, client_fd)) {
                 return (http_pool, mcp_reg)
             }
-            match (compact_json(req.body)) {
-                .Ok(compacted) => {
-                    let cur = std.json.Cursor.new(compacted)
-                    let to = (cur.opt_str("to") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-                    let subject = (cur.opt_str("subject") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-                    let msg_body = (cur.opt_str("body") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-                    let thread_id = (cur.opt_str("threadId") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+            match (parse_email_outgoing_body(req.body)) {
+                .Ok(outgoing) => {
                     match (google_resolve_client(config.milo_home, .None)) {
                         .Ok(c) => {
                             let client = c
-                            let outgoing = GoogleMailOutgoing { to, subject, body: msg_body, thread_id }
                             match (google_gmail_draft(mut client, client.access, outgoing, wall_now_ms().to_i64())) {
                                 .Ok(message) => {
                                     let body = "{\"ok\":true,\"message\":${std.json.encode(message)}}"
@@ -3885,17 +4185,11 @@ fn handle_http_route(
             if (!require_json_content_type(req, allow_origin, client_fd)) {
                 return (http_pool, mcp_reg)
             }
-            match (compact_json(req.body)) {
-                .Ok(compacted) => {
-                    let cur = std.json.Cursor.new(compacted)
-                    let to = (cur.opt_str("to") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-                    let subject = (cur.opt_str("subject") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-                    let msg_body = (cur.opt_str("body") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-                    let thread_id = (cur.opt_str("threadId") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+            match (parse_email_outgoing_body(req.body)) {
+                .Ok(outgoing) => {
                     match (google_resolve_client(config.milo_home, .None)) {
                         .Ok(c) => {
                             let client = c
-                            let outgoing = GoogleMailOutgoing { to, subject, body: msg_body, thread_id }
                             match (google_gmail_send(mut client, client.access, outgoing, wall_now_ms().to_i64())) {
                                 .Ok(message) => {
                                     let body = "{\"ok\":true,\"message\":${std.json.encode(message)}}"
@@ -4662,6 +4956,41 @@ fn handle_http_route(
                 .Ok(traces) => {
                     let summary = analytics_summary(traces.view_of())
                     let body = format_analytics_summary_json(summary)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostAnalyticsSeries => {
+            let trimmed_body = req.body.trim()
+            let query_opt: Option<str> = if (trimmed_body.is_empty()) {
+                Option.None
+            } else {
+                match (parse_ios_opt_str_field(trimmed_body, "query")) {
+                    .Ok(v) => v
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        return (http_pool, mcp_reg)
+                    }
+                }
+            }
+            let days_opt: Option<u64> = if (trimmed_body.is_empty()) {
+                Option.None
+            } else {
+                match (ios_parse_opt_u64_field(trimmed_body, "days")) {
+                    .Ok(v) => v
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        return (http_pool, mcp_reg)
+                    }
+                }
+            }
+            match (analytics_load(config.milo_home)) {
+                .Ok(traces) => {
+                    let body = format_analytics_series_json(traces.view_of(), query_opt, days_opt, wall_now_ms())
                     let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5923,7 +6252,7 @@ fn handle_http_route(
             }
             match (ios_load_upload(config.milo_home, id)) {
                 .Ok(.Some((ct, data))) => {
-                    let hdr = format_binary_http_headers(200, "OK", ct, data.len(), allow_origin)
+                    let hdr = format_binary_http_headers(200, "OK", ct, data.len(), allow_origin, "")
                     if (server_send_all(client_fd, hdr)) {
                         let _ = server_send_raw_bytes(client_fd, data.view_of())
                     }
@@ -5944,7 +6273,7 @@ fn handle_http_route(
             }
             match (ios_load_tool_preview(config.milo_home, id)) {
                 .Ok(.Some((ct, data))) => {
-                    let hdr = format_binary_http_headers(200, "OK", ct, data.len(), allow_origin)
+                    let hdr = format_binary_http_headers(200, "OK", ct, data.len(), allow_origin, "")
                     if (server_send_all(client_fd, hdr)) {
                         let _ = server_send_raw_bytes(client_fd, data.view_of())
                     }

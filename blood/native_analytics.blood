@@ -855,6 +855,144 @@ pub fn format_analytics_summary_json(s: AnalyticsSummary) -> str {
     out
 }
 
+struct AnalyticsSeriesBucket {
+    at_ms: u64
+    requests: u64
+    failures: u64
+    input_tokens: u64
+    output_tokens: u64
+}
+
+fn analytics_trace_matches_query(t: TurnTrace, query_lower: str) -> bool {
+    if (query_lower.is_empty()) {
+        return true
+    }
+    t.session_id.lower().contains(query_lower)
+        || t.provider.lower().contains(query_lower)
+        || t.model.lower().contains(query_lower)
+        || t.status.lower().contains(query_lower)
+        || t.id.lower().contains(query_lower)
+}
+
+fn analytics_percentile_json(sorted: [u64], num: u64, den: u64) -> str {
+    if (sorted.len() == 0) {
+        return "null"
+    }
+    let idx = (sorted.len() * num) / den
+    let clamped = if (idx >= sorted.len()) { sorted.len() - 1 } else { idx }
+    "${sorted[clamped]}"
+}
+
+pub fn format_analytics_series_json(
+    records: [TurnTrace],
+    query_opt: Option<str>,
+    days_opt: Option<u64>,
+    now_ms: u64,
+) -> str {
+    let query_lower = match (query_opt) {
+        .Some(q) => q.trim().lower()
+        .None => ""
+    }
+    let is_hourly = match (days_opt) {
+        .Some(1) => true
+        _ => false
+    }
+    let unit = if (is_hourly) { "hour" } else { "day" }
+    let step: u64 = if (is_hourly) { 3600000 } else { 86400000 }
+
+    let matching_idxs: Vec<u64> = []
+    let earliest: u64 = now_ms
+    let i: u64 = 0
+    while (i < records.len()) {
+        let t = records[i]
+        if (analytics_trace_matches_query(t, query_lower)) {
+            if (t.started_at < earliest) {
+                earliest = t.started_at
+            }
+            matching_idxs.push(i)
+        }
+        i += 1
+    }
+
+    let span: u64 = if (is_hourly) {
+        24
+    } else {
+        match (days_opt) {
+            .Some(d) if d > 0 => if (d > 90) { 90 } else { d }
+            _ => {
+                let diff = if (now_ms > earliest) { now_ms - earliest } else { 0 }
+                let computed = if (diff == 0) { 1 } else { (diff + step - 1) / step }
+                if (computed < 1) { 1 } else if (computed > 90) { 90 } else { computed }
+            }
+        }
+    }
+
+    let now_floor = (now_ms / step) * step
+    let offset_ms = (span - 1) * step
+    let first = if (now_floor >= offset_ms) { now_floor - offset_ms } else { 0 }
+
+    let buckets: Vec<AnalyticsSeriesBucket> = []
+    let bi: u64 = 0
+    while (bi < span) {
+        buckets.push(AnalyticsSeriesBucket {
+            at_ms: first + bi * step,
+            requests: 0,
+            failures: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+        })
+        bi += 1
+    }
+
+    let times: Vec<u64> = []
+    let mi: u64 = 0
+    while (mi < matching_idxs.len()) {
+        let t = records[matching_idxs[mi]]
+        if (t.started_at >= first) {
+            let t_floor = (t.started_at / step) * step
+            let raw_idx = if (t_floor >= first) { (t_floor - first) / step } else { 0 }
+            let idx = if (raw_idx >= span) { span - 1 } else { raw_idx }
+            buckets[idx].requests += 1
+            if (t.status == "error") {
+                buckets[idx].failures += 1
+            }
+            buckets[idx].input_tokens += t.input_tokens
+            buckets[idx].output_tokens += t.output_tokens
+            times.push(t.duration_ms)
+        }
+        mi += 1
+    }
+
+    // Sort latency samples ascending for percentile calculation.
+    let tn = times.len()
+    let ta: u64 = 1
+    while (ta < tn) {
+        let cur = times[ta]
+        let tb = ta
+        while (tb > 0 && cur < times[tb - 1]) {
+            times[tb] = times[tb - 1]
+            tb -= 1
+        }
+        times[tb] = cur
+        ta += 1
+    }
+
+    let out = "{\"unit\":${std.json.encode(unit)},\"buckets\":["
+    let j: u64 = 0
+    while (j < buckets.len()) {
+        if (j > 0) { out.push(",") }
+        let bk = buckets[j]
+        let at_iso = ios_format_iso8601_utc(bk.at_ms)
+        out.push("{\"at\":${std.json.encode(at_iso)},\"requests\":${bk.requests},\"failures\":${bk.failures},\"inputTokens\":${bk.input_tokens},\"outputTokens\":${bk.output_tokens}}")
+        j += 1
+    }
+    let p50 = analytics_percentile_json(times.view_of(), 50, 100)
+    let p90 = analytics_percentile_json(times.view_of(), 90, 100)
+    let p99 = analytics_percentile_json(times.view_of(), 99, 100)
+    out.push("],\"latency\":{\"count\":${times.len()},\"p50\":${p50},\"p90\":${p90},\"p99\":${p99}}}")
+    out
+}
+
 test "parses scaled decimal embedding components accurately" {
     let .Ok(v1) = parse_scaled_decimal_i64("0.5") else { assert false }
     assert v1 == 5000

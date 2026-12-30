@@ -82,6 +82,7 @@ pub struct GmailMessage {
 pub struct GmailSearchResult {
     query: str
     messages: Vec<GmailMessageSummary>
+    next_page_token: Option<str>
 }
 
 pub struct MailLabel {
@@ -484,6 +485,29 @@ pub fn google_resolve_client(milo_home: str, account_name: Option<str>) -> Resul
         client_secret: acct.client_secret,
         milo_home: milo_home.clone(),
     })
+}
+
+pub fn format_web_email_status_json(milo_home: str) -> str needs { std.sys.Fs } {
+    let tiers = "[{\"id\":\"none\",\"label\":\"Read only\",\"description\":\"Search and read mail and files. Nothing in the account is changed.\"},{\"id\":\"modify\",\"label\":\"Tidy up\",\"description\":\"Also archive mail and mark it read — inside the account, and nothing leaves it.\"},{\"id\":\"compose\",\"label\":\"Write drafts\",\"description\":\"Also write drafts. Nothing is sent.\"},{\"id\":\"send\",\"label\":\"Send mail\",\"description\":\"Everything above, including sending mail as you.\"}]"
+    let filters = "[{\"id\":\"unread\",\"label\":\"Unread\"},{\"id\":\"starred\",\"label\":\"Starred\"}]"
+    let acct_opt: Option<GoogleAccount> = match (load_google_account(milo_home, .None)) {
+        .Ok(opt) => opt
+        .Err(_) => Option.None
+    }
+    match (acct_opt) {
+        .Some(acct) => {
+            let access_val = std.json.encode(google_access_value(acct.access))
+            let email_field = if (acct.email.trim().is_empty()) {
+                ""
+            } else {
+                "\"email\":${std.json.encode(acct.email)},"
+            }
+            "{\"kind\":\"connected\",${email_field}\"access\":${access_val},\"tiers\":${tiers},\"filters\":${filters},\"sorting\":false}"
+        }
+        .None => {
+            "{\"kind\":\"off\",\"tiers\":${tiers},\"filters\":${filters}}"
+        }
+    }
 }
 
 pub fn format_google_status_json(milo_home: str) -> str needs { std.sys.Fs } {
@@ -999,19 +1023,23 @@ pub fn google_parse_gmail_message_json(raw_json: str, offset: u64) -> Result<Gma
     })
 }
 
-pub fn google_parse_gmail_list_ids(raw_json: str) -> Result<Vec<str>, str> {
+pub fn google_parse_gmail_list_page(raw_json: str) -> Result<(Vec<str>, Option<str>), str> {
     let out: Vec<str> = []
     let compacted = compact_json(raw_json)?
     let cursor = std.json.Cursor.new(compacted)
+    let next_tok: Option<str> = match (cursor.opt_str("nextPageToken") catch { std.json.Bad { .. } => .None }) {
+        .Some(t) if !t.trim().is_empty() => Option.Some(t.trim())
+        _ => Option.None
+    }
     let msgs_opt = cursor.opt_field("messages") catch {
-        std.json.Bad { .. } => { return .Ok(out) }
+        std.json.Bad { .. } => { return .Ok((out, next_tok)) }
     }
     let msgs = match (msgs_opt) {
         .Some(c) => c
-        .None => { return .Ok(out) }
+        .None => { return .Ok((out, next_tok)) }
     }
     if (!((msgs.kind() catch { std.json.Bad { .. } => .Null }) is .Array)) {
-        return .Ok(out)
+        return .Ok((out, next_tok))
     }
     loop {
         let el_opt = msgs.next_elem() catch { std.json.Bad { .. } => { break } }
@@ -1024,7 +1052,12 @@ pub fn google_parse_gmail_list_ids(raw_json: str) -> Result<Vec<str>, str> {
             out.push(id)
         }
     }
-    .Ok(out)
+    .Ok((out, next_tok))
+}
+
+pub fn google_parse_gmail_list_ids(raw_json: str) -> Result<Vec<str>, str> {
+    let (ids, _) = google_parse_gmail_list_page(raw_json)?
+    .Ok(ids)
 }
 
 pub fn google_parse_drive_search_json(query: str, raw_json: str) -> Result<DriveSearchResult, str> {
@@ -1084,25 +1117,61 @@ pub fn google_parse_drive_file_info(raw_json: str) -> Result<DriveFileInfo, str>
 
 // --- Shared Gmail core functions ---
 
-pub fn google_gmail_search(
+pub fn build_gmail_inbox_query(filter_opt: Option<str>, search_opt: Option<str>) -> Result<str, str> {
+    let q = "in:inbox"
+    match (filter_opt) {
+        .Some(raw) => {
+            let f = raw.trim()
+            if (!f.is_empty()) {
+                if (f == "unread") {
+                    q.push(" is:unread")
+                } else if (f == "starred") {
+                    q.push(" is:starred")
+                } else {
+                    return .Err("Unknown inbox filter \"${f}\". Valid filters: unread, starred.")
+                }
+            }
+        }
+        .None => {}
+    }
+    match (search_opt) {
+        .Some(raw) => {
+            let s = raw.trim()
+            if (!s.is_empty()) {
+                q.push(" ${s}")
+            }
+        }
+        .None => {}
+    }
+    .Ok(q)
+}
+
+pub fn google_gmail_search_page(
     mut client: GoogleClient,
     query: str,
     limit: u64,
+    page_token: Option<str>,
     now_ms: i64,
 ) -> Result<GmailSearchResult, str> needs { std.sys.Fs, std.sys.Process } {
     let tok = google_ensure_token(mut client, now_ms)?
-    let capped = if (limit == 0) { 10 } else if (limit > 25) { 25 } else { limit }
+    let capped = if (limit == 0) { 10 } else if (limit > 50) { 50 } else { limit }
     let q = query.trim()
     let list_url = "${client.gmail_base}/gmail/v1/users/me/messages?maxResults=${capped}"
     if (!q.is_empty()) {
         list_url.push("&q=${wt_url_encode(q)}")
+    }
+    match (page_token) {
+        .Some(pt) if !pt.trim().is_empty() => {
+            list_url.push("&pageToken=${wt_url_encode(pt.trim())}")
+        }
+        _ => {}
     }
     let auth_hdr = "Authorization: Bearer ${tok}"
     let (status, body) = google_curl_request("GET", list_url, .Some(auth_hdr.clone()), .None, .None, GOOGLE_TIMEOUT_SEC)?
     if (status < 200 || status >= 300) {
         return .Err(google_api_error_message(status, body))
     }
-    let ids = google_parse_gmail_list_ids(body)?
+    let (ids, next_page_token) = google_parse_gmail_list_page(body)?
     let messages: Vec<GmailMessageSummary> = []
     let i: u64 = 0
     while (i < ids.len()) {
@@ -1126,7 +1195,18 @@ pub fn google_gmail_search(
     .Ok(GmailSearchResult {
         query: q.clone(),
         messages,
+        next_page_token,
     })
+}
+
+pub fn google_gmail_search(
+    mut client: GoogleClient,
+    query: str,
+    limit: u64,
+    now_ms: i64,
+) -> Result<GmailSearchResult, str> needs { std.sys.Fs, std.sys.Process } {
+    let capped = if (limit == 0) { 10 } else if (limit > 25) { 25 } else { limit }
+    google_gmail_search_page(mut client, query, capped, .None, now_ms)
 }
 
 pub fn google_gmail_read(
@@ -1668,6 +1748,70 @@ pub fn format_gmail_summary_json(m: GmailMessageSummary) -> str {
         i += 1
     }
     out.push("]}")
+    out
+}
+
+fn format_gmail_inbox_message_json(m: GmailMessageSummary, store: MailLabelStore) -> str {
+    let out = "{\"id\":${std.json.encode(m.id)},\"threadId\":${std.json.encode(m.thread_id)},\"date\":${std.json.encode(m.date)},\"from\":${std.json.encode(m.sender)},\"subject\":${std.json.encode(m.subject)},\"snippet\":${std.json.encode(m.snippet)},\"labelIds\":["
+    let i: u64 = 0
+    while (i < m.label_ids.len()) {
+        if (i > 0) { out.push(",") }
+        out.push(std.json.encode(m.label_ids[i]))
+        i += 1
+    }
+    out.push("],\"labels\":[")
+    let first_lbl = true
+    let ai: u64 = 0
+    while (ai < store.assignments.len()) {
+        if (store.assignments[ai].message_id == m.id) {
+            let li: u64 = 0
+            while (li < store.assignments[ai].label_ids.len()) {
+                let lid = store.assignments[ai].label_ids[li]
+                let si: u64 = 0
+                while (si < store.labels.len()) {
+                    if (store.labels[si].id == lid) {
+                        if (!first_lbl) { out.push(",") }
+                        let l = store.labels[si]
+                        out.push("{\"id\":${std.json.encode(l.id)},\"name\":${std.json.encode(l.name)},\"color\":${std.json.encode(l.color)}}")
+                        first_lbl = false
+                        break
+                    }
+                    si += 1
+                }
+                li += 1
+            }
+            break
+        }
+        ai += 1
+    }
+    out.push("]}")
+    out
+}
+
+pub fn format_gmail_inbox_json(res: GmailSearchResult, store: MailLabelStore) -> str {
+    let out = "{\"messages\":["
+    let i: u64 = 0
+    while (i < res.messages.len()) {
+        if (i > 0) { out.push(",") }
+        out.push(format_gmail_inbox_message_json(res.messages[i], store))
+        i += 1
+    }
+    out.push("]")
+    match (res.next_page_token) {
+        .Some(pt) if !pt.is_empty() => {
+            out.push(",\"nextPageToken\":${std.json.encode(pt)}")
+        }
+        _ => {}
+    }
+    out.push(",\"labels\":[")
+    let j: u64 = 0
+    while (j < store.labels.len()) {
+        if (j > 0) { out.push(",") }
+        let l = store.labels[j]
+        out.push("{\"id\":${std.json.encode(l.id)},\"name\":${std.json.encode(l.name)},\"color\":${std.json.encode(l.color)}}")
+        j += 1
+    }
+    out.push("],\"colors\":[\"terracotta\",\"amber\",\"moss\",\"sage\",\"teal\",\"sky\",\"plum\",\"rose\"]}")
     out
 }
 
