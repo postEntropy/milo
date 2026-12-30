@@ -251,6 +251,11 @@ test "validates computer_run max_steps bounds and launch requiring app" {
     assert validate_computer_run_args("{\"goal\":\"Step zero\",\"max_steps\":0}") is .Err(_)
     assert validate_computer_run_args("{\"goal\":\"Too many\",\"max_steps\":31}") is .Err(_)
     assert validate_computer_run_args("{\"goal\":\"Bad wid\",\"windowId\":\"\"}") is .Err(_)
+    assert validate_computer_run_args("{\"goal\":\"Inspect\",\"windowId\":123}") is .Err(_)
+    assert validate_computer_run_args("{\"goal\":\"Inspect\",\"pid\":\"abc\"}") is .Err(_)
+    assert validate_computer_run_args("{\"goal\":\"Inspect\",\"pid\":0}") is .Err(_)
+    assert validate_computer_run_args("{\"goal\":\"Inspect\",\"max_steps\":\"5\"}") is .Err(_)
+    assert validate_computer_run_args("{\"goal\":\"Inspect\",\"launch\":\"yes\"}") is .Err(_)
 }
 
 test "formats computer snapshot since deltas for title, bounds, and unchanged states" {

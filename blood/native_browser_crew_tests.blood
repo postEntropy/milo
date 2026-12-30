@@ -20,16 +20,16 @@ test "validates loopback-only CDP base URLs and rejects remote hosts" {
 }
 
 test "validates browser open URLs and percent-encodes query strings" {
-    let .Ok(ok_http) = validate_browser_open_url("http://127.0.0.1:8080/test") else { assert false }
+    let .Ok(ok_http) = validate_browser_url("http://127.0.0.1:8080/test") else { assert false }
     assert ok_http == "http://127.0.0.1:8080/test"
 
-    let .Ok(ok_https) = validate_browser_open_url("https://example.com/a?b=1&c=2") else { assert false }
+    let .Ok(ok_https) = validate_browser_url("https://example.com/a?b=1&c=2") else { assert false }
     assert ok_https == "https://example.com/a?b=1&c=2"
 
-    assert validate_browser_open_url("file:///etc/passwd") is .Err(_)
-    assert validate_browser_open_url("javascript:alert(1)") is .Err(_)
-    assert validate_browser_open_url("https://example.com/bad url") is .Err(_)
-    assert validate_browser_open_url("") is .Err(_)
+    assert validate_browser_url("file:///etc/passwd") is .Err(_)
+    assert validate_browser_url("javascript:alert(1)") is .Err(_)
+    assert validate_browser_url("https://example.com/bad url") is .Err(_)
+    assert validate_browser_url("") is .Err(_)
 
     assert cdp_percent_encode("https://a.test/x?y=1&z=2") == "https%3A%2F%2Fa.test%2Fx%3Fy%3D1%26z%3D2"
 }

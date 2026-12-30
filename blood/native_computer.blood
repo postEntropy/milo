@@ -262,18 +262,27 @@ pub fn validate_computer_run_args(raw_args: str) -> Result<ComputerRunValidation
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     check_tool_object_args(args_text)?
     let cur = std.json.Cursor.new(args_text)
-    let goal = (cur.opt_str("goal") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
+    let goal = match (cur.opt_str("goal") catch {
+        std.json.Bad { .. } => { return .Err("Invalid computer_run arguments (goal must be a string).") }
+    }) {
+        .Some(g) => g.trim()
+        .None => ""
+    }
     if (goal.is_empty()) {
         return .Err("computer_run requires a non-empty goal.")
     }
-    let window_id_opt = cur.opt_str("windowId") catch { std.json.Bad { .. } => .None }
+    let window_id_opt = cur.opt_str("windowId") catch {
+        std.json.Bad { .. } => { return .Err("Invalid computer_run arguments (windowId must be a string).") }
+    }
     match (window_id_opt) {
         .Some(wid_raw) if wid_raw.trim().is_empty() => {
             return .Err("computer_run windowId must be non-empty when provided.")
         }
         _ => {}
     }
-    let app_opt = cur.opt_str("app") catch { std.json.Bad { .. } => .None }
+    let app_opt = cur.opt_str("app") catch {
+        std.json.Bad { .. } => { return .Err("Invalid computer_run arguments (app must be a string).") }
+    }
     match (app_opt) {
         .Some(app_raw) if app_raw.trim().is_empty() => {
             return .Err("computer_run app must be non-empty when provided.")
@@ -282,18 +291,30 @@ pub fn validate_computer_run_args(raw_args: str) -> Result<ComputerRunValidation
     }
     let window_id = window_id_opt.unwrap_or("").trim()
     let app = app_opt.unwrap_or("").trim()
-    let launch = (cur.opt_bool("launch") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+    let launch = (cur.opt_bool("launch") catch {
+        std.json.Bad { .. } => { return .Err("Invalid computer_run arguments (launch must be a boolean).") }
+    }).unwrap_or(false)
     if (launch && app.is_empty()) {
         return .Err("computer_run requires app when launch is true.")
     }
-    let max_steps_opt = cur.opt_i64("max_steps") catch { std.json.Bad { .. } => .None }
+    let max_steps_opt = cur.opt_i64("max_steps") catch {
+        std.json.Bad { .. } => { return .Err("Invalid computer_run arguments (max_steps must be an integer).") }
+    }
     match (max_steps_opt) {
         .Some(n) if n < COMPUTER_RUN_MAX_STEPS_MIN || n > COMPUTER_RUN_MAX_STEPS_MAX => {
             return .Err("computer_run max_steps must be between ${COMPUTER_RUN_MAX_STEPS_MIN} and ${COMPUTER_RUN_MAX_STEPS_MAX} (got ${n}).")
         }
         _ => {}
     }
-    let pid_opt = cur.opt_i64("pid") catch { std.json.Bad { .. } => .None }
+    let pid_opt = cur.opt_i64("pid") catch {
+        std.json.Bad { .. } => { return .Err("Invalid computer_run arguments (pid must be a positive integer).") }
+    }
+    match (pid_opt) {
+        .Some(p) if p <= 0 => {
+            return .Err("Invalid computer_run arguments (pid must be a positive integer).")
+        }
+        _ => {}
+    }
     let has_selector = !window_id.is_empty() || !app.is_empty() || pid_opt is .Some(_)
     .Ok(ComputerRunValidation { goal: goal.clone(), has_selector })
 }
