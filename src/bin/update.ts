@@ -55,6 +55,7 @@ export interface RunCommandOptions {
 
 export interface SwitchToBloodOptions {
   homeDir?: string
+  xdgConfigHome?: string
   pathEnv?: string
   io?: Partial<UpdateIo>
   run?: NonNullable<UpdateDeps['run']>
@@ -62,7 +63,7 @@ export interface SwitchToBloodOptions {
 }
 
 export type SwitchToBloodResult =
-  | { switched: true; binaryPath: string; linkPath: string; backupPath?: string }
+  | { switched: true; binaryPath: string; linkPath: string; backupPath?: string; serviceSwitched?: boolean }
   | { switched: false; reason: string }
 
 export interface UpdateDeps {
@@ -876,7 +877,74 @@ export async function maybeSwitchToBlood(
     await fs.symlink(binaryPath, linkPath)
   }
   out('Switched milo to native Blood runtime (Node backup kept at milo-node).')
-  return { switched: true, binaryPath, linkPath, backupPath: savedBackup }
+
+  let serviceSwitched = false
+  if (process.platform === 'linux') {
+    const configHome = options.xdgConfigHome ?? (options.homeDir ? path.join(homeDir, '.config') : (process.env.XDG_CONFIG_HOME ?? path.join(homeDir, '.config')))
+    const systemdDir = path.join(configHome, 'systemd', 'user')
+    const nodeUnitPath = path.join(systemdDir, 'milo.service')
+    if (existsSync(nodeUnitPath)) {
+      const miloHome = path.join(homeDir, '.milo')
+      let hasLanAuth = Boolean(process.env.MILO_WEB_TOKEN?.trim())
+      if (!hasLanAuth) {
+        try {
+          const authRaw = await fs.readFile(path.join(miloHome, 'auth.json'), 'utf8')
+          const auth = JSON.parse(authRaw) as { gateways?: Record<string, unknown> }
+          const web = auth?.gateways?.web
+          if (typeof web === 'string' && web.trim().length > 0) hasLanAuth = true
+        } catch {
+          // ignore missing/unreadable auth.json
+        }
+      }
+      if (!hasLanAuth) {
+        try {
+          const devicesRaw = await fs.readFile(path.join(miloHome, 'devices.json'), 'utf8')
+          const parsed = JSON.parse(devicesRaw) as { devices?: unknown[] }
+          if (Array.isArray(parsed?.devices) && parsed.devices.length > 0) hasLanAuth = true
+        } catch {
+          // ignore missing/unreadable devices.json
+        }
+      }
+      const bindFlags = hasLanAuth ? '--allow-lan --port 7717' : '--host 127.0.0.1 --port 7717'
+      const bloodUnit = [
+        '[Unit]',
+        'Description=Milo Blood API server',
+        'After=network-online.target graphical-session.target',
+        'Wants=network-online.target',
+        '',
+        '[Service]',
+        'Type=simple',
+        `ExecStart=${linkPath} serve ${bindFlags} --cwd ${homeDir}`,
+        `WorkingDirectory=${homeDir}`,
+        `Environment=HOME=${homeDir}`,
+        'Environment=MILO_NATIVE_TOOLS=all',
+        `Environment=PATH=${binDir}:/usr/local/sbin:/usr/local/bin:/usr/bin`,
+        'PassEnvironment=WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE HYPRLAND_INSTANCE_SIGNATURE DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR',
+        'Restart=on-failure',
+        'RestartSec=5',
+        '',
+        '[Install]',
+        'WantedBy=default.target',
+        '',
+      ].join('\n')
+      try {
+        await fs.writeFile(path.join(systemdDir, 'milo-blood.service'), bloodUnit, 'utf8')
+        await run('systemctl', ['--user', 'disable', '--now', 'milo.service'], { cwd: homeDir, env })
+        await run('systemctl', ['--user', 'daemon-reload'], { cwd: homeDir, env })
+        const started = await run('systemctl', ['--user', 'enable', '--now', 'milo-blood.service'], { cwd: homeDir, env })
+        if (started.code === 0) {
+          serviceSwitched = true
+          out('Switched systemd user service from milo.service to milo-blood.service.')
+        } else {
+          err('Wrote milo-blood.service, but could not start it automatically. Run `systemctl --user enable --now milo-blood.service`.')
+        }
+      } catch (error) {
+        err(`Could not switch systemd service to Blood: ${errorMessage(error)}`)
+      }
+    }
+  }
+
+  return { switched: true, binaryPath, linkPath, backupPath: savedBackup, serviceSwitched }
 }
 
 export async function runUpdate(

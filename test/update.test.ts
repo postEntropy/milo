@@ -491,4 +491,49 @@ describe('milo update', () => {
     expect(existsSync(path.join(home, '.local', 'bin', 'milo-node'))).toBe(false)
     expect(lstatSync(path.join(home, '.local', 'bin', 'milo')).isSymbolicLink()).toBe(false)
   })
+
+  it('switches an existing linux systemd milo.service to milo-blood.service', async () => {
+    if (process.platform !== 'linux') return
+    const root = temp()
+    const home = temp()
+    const xdg = path.join(home, '.config')
+    write(root, 'cli-blood/package.blood', 'Package { name: "milo_blood" }\n')
+    const stubBlood = path.join(root, '.tools', 'blood', 'bin', 'blood')
+    write(root, '.tools/blood/bin/blood', '#!/usr/bin/env sh\nexit 0\n')
+    chmodSync(stubBlood, 0o755)
+    write(home, '.local/bin/milo', '#!/usr/bin/env sh\necho node\n')
+    write(home, '.config/systemd/user/milo.service', '[Unit]\nDescription=Milo\n')
+    write(home, '.milo/auth.json', JSON.stringify({ gateways: { web: 'secret-tok' } }))
+
+    const calls: string[][] = []
+    const out: string[] = []
+    const err: string[] = []
+    const result = await maybeSwitchToBlood(root, {
+      homeDir: home,
+      xdgConfigHome: xdg,
+      pathEnv: '',
+      io: { out: (line) => out.push(line), err: (line) => err.push(line) },
+      run: async (command, args, runOptions) => {
+        if (command === stubBlood) {
+          write(runOptions.cwd, 'milo-blood', 'binary')
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        calls.push([command, ...args])
+        return { code: 0, stdout: '', stderr: '' }
+      },
+    })
+
+    expect(result.switched).toBe(true)
+    if (result.switched) expect(result.serviceSwitched).toBe(true)
+    expect(err).toEqual([])
+    const unit = read(home, '.config/systemd/user/milo-blood.service')
+    expect(unit).toContain('--allow-lan --port 7717')
+    expect(unit).toContain('Environment=MILO_NATIVE_TOOLS=all')
+    expect(calls).toEqual([
+      ['systemctl', '--user', 'disable', '--now', 'milo.service'],
+      ['systemctl', '--user', 'daemon-reload'],
+      ['systemctl', '--user', 'enable', '--now', 'milo-blood.service'],
+    ])
+    expect(out).toContain('Switched systemd user service from milo.service to milo-blood.service.')
+  })
 })
