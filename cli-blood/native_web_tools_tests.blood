@@ -131,3 +131,15 @@ test "parses and validates sandbox mode in config" {
 
     assert parse_milo_config("provider: openai\nmodel: gpt-5\nsandbox: invalid\n") is .Err(_)
 }
+
+test "blocks SSRF redirects to private loopback and metadata addresses" {
+    let resp = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n"
+    assert wt_extract_location_header(resp) == .Some("http://169.254.169.254/latest/meta-data/")
+
+    assert wt_resolve_and_validate_redirect("https://example.com/start", "http://169.254.169.254/latest/meta-data/") is .Err(_)
+    assert wt_resolve_and_validate_redirect("https://example.com/start", "http://127.0.0.1:8080/admin") is .Err(_)
+    assert wt_resolve_and_validate_redirect("https://example.com/start", "http://localhost/secret") is .Err(_)
+    assert wt_resolve_and_validate_redirect("https://example.com/start", "https://10.0.0.1/internal") is .Err(_)
+    assert wt_resolve_and_validate_redirect("https://example.com/start", "/next-page") is .Ok("https://example.com/next-page")
+    assert wt_resolve_and_validate_redirect("https://example.com/start", "https://example.org/docs") is .Ok("https://example.org/docs")
+}

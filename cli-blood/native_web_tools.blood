@@ -635,7 +635,7 @@ fn wt_run_curl_config(cfg: str, max_bytes: u64, timeout_sec: u64) -> Result<str,
     cmd.args = [
         "-q", "-sS", "-i", "--globoff", "--suppress-connect-headers",
         "--proto", "=http,https", "--proto-redir", "=http,https",
-        "--max-redirs", "${NATIVE_FETCH_MAX_REDIRS}",
+        "--max-redirs", "0",
         "--max-filesize", "${max_bytes}",
         "--max-time", "${timeout_sec}",
         "--config", "-",
@@ -698,6 +698,83 @@ fn wt_run_curl_config(cfg: str, max_bytes: u64, timeout_sec: u64) -> Result<str,
     .Ok(raw)
 }
 
+fn wt_extract_location_header(raw_resp: str) -> Option<str> {
+    let sep = raw_resp.find("\r\n\r\n") catch {
+        NotFound => {
+            raw_resp.find("\n\n") catch {
+                NotFound => { return .None }
+            }
+        }
+    }
+    let header_block = raw_resp[0..sep].clone()
+    let normalized = header_block.replace("\r\n", "\n")
+    let hlines = normalized.split("\n")
+    let hi: u64 = 1
+    while (hi < hlines.len()) {
+        let hl = hlines[hi]
+        let colon = hl.find(":") catch {
+            NotFound => {
+                hi += 1
+                continue
+            }
+        }
+        let hname = wt_url_ascii_lower(hl[0..colon].trim())
+        if (hname == "location") {
+            let loc = hl[colon + 1..hl.len()].trim()
+            if (!loc.is_empty()) {
+                return .Some(loc.clone())
+            }
+        }
+        hi += 1
+    }
+    .None
+}
+
+fn wt_resolve_and_validate_redirect(base_url: str, location: str) -> Result<str, str> {
+    let loc = location.trim()
+    if (loc.is_empty()) {
+        return .Err("Redirect Location header is empty.")
+    }
+    let candidate = if (loc.contains("://")) {
+        loc.clone()
+    } else if (loc.starts_with("//")) {
+        let scheme_end = base_url.find("://") catch {
+            NotFound => { return .Err("Cannot resolve protocol-relative redirect from \"${base_url}\".") }
+        }
+        "${base_url[0..scheme_end]}:${loc}"
+    } else if (loc.starts_with("/")) {
+        let scheme_end = base_url.find("://") catch {
+            NotFound => { return .Err("Cannot resolve relative redirect from \"${base_url}\".") }
+        }
+        let after = base_url[scheme_end + 3..base_url.len()]
+        let slash = after.find("/") catch {
+            NotFound => after.len()
+        }
+        "${base_url[0..scheme_end + 3 + slash]}${loc}"
+    } else {
+        return .Err("Unsupported relative redirect target \"${loc}\".")
+    }
+    let validated = validate_fetch_url(candidate)?
+    let base_scheme_end = base_url.find("://") catch { NotFound => 0 }
+    let base_rest = base_url[base_scheme_end + 3..base_url.len()]
+    let base_slash = base_rest.find("/") catch { NotFound => base_rest.len() }
+    let base_host = match (wt_extract_host_from_authority(base_rest[0..base_slash])) {
+        .Ok(h) => wt_url_ascii_lower(h)
+        .Err(_) => ""
+    }
+    let next_scheme_end = validated.find("://") catch { NotFound => 0 }
+    let next_rest = validated[next_scheme_end + 3..validated.len()]
+    let next_slash = next_rest.find("/") catch { NotFound => next_rest.len() }
+    let next_host = match (wt_extract_host_from_authority(next_rest[0..next_slash])) {
+        .Ok(h) => wt_url_ascii_lower(h)
+        .Err(_) => ""
+    }
+    if (!wt_is_loopback_host(base_host) && wt_is_loopback_host(next_host)) {
+        return .Err("Refusing redirect from external host \"${base_host}\" to loopback address \"${next_host}\".")
+    }
+    .Ok(validated)
+}
+
 // --- fetch_url tool ---
 
 fn exec_fetch_url(raw_args: str) -> ToolExecutionResult needs { std.sys.Process } {
@@ -731,18 +808,57 @@ fn exec_fetch_url(raw_args: str) -> ToolExecutionResult needs { std.sys.Process 
         .None => NATIVE_FETCH_DEFAULT_MAX_CHARS
     }
 
-    let url = match (validate_fetch_url(raw_url)) {
+    let current_url = match (validate_fetch_url(raw_url)) {
         .Ok(u) => u
         .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
     }
 
-    let cfg = "url = \"${escape_curl_config_value(url)}\"\nlocation\nheader = \"User-Agent: milo-blood/1.0\"\n"
-    let raw_resp = match (wt_run_curl_config(cfg, NATIVE_FETCH_MAX_BYTES, NATIVE_FETCH_TIMEOUT_SEC)) {
-        .Ok(r) => r
-        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    let hops: u64 = 0
+    let status: i64 = 0
+    let content_type = ""
+    let body = ""
+    loop {
+        let cfg = "url = \"${escape_curl_config_value(current_url)}\"\nheader = \"User-Agent: milo-blood/1.0\"\n"
+        let raw_resp = match (wt_run_curl_config(cfg, NATIVE_FETCH_MAX_BYTES, NATIVE_FETCH_TIMEOUT_SEC)) {
+            .Ok(r) => r
+            .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+        }
+        let (st, ct, bd) = wt_split_http_headers_and_body(raw_resp)
+        status = st
+        content_type = ct
+        body = bd
+        if (status >= 300 && status < 400) {
+            let loc = match (wt_extract_location_header(raw_resp)) {
+                .Some(l) => l
+                .None => {
+                    return ToolExecutionResult {
+                        content: "HTTP ${status} redirect without Location header while fetching ${current_url}.",
+                        is_error: true,
+                    }
+                }
+            }
+            if (hops >= 3) {
+                return ToolExecutionResult {
+                    content: "Too many redirects (more than 3) while fetching ${current_url} (last Location: ${loc}).",
+                    is_error: true,
+                }
+            }
+            current_url = match (wt_resolve_and_validate_redirect(current_url, loc)) {
+                .Ok(next_u) => next_u
+                .Err(msg) => {
+                    return ToolExecutionResult {
+                        content: "Blocked redirect from ${current_url} to ${loc}: ${msg}",
+                        is_error: true,
+                    }
+                }
+            }
+            hops += 1
+            continue
+        }
+        break
     }
 
-    let (status, content_type, body) = wt_split_http_headers_and_body(raw_resp)
+    let url = current_url
     if (status < 200 || status >= 400) {
         return ToolExecutionResult {
             content: "HTTP ${status} while fetching ${url}.",

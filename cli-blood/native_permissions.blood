@@ -374,6 +374,26 @@ pub fn evaluate_permission(
         return .Allow
     }
     if (risk is .Write) {
+        let is_mail_mutation = tool == "gmail_modify"
+            || tool == "gmail_draft"
+            || (tool == "mail_labels" && (parse_json_str_field(args_json, "action") ?? "") != "list")
+        if (is_mail_mutation) {
+            let scope = compute_approval_scope(tool, args_json, root)
+            if (scope is .Some(key) && is_approval_remembered(store, key)) {
+                return .Allow
+            }
+            return .Ask {
+                request: PermissionRequest {
+                    tool: tool.clone(),
+                    summary: summarize_permission_request(tool, args_json),
+                    approval_scope: scope,
+                    dangerous: false,
+                },
+            }
+        }
+        if (tool == "mail_labels" && (parse_json_str_field(args_json, "action") ?? "") == "list") {
+            return .Allow
+        }
         if (mode is .Auto) {
             return .Allow
         }

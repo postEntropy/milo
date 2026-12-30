@@ -205,16 +205,58 @@ pub fn load_gateway_tokens_from_auth(milo_home: str) -> Result<(Option<str>, Opt
     }
 }
 
-fn gateway_encode_gateways_object(tg: Option<str>, dc: Option<str>) -> str {
+fn gateway_extract_all_auth_tokens(raw: str) -> Result<Vec<(str, str)>, str> {
+    let out: Vec<(str, str)> = []
+    if (raw.trim().is_empty()) {
+        return .Ok(out)
+    }
+    let compacted = compact_json(raw)?
+    let top_fields = cg_extract_top_level_fields(compacted)?
+    let gw_raw_opt: Option<str> = .None
+    let ti: u64 = 0
+    while (ti < top_fields.len()) {
+        let (tk, tv) = top_fields[ti]
+        if (tk == "gateways") {
+            gw_raw_opt = .Some(tv.clone())
+            break
+        }
+        ti += 1
+    }
+    let gw_raw = match (gw_raw_opt) {
+        .Some(v) => v
+        .None => { return .Ok(out) }
+    }
+    let gw_cur = std.json.Cursor.new(gw_raw)
+    let gw_kind = gw_cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Invalid gateways object in auth.json.") }
+    }
+    match (gw_kind) {
+        .Object => {}
+        _ => { return .Ok(out) }
+    }
+    let gw_fields = cg_extract_top_level_fields(gw_raw)?
+    let i: u64 = 0
+    while (i < gw_fields.len()) {
+        let (k, v_raw) = gw_fields[i]
+        let entry_cur = std.json.Cursor.new(v_raw)
+        if (gateway_extract_token_from_entry(entry_cur) is .Some(tok)) {
+            out.push((k.clone(), tok))
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+fn gateway_encode_gateways_object(entries: [(str, str)]) -> str {
     let out = "{"
     let first = true
-    if (tg is .Some(tok)) {
-        out.push("\"telegram\":{\"token\":${std.json.encode(tok)}}")
-        first = false
-    }
-    if (dc is .Some(tok)) {
+    let i: u64 = 0
+    while (i < entries.len()) {
+        let (k, tok) = entries[i]
         if (!first) { out.push(",") }
-        out.push("\"discord\":{\"token\":${std.json.encode(tok)}}")
+        out.push("${std.json.encode(k)}:${std.json.encode(tok)}")
+        first = false
+        i += 1
     }
     out.push("}")
     out
@@ -226,24 +268,28 @@ fn gateway_rewrite_auth_json(raw: str, gateway: str, new_token: Option<str>) -> 
     } else {
         cg_extract_top_level_fields(raw)?
     }
-    let (tg, dc): (Option<str>, Option<str>) = if (raw.trim().is_empty()) {
-        (Option.None, Option.None)
+    let existing_entries: Vec<(str, str)> = if (raw.trim().is_empty()) {
+        []
     } else {
-        gateway_parse_auth_tokens_raw(raw)?
+        gateway_extract_all_auth_tokens(raw)?
     }
 
-    let existed = if (gateway == "telegram") {
-        tg is .Some(_)
-    } else {
-        dc is .Some(_)
+    let next_entries: Vec<(str, str)> = []
+    let existed = false
+    let ei: u64 = 0
+    while (ei < existing_entries.len()) {
+        let (k, v) = existing_entries[ei]
+        if (k == gateway) {
+            existed = true
+        } else {
+            next_entries.push((k.clone(), v.clone()))
+        }
+        ei += 1
     }
-    if (gateway == "telegram") {
-        tg = new_token.clone()
-    } else {
-        dc = new_token.clone()
+    if (new_token is .Some(tok)) {
+        next_entries.push((gateway.clone(), tok.clone()))
     }
 
-    let has_any = tg is .Some(_) || dc is .Some(_)
     let out = "{"
     let first = true
     let i: u64 = 0
@@ -258,9 +304,9 @@ fn gateway_rewrite_auth_json(raw: str, gateway: str, new_token: Option<str>) -> 
         first = false
         i += 1
     }
-    if (has_any) {
+    if (next_entries.len() > 0) {
         if (!first) { out.push(",") }
-        out.push("\"gateways\":${gateway_encode_gateways_object(tg, dc)}")
+        out.push("\"gateways\":${gateway_encode_gateways_object(next_entries.view_of())}")
     }
     out.push("}\n")
     .Ok((out, existed))
@@ -406,40 +452,210 @@ fn gateway_read_str_array(cur: std.json.Cursor, key: str) -> Vec<str> {
 
 fn gateway_parse_config_json(
     raw: str,
-) -> (bool, bool, Vec<str>, Vec<str>) {
+) -> Result<(bool, bool, Vec<str>, Vec<str>), str> {
     let tg_enabled = false
     let dc_enabled = false
     let tg_allowed: Vec<str> = []
     let dc_allowed: Vec<str> = []
-    let compacted = match (compact_json(raw)) {
-        .Ok(c) => c
-        .Err(_) => { return (tg_enabled, dc_enabled, tg_allowed, dc_allowed) }
-    }
+    let compacted = compact_json(raw)?
     let cursor = std.json.Cursor.new(compacted)
     let gw_opt = cursor.opt_field("gateways") catch {
-        std.json.Bad { .. } => { return (tg_enabled, dc_enabled, tg_allowed, dc_allowed) }
+        std.json.Bad { .. } => { return .Err("Invalid \"gateways\" field in config.yml.") }
     }
     let gw_cur = match (gw_opt) {
         .Some(c) => c
-        .None => { return (tg_enabled, dc_enabled, tg_allowed, dc_allowed) }
+        .None => { return .Ok((tg_enabled, dc_enabled, tg_allowed, dc_allowed)) }
     }
-    let tg_opt = gw_cur.opt_field("telegram") catch { std.json.Bad { .. } => .None }
+    let gw_kind = gw_cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"gateways\" object in config.yml.") }
+    }
+    match (gw_kind) {
+        .Object => {}
+        _ => { return .Err("Field \"gateways\" in config.yml must be an object.") }
+    }
+    let tg_opt = gw_cur.opt_field("telegram") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"gateways.telegram\" field in config.yml.") }
+    }
     if (tg_opt is .Some(tg_cur)) {
-        let tg_en_opt = tg_cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }
+        let tg_en_opt = tg_cur.opt_bool("enabled") catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"gateways.telegram.enabled\" in config.yml.") }
+        }
         if (tg_en_opt is .Some(b)) {
             tg_enabled = b
         }
         tg_allowed = gateway_read_str_array(tg_cur, "allowedChatIds")
     }
-    let dc_opt = gw_cur.opt_field("discord") catch { std.json.Bad { .. } => .None }
+    let dc_opt = gw_cur.opt_field("discord") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"gateways.discord\" field in config.yml.") }
+    }
     if (dc_opt is .Some(dc_cur)) {
-        let dc_en_opt = dc_cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }
+        let dc_en_opt = dc_cur.opt_bool("enabled") catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"gateways.discord.enabled\" in config.yml.") }
+        }
         if (dc_en_opt is .Some(b)) {
             dc_enabled = b
         }
         dc_allowed = gateway_read_str_array(dc_cur, "allowedChannelIds")
     }
-    (tg_enabled, dc_enabled, tg_allowed, dc_allowed)
+    .Ok((tg_enabled, dc_enabled, tg_allowed, dc_allowed))
+}
+
+fn gateway_unquote_yaml_scalar(raw: str) -> str {
+    let t = raw.trim()
+    if (t.len() >= 2 && ((t.byte(0) == '"' && t.byte(t.len() - 1) == '"') || (t.byte(0) == '\'' && t.byte(t.len() - 1) == '\''))) {
+        t[1..t.len() - 1].trim()
+    } else {
+        t.clone()
+    }
+}
+
+fn gateway_parse_yaml_inline_list(raw: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let t = raw.trim()
+    if (!t.starts_with("[") || !t.ends_with("]")) {
+        return .Err("Expected YAML inline list.")
+    }
+    let inner = t[1..t.len() - 1].trim()
+    if (inner.is_empty()) {
+        return .Ok(out)
+    }
+    let parts = inner.split(",")
+    let i: u64 = 0
+    while (i < parts.len()) {
+        let item = gateway_unquote_yaml_scalar(parts[i])
+        if (!item.is_empty()) {
+            out.push(item)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+fn gateway_parse_config_yaml(
+    raw: str,
+) -> Result<(bool, bool, Vec<str>, Vec<str>), str> {
+    let tg_enabled = false
+    let dc_enabled = false
+    let tg_allowed: Vec<str> = []
+    let dc_allowed: Vec<str> = []
+    let normalized = raw.replace("\r\n", "\n")
+    let lines = normalized.split("\n")
+
+    // state: 0=outside, 1=in gateways, 2=in telegram, 3=in discord, 4=in tg allowedChatIds, 5=in dc allowedChannelIds
+    let state: u64 = 0
+    let gw_indent: u64 = 0
+    let sub_indent: u64 = 0
+    let list_indent: u64 = 0
+    let saw_gateways = false
+
+    let idx: u64 = 0
+    while (idx < lines.len()) {
+        let line_no = idx + 1
+        let no_comment = mc_yaml_strip_comment(lines[idx])
+        if (no_comment.trim().is_empty()) {
+            idx += 1
+            continue
+        }
+        let indent = mc_yaml_count_indent(no_comment, line_no)?
+        let content = no_comment[indent..no_comment.len()].trim()
+        if (content == "---" || content == "...") {
+            idx += 1
+            continue
+        }
+
+        if (state == 4 || state == 5) {
+            if (indent > list_indent && content.starts_with("-")) {
+                let item = gateway_unquote_yaml_scalar(content[1..content.len()])
+                if (!item.is_empty()) {
+                    if (state == 4) {
+                        tg_allowed.push(item)
+                    } else {
+                        dc_allowed.push(item)
+                    }
+                }
+                idx += 1
+                continue
+            }
+            if (indent > list_indent && !content.starts_with("-")) {
+                return .Err("Malformed YAML list in gateways (line ${line_no}).")
+            }
+            state = if (state == 4) { 2 } else { 3 }
+        }
+
+        if (state == 2 || state == 3) {
+            if (indent > sub_indent) {
+                let (k, v_raw) = mc_yaml_split_kv(content, line_no)?
+                if (k == "enabled") {
+                    let s = match (mc_yaml_parse_scalar(v_raw, line_no)?) {
+                        .Some(val) => val
+                        .None => { return .Err("Missing value for gateways enabled (line ${line_no}).") }
+                    }
+                    let b = mc_parse_bool(s)?
+                    if (state == 2) { tg_enabled = b } else { dc_enabled = b }
+                } else if (state == 2 && k == "allowedChatIds") {
+                    if (v_raw.trim().is_empty()) {
+                        list_indent = indent
+                        state = 4
+                    } else {
+                        tg_allowed = gateway_parse_yaml_inline_list(v_raw)?
+                    }
+                } else if (state == 3 && k == "allowedChannelIds") {
+                    if (v_raw.trim().is_empty()) {
+                        list_indent = indent
+                        state = 5
+                    } else {
+                        dc_allowed = gateway_parse_yaml_inline_list(v_raw)?
+                    }
+                }
+                idx += 1
+                continue
+            }
+            state = 1
+        }
+
+        if (state == 1) {
+            if (indent > gw_indent) {
+                let (k, v_raw) = mc_yaml_split_kv(content, line_no)?
+                if (!v_raw.trim().is_empty()) {
+                    return .Err("Malformed YAML in gateways.${k} (line ${line_no}): expected mapping.")
+                }
+                if (k == "telegram") {
+                    sub_indent = indent
+                    state = 2
+                } else if (k == "discord") {
+                    sub_indent = indent
+                    state = 3
+                }
+                idx += 1
+                continue
+            }
+            state = 0
+        }
+
+        if (indent == 0 && content.starts_with("gateways:")) {
+            let (_, v_raw) = mc_yaml_split_kv(content, line_no)?
+            if (!v_raw.trim().is_empty()) {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): \"gateways\" must be a mapping.")
+            }
+            saw_gateways = true
+            gw_indent = indent
+            state = 1
+        }
+        idx += 1
+    }
+
+    if (!saw_gateways) {
+        return .Ok((false, false, [], []))
+    }
+    .Ok((tg_enabled, dc_enabled, tg_allowed, dc_allowed))
+}
+
+fn gateway_parse_config_any(raw: str) -> Result<(bool, bool, Vec<str>, Vec<str>), str> {
+    if (raw.trim().starts_with("{")) {
+        gateway_parse_config_json(raw)
+    } else {
+        gateway_parse_config_yaml(raw)
+    }
 }
 
 pub fn load_gateway_auth_config(milo_home: str) -> GatewayAuthConfig needs { std.sys.Fs, std.sys.Env } {
@@ -466,12 +682,24 @@ pub fn load_gateway_auth_config(milo_home: str) -> GatewayAuthConfig needs { std
     if (!milo_home.trim().is_empty()) {
         let cfg_path = milo_config_path(milo_home)
         if (read_optional_regular_text(cfg_path, GATEWAY_MAX_AUTH_BYTES) is .Ok(.Some(raw))) {
-            if (raw.trim().starts_with("{")) {
-                let (cfg_tg_en, cfg_dc_en, cfg_tg_allow, cfg_dc_allow) = gateway_parse_config_json(raw)
-                tg_enabled = cfg_tg_en || tg_token is .Some(_)
-                dc_enabled = cfg_dc_en || dc_token is .Some(_)
-                tg_allowed = cfg_tg_allow
-                dc_allowed = cfg_dc_allow
+            match (gateway_parse_config_any(raw)) {
+                .Ok((cfg_tg_en, cfg_dc_en, cfg_tg_allow, cfg_dc_allow)) => {
+                    tg_enabled = cfg_tg_en || tg_token is .Some(_)
+                    dc_enabled = cfg_dc_en || dc_token is .Some(_)
+                    tg_allowed = cfg_tg_allow
+                    dc_allowed = cfg_dc_allow
+                }
+                .Err(_) => {
+                    // Fail closed if gateways config cannot be parsed.
+                    return GatewayAuthConfig {
+                        telegram_token: .None,
+                        discord_token: .None,
+                        telegram_enabled: false,
+                        discord_enabled: false,
+                        telegram_allowed_chats: [],
+                        discord_allowed_channels: [],
+                    }
+                }
             }
         }
     }
@@ -513,10 +741,15 @@ pub fn format_gateways_settings_json(milo_home: str) -> str needs { std.sys.Fs }
     if (!milo_home.trim().is_empty()) {
         let cfg_path = milo_config_path(milo_home)
         if (read_optional_regular_text(cfg_path, GATEWAY_MAX_AUTH_BYTES) is .Ok(.Some(raw))) {
-            if (raw.trim().starts_with("{")) {
-                let (cfg_tg_en, cfg_dc_en, _, _) = gateway_parse_config_json(raw)
-                tg_en = cfg_tg_en || tg_conf
-                dc_en = cfg_dc_en || dc_conf
+            match (gateway_parse_config_any(raw)) {
+                .Ok((cfg_tg_en, cfg_dc_en, _, _)) => {
+                    tg_en = cfg_tg_en || tg_conf
+                    dc_en = cfg_dc_en || dc_conf
+                }
+                .Err(_) => {
+                    tg_en = false
+                    dc_en = false
+                }
             }
         }
     }
@@ -1139,6 +1372,38 @@ fn gateway_run_round_curl(
     .Ok(finalize_native_http_outcome(decoder.status_code, decoder, mut pstate, reply_buf, mut tool_calls, false))
 }
 
+fn gateway_check_tool_permission(
+    gw_cfg: NativeConfig,
+    perm_store: PermissionStore,
+    call: ToolCall,
+) -> Result<(), ToolExecutionResult> {
+    if (check_native_tool_enabled(gw_cfg.tools, call.name) is .Some(err_msg)) {
+        return .Err(ToolExecutionResult { content: err_msg, is_error: true })
+    }
+    if (check_tool_object_args(call.raw_args) is .Err(err_msg)) {
+        return .Err(ToolExecutionResult { content: err_msg, is_error: true })
+    }
+    match (evaluate_permission(gw_cfg.permission_mode, perm_store, call.name, call.raw_args, gw_cfg.tools.root)) {
+        .Allow => .Ok(())
+        .Deny { reason } => .Err(ToolExecutionResult { content: "Permission denied: ${reason}", is_error: true })
+        .Ask { request } => .Err(ToolExecutionResult {
+            content: "Permission denied: gateway cannot interactively approve \"${request.summary}\".",
+            is_error: true,
+        })
+    }
+}
+
+fn gateway_authorize_and_execute_tool(
+    gw_cfg: NativeConfig,
+    perm_store: PermissionStore,
+    call: ToolCall,
+) -> ToolExecutionResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    match (gateway_check_tool_permission(gw_cfg, perm_store, call)) {
+        .Ok(()) => execute_native_tool(gw_cfg.tools, call.name, call.raw_args)
+        .Err(denied) => denied
+    }
+}
+
 pub fn gateway_process_message(
     base_config: NativeConfig,
     msg: GatewayInboundMessage,
@@ -1187,6 +1452,7 @@ pub fn gateway_process_message(
 
     let pool = new_native_http_pool()
     defer native_http_pool_close(move pool)
+    let perm_store = new_permission_store()
 
     let step: u64 = 0
     while (step < GATEWAY_MAX_AGENT_STEPS) {
@@ -1226,10 +1492,7 @@ pub fn gateway_process_message(
         let ci: u64 = 0
         while (ci < calls.len()) {
             let call = calls[ci]
-            let exec_res = match (check_native_tool_enabled(gw_cfg.tools, call.name)) {
-                .Some(err_msg) => ToolExecutionResult { content: err_msg, is_error: true }
-                .None => execute_native_tool(gw_cfg.tools, call.name, call.raw_args)
-            }
+            let exec_res = gateway_authorize_and_execute_tool(gw_cfg, perm_store, call)
             results.push(ToolResult {
                 id: call.id.clone(),
                 name: call.name.clone(),

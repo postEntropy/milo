@@ -182,3 +182,81 @@ test "parses gateway cli arguments and rejects unknown gateway" {
         _ => { assert false }
     }
 }
+
+test "preserves gateways.web and stores string values in auth.json" {
+    provide { std.sys.MemFs } {
+        let home = "/milo-gw-str-format"
+        std.sys.Fs.make_dir_all(home) catch { _ => { assert false } }
+        let seed = "{\"gateways\":{\"web\":\"web-secret-tok\",\"discord\":{\"botToken\":\"legacy-dc-tok\"}}}"
+        std.sys.Fs.write_atomic("${home}/auth.json", std.bytes.of_str(seed).view_of()) catch { _ => { assert false } }
+
+        assert save_gateway_token(home, "telegram", "tg-str-tok") is .Ok(())
+        let .Ok(.Some(raw)) = read_optional_regular_text("${home}/auth.json", GATEWAY_MAX_AUTH_BYTES) else { assert false }
+        assert raw.contains("\"web\":\"web-secret-tok\"")
+        assert raw.contains("\"telegram\":\"tg-str-tok\"")
+        assert raw.contains("\"discord\":\"legacy-dc-tok\"")
+        assert !raw.contains("\"botToken\"")
+
+        let .Ok((tg, dc)) = load_gateway_tokens_from_auth(home) else { assert false }
+        assert tg is .Some("tg-str-tok")
+        assert dc is .Some("legacy-dc-tok")
+
+        assert remove_gateway_token(home, "telegram") is .Ok(true)
+        let .Ok(.Some(after_rm)) = read_optional_regular_text("${home}/auth.json", GATEWAY_MAX_AUTH_BYTES) else { assert false }
+        assert after_rm.contains("\"web\":\"web-secret-tok\"")
+        assert after_rm.contains("\"discord\":\"legacy-dc-tok\"")
+        assert !after_rm.contains("tg-str-tok")
+    }
+}
+
+test "parses YAML gateway allowlists and fails closed on malformed YAML" {
+    let yaml_cfg = "provider: openai\ngateways:\n  telegram:\n    enabled: true\n    allowedChatIds:\n      - \"111\"\n      - \"222\"\n  discord:\n    enabled: true\n    allowedChannelIds: [\"333\", \"444\"]\n"
+    let .Ok((tg_en, dc_en, tg_allow, dc_allow)) = gateway_parse_config_any(yaml_cfg) else { assert false }
+    assert tg_en
+    assert dc_en
+    assert tg_allow.len() == 2
+    assert gateway_is_allowed_id(tg_allow.view_of(), "111")
+    assert !gateway_is_allowed_id(tg_allow.view_of(), "999")
+    assert dc_allow.len() == 2
+    assert gateway_is_allowed_id(dc_allow.view_of(), "333")
+    assert !gateway_is_allowed_id(dc_allow.view_of(), "888")
+
+    // Malformed gateways section must return Err so load_gateway_auth_config fails closed.
+    let bad_yaml = "provider: openai\ngateways: broken\n"
+    assert gateway_parse_config_any(bad_yaml) is .Err(_)
+}
+
+test "denies mutating gateway tool calls in ask mode and invalid json args" {
+    let cfg = make_settings_test_config("/milo-gw-perm-test", "/milo-gw-perm-test/sessions")
+    cfg.permission_mode = .Ask
+    cfg.tools.allow_write_file = true
+    cfg.tools.allow_shell_command = true
+    cfg.tools.root = "/milo-gw-perm-test"
+    let perm_store = new_permission_store()
+
+    let write_call = ToolCall {
+        id: "call_1",
+        name: "write_file",
+        raw_args: "{\"path\":\"a.txt\",\"content\":\"hi\"}",
+    }
+    let .Err(write_res) = gateway_check_tool_permission(cfg, perm_store, write_call) else { assert false }
+    assert write_res.is_error
+    assert write_res.content.contains("Permission denied")
+
+    let shell_call = ToolCall {
+        id: "call_2",
+        name: "shell_command",
+        raw_args: "{\"command\":\"echo hi\"}",
+    }
+    let .Err(shell_res) = gateway_check_tool_permission(cfg, perm_store, shell_call) else { assert false }
+    assert shell_res.is_error
+    assert shell_res.content.contains("Permission denied")
+
+    let bad_args_call = ToolCall {
+        id: "call_3",
+        name: "write_file",
+        raw_args: "not-json",
+    }
+    let .Err(bad_res) = gateway_check_tool_permission(cfg, perm_store, bad_args_call) else { assert false }
+    assert bad_res.is_error
+}

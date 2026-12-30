@@ -215,9 +215,13 @@ test "google tools do not require root and send always asks" {
     assert evaluate_permission(.Ask, store, "drive_read", "{\"id\":\"f1\"}", "") is .Allow
 
     assert evaluate_permission(.Ask, store, "gmail_modify", "{\"id\":\"m1\",\"op\":\"archive\"}", "") is .Ask { .. }
-    assert evaluate_permission(.Auto, store, "gmail_modify", "{\"id\":\"m1\",\"op\":\"archive\"}", "") is .Allow
+    assert evaluate_permission(.Auto, store, "gmail_modify", "{\"id\":\"m1\",\"op\":\"archive\"}", "") is .Ask { .. }
+    assert evaluate_permission(.Yolo, store, "gmail_modify", "{\"id\":\"m1\",\"op\":\"archive\"}", "") is .Allow
     assert evaluate_permission(.Ask, store, "gmail_draft", "{\"to\":\"a@b.com\",\"subject\":\"Hi\",\"body\":\"Hello\"}", "") is .Ask { .. }
+    assert evaluate_permission(.Auto, store, "gmail_draft", "{\"to\":\"a@b.com\",\"subject\":\"Hi\",\"body\":\"Hello\"}", "") is .Ask { .. }
+    assert evaluate_permission(.Ask, store, "mail_labels", "{\"action\":\"list\"}", "") is .Allow
     assert evaluate_permission(.Ask, store, "mail_labels", "{\"action\":\"create\",\"name\":\"News\",\"color\":\"sky\"}", "") is .Ask { .. }
+    assert evaluate_permission(.Auto, store, "mail_labels", "{\"action\":\"create\",\"name\":\"News\",\"color\":\"sky\"}", "") is .Ask { .. }
 
     let send_dec = evaluate_permission(.Auto, store, "gmail_send", "{\"to\":\"ana@example.com\",\"subject\":\"Invoice\",\"body\":\"Please review the attached total.\"}", "")
     assert send_dec is .Ask { .. }
@@ -227,5 +231,37 @@ test "google tools do not require root and send always asks" {
         assert request.summary.contains("ana@example.com")
         assert request.summary.contains("Invoice")
         assert request.summary.contains("Please review the attached total.")
+    }
+}
+
+test "mail_labels requires modify grant for mutating actions while list stays read-only" {
+    provide { std.sys.MemFs } {
+        let home = "/milo-labels-grant-test"
+        std.sys.Fs.make_dir_all(home) catch { std.sys.IoError { .. } => { assert false } }
+
+        // Not connected: list works, mutating actions fail naming modify grant.
+        let list_ok = exec_mail_labels(home, "{\"action\":\"list\"}")
+        assert !list_ok.is_error
+        let create_no_acct = exec_mail_labels(home, "{\"action\":\"create\",\"name\":\"News\",\"color\":\"sky\"}")
+        assert create_no_acct.is_error
+        assert create_no_acct.content.contains("modify")
+
+        // Connected with Read only (access: "none"): mutating actions rejected.
+        let auth_ro = "{\"google\":{\"email\":\"me@example.com\",\"access\":\"none\",\"accessToken\":\"t\",\"refreshToken\":\"r\"}}"
+        std.sys.write_text("${home}/auth.json", auth_ro) catch { std.sys.IoError { .. } => { assert false } }
+        let create_denied = exec_mail_labels(home, "{\"action\":\"create\",\"name\":\"News\",\"color\":\"sky\"}")
+        assert create_denied.is_error
+        assert create_denied.content.contains("modify")
+        let delete_denied = exec_mail_labels(home, "{\"action\":\"delete\",\"id\":\"lbl_1\"}")
+        assert delete_denied.is_error
+        let assign_denied = exec_mail_labels(home, "{\"action\":\"assign\",\"id\":\"m1\",\"label\":\"News\",\"on\":true}")
+        assert assign_denied.is_error
+
+        // Connected with Modify grant: create succeeds.
+        let auth_mod = "{\"google\":{\"email\":\"me@example.com\",\"access\":\"modify\",\"accessToken\":\"t\",\"refreshToken\":\"r\"}}"
+        std.sys.write_text("${home}/auth.json", auth_mod) catch { std.sys.IoError { .. } => { assert false } }
+        let create_ok = exec_mail_labels(home, "{\"action\":\"create\",\"name\":\"News\",\"color\":\"sky\"}")
+        assert !create_ok.is_error
+        assert create_ok.content.contains("News")
     }
 }

@@ -1866,6 +1866,19 @@ pub fn exec_mail_labels(milo_home: str, raw_args: str) -> ToolExecutionResult ne
         }
         ToolExecutionResult { content: std.text.join(lines, "\n"), is_error: false }
     } else if (action == "create") {
+        let acct = match (load_google_account(milo_home, .None)) {
+            .Ok(.Some(a)) => a
+            .Ok(.None) => {
+                return ToolExecutionResult {
+                    content: "Google is not connected — creating mail labels requires the modify grant. Run `milo google connect --access modify` first.",
+                    is_error: true,
+                }
+            }
+            .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+        }
+        if (google_require_grant(acct.access, .Modify, acct.name) is .Some(msg)) {
+            return ToolExecutionResult { content: msg, is_error: true }
+        }
         let name = (cursor.opt_str("name") catch { std.json.Bad { .. } => .None }).unwrap_or("")
         let color = (cursor.opt_str("color") catch { std.json.Bad { .. } => .None }).unwrap_or("")
         match (mail_label_create(milo_home, name, color)) {
@@ -1873,12 +1886,38 @@ pub fn exec_mail_labels(milo_home: str, raw_args: str) -> ToolExecutionResult ne
             .Err(err) => ToolExecutionResult { content: err, is_error: true }
         }
     } else if (action == "delete") {
+        let acct = match (load_google_account(milo_home, .None)) {
+            .Ok(.Some(a)) => a
+            .Ok(.None) => {
+                return ToolExecutionResult {
+                    content: "Google is not connected — deleting mail labels requires the modify grant. Run `milo google connect --access modify` first.",
+                    is_error: true,
+                }
+            }
+            .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+        }
+        if (google_require_grant(acct.access, .Modify, acct.name) is .Some(msg)) {
+            return ToolExecutionResult { content: msg, is_error: true }
+        }
         let id = (cursor.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
         match (mail_label_delete(milo_home, id)) {
             .Ok(store) => ToolExecutionResult { content: "Deleted label \"${id.trim()}\" (${store.labels.len()} remaining).", is_error: false }
             .Err(err) => ToolExecutionResult { content: err, is_error: true }
         }
     } else if (action == "assign") {
+        let acct = match (load_google_account(milo_home, .None)) {
+            .Ok(.Some(a)) => a
+            .Ok(.None) => {
+                return ToolExecutionResult {
+                    content: "Google is not connected — assigning mail labels requires the modify grant. Run `milo google connect --access modify` first.",
+                    is_error: true,
+                }
+            }
+            .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+        }
+        if (google_require_grant(acct.access, .Modify, acct.name) is .Some(msg)) {
+            return ToolExecutionResult { content: msg, is_error: true }
+        }
         let id = (cursor.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
         let label = (cursor.opt_str("label") catch { std.json.Bad { .. } => .None }).unwrap_or("")
         let on = (cursor.opt_bool("on") catch { std.json.Bad { .. } => .None }).unwrap_or(true)
