@@ -21,6 +21,10 @@ pub enum KeyEvent {
     CtrlU
     CtrlK
     CtrlW
+    CtrlT
+    CtrlY
+    MouseWheelUp
+    MouseWheelDown
     Escape
 }
 
@@ -43,6 +47,16 @@ fn is_csi_final(b: u8) -> bool {
 }
 
 fn decode_csi_final(final_byte: u8, param: str) -> Option<KeyEvent> {
+    if (param.starts_with("<") && (final_byte == 'M' || final_byte == 'm')) {
+        if (final_byte == 'M') {
+            if (param.starts_with("<64;")) {
+                return .Some(.MouseWheelUp)
+            } else if (param.starts_with("<65;")) {
+                return .Some(.MouseWheelDown)
+            }
+        }
+        return .None
+    }
     match (final_byte) {
         'A' => .Some(.Up)
         'B' => .Some(.Down)
@@ -100,6 +114,12 @@ pub fn decode_keys(mut pending: std.bytes.Bytes, flush_lone_esc: bool) -> Vec<Ke
             i += 1
         } else if (b == 23) {
             events.push(.CtrlW)
+            i += 1
+        } else if (b == 20) {
+            events.push(.CtrlT)
+            i += 1
+        } else if (b == 25) {
+            events.push(.CtrlY)
             i += 1
         } else if (b == 127 || b == 8) {
             events.push(.Backspace)

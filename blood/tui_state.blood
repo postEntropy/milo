@@ -1,9 +1,18 @@
 namespace milo_blood
 
 @derive(Copy)
+pub enum PickerKind {
+    Sessions
+    Model
+    Folder
+    Settings
+}
+
+@derive(Copy)
 pub enum TranscriptKind {
     User
     Assistant
+    Thinking
     Tool
     Error
     Info
@@ -20,6 +29,13 @@ pub enum TuiAction {
     SendPrompt { prompt: str }
     ListSessions
     SelectSession { id: str }
+    OpenModelPicker
+    SelectModel { provider: str, model: str }
+    OpenFolderPicker
+    SelectFolder { path: str }
+    OpenSettingsPicker
+    ApplySetting { key: str }
+    CopyLastReply
     AbortTurn
     Exit
 }
@@ -31,6 +47,7 @@ pub struct TuiState {
     model: str
     effort: str
     mode: str
+    cwd: str
     cols: u64
     rows: u64
     items: Vec<TranscriptItem>
@@ -41,13 +58,17 @@ pub struct TuiState {
     history_draft: str
     busy: bool
     active_assistant_index: Option<u64>
+    active_thinking_index: Option<u64>
     active_tool: Option<str>
+    show_thinking: bool
+    computer_use_enabled: bool
     status_note: str
     exit_armed: bool
     pending_clear: bool
     use_color: bool
     viewport: ScrollViewport
     picker: Option<PickerState>
+    picker_kind: PickerKind
 }
 
 pub fn new_tui_state(session_id: str, backend: str, cols: u64, rows: u64) -> TuiState {
@@ -60,6 +81,7 @@ pub fn new_tui_state(session_id: str, backend: str, cols: u64, rows: u64) -> Tui
         model: "",
         effort: "",
         mode: "ask",
+        cwd: "",
         cols: safe_cols,
         rows: safe_rows,
         items: [],
@@ -70,13 +92,17 @@ pub fn new_tui_state(session_id: str, backend: str, cols: u64, rows: u64) -> Tui
         history_draft: "",
         busy: false,
         active_assistant_index: .None,
+        active_thinking_index: .None,
         active_tool: .None,
+        show_thinking: false,
+        computer_use_enabled: false,
         status_note: "",
         exit_armed: false,
         pending_clear: false,
         use_color: true,
         viewport: new_scroll_viewport(),
         picker: .None,
+        picker_kind: .Sessions,
     }
 }
 
@@ -269,12 +295,87 @@ pub fn push_item(mut state: TuiState, move kind: TranscriptKind, text: str) {
     state.items.push(TranscriptItem { kind, text: text.clone() })
 }
 
+pub fn tui_append_reasoning(mut state: TuiState, delta: str) {
+    if (delta.is_empty()) {
+        return
+    }
+    state.active_tool = .None
+    match (state.active_thinking_index) {
+        .Some(idx) => {
+            if (idx < state.items.len()) {
+                let cur = state.items[idx].text.clone()
+                cur.push(delta)
+                state.items[idx].text = cur
+            }
+        }
+        .None => {
+            let idx = state.items.len()
+            state.items.push(TranscriptItem { kind: .Thinking, text: delta.clone() })
+            state.active_thinking_index = .Some(idx)
+        }
+    }
+}
+
+pub fn build_settings_picker(state: TuiState) -> PickerState {
+    let cur_mode = if (state.mode.is_empty()) { "ask" } else { state.mode.clone() }
+    let mode_label = match (parse_permission_mode(cur_mode)) {
+        .Ok(pm) => permission_mode_label(pm)
+        .Err(_) => cur_mode.clone()
+    }
+    let effort_label = if (state.effort.is_empty()) { "default" } else { state.effort.clone() }
+    let thinking_label = if (state.show_thinking) { "expanded" } else { "collapsed" }
+    let computer_label = if (state.computer_use_enabled) { "on" } else { "off" }
+    let items: Vec<PickerItem> = [
+        PickerItem {
+            id: "mode",
+            label: "Permission mode",
+            detail: "${mode_label} (${cur_mode})",
+            disabled: false,
+            active: false,
+        },
+        PickerItem {
+            id: "effort",
+            label: "Reasoning effort",
+            detail: effort_label,
+            disabled: false,
+            active: false,
+        },
+        PickerItem {
+            id: "thinking",
+            label: "Thinking display",
+            detail: thinking_label,
+            disabled: false,
+            active: state.show_thinking,
+        },
+        PickerItem {
+            id: "computer_use",
+            label: "Computer Use",
+            detail: computer_label,
+            disabled: false,
+            active: state.computer_use_enabled,
+        },
+    ]
+    new_picker("Settings", items)
+}
+
+fn split_model_picker_id(id: str, fallback_provider: str) -> (str, str) {
+    let i: u64 = 0
+    while (i < id.len()) {
+        if (id.byte(i) == '\t') {
+            return (id[0..i].clone(), id[i + 1..id.len()].clone())
+        }
+        i += 1
+    }
+    (fallback_provider.clone(), id.clone())
+}
+
 pub fn tui_handle_event(mut state: TuiState, event: TuiEvent) {
     match (event) {
         .Session { id } => { state.session_id = id.clone() }
         .Ignore => {}
         .TextDelta { delta } => {
             state.active_tool = .None
+            state.active_thinking_index = .None
             match (state.active_assistant_index) {
                 .Some(idx) => {
                     if (idx < state.items.len()) {
@@ -292,6 +393,7 @@ pub fn tui_handle_event(mut state: TuiState, event: TuiEvent) {
         }
         .ToolStart { name } => {
             state.active_assistant_index = .None
+            state.active_thinking_index = .None
             state.active_tool = .Some(name.clone())
             state.items.push(TranscriptItem { kind: .Tool, text: name.clone() })
         }
@@ -310,11 +412,13 @@ pub fn tui_handle_event(mut state: TuiState, event: TuiEvent) {
         .Error { message } => {
             state.active_tool = .None
             state.active_assistant_index = .None
+            state.active_thinking_index = .None
             state.items.push(TranscriptItem { kind: .Error, text: message.clone() })
         }
         .Aborted => {
             state.active_tool = .None
             state.active_assistant_index = .None
+            state.active_thinking_index = .None
             state.items.push(TranscriptItem { kind: .Info, text: "Turn interrupted." })
         }
         .Verification { ok, text } => {
@@ -326,9 +430,11 @@ pub fn tui_handle_event(mut state: TuiState, event: TuiEvent) {
         .TurnEnd { .. } => {
             state.active_tool = .None
             state.active_assistant_index = .None
+            state.active_thinking_index = .None
         }
         .Done { pause_message, .. } => {
             state.active_tool = .None
+            state.active_thinking_index = .None
             if (!pause_message.is_empty()) {
                 state.items.push(TranscriptItem { kind: .Info, text: pause_message.clone() })
             }
@@ -340,12 +446,26 @@ pub fn tui_finish_turn(mut state: TuiState) {
     state.busy = false
     state.active_tool = .None
     state.active_assistant_index = .None
+    state.active_thinking_index = .None
 }
 
 pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
     if (state.busy) {
         return match (key) {
             .CtrlC => .AbortTurn
+            .CtrlT => {
+                state.show_thinking = !state.show_thinking
+                state.status_note = if (state.show_thinking) { "Thinking expanded" } else { "Thinking collapsed" }
+                .Redraw
+            }
+            .MouseWheelUp => {
+                scroll_up(mut state.viewport, 3)
+                .Redraw
+            }
+            .MouseWheelDown => {
+                scroll_down(mut state.viewport, 3)
+                .Redraw
+            }
             .PageUp => {
                 let body_rows = if (state.rows > 3) { state.rows - 3 } else { 1 }
                 scroll_page_up(mut state.viewport, body_rows)
@@ -374,7 +494,15 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             }
             .Selected { id } => {
                 state.picker = .None
-                .SelectSession { id }
+                match (state.picker_kind) {
+                    .Sessions => .SelectSession { id }
+                    .Model => {
+                        let (provider, model) = split_model_picker_id(id, state.provider)
+                        .SelectModel { provider, model }
+                    }
+                    .Folder => .SelectFolder { path: id }
+                    .Settings => .ApplySetting { key: id }
+                }
             }
         }
     }
@@ -446,20 +574,26 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             if (trimmed == "/model" || trimmed.starts_with("/model ")) {
                 let arg = if (trimmed.len() > 6) { trimmed[6..trimmed.len()].trim() } else { "" }
                 if (arg.is_empty()) {
-                    let prov = if (state.provider.is_empty()) { "(native)" } else { state.provider.clone() }
-                    let model = if (state.model.is_empty()) { "(unset)" } else { state.model.clone() }
-                    state.items.push(TranscriptItem {
-                        kind: .Info,
-                        text: "Model: ${model} · Provider: ${prov}. Use /model <name> to change it.",
-                    })
+                    return .OpenModelPicker
                 } else {
                     state.model = arg.clone()
                     state.items.push(TranscriptItem {
                         kind: .Info,
                         text: "Model set to ${arg}.",
                     })
+                    return .Redraw
                 }
-                return .Redraw
+            }
+            if (trimmed == "/folder" || trimmed.starts_with("/folder ")) {
+                let arg = if (trimmed.len() > 7) { trimmed[7..trimmed.len()].trim() } else { "" }
+                if (arg.is_empty()) {
+                    return .OpenFolderPicker
+                } else {
+                    return .SelectFolder { path: arg }
+                }
+            }
+            if (trimmed == "/settings") {
+                return .OpenSettingsPicker
             }
             if (trimmed == "/effort" || trimmed.starts_with("/effort ")) {
                 let arg = if (trimmed.len() > 7) { trimmed[7..trimmed.len()].trim() } else { "" }
@@ -519,7 +653,7 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             if (trimmed == "/help") {
                 state.items.push(TranscriptItem {
                     kind: .Info,
-                    text: "Commands: /help, /status, /model [name], /effort [low|medium|high], /mode [ask|auto|yolo], /sessions, /new, /clear, /exit (or /quit). Keys: arrows edit/history, PageUp/PageDown scroll, Ctrl+A/E/U/K/W, Ctrl+C interrupt or exit, Ctrl+D exit.",
+                    text: "Commands: /model, /folder, /settings, /sessions, /effort, /mode, /status, /new, /clear, /exit, /help. Keys: Ctrl+T (toggle thinking), Ctrl+Y (copy last reply), mouse wheel / PageUp / PageDown scroll, Ctrl+A/E/U/K/W edit, Ctrl+C interrupt or exit, Ctrl+D exit.",
                 })
                 return .Redraw
             }
@@ -528,6 +662,7 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             scroll_to_bottom(mut state.viewport)
             state.busy = true
             state.active_assistant_index = .None
+            state.active_thinking_index = .None
             state.active_tool = .None
             .SendPrompt { prompt: trimmed }
         }
@@ -583,6 +718,22 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
         }
         .CtrlW => {
             input_kill_word_back(mut state)
+            .Redraw
+        }
+        .CtrlT => {
+            state.show_thinking = !state.show_thinking
+            state.status_note = if (state.show_thinking) { "Thinking expanded" } else { "Thinking collapsed" }
+            .Redraw
+        }
+        .CtrlY => {
+            .CopyLastReply
+        }
+        .MouseWheelUp => {
+            scroll_up(mut state.viewport, 3)
+            .Redraw
+        }
+        .MouseWheelDown => {
+            scroll_down(mut state.viewport, 3)
             .Redraw
         }
         .Escape => {
@@ -790,6 +941,32 @@ fn build_transcript_rows(state: TuiState, content_width: u64) -> Vec<str> {
                     rows.push(row)
                 }
                 rows.push("")
+            }
+            .Thinking => {
+                if (!state.show_thinking) {
+                    let n = char_count(item.text)
+                    let row = "  "
+                    row.push(fg_muted())
+                    row.push(truncate_chars("Thinking (${n} chars) — Ctrl+T to expand", wrap_w))
+                    push_ansi_reset(mut row)
+                    rows.push(row)
+                    rows.push("")
+                } else {
+                    let header = "  "
+                    header.push(fg_muted())
+                    header.push("Thinking (Ctrl+T to collapse):")
+                    push_ansi_reset(mut header)
+                    rows.push(header)
+                    let wrapped = wrap_text(display_text(item.text), wrap_w)
+                    for line in wrapped {
+                        let row = "  "
+                        row.push(fg_muted())
+                        row.push(line)
+                        push_ansi_reset(mut row)
+                        rows.push(row)
+                    }
+                    rows.push("")
+                }
             }
             .Tool => {
                 let row = "  "

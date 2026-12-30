@@ -1444,6 +1444,10 @@ fn apply_tui_provider_events(
                 tui_handle_event(mut state, .TextDelta { delta: delta.clone() })
                 dirty = true
             }
+            .ReasoningDelta { delta } => {
+                tui_append_reasoning(mut state, delta)
+                dirty = true
+            }
             .ToolCall { id, name, raw_args } => {
                 tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
             }
