@@ -504,6 +504,9 @@ fn is_cli_subcommand(name: str) -> bool {
         || name == "log"
         || name == "update"
         || name == "completions"
+        || name == "export"
+        || name == "devices"
+        || name == "trim"
 }
 
 pub fn parse_args(args: [str]) -> Command {

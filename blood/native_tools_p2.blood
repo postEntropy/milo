@@ -1,0 +1,170 @@
+namespace milo_blood
+
+// P2 parity tools backed by existing native Blood stores (zero stubs).
+
+pub fn p2_tool_specs(
+    allow_bot_trigger: bool,
+    allow_read_attachment: bool,
+    allow_send_file: bool,
+) -> Vec<NativeToolSpec> {
+    let specs: Vec<NativeToolSpec> = []
+    if (allow_bot_trigger) {
+        specs.push(NativeToolSpec {
+            kind: .BotTrigger,
+            name: "bot_trigger",
+            description: "List, pause, resume, or delete configured bot triggers.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"pause\",\"resume\",\"delete\"]},\"id\":{\"type\":\"string\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
+        })
+    }
+    if (allow_read_attachment) {
+        specs.push(NativeToolSpec {
+            kind: .ReadAttachment,
+            name: "read_attachment",
+            description: "List uploaded session attachments or read a UTF-8 text attachment under MILO_HOME/uploads.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"read\"]},\"id\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+        })
+    }
+    if (allow_send_file) {
+        specs.push(NativeToolSpec {
+            kind: .SendFile,
+            name: "send_file",
+            description: "Validate a regular file under the workspace root and return its metadata for attachment/sharing.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}",
+        })
+    }
+    specs
+}
+
+pub fn exec_bot_trigger_tool(milo_home: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return ToolExecutionResult { content: "Triggers store is not configured (missing MILO_HOME).", is_error: true }
+    }
+    let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let cur = std.json.Cursor.new(args_text)
+    let action = (cur.opt_str("action") catch { std.json.Bad { .. } => .None }).unwrap_or("list").trim().lower()
+    let id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
+
+    if (action == "list") {
+        let triggers = match (ios_load_triggers(milo_home)) {
+            .Ok(t) => t
+            .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+        }
+        if (triggers.len() == 0) {
+            return ToolExecutionResult { content: "No bot triggers configured.", is_error: false }
+        }
+        let lines: Vec<str> = []
+        for t in triggers {
+            let st = if (t.enabled) { "enabled" } else { "paused" }
+            lines.push("- ${t.id}: \"${t.name}\" [${st}]")
+        }
+        return ToolExecutionResult { content: std.text.join(lines, "\n"), is_error: false }
+    }
+    if (action == "pause" || action == "resume") {
+        if (id.is_empty()) {
+            return ToolExecutionResult { content: "bot_trigger ${action} requires \"id\".", is_error: true }
+        }
+        match (ios_control_trigger(milo_home, id, action)) {
+            .Ok((code, body)) => ToolExecutionResult { content: body, is_error: code >= 400 }
+            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+        }
+    } else if (action == "delete") {
+        if (id.is_empty()) {
+            return ToolExecutionResult { content: "bot_trigger delete requires \"id\".", is_error: true }
+        }
+        match (ios_remove_trigger(milo_home, id)) {
+            .Ok((code, body)) => ToolExecutionResult { content: body, is_error: code >= 400 }
+            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+        }
+    } else {
+        ToolExecutionResult {
+            content: "Invalid bot_trigger action \"${action}\". Valid values: list, pause, resume, delete.",
+            is_error: true,
+        }
+    }
+}
+
+pub fn exec_read_attachment_tool(milo_home: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return ToolExecutionResult { content: "Uploads directory is not configured (missing MILO_HOME).", is_error: true }
+    }
+    let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let cur = std.json.Cursor.new(args_text)
+    let action = (cur.opt_str("action") catch { std.json.Bad { .. } => .None }).unwrap_or("list").trim().lower()
+    let id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
+    let dir = "${mc_strip_trailing_slashes(milo_home.trim())}/uploads"
+
+    if (action == "list") {
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => { return ToolExecutionResult { content: "No uploaded attachments.", is_error: false } }
+        }
+        if (entries.len() == 0) {
+            return ToolExecutionResult { content: "No uploaded attachments.", is_error: false }
+        }
+        let lines: Vec<str> = []
+        for e in entries {
+            lines.push("- ${e.name}")
+        }
+        return ToolExecutionResult { content: std.text.join(lines, "\n"), is_error: false }
+    }
+    if (action == "read") {
+        if (!is_valid_upload_id(id)) {
+            return ToolExecutionResult { content: "Invalid attachment id \"${id}\".", is_error: true }
+        }
+        let path = "${dir}/${id}"
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, NATIVE_MAX_FILE_BYTES) catch {
+            err => { return ToolExecutionResult { content: "Failed to read attachment \"${id}\": ${format_fs_error(err)}.", is_error: true } }
+        }
+        let text = std.text.from_utf8_lossy(data.view_of())
+        let limit: u64 = 40000
+        if (text.len() > limit) {
+            return ToolExecutionResult {
+                content: "${text[0..limit]}\n\n[Truncated at ${limit} of ${text.len()} bytes.]",
+                is_error: false,
+            }
+        }
+        return ToolExecutionResult { content: text, is_error: false }
+    }
+    ToolExecutionResult {
+        content: "Invalid read_attachment action \"${action}\". Valid values: list, read.",
+        is_error: true,
+    }
+}
+
+pub fn exec_send_file_tool(root: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
+    if (root.trim().is_empty()) {
+        return ToolExecutionResult { content: "send_file requires a configured workspace root.", is_error: true }
+    }
+    let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let cur = std.json.Cursor.new(args_text)
+    let rel_path = (cur.opt_str("path") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
+    if (rel_path.is_empty()) {
+        return ToolExecutionResult { content: "send_file requires \"path\".", is_error: true }
+    }
+    let (abs_path, display, rel_segs) = match (resolve_relative_under_root(root, rel_path)) {
+        .Ok(t) => t
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let st = match (check_no_symlink_walk(root, rel_segs.view_of(), false)) {
+        .Ok(s) => s
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    if (!(st.kind is .File)) {
+        return ToolExecutionResult { content: "Path \"${display}\" is not a regular file.", is_error: true }
+    }
+    ToolExecutionResult {
+        content: "File validated: ${display}\nPath: ${abs_path}\nSize: ${st.len} bytes",
+        is_error: false,
+    }
+}

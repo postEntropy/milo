@@ -1,0 +1,55 @@
+namespace milo_blood
+
+test "resolves p2 tools and classifies risks correctly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work") catch { _ => { assert false } }
+        let .Ok(all_cfg) = resolve_native_tool_config(.Some("all"), .Some("/work")) else { assert false }
+        assert all_cfg.allow_bot_trigger
+        assert all_cfg.allow_read_attachment
+        assert all_cfg.allow_send_file
+
+        let .Ok(ro_cfg) = resolve_native_tool_config(.Some("readonly"), .Some("/work")) else { assert false }
+        assert ro_cfg.allow_read_attachment
+        assert !ro_cfg.allow_bot_trigger
+        assert !ro_cfg.allow_send_file
+    }
+
+    assert classify_tool_risk("read_attachment") is .ReadOnly
+    assert classify_tool_risk("bot_trigger") is .Write
+    assert classify_tool_risk("send_file") is .Write
+}
+
+test "cli export, devices, and trim work cleanly on MemFs" {
+    provide { std.sys.MemFs } {
+        let home = "/mem-cli-p2"
+        let sdir = "${home}/sessions"
+        std.sys.Fs.make_dir_all(sdir) catch { _ => { assert false } }
+
+        let .Ok(dev_empty) = cli_devices_command(home, []) else { assert false }
+        assert dev_empty.contains("No paired devices")
+
+        let .Ok(s) = session_create(sdir, .None, 1000) else { assert false }
+        let .Ok(md) = cli_export_command(sdir, [s.id.clone()]) else { assert false }
+        assert md.starts_with("# ")
+        let .Ok(js) = cli_export_command(sdir, [s.id.clone(), "--json"]) else { assert false }
+        assert js.contains("\"messageCount\":0")
+
+        let .Ok(dry) = cli_trim_command(sdir, []) else { assert false }
+        assert dry.contains("Found 1 empty Session(s)")
+        let .Ok(applied) = cli_trim_command(sdir, ["--apply"]) else { assert false }
+        assert applied.contains("Removed 1 empty Session(s)")
+    }
+}
+
+test "bot_trigger and read_attachment list gracefully when empty" {
+    provide { std.sys.MemFs } {
+        let home = "/mem-p2-tools"
+        let bt = exec_bot_trigger_tool(home, "{\"action\":\"list\"}")
+        assert !bt.is_error
+        assert bt.content.contains("No bot triggers")
+
+        let ra = exec_read_attachment_tool(home, "{\"action\":\"list\"}")
+        assert !ra.is_error
+        assert ra.content.contains("No uploaded attachments")
+    }
+}
