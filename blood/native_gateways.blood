@@ -1308,13 +1308,21 @@ pub fn gateway_handle_command(text: str, session_id: str, message_count: u64) ->
 }
 
 pub fn gateway_tool_config(base: NativeToolConfig, is_private: bool) -> NativeToolConfig {
-    let next = base.clone()
-    if (!is_private) {
-        next.allow_write_file = false
-        next.allow_edit_file = false
-        next.allow_apply_patch = false
-        next.allow_shell_command = false
-    }
+    if (is_private) { return base.clone() }
+    // Shared chats inherit only explicitly public, read-only capabilities.
+    let next = empty_native_tool_config()
+    next.root = base.root.clone()
+    next.sandbox_mode = base.sandbox_mode
+    next.allow_read_file = base.allow_read_file
+    next.allow_list_dir = base.allow_list_dir
+    next.allow_glob = base.allow_glob
+    next.allow_grep = base.allow_grep
+    next.allow_git = base.allow_git
+    next.allow_fetch_url = base.allow_fetch_url
+    next.allow_web_search = base.allow_web_search
+    next.allow_view_image = base.allow_view_image
+    next.allow_read_x_post = base.allow_read_x_post
+
     next
 }
 
