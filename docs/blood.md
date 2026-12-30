@@ -618,3 +618,103 @@ confirming automatic `401` enforcement when `gateways.web` is configured.
 Transport note: `http://` runs on Blood's native TCP keep-alive client while
 `https://` uses `curl --config -` over stdin until standalone Blood `std-store`
 bundles `pkg/tls`.
+
+## 2026-12-30 · Simulated large-session scaling benchmarks
+
+Paired loopback runs comparing the persistent Node core (`dist/bin/cli.js run --stdio --mode yolo`)
+against the native Blood HTTP/SSE server (`cli-blood/milo-blood serve --host 127.0.0.1 --port 0 --mode yolo`)
+on the same host (`Linux x86_64`, Python 3.12, Node 22, Blood `v0.0.26` release binary).
+Both paths ran against a fresh temporary `$MILO_HOME` and workspace with `memory.derive: false`,
+`sessions.generateTitles: false`, and zero artificial SSE chunk delay.
+
+### Initial large-session sweep
+
+| Scenario | Metric | Node (`run --stdio`) | Blood (`serve`) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `multi_turn_50` (50 turns, 100 msgs) | Total elapsed (ms) | 1808.73 | 129.79 | -92.8% (13.9×) |
+| `multi_turn_50` | Turn median / p95 (ms) | 24.48 / 28.35 | 1.94 / 2.49 | -92.1% (12.6×) |
+| `multi_turn_50` | CPU (ms) | 2000.00 | 30.00 | -98.5% (66.7×) |
+| `multi_turn_50` | Peak RSS (MiB) | 132.32 | 4.15 | -96.9% (31.9×) |
+| `multi_turn_50` | Session on disk (KiB) | 45.4 | 35.3 | -22.2% |
+| `large_context_18_turns` (~8 KB prompt + ~16 KB SSE) | Total elapsed (ms) | 1643.48 | 96.62 | -94.1% (17.0×) |
+| `large_context_18_turns` | Turn median / p95 (ms) | 57.15 / 88.00 | 3.88 / 6.80 | -93.2% (14.7×) |
+| `large_context_18_turns` | CPU (ms) | 1650.00 | 30.00 | -98.2% (55.0×) |
+| `large_context_18_turns` | Peak RSS (MiB) | 139.38 | 6.59 | -95.3% (21.2×) |
+| `large_context_18_turns` | Compactions / final msgs | 0 / 36 | 1 / 11 | — |
+| `large_context_18_turns` | Session on disk (KiB) | 427.9 | 121.7 | -71.6% |
+| `multi_turn_tools_10x3` (30 tool calls, 40 reqs) | Total elapsed (ms) | 1089.29 | 57.78 | -94.7% (18.9×) |
+| `multi_turn_tools_10x3` | Turn median / p95 (ms) | 53.79 / 68.09 | 4.93 / 5.37 | -90.8% (10.9×) |
+| `multi_turn_tools_10x3` | CPU (ms) | 1190.00 | 10.00 | -99.2% (119.0×) |
+| `multi_turn_tools_10x3` | Peak RSS (MiB) | 126.81 | 3.86 | -97.0% (32.9×) |
+| `multi_turn_tools_10x3` | Session on disk (KiB) | 25.3 | 13.2 | -47.8% |
+
+[Samples](blood-results/large-sessions-20261230.json)
+
+### Heavy stress sweep
+
+| Scenario | Metric | Node (`run --stdio`) | Blood (`serve`) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| `multi_turn_200` (200 turns, 400 msgs) | Total elapsed (ms) | 7132.42 | 556.35 | -92.2% (12.8×) |
+| `multi_turn_200` | Turn median / p95 / max (ms) | 31.86 / 41.92 / 564.26 | 2.59 / 3.42 / 3.89 | -91.9% (12.3×) |
+| `multi_turn_200` | CPU (ms) | 7040.00 | 250.00 | -96.4% (28.2×) |
+| `multi_turn_200` | Peak RSS (MiB) | 204.25 | 5.68 | -97.2% (36.0×) |
+| `multi_turn_200` | Wire sent total / max (MiB / KiB) | 38.84 / 305.5 | 21.01 / 211.8 | -45.9% total |
+| `multi_turn_200` | Session on disk (KiB) | 259.3 | 219.3 | -15.4% |
+| `huge_context_40_turns` (~16 KB prompt + ~32 KB SSE, ~1.92 MB raw) | Total elapsed (ms) | 4786.28 | 172.08 | -96.4% (27.8×) |
+| `huge_context_40_turns` | Turn median / p95 / max (ms) | 105.79 / 174.92 / 527.71 | 4.11 / 4.66 / 5.01 | -96.1% (25.7×) |
+| `huge_context_40_turns` | CPU (ms) | 4880.00 | 70.00 | -98.6% (69.7×) |
+| `huge_context_40_turns` | Peak RSS (MiB) | 219.00 | 6.34 | -97.1% (34.5×) |
+| `huge_context_40_turns` | Compactions / final msgs | 0 / 80 | 7 / 11 | — |
+| `huge_context_40_turns` | Wire sent total / max (MiB / KiB) | 42.73 / 2015.7 | 9.30 / 350.1 | -78.2% total |
+| `huge_context_40_turns` | Session on disk (KiB) | 1888.1 | 237.9 | -87.4% |
+| `heavy_tools_25x5` (125 tool calls, 150 reqs, 4 KB files) | Total elapsed (ms) | 2357.16 | 199.08 | -91.6% (11.8×) |
+| `heavy_tools_25x5` | Turn median / p95 / max (ms) | 75.79 / 83.59 / 589.08 | 7.80 / 9.34 / 10.10 | -89.7% (9.7×) |
+| `heavy_tools_25x5` | CPU (ms) | 2540.00 | 60.00 | -97.6% (42.3×) |
+| `heavy_tools_25x5` | Peak RSS (MiB) | 192.38 | 4.47 | -97.7% (43.0×) |
+| `heavy_tools_25x5` | Wire sent total / max (MiB / KiB) | 17.70 / 151.8 | 4.24 / 54.9 | -76.0% total |
+| `heavy_tools_25x5` | Session on disk (KiB) | 101.9 | 56.3 | -44.8% |
+
+[Samples](blood-results/huge-sessions-20261230.json)
+
+### RSS growth curves (heavy stress sweep)
+
+```mermaid
+xychart-beta
+  title "huge_context_40_turns — RSS (MiB)"
+  x-axis "Turn" ["t1", "t10", "t20", "t30", "t40"]
+  y-axis "MiB" 0 --> 220
+  line "Node" [104.64, 133.80, 173.94, 175.32, 192.54]
+  line "Blood" [3.94, 6.31, 6.34, 6.34, 6.34]
+```
+
+```mermaid
+xychart-beta
+  title "multi_turn_200 — RSS (MiB)"
+  x-axis "Turn" ["t1", "t25", "t50", "t100", "t150", "t200"]
+  y-axis "MiB" 0 --> 220
+  line "Node" [91.71, 119.57, 133.55, 166.45, 161.85, 204.25]
+  line "Blood" [3.80, 4.05, 4.27, 4.68, 5.38, 5.68]
+```
+
+```mermaid
+xychart-beta
+  title "heavy_tools_25x5 — RSS (MiB)"
+  x-axis "Turn" ["t1", "t5", "t10", "t20", "t25"]
+  y-axis "MiB" 0 --> 220
+  line "Node" [112.26, 131.60, 136.62, 172.94, 192.38]
+  line "Blood" [3.78, 3.87, 4.00, 4.27, 4.47]
+```
+
+**Observations & caveats.**
+- In `huge_context_40_turns`, Blood triggered automatic compaction `7` times and
+  plateaued at `6.34 MiB` RSS from turn 20 through turn 40 (`237.9 KiB` on disk,
+  `350.1 KiB` max request payload, `5.01 ms` max turn latency). Node did not
+  compact (`0` compaction events), reaching `219.00 MiB` peak RSS, `1888.1 KiB`
+  on disk, and a `2015.7 KiB` request payload.
+- Across all three heavy scenarios, Blood showed no GC-style tail spikes
+  (`3.89` / `5.01` / `10.10 ms` max turn latency vs `564.26` / `527.71` / `589.08 ms` on Node).
+- Caveat: Node sends Milo's full system prompt and full tool schema set on every
+  request, increasing wire bytes even before compaction diverges. Both paths
+  completed every turn and verified exact tool-call counts (`30` in `10x3`, `125`
+  in `25x5`). No live provider or paid model was involved.
+

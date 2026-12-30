@@ -1,0 +1,150 @@
+{
+  "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
+  "python": "3.12.16",
+  "scenarios": {
+    "multi_turn_50": {
+      "node": {
+        "runtime": "node",
+        "turns": 50,
+        "total_ms": 1808.73,
+        "turn_median_ms": 24.48,
+        "turn_p95_ms": 28.35,
+        "first_5_avg_ms": 140.39,
+        "last_5_avg_ms": 25.43,
+        "cpu_ms": 2000.0,
+        "idle_rss_mib": 0.07,
+        "peak_rss_mib": 132.32,
+        "rss_checkpoints_mib": {
+          "turn_1": 105.03,
+          "turn_10": 117.88,
+          "turn_25": 121.38,
+          "turn_50": 132.32
+        },
+        "session_disk_kib": 45.4,
+        "provider_requests": 50,
+        "tool_calls": 0,
+        "max_req_kib": 124.7,
+        "compaction_events": 0,
+        "final_msg_count": 100
+      },
+      "blood": {
+        "runtime": "blood",
+        "turns": 50,
+        "total_ms": 129.79,
+        "turn_median_ms": 1.94,
+        "turn_p95_ms": 2.49,
+        "first_5_avg_ms": 2.3,
+        "last_5_avg_ms": 2.17,
+        "cpu_ms": 30.0,
+        "idle_rss_mib": 3.27,
+        "peak_rss_mib": 4.15,
+        "rss_checkpoints_mib": {
+          "turn_1": 3.79,
+          "turn_10": 3.88,
+          "turn_25": 3.96,
+          "turn_50": 4.15
+        },
+        "session_disk_kib": 35.3,
+        "provider_requests": 50,
+        "tool_calls": 0,
+        "max_req_kib": 35.4,
+        "compaction_events": 0,
+        "final_msg_count": 100
+      }
+    },
+    "large_context_18_turns": {
+      "node": {
+        "runtime": "node",
+        "turns": 18,
+        "total_ms": 1643.48,
+        "turn_median_ms": 57.15,
+        "turn_p95_ms": 88.0,
+        "first_5_avg_ms": 165.04,
+        "last_5_avg_ms": 67.83,
+        "cpu_ms": 1650.0,
+        "idle_rss_mib": 0.07,
+        "peak_rss_mib": 139.38,
+        "rss_checkpoints_mib": {
+          "turn_1": 103.64,
+          "turn_10": 123.0,
+          "turn_18": 139.38
+        },
+        "session_disk_kib": 427.9,
+        "provider_requests": 18,
+        "tool_calls": 0,
+        "max_req_kib": 537.0,
+        "compaction_events": 0,
+        "final_msg_count": 36
+      },
+      "blood": {
+        "runtime": "blood",
+        "turns": 18,
+        "total_ms": 96.62,
+        "turn_median_ms": 3.88,
+        "turn_p95_ms": 6.8,
+        "first_5_avg_ms": 3.47,
+        "last_5_avg_ms": 7.56,
+        "cpu_ms": 30.0,
+        "idle_rss_mib": 3.35,
+        "peak_rss_mib": 6.59,
+        "rss_checkpoints_mib": {
+          "turn_1": 4.02,
+          "turn_10": 5.41,
+          "turn_18": 6.59
+        },
+        "session_disk_kib": 121.7,
+        "provider_requests": 18,
+        "tool_calls": 0,
+        "max_req_kib": 363.5,
+        "compaction_events": 1,
+        "final_msg_count": 11
+      }
+    },
+    "multi_turn_tools_10x3": {
+      "node": {
+        "runtime": "node",
+        "turns": 10,
+        "total_ms": 1089.29,
+        "turn_median_ms": 53.79,
+        "turn_p95_ms": 68.09,
+        "first_5_avg_ms": 165.88,
+        "last_5_avg_ms": 51.25,
+        "cpu_ms": 1190.0,
+        "idle_rss_mib": 0.08,
+        "peak_rss_mib": 126.81,
+        "rss_checkpoints_mib": {
+          "turn_1": 103.59,
+          "turn_10": 126.81
+        },
+        "session_disk_kib": 25.3,
+        "provider_requests": 40,
+        "tool_calls": 30,
+        "max_req_kib": 104.4,
+        "compaction_events": 0,
+        "final_msg_count": 80
+      },
+      "blood": {
+        "runtime": "blood",
+        "turns": 10,
+        "total_ms": 57.78,
+        "turn_median_ms": 4.93,
+        "turn_p95_ms": 5.37,
+        "first_5_avg_ms": 5.68,
+        "last_5_avg_ms": 4.87,
+        "cpu_ms": 10.0,
+        "idle_rss_mib": 3.16,
+        "peak_rss_mib": 3.86,
+        "rss_checkpoints_mib": {
+          "turn_1": 3.7,
+          "turn_10": 3.86
+        },
+        "session_disk_kib": 13.2,
+        "provider_requests": 40,
+        "tool_calls": 30,
+        "max_req_kib": 14.7,
+        "compaction_events": 0,
+        "final_msg_count": 80
+      }
+    }
+  }
+}
