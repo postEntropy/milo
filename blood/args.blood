@@ -102,6 +102,9 @@ pub fn help_text() -> str {
       milo-blood accounts [list|use]      List providers or switch active provider
       milo-blood google [status]          Show Google account status
       milo-blood projects [list]          List saved projects
+      milo-blood export <id> [--json]     Export a Session as Markdown or JSON
+      milo-blood trim [--apply]           Find or delete empty Sessions
+      milo-blood prune-memory             Remove empty and duplicate memories
       milo-blood log [-n|--lines <count>] Show recent lines from milo.log
       milo-blood update [--check]         Pull latest commits and rebuild
       milo-blood completions <bash|zsh|fish>  Print a shell completion script
@@ -507,6 +510,7 @@ fn is_cli_subcommand(name: str) -> bool {
         || name == "export"
         || name == "devices"
         || name == "trim"
+        || name == "prune-memory"
 }
 
 pub fn parse_args(args: [str]) -> Command {
@@ -582,7 +586,7 @@ pub fn parse_args(args: [str]) -> Command {
     }
     if (first != "run") {
         return .Error {
-            message: "Unknown command \"${first}\". Valid commands: chat, run, serve, web, gateway, pair, devices, service, model, history, skills, routines, mcp, chatgpt, accounts, google, projects, log, update, completions, version, --help, --version.",
+            message: "Unknown command \"${first}\". Valid commands: chat, run, serve, web, gateway, pair, devices, service, model, history, skills, routines, mcp, chatgpt, accounts, google, projects, export, trim, prune-memory, log, update, completions, version, --help, --version.",
         }
     }
 

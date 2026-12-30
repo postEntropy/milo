@@ -529,6 +529,49 @@ pub fn memory_forget(mut store: MemoryStore, id: str) -> Result<MemoryEntry, str
     .Err("Memory entry \"${cleaned_id}\" not found.")
 }
 
+// Drops empty/whitespace-only entries and exact case-insensitive duplicates
+// (keeping the newest copy when timestamps differ, or the first on ties).
+// Returns the number of removed entries.
+pub fn memory_prune(mut store: MemoryStore) -> u64 {
+    let kept: Vec<MemoryEntry> = []
+    let kept_keys: Vec<str> = []
+    let removed: u64 = 0
+    let i: u64 = 0
+    while (i < store.entries.len()) {
+        let entry = store.entries[i]
+        let key = collapse_whitespace(entry.text).lower()
+        if (key.is_empty()) {
+            removed += 1
+            i += 1
+            continue
+        }
+        let dup_idx: Option<u64> = .None
+        let j: u64 = 0
+        while (j < kept_keys.len()) {
+            if (kept_keys[j] == key) {
+                dup_idx = .Some(j)
+                break
+            }
+            j += 1
+        }
+        match (dup_idx) {
+            .Some(idx) => {
+                if (entry.updated_at > kept[idx].updated_at) {
+                    kept[idx] = clone_memory_entry(entry)
+                }
+                removed += 1
+            }
+            .None => {
+                kept_keys.push(key)
+                kept.push(clone_memory_entry(entry))
+            }
+        }
+        i += 1
+    }
+    store.entries = kept
+    removed
+}
+
 pub fn entry_comes_before_scored(
     score_a: u64,
     time_a: u64,

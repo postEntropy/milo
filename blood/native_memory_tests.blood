@@ -241,3 +241,63 @@ test "compacts older turns while keeping recent turns and tool call pairs intact
     assert no_op.dropped_turns == 0
     assert no_op.before_tokens == no_op.after_tokens
 }
+
+test "prunes empty and case-insensitive duplicate memories while keeping distinct notes" {
+    let store = new_memory_store()
+    store.entries.push(MemoryEntry {
+        id: "mem-1",
+        text: "   ",
+        category: "semantic",
+        tags: [],
+        embedding: [],
+        created_at: 100,
+        updated_at: 100,
+    })
+    store.entries.push(MemoryEntry {
+        id: "mem-2",
+        text: "Prefer dark theme",
+        category: "preference",
+        tags: ["ui"],
+        embedding: [],
+        created_at: 200,
+        updated_at: 200,
+    })
+    store.entries.push(MemoryEntry {
+        id: "mem-3",
+        text: "  prefer   DARK theme  ",
+        category: "preference",
+        tags: ["ui", "display"],
+        embedding: [],
+        created_at: 300,
+        updated_at: 500,
+    })
+    store.entries.push(MemoryEntry {
+        id: "mem-4",
+        text: "Deploy with release tags",
+        category: "procedural",
+        tags: [],
+        embedding: [],
+        created_at: 400,
+        updated_at: 400,
+    })
+    store.entries.push(MemoryEntry {
+        id: "mem-5",
+        text: "",
+        category: "semantic",
+        tags: [],
+        embedding: [],
+        created_at: 450,
+        updated_at: 450,
+    })
+
+    let removed = memory_prune(mut store)
+    assert removed == 3
+    assert store.entries.len() == 2
+    assert store.entries[0].id == "mem-3"
+    assert store.entries[0].updated_at == 500
+    assert store.entries[1].id == "mem-4"
+
+    // Pruning again is a no-op.
+    assert memory_prune(mut store) == 0
+    assert store.entries.len() == 2
+}
