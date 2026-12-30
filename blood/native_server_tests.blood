@@ -144,7 +144,7 @@ test "routes Web UI and API endpoints and rejects invalid methods and paths" {
     assert match_server_route("POST", "/api/memory/add") is .PostMemoryAdd
     assert match_server_route("POST", "/api/memory/update") is .PostMemoryUpdate
     assert match_server_route("POST", "/api/memory/forget") is .PostMemoryForget
-    assert match_server_route("POST", "/api/email-status") is .GetEmailStatus
+    assert match_server_route("POST", "/api/email-status") is .PostEmailStatus
     assert match_server_route("GET", "/api/email-status") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/email-inbox") is .PostEmailInbox
     assert match_server_route("GET", "/api/email-inbox") is .MethodNotAllowed { .. }
@@ -157,6 +157,12 @@ test "routes Web UI and API endpoints and rejects invalid methods and paths" {
         .WebStatic { req_path } => { assert req_path == "/assets/app.js" }
         _ => { assert false }
     }
+    assert match_server_route("GET", "/theme.js") is .WebStatic { .. }
+    assert match_server_route("GET", "/favicon.png") is .WebStatic { .. }
+    assert match_server_route("GET", "/apple-touch-icon.png") is .WebStatic { .. }
+    assert match_server_route("GET", "/icon-192.png") is .WebStatic { .. }
+    assert match_server_route("GET", "/icon-512.png") is .WebStatic { .. }
+    assert match_server_route("GET", "/icon-maskable-512.png") is .WebStatic { .. }
     assert match_server_route("POST", "/assets/app.js") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/mcp/reload") is .PostMcpReload
     assert match_server_route("POST", "/api/mcp/toggle") is .PostMcpToggle
@@ -380,4 +386,44 @@ test "resolves valid web/dist static assets, rejects traversal, and returns none
         assert resolve_web_dist_asset(dist, "/../etc/passwd") is .Err(_)
         assert resolve_web_dist_asset(dist, "/assets/../../etc/passwd") is .Err(_)
     }
+}
+
+test "parses React web email draft and inbox contracts" {
+    // Nested draft object (React Email.tsx)
+    let .Ok(nested) = parse_email_outgoing_body("{\"draft\":{\"to\":\"a@b.com\",\"subject\":\"Hi\",\"body\":\"Hello\",\"threadId\":\"t1\"}}") else { assert false }
+    assert nested.to == "a@b.com"
+    assert nested.subject == "Hi"
+    assert nested.body == "Hello"
+    assert nested.thread_id == "t1"
+
+    // Flat legacy payload (/api/email/draft & /api/email/send)
+    let .Ok(flat) = parse_email_outgoing_body("{\"to\":\"c@d.com\",\"subject\":\"Sub\",\"body\":\"Body\"}") else { assert false }
+    assert flat.to == "c@d.com"
+    assert flat.subject == "Sub"
+    assert flat.body == "Body"
+
+    // Inbox query builder validates filter and combines search
+    let .Ok(q1) = build_gmail_inbox_query(.Some("unread"), .Some("from:ana")) else { assert false }
+    assert q1 == "in:inbox is:unread from:ana"
+    assert build_gmail_inbox_query(.Some("bogus"), .None) is .Err(_)
+
+    // Web email status includes kind, tiers and filters
+    provide { std.sys.MemFs } {
+        let off = format_web_email_status_json("/tmp/empty-email-home")
+        assert off.contains("\"kind\":\"off\"")
+        assert off.contains("\"tiers\":[")
+        assert off.contains("\"filters\":[")
+    }
+
+    // Inbox JSON includes labels, colors, and nextPageToken
+    let inbox_res = GmailSearchResult {
+        query: "in:inbox",
+        messages: [],
+        next_page_token: .Some("tok-2"),
+    }
+    let inbox_json = format_gmail_inbox_json(inbox_res, empty_mail_label_store())
+    assert inbox_json.contains("\"messages\":[]")
+    assert inbox_json.contains("\"nextPageToken\":\"tok-2\"")
+    assert inbox_json.contains("\"labels\":[]")
+    assert inbox_json.contains("\"colors\":[")
 }
