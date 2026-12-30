@@ -1689,7 +1689,7 @@ pub fn execute_native_tool(
         if (!cfg.allow_read_attachment) {
             return ToolExecutionResult { content: "Tool \"read_attachment\" is not authorized.", is_error: true }
         }
-        exec_read_attachment_tool(cfg.milo_home, raw_args)
+        exec_read_attachment_tool(cfg.milo_home, cfg.sessions_dir, cfg.session_id, raw_args)
     } else if (name == "read_x_post") {
         if (!cfg.allow_read_x_post) {
             return ToolExecutionResult { content: "Tool \"read_x_post\" is not authorized.", is_error: true }

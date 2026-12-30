@@ -68,7 +68,8 @@ test "bot_trigger and read_attachment list gracefully when empty" {
         assert !bt.is_error
         assert bt.content.contains("No bot triggers")
 
-        let ra = exec_read_attachment_tool(home, "{\"action\":\"list\"}")
+        let .Ok(session) = session_create("/mem-p2-sessions", .None, 1) else { assert false; return }
+        let ra = exec_read_attachment_tool(home, "/mem-p2-sessions", session.id, "{\"action\":\"list\"}")
         assert !ra.is_error
         assert ra.content.contains("No uploaded attachments")
     }
@@ -108,4 +109,42 @@ test "format_fxtwitter_post_json extracts author, timestamp, text, and engagemen
 
     assert format_fxtwitter_post_json("{\"code\":404}") is .Err(_)
     assert format_fxtwitter_post_json("{\"tweet\":\"nope\"}") is .Err(_)
+}
+
+test "limits attachment reads and lists to the owning Session across saves" {
+    provide { std.sys.MemFs } {
+        let home = "/attachment-owner"
+        let dir = "/attachment-sessions"
+        std.sys.Fs.make_dir_all("${home}/uploads") catch { _ => { assert false } }
+        let bytes = std.bytes.of_str("private content")
+        std.sys.Fs.write("${home}/uploads/upl-123", bytes) catch { _ => { assert false } }
+        let .Ok(owner) = session_create(dir, .Some("calm-otter-1"), 1) else { assert false; return }
+        let .Ok(other) = session_create(dir, .Some("calm-otter-2"), 1) else { assert false; return }
+        set_session_upload_ids(mut owner, ["upl-123"])
+        let .Ok(saved) = session_save(dir, owner) else { assert false; return }
+        let own = exec_read_attachment_tool(home, dir, saved.id, "{\"action\":\"read\",\"id\":\"upl-123\"}")
+        assert !own.is_error && own.content == "private content"
+        let denied = exec_read_attachment_tool(home, dir, other.id, "{\"action\":\"read\",\"id\":\"upl-123\"}")
+        assert denied.is_error
+        let listed = exec_read_attachment_tool(home, dir, other.id, "{}")
+        assert !listed.content.contains("upl-123")
+        assert exec_read_attachment_tool(home, dir, "", "{}").is_error
+    }
+}
+
+test "validates uploads before a turn and deduplicates attached IDs" {
+    provide { std.sys.MemFs } {
+        let home = "/prepare-uploads"
+        std.sys.Fs.make_dir_all("${home}/uploads") catch { _ => { assert false } }
+        let bytes = std.bytes.of_str("hello résumé")
+        std.sys.Fs.write("${home}/uploads/upl-123", bytes) catch { _ => { assert false } }
+        let .Ok(prepared) = ws_prepare_uploads(home, "question", ["upl-123", "upl-123"]) else { assert false; return }
+        assert prepared.ids.len() == 1
+        assert prepared.prompt.contains("hello résumé")
+        assert ws_prepare_uploads(home, "question", ["missing"]) is .Err(_)
+        assert ws_prepare_uploads(home, "question", ["../escape"]) is .Err(_)
+        let empty = std.bytes.of_str("")
+        std.sys.Fs.write("${home}/uploads/empty", empty) catch { _ => { assert false } }
+        assert ws_prepare_uploads(home, "question", ["empty"]) is .Err(_)
+    }
 }
