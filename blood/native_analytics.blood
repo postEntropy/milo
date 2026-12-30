@@ -855,6 +855,91 @@ pub fn format_analytics_summary_json(s: AnalyticsSummary) -> str {
     out
 }
 
+struct AnalyticsDailyBucket {
+    date: str
+    turns: u64
+    input_tokens: u64
+    output_tokens: u64
+    errors: u64
+}
+
+pub fn format_analytics_series_json(records: [TurnTrace]) -> str {
+    let buckets: Vec<AnalyticsDailyBucket> = []
+    let i: u64 = 0
+    while (i < records.len()) {
+        let t = records[i]
+        let iso = ios_format_iso8601_utc(t.started_at)
+        let date_key = if (iso.len() >= 10) { iso[0..10].clone() } else { "1970-01-01" }
+        let err_inc: u64 = if (t.status == "error") { 1 } else { 0 }
+        let found = false
+        let bi: u64 = 0
+        while (bi < buckets.len()) {
+            if (buckets[bi].date == date_key) {
+                buckets[bi].turns += 1
+                buckets[bi].input_tokens += t.input_tokens
+                buckets[bi].output_tokens += t.output_tokens
+                buckets[bi].errors += err_inc
+                found = true
+                break
+            }
+            bi += 1
+        }
+        if (!found) {
+            buckets.push(AnalyticsDailyBucket {
+                date: date_key,
+                turns: 1,
+                input_tokens: t.input_tokens,
+                output_tokens: t.output_tokens,
+                errors: err_inc,
+            })
+        }
+        i += 1
+    }
+
+    // Sort buckets ascending by ISO date string (YYYY-MM-DD).
+    let n = buckets.len()
+    let a: u64 = 1
+    while (a < n) {
+        let cur = AnalyticsDailyBucket {
+            date: buckets[a].date.clone(),
+            turns: buckets[a].turns,
+            input_tokens: buckets[a].input_tokens,
+            output_tokens: buckets[a].output_tokens,
+            errors: buckets[a].errors,
+        }
+        let b = a
+        while (b > 0) {
+            let prev = buckets[b - 1]
+            if (cur.date < prev.date) {
+                buckets[b] = AnalyticsDailyBucket {
+                    date: prev.date.clone(),
+                    turns: prev.turns,
+                    input_tokens: prev.input_tokens,
+                    output_tokens: prev.output_tokens,
+                    errors: prev.errors,
+                }
+                b -= 1
+            } else {
+                break
+            }
+        }
+        buckets[b] = cur
+        a += 1
+    }
+
+    let out = "{\"buckets\":["
+    let j: u64 = 0
+    while (j < buckets.len()) {
+        if (j > 0) { out.push(",") }
+        let bk = buckets[j]
+        let total_tokens = bk.input_tokens + bk.output_tokens
+        out.push("{\"date\":${std.json.encode(bk.date)},\"turns\":${bk.turns},\"inputTokens\":${bk.input_tokens},\"outputTokens\":${bk.output_tokens},\"totalTokens\":${total_tokens},\"errors\":${bk.errors}}")
+        j += 1
+    }
+    out.push("]}")
+    out
+}
+
 test "parses scaled decimal embedding components accurately" {
     let .Ok(v1) = parse_scaled_decimal_i64("0.5") else { assert false }
     assert v1 == 5000

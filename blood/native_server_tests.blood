@@ -144,6 +144,20 @@ test "routes Web UI and API endpoints and rejects invalid methods and paths" {
     assert match_server_route("POST", "/api/memory/add") is .PostMemoryAdd
     assert match_server_route("POST", "/api/memory/update") is .PostMemoryUpdate
     assert match_server_route("POST", "/api/memory/forget") is .PostMemoryForget
+    assert match_server_route("POST", "/api/email-status") is .GetEmailStatus
+    assert match_server_route("GET", "/api/email-status") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/email-inbox") is .PostEmailInbox
+    assert match_server_route("GET", "/api/email-inbox") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/email-modify") is .PostEmailModify
+    assert match_server_route("POST", "/api/email-draft") is .PostEmailDraft
+    assert match_server_route("POST", "/api/email-send") is .PostEmailSend
+    assert match_server_route("POST", "/api/analytics-series") is .PostAnalyticsSeries
+    assert match_server_route("GET", "/api/analytics-series") is .MethodNotAllowed { .. }
+    match (match_server_route("GET", "/assets/app.js")) {
+        .WebStatic { req_path } => { assert req_path == "/assets/app.js" }
+        _ => { assert false }
+    }
+    assert match_server_route("POST", "/assets/app.js") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/mcp/reload") is .PostMcpReload
     assert match_server_route("POST", "/api/mcp/toggle") is .PostMcpToggle
     assert match_server_route("GET", "/api/sessions") is .ListSessions
@@ -330,5 +344,40 @@ test "validates settings updates and never exposes api_key in settings JSON" {
             }
             .Err(_) => { assert false }
         }
+    }
+}
+
+test "resolves valid web/dist static assets, rejects traversal, and returns none when missing" {
+    provide { std.sys.MemFs } {
+        let dist = "/tmp/milo-web-dist"
+        std.sys.Fs.make_dir_all("${dist}/assets") catch { _ => { assert false } }
+        std.sys.Fs.write_atomic("${dist}/index.html", std.bytes.of_str("<!DOCTYPE html>").view_of()) catch { _ => { assert false } }
+        std.sys.Fs.write_atomic("${dist}/assets/app.js", std.bytes.of_str("console.log('hi')").view_of()) catch { _ => { assert false } }
+        std.sys.Fs.write_atomic("${dist}/assets/style.css", std.bytes.of_str("body{}").view_of()) catch { _ => { assert false } }
+
+        match (resolve_web_dist_asset(dist, "/")) {
+            .Ok(.Some((path, ct))) => {
+                assert path == "${dist}/index.html"
+                assert ct == "text/html; charset=utf-8"
+            }
+            _ => { assert false }
+        }
+        match (resolve_web_dist_asset(dist, "/assets/app.js")) {
+            .Ok(.Some((path, ct))) => {
+                assert path == "${dist}/assets/app.js"
+                assert ct == "application/javascript; charset=utf-8"
+            }
+            _ => { assert false }
+        }
+        match (resolve_web_dist_asset(dist, "/assets/style.css")) {
+            .Ok(.Some((path, ct))) => {
+                assert path == "${dist}/assets/style.css"
+                assert ct == "text/css; charset=utf-8"
+            }
+            _ => { assert false }
+        }
+        assert resolve_web_dist_asset(dist, "/assets/missing.js") is .Ok(.None)
+        assert resolve_web_dist_asset(dist, "/../etc/passwd") is .Err(_)
+        assert resolve_web_dist_asset(dist, "/assets/../../etc/passwd") is .Err(_)
     }
 }
