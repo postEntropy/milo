@@ -63,6 +63,7 @@ pub struct SseMessage {
 
 pub enum ProviderEvent {
     TextDelta { delta: str }
+    ReasoningDelta { delta: str }
     ToolCall { id: str, name: str, raw_args: str }
     ToolStart { id: str, name: str, raw_args: str }
     ToolEnd { id: str, name: str, result: str, is_error: bool }
@@ -1275,6 +1276,14 @@ fn decode_openai_sse(msg: SseMessage, mut state: ProviderStreamState) -> Vec<Pro
                 std.json.Bad { .. } => .None
             }
             if (delta_field is .Some(dc)) {
+                let reasoning = dc.opt_str("reasoning_content") catch {
+                    std.json.Bad { .. } => .None
+                }
+                if (reasoning is .Some(r)) {
+                    if (!r.is_empty()) {
+                        out.push(.ReasoningDelta { delta: r })
+                    }
+                }
                 let content = dc.opt_str("content") catch {
                     std.json.Bad { .. } => .None
                 }
@@ -1470,6 +1479,15 @@ fn decode_anthropic_sse(msg: SseMessage, mut state: ProviderStreamState) -> Vec<
                     if (!t.is_empty()) {
                         state.wrote_text = true
                         out.push(.TextDelta { delta: t })
+                    }
+                }
+            } else if (d_type is .Some("thinking_delta")) {
+                let thinking = dc.opt_str("thinking") catch {
+                    std.json.Bad { .. } => .None
+                }
+                if (thinking is .Some(t)) {
+                    if (!t.is_empty()) {
+                        out.push(.ReasoningDelta { delta: t })
                     }
                 }
             } else if (d_type is .Some("input_json_delta")) {
@@ -1742,6 +1760,15 @@ fn decode_responses_sse(msg: SseMessage, mut state: ProviderStreamState) -> Vec<
             .None => "the provider failed the response"
         }
         out.push(.Error { message: msg_text })
+    } else if (kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta") {
+        let delta = cursor.opt_str("delta") catch {
+            std.json.Bad { .. } => .None
+        }
+        if (delta is .Some(d)) {
+            if (!d.is_empty()) {
+                out.push(.ReasoningDelta { delta: d })
+            }
+        }
     } else if (kind == "response.output_text.delta" || kind == "response.refusal.delta") {
         let delta = cursor.opt_str("delta") catch {
             std.json.Bad { .. } => .None
@@ -1973,6 +2000,7 @@ pub fn finalize_provider_stream_events(mut state: ProviderStreamState) -> Result
 pub fn format_agent_event_json(event: ProviderEvent) -> str {
     match (event) {
         .TextDelta { delta } => "{\"type\":\"text-delta\",\"delta\":${std.json.encode(delta)}}\n"
+        .ReasoningDelta { delta } => "{\"type\":\"reasoning-delta\",\"delta\":${std.json.encode(delta)}}\n"
         .ToolCall { id, name, raw_args } => {
             let args_json = json_or_encoded_string(raw_args)
             "{\"type\":\"tool-start\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"args\":${args_json}}\n"

@@ -918,6 +918,7 @@ fn ws_resolve_or_create_session(sessions_dir: str, requested_id: Option<str>) ->
 fn ws_agent_event_json(ev: ProviderEvent) -> str {
     match (ev) {
         .TextDelta { delta } => "{\"type\":\"text-delta\",\"delta\":${std.json.encode(delta)}}"
+        .ReasoningDelta { delta } => "{\"type\":\"reasoning-delta\",\"delta\":${std.json.encode(delta)}}"
         .ToolStart { id, name, raw_args } => "{\"type\":\"tool-start\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"text\":${std.json.encode(summarize_permission_request(name, raw_args))},\"input\":${std.json.encode(raw_args)}}"
         .ToolCall { id, name, raw_args } => "{\"type\":\"tool-start\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"text\":${std.json.encode(summarize_permission_request(name, raw_args))},\"input\":${std.json.encode(raw_args)}}"
         .ToolEnd { id, name, result, is_error } => "{\"type\":\"tool-end\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"isError\":${if (is_error) { "true" } else { "false" }},\"drawFailure\":false,\"result\":${std.json.encode(result)}}"

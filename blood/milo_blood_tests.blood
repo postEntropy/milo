@@ -1001,3 +1001,95 @@ test "renders assistant markdown respecting NO_COLOR and supports PageUp/PageDow
     assert tui_handle_key(mut st, .PageDown) is .Redraw
     assert st.viewport.offset_from_bottom == 0
 }
+
+test "handles /model, /effort, /mode, /status, and /help slash commands" {
+    let st = new_tui_state("s-cmd", "milo", 80, 24)
+    st.provider = "anthropic"
+    st.model = "claude-sonnet-4"
+
+    input_insert(mut st, "/model")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.items[0].kind is .Info
+    assert st.items[0].text.contains("claude-sonnet-4")
+    assert st.items[0].text.contains("anthropic")
+
+    input_insert(mut st, "/model claude-opus-4")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.model == "claude-opus-4"
+    assert st.items[1].text.contains("Model set to claude-opus-4.")
+
+    input_insert(mut st, "/effort")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.items[2].text.contains("(default)")
+
+    input_insert(mut st, "/effort high")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.effort == "high"
+    assert st.items[3].text.contains("Reasoning effort set to high.")
+
+    input_insert(mut st, "/effort extreme")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.effort == "high"
+    assert st.items[4].kind is .Error
+    assert st.items[4].text.contains("low, medium, high")
+
+    input_insert(mut st, "/mode")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.items[5].text.contains("Ask (ask)")
+
+    input_insert(mut st, "/mode yolo")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.mode == "yolo"
+    assert st.items[6].text.contains("Unrestricted (yolo)")
+
+    input_insert(mut st, "/mode unsafe")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.mode == "yolo"
+    assert st.items[7].kind is .Error
+    assert st.items[7].text.contains("ask, auto, yolo")
+
+    input_insert(mut st, "/status")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.items[8].text.contains("claude-opus-4")
+    assert st.items[8].text.contains("high")
+    assert st.items[8].text.contains("yolo")
+
+    input_insert(mut st, "/help")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.items[9].text.contains("/model")
+    assert st.items[9].text.contains("/effort")
+    assert st.items[9].text.contains("/mode")
+    assert st.items[9].text.contains("/sessions")
+    assert st.items[9].text.contains("/status")
+    assert st.items[9].text.contains("/clear")
+}
+
+test "decodes reasoning and thinking deltas across providers without dropping text" {
+    let os = new_provider_stream_state()
+    let o1 = decode_provider_sse(.OpenAI, SseMessage { event: "", data: "{\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\",\"content\":\"ok\"}}]}" }, mut os)
+    assert o1.len() == 2
+    assert o1[0] is .ReasoningDelta { delta: "hmm" }
+    assert o1[1] is .TextDelta { delta: "ok" }
+    assert os.wrote_text
+
+    let as_ = new_provider_stream_state()
+    let _ = decode_provider_sse(.Anthropic, SseMessage { event: "content_block_start", data: "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}" }, mut as_)
+    let a1 = decode_provider_sse(.Anthropic, SseMessage { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step 1\"}}" }, mut as_)
+    assert a1.len() == 1
+    assert a1[0] is .ReasoningDelta { delta: "step 1" }
+    assert !as_.wrote_text
+    let a2 = decode_provider_sse(.Anthropic, SseMessage { event: "content_block_stop", data: "{\"type\":\"content_block_stop\",\"index\":0}" }, mut as_)
+    assert a2.len() == 0
+    let a3 = decode_provider_sse(.Anthropic, SseMessage { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}" }, mut as_)
+    assert a3.len() == 1
+    assert a3[0] is .TextDelta { delta: "done" }
+    assert as_.wrote_text
+
+    let rs = new_provider_stream_state()
+    let r1 = decode_provider_sse(.Responses, SseMessage { event: "", data: "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"summary\"}" }, mut rs)
+    assert r1.len() == 1
+    assert r1[0] is .ReasoningDelta { delta: "summary" }
+    assert !rs.wrote_text
+
+    assert format_agent_event_json(.ReasoningDelta { delta: "a\"b" }) == "{\"type\":\"reasoning-delta\",\"delta\":\"a\\\"b\"}\n"
+}

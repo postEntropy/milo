@@ -170,3 +170,33 @@ test "classifies browser, computer, and crew tool risks and resolves without roo
         assert !cfg_ro.allow_crew
     }
 }
+
+test "formats actionable CDP disconnect hint and rejects invalid browser open and act inputs" {
+    let hint = format_cdp_disconnected_message("http://127.0.0.1:9222", "connection refused")
+    assert hint.contains("http://127.0.0.1:9222")
+    assert hint.contains("--remote-debugging-port=9222")
+    assert hint.contains("MILO_BROWSER_CDP_URL")
+
+    provide { std.sys.SystemProcess } {
+        let bad_open = exec_browser_open("http://127.0.0.1:9222", "javascript:alert(1)")
+        assert bad_open.is_error
+        assert bad_open.content.contains("http:// or https://")
+
+        let empty_act = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "   ", target_id: "", url: "" })
+        assert empty_act.is_error
+        assert empty_act.content.contains("must not be empty")
+        assert empty_act.content.contains("activate, close, navigate")
+
+        let unknown_act = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "explode", target_id: "", url: "" })
+        assert unknown_act.is_error
+        assert unknown_act.content.contains("Unknown browser action")
+
+        let bad_nav = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "navigate", target_id: "", url: "file:///etc/passwd" })
+        assert bad_nav.is_error
+        assert bad_nav.content.contains("http:// and https://")
+
+        let bad_cdp = exec_browser_snapshot("http://example.com:9222", "")
+        assert bad_cdp.is_error
+        assert bad_cdp.content.contains("non-loopback")
+    }
+}

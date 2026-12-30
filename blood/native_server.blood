@@ -1511,6 +1511,7 @@ pub fn format_sse_event(event_type: str, data_json: str) -> str {
 pub fn format_provider_sse_event(ev: ProviderEvent) -> str {
     match (ev) {
         .TextDelta { .. } => format_sse_event("text-delta", format_agent_event_json(ev))
+        .ReasoningDelta { .. } => format_sse_event("reasoning-delta", format_agent_event_json(ev))
         .ToolCall { .. } => format_sse_event("tool-start", format_agent_event_json(ev))
         .ToolStart { .. } => format_sse_event("tool-start", format_agent_event_json(ev))
         .ToolEnd { .. } => format_sse_event("tool-end", format_agent_event_json(ev))
