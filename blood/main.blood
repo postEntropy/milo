@@ -35,7 +35,6 @@ priv fn native_environment(
     }
 
     if (has_provider_env) {
-        let direct_root = resolve_effective_root_env(raw_root_env, cwd_override, .None)
         let base_res = resolve_native_config_with_tools(
             provider_env,
             std.sys.Env.var("MILO_NATIVE_BASE_URL"),
@@ -43,7 +42,7 @@ priv fn native_environment(
             std.sys.Env.var("MILO_NATIVE_API_KEY"),
             model_override,
             tools_env,
-            direct_root,
+            effective_root,
         )
         return match (base_res) {
             .Enabled { config } => {
