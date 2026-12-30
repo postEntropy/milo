@@ -562,7 +562,7 @@ fn ws_wire_messages_json(messages: [ChatMessage]) -> str {
 pub fn ws_ready_frame_json(session: NativeSession, config: NativeConfig) -> str {
     let msgs_json = ws_wire_messages_json(session.messages.view_of())
     let prov = provider_name(config.provider)
-    "{\"type\":\"ready\",\"version\":${WS_PROTOCOL_VERSION},\"sessionId\":${std.json.encode(session.id)},\"messages\":${msgs_json},\"thinking\":\"collapsed\",\"provider\":${std.json.encode(prov)},\"providerName\":${std.json.encode(prov)},\"model\":${std.json.encode(config.model)}}"
+    "{\"type\":\"ready\",\"version\":${WS_PROTOCOL_VERSION},\"runtime\":\"blood\",\"sessionId\":${std.json.encode(session.id)},\"messages\":${msgs_json},\"thinking\":\"collapsed\",\"provider\":${std.json.encode(prov)},\"providerName\":${std.json.encode(prov)},\"model\":${std.json.encode(config.model)}}"
 }
 
 pub fn ws_sessions_list_json(summaries: [NativeSessionSummary]) -> str {

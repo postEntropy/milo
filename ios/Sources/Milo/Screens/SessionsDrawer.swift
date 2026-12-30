@@ -98,6 +98,15 @@ struct SessionsDrawer: View, Equatable {
                 Text("Milo")
                     .font(MiloTheme.Text.title)
                     .foregroundStyle(MiloTheme.foreground)
+                if model.isBloodBackend {
+                    Text("🩸 Blood")
+                        .font(MiloTheme.Text.meta.weight(.semibold))
+                        .foregroundStyle(MiloTheme.muted)
+                        .padding(.horizontal, MiloTheme.Space.two)
+                        .padding(.vertical, MiloTheme.Space.one)
+                        .background(MiloTheme.surfaceRaised, in: Capsule())
+                        .accessibilityLabel("Connected to Milo Blood runtime")
+                }
                 Spacer(minLength: 0)
                 if snapshot.canSearch {
                     Button {
