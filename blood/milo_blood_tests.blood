@@ -1008,60 +1008,62 @@ test "handles /model, /effort, /mode, /status, and /help slash commands" {
     st.model = "claude-sonnet-4"
 
     input_insert(mut st, "/model")
-    assert tui_handle_key(mut st, .Enter) is .Redraw
-    assert st.items[0].kind is .Info
-    assert st.items[0].text.contains("claude-sonnet-4")
-    assert st.items[0].text.contains("anthropic")
+    assert tui_handle_key(mut st, .Enter) is .OpenModelPicker
 
     input_insert(mut st, "/model claude-opus-4")
     assert tui_handle_key(mut st, .Enter) is .Redraw
     assert st.model == "claude-opus-4"
-    assert st.items[1].text.contains("Model set to claude-opus-4.")
+    assert st.items[0].text.contains("Model set to claude-opus-4.")
 
     input_insert(mut st, "/effort")
     assert tui_handle_key(mut st, .Enter) is .Redraw
-    assert st.items[2].text.contains("(default)")
+    assert st.items[1].text.contains("(default)")
 
     input_insert(mut st, "/effort high")
     assert tui_handle_key(mut st, .Enter) is .Redraw
     assert st.effort == "high"
-    assert st.items[3].text.contains("Reasoning effort set to high.")
+    assert st.items[2].text.contains("Reasoning effort set to high.")
 
     input_insert(mut st, "/effort extreme")
     assert tui_handle_key(mut st, .Enter) is .Redraw
     assert st.effort == "high"
-    assert st.items[4].kind is .Error
-    assert st.items[4].text.contains("low, medium, high")
+    assert st.items[3].kind is .Error
+    assert st.items[3].text.contains("low, medium, high")
 
     input_insert(mut st, "/mode")
     assert tui_handle_key(mut st, .Enter) is .Redraw
-    assert st.items[5].text.contains("Ask (ask)")
+    assert st.items[4].text.contains("Ask (ask)")
 
     input_insert(mut st, "/mode yolo")
     assert tui_handle_key(mut st, .Enter) is .Redraw
     assert st.mode == "yolo"
-    assert st.items[6].text.contains("Unrestricted (yolo)")
+    assert st.items[5].text.contains("Unrestricted (yolo)")
 
     input_insert(mut st, "/mode unsafe")
     assert tui_handle_key(mut st, .Enter) is .Redraw
     assert st.mode == "yolo"
-    assert st.items[7].kind is .Error
-    assert st.items[7].text.contains("ask, auto, yolo")
+    assert st.items[6].kind is .Error
+    assert st.items[6].text.contains("ask, auto, yolo")
 
     input_insert(mut st, "/status")
     assert tui_handle_key(mut st, .Enter) is .Redraw
-    assert st.items[8].text.contains("claude-opus-4")
-    assert st.items[8].text.contains("high")
-    assert st.items[8].text.contains("yolo")
+    assert st.items[7].text.contains("claude-opus-4")
+    assert st.items[7].text.contains("high")
+    assert st.items[7].text.contains("yolo")
 
     input_insert(mut st, "/help")
     assert tui_handle_key(mut st, .Enter) is .Redraw
-    assert st.items[9].text.contains("/model")
-    assert st.items[9].text.contains("/effort")
-    assert st.items[9].text.contains("/mode")
-    assert st.items[9].text.contains("/sessions")
-    assert st.items[9].text.contains("/status")
-    assert st.items[9].text.contains("/clear")
+    assert st.items[8].text.contains("/model")
+    assert st.items[8].text.contains("/folder")
+    assert st.items[8].text.contains("/settings")
+    assert st.items[8].text.contains("/effort")
+    assert st.items[8].text.contains("/mode")
+    assert st.items[8].text.contains("/sessions")
+    assert st.items[8].text.contains("/status")
+    assert st.items[8].text.contains("/clear")
+    assert st.items[8].text.contains("/exit")
+    assert st.items[8].text.contains("Ctrl+T")
+    assert st.items[8].text.contains("Ctrl+Y")
 }
 
 test "decodes reasoning and thinking deltas across providers without dropping text" {
@@ -1092,4 +1094,103 @@ test "decodes reasoning and thinking deltas across providers without dropping te
     assert !rs.wrote_text
 
     assert format_agent_event_json(.ReasoningDelta { delta: "a\"b" }) == "{\"type\":\"reasoning-delta\",\"delta\":\"a\\\"b\"}\n"
+}
+
+test "decodes SGR mouse wheel events and ignores non-wheel mouse sequences" {
+    let raw = std.bytes.of_str("\x1b[<64;12;34M\x1b[<65;12;34M\x1b[<0;10;20M\x1b[<0;10;20m\x1b[<32;5;5Mx")
+    let buf = std.bytes.Bytes.from_vec(move raw)
+    let keys = decode_keys(mut buf, false)
+    assert keys.len() == 3
+    assert keys[0] is .MouseWheelUp
+    assert keys[1] is .MouseWheelDown
+    assert keys[2] is .Char { text: "x" }
+    assert buf.len() == 0
+}
+
+test "decodes Ctrl+T and Ctrl+Y keys" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(20) // Ctrl+T
+    buf.push_byte(25) // Ctrl+Y
+    let keys = decode_keys(mut buf, false)
+    assert keys.len() == 2
+    assert keys[0] is .CtrlT
+    assert keys[1] is .CtrlY
+}
+
+test "handles /model, /folder, and /settings pickers and wheel selection" {
+    let st = new_tui_state("s-pick", "milo", 80, 24)
+    st.provider = "openai"
+    st.model = "gpt-5"
+
+    input_insert(mut st, "/folder")
+    assert tui_handle_key(mut st, .Enter) is .OpenFolderPicker
+
+    input_insert(mut st, "/folder /tmp/my-proj")
+    match (tui_handle_key(mut st, .Enter)) {
+        .SelectFolder { path } => assert path == "/tmp/my-proj"
+        _ => assert false
+    }
+
+    input_insert(mut st, "/settings")
+    assert tui_handle_key(mut st, .Enter) is .OpenSettingsPicker
+
+    assert tui_handle_key(mut st, .CtrlY) is .CopyLastReply
+
+    // Model picker selection routes to SelectModel with provider + model.
+    let model_items: Vec<PickerItem> = [
+        PickerItem { id: "openai\tgpt-5", label: "openai", detail: "gpt-5", disabled: false, active: true },
+        PickerItem { id: "anthropic\tclaude-sonnet-4", label: "anthropic", detail: "claude-sonnet-4", disabled: false, active: false },
+    ]
+    st.picker_kind = .Model
+    st.picker = .Some(new_picker("Model", model_items))
+    assert tui_handle_key(mut st, .MouseWheelDown) is .Redraw
+    match (tui_handle_key(mut st, .Enter)) {
+        .SelectModel { provider, model } => {
+            assert provider == "anthropic"
+            assert model == "claude-sonnet-4"
+        }
+        _ => assert false
+    }
+
+    // Folder picker selection routes to SelectFolder.
+    let folder_items: Vec<PickerItem> = [
+        PickerItem { id: "/home/u", label: "/home/u", detail: "home", disabled: false, active: false },
+    ]
+    st.picker_kind = .Folder
+    st.picker = .Some(new_picker("Folder", folder_items))
+    match (tui_handle_key(mut st, .Enter)) {
+        .SelectFolder { path } => assert path == "/home/u"
+        _ => assert false
+    }
+
+    // Settings picker selection routes to ApplySetting.
+    st.picker_kind = .Settings
+    st.picker = .Some(build_settings_picker(st))
+    assert tui_handle_key(mut st, .MouseWheelDown) is .Redraw
+    match (tui_handle_key(mut st, .Enter)) {
+        .ApplySetting { key } => assert key == "effort"
+        _ => assert false
+    }
+}
+
+test "renders thinking collapsed by default and toggles expansion with Ctrl+T" {
+    let st = new_tui_state("s-think", "milo", 80, 16)
+    tui_append_reasoning(mut st, "alpha ")
+    tui_append_reasoning(mut st, "beta")
+    tui_handle_event(mut st, .TextDelta { delta: "Answer" })
+
+    assert !st.show_thinking
+    let collapsed = render_frame(st)
+    assert collapsed.contains("Thinking (10 chars) — Ctrl+T to expand")
+    assert !collapsed.contains("alpha beta")
+    assert collapsed.contains("Answer")
+
+    assert tui_handle_key(mut st, .CtrlT) is .Redraw
+    assert st.show_thinking
+    let expanded = render_frame(st)
+    assert expanded.contains("alpha beta")
+    assert expanded.contains("Ctrl+T to collapse")
+
+    assert tui_handle_key(mut st, .CtrlT) is .Redraw
+    assert !st.show_thinking
 }

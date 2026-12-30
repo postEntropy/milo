@@ -301,7 +301,7 @@ fn picker_kill_word_query(mut picker: PickerState) {
 pub fn picker_handle_key(mut picker: PickerState, ev: KeyEvent) -> PickerAction {
     match (ev) {
         .Escape | .CtrlC => .Cancelled
-        .Up => {
+        .Up | .MouseWheelUp => {
             let filtered = picker_filtered_indices(picker)
             if (filtered.is_empty()) {
                 return .Continue
@@ -316,7 +316,7 @@ pub fn picker_handle_key(mut picker: PickerState, ev: KeyEvent) -> PickerAction 
             }
             .Continue
         }
-        .Down => {
+        .Down | .MouseWheelDown => {
             let filtered = picker_filtered_indices(picker)
             if (filtered.is_empty()) {
                 return .Continue
