@@ -181,7 +181,9 @@ struct QRScannerSheet: View {
     @State private var scannerID = UUID()
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
             QRScanner(onCode: { code in
                 onCode(code)
                 dismiss()
@@ -189,36 +191,79 @@ struct QRScannerSheet: View {
             .id(scannerID)
             .ignoresSafeArea()
 
-            VStack(spacing: MiloTheme.Space.three) {
+            VStack(spacing: MiloTheme.Space.four) {
                 HStack {
                     Spacer()
                     Button { dismiss() } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
                             .frame(width: 36, height: 36)
+                            .contentShape(Circle())
                     }
                     .accessibilityLabel("Close scanner")
                     .buttonStyle(.glass)
-                    .tint(MiloTheme.foreground)
+                    .environment(\.colorScheme, .dark)
                 }
-                if starting { ProgressView("Starting camera…").padding().background(MiloTheme.background, in: Capsule()) }
-                if let error {
-                    Text(error)
-                        .font(MiloTheme.Text.body)
-                        .padding()
-                        .background(MiloTheme.background, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
-                    Button("Try again") { self.error = nil; starting = true; scannerID = UUID() }.buttonStyle(.glass)
-                    Button("Enter address and code") { dismiss() }.buttonStyle(.glass)
-                    Button("Open Settings") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                    }.buttonStyle(.glass)
-                }
-                Text("Point the camera at the QR `milo pair` printed.")
-                    .font(MiloTheme.Text.small)
-                    .foregroundStyle(MiloTheme.foreground)
+
+                Spacer()
+
+                if starting && error == nil {
+                    HStack(spacing: MiloTheme.Space.two) {
+                        ProgressView()
+                            .tint(.white)
+                            .controlSize(.small)
+                        Text("Starting camera…")
+                            .font(MiloTheme.Text.small.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
                     .padding(.horizontal, MiloTheme.Space.four)
-                    .padding(.vertical, MiloTheme.Space.two)
-                    .background(MiloTheme.surface.opacity(0.9), in: Capsule())
+                    .padding(.vertical, MiloTheme.Space.three)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .environment(\.colorScheme, .dark)
+                }
+
+                if let error {
+                    VStack(spacing: MiloTheme.Space.three) {
+                        Text(error)
+                            .font(MiloTheme.Text.base)
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: MiloTheme.Space.two) {
+                            Button("Try again") {
+                                self.error = nil
+                                starting = true
+                                scannerID = UUID()
+                            }
+                            .buttonStyle(.glass)
+                            Button("Enter manually") { dismiss() }
+                                .buttonStyle(.glass)
+                        }
+                        Button("Open Settings") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                        .font(MiloTheme.Text.small)
+                        .foregroundStyle(.white.opacity(0.8))
+                    }
+                    .padding(MiloTheme.Space.five)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
+                    .environment(\.colorScheme, .dark)
+                }
+
+                Spacer()
+
+                if error == nil {
+                    Text("Point the camera at the QR code")
+                        .font(MiloTheme.Text.small.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .padding(.horizontal, MiloTheme.Space.four)
+                        .padding(.vertical, MiloTheme.Space.two)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .environment(\.colorScheme, .dark)
+                        .padding(.bottom, MiloTheme.Space.four)
+                }
             }
             .padding(MiloTheme.Space.four)
         }

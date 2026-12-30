@@ -35,6 +35,7 @@ struct PairingView: View {
                     systemImage: "qrcode.viewfinder",
                     primary: true
                 ) {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                     scanning = true
                 }
 
@@ -78,6 +79,7 @@ struct PairingView: View {
             .padding(MiloTheme.Space.five)
         }
         .scrollBounceBehavior(.basedOnSize)
+        .scrollDismissesKeyboard(.interactively)
         .miloWallpaperBackground()
         .sheet(isPresented: $scanning) {
             QRScannerSheet { code in

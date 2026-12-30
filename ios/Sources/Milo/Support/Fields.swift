@@ -123,8 +123,10 @@ struct MiloWideButton: View {
             .foregroundStyle(primary ? MiloTheme.accentOn : MiloTheme.foreground)
             .frame(maxWidth: .infinity)
             .frame(height: 50)
+            .contentShape(shape)
             .glassEffect(material, in: shape)
         }
+        .contentShape(shape)
         .buttonStyle(PressableStyle())
         .disabled(busy)
         .opacity(busy ? 0.6 : 1)
