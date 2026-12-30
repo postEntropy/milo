@@ -71,3 +71,9 @@ test "emits model family briefing for gpt, claude, and gemini" {
     assert model_family_section("gemini-2.5-pro").contains("Lead directly")
     assert model_family_section("custom-local-model").is_empty()
 }
+
+test "truncates multibyte utf8 strings on character boundaries without trapping" {
+    let s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaação"
+    let cut = p1_truncate_utf8(s, 207)
+    assert cut.ends_with("…")
+}

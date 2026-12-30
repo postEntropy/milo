@@ -109,6 +109,17 @@ priv fn p1_ascii_lower(text: str) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
+priv fn p1_truncate_utf8(text: str, max_bytes: u64) -> str {
+    if (text.len() <= max_bytes) {
+        return text.clone()
+    }
+    let end = max_bytes
+    while (end > 0 && (text.byte(end) & 0xC0) == 0x80) {
+        end -= 1
+    }
+    "${text[0..end]}…"
+}
+
 // --- task_lists ---
 
 pub fn exec_task_lists_tool(milo_home: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Fs } {
@@ -294,7 +305,7 @@ pub fn exec_sessions_tool(milo_home: str, raw_args: str, now_ms: u64) -> ToolExe
         while (i < sess.messages.len()) {
             let m = sess.messages[i]
             if (!m.content.trim().is_empty()) {
-                let preview = if (m.content.len() > 240) { "${m.content[0..240]}…" } else { m.content.clone() }
+                let preview = p1_truncate_utf8(m.content, 240)
                 lines.push("[${m.role}] ${preview}")
             }
             i += 1
@@ -349,7 +360,7 @@ pub fn exec_search_history_tool(milo_home: str, raw_args: str) -> ToolExecutionR
             while (mi < sess.messages.len() && hits.len() < limit) {
                 let m = sess.messages[mi]
                 if (!m.content.is_empty() && p1_ascii_lower(m.content).contains(q)) {
-                    let snippet = if (m.content.len() > 200) { "${m.content[0..200]}…" } else { m.content.clone() }
+                    let snippet = p1_truncate_utf8(m.content, 200)
                     hits.push("- [${sess.id} · ${m.role}] ${snippet}")
                 }
                 mi += 1
