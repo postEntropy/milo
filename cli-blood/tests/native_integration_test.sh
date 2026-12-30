@@ -2477,6 +2477,62 @@ try:
             check("M26 /ws send streams send-result, turn-start, text-delta, and turn-end",
                   sr_ok and has_ts and has_delta and has_te,
                   got_frames)
+
+            # Multi-client WebSocket regression test:
+            # 1. Open client #1 (hello v21 -> ready) and keep it open.
+            ws_c1, ws_c1_head = ws_open(ios_tok)
+            check("WS multi-client #1 upgrades with 101",
+                  "101 Switching Protocols" in ws_c1_head,
+                  ws_c1_head[:200])
+            ws_c1.sendall(ws_encode_masked(json.dumps({"type": "hello", "version": 21, "chatId": "ws-multi-c1"})))
+            op1, p1 = ws_read_frame(ws_c1)
+            r1 = json.loads(p1.decode("utf-8")) if op1 == 1 else {}
+            check("WS multi-client #1 hello v21 returns ready with runtime=blood",
+                  op1 == 1 and r1.get("type") == "ready" and r1.get("runtime") == "blood",
+                  (op1, p1[:240]))
+
+            # 2. While client #1 stays open, open client #2 and assert 101 + ready (not 503!).
+            ws_c2, ws_c2_head = ws_open(ios_tok)
+            check("WS multi-client #2 upgrades with 101 (not 503) while #1 stays open",
+                  "101 Switching Protocols" in ws_c2_head and "503" not in ws_c2_head,
+                  ws_c2_head[:200])
+            ws_c2.sendall(ws_encode_masked(json.dumps({"type": "hello", "version": 21, "chatId": "ws-multi-c2"})))
+            op2, p2 = ws_read_frame(ws_c2)
+            r2 = json.loads(p2.decode("utf-8")) if op2 == 1 else {}
+            check("WS multi-client #2 hello v21 returns ready with runtime=blood",
+                  op2 == 1 and r2.get("type") == "ready" and r2.get("runtime") == "blood",
+                  (op2, p2[:240]))
+
+            # 3. While BOTH WS clients are open, verify GET /api/health returns 200 within < 2s.
+            t_mc_start = time.monotonic()
+            st_mc, body_mc = m25_req("GET", "/api/health")
+            dt_mc = time.monotonic() - t_mc_start
+            check("WS multi-client GET /api/health returns 200 within 2s with 2 open WS clients",
+                  st_mc == 200 and dt_mc < 2.0,
+                  (st_mc, dt_mc, body_mc[:160]))
+
+            # 4. Send a turn on client #2 and verify send-result, turn-start, text-delta, turn-end.
+            with LOCK:
+                SCENARIO["mode"] = "openai_ok"
+            ws_c2.sendall(ws_encode_masked(json.dumps({"type": "send", "text": "hello from client 2", "requestId": "req-mc2"})))
+            c2_frames = []
+            for _ in range(12):
+                op, payload = ws_read_frame(ws_c2)
+                if op == 1:
+                    fobj = json.loads(payload.decode("utf-8"))
+                    c2_frames.append(fobj)
+                    if fobj.get("type") == "turn-end":
+                        break
+            c2_types = [f.get("type") for f in c2_frames]
+            c2_sr_ok = any(f.get("type") == "send-result" and f.get("requestId") == "req-mc2" and f.get("ok") is True for f in c2_frames)
+            c2_has_ts = "turn-start" in c2_types
+            c2_has_delta = any(f.get("type") == "event" and f.get("event", {}).get("type") == "text-delta" for f in c2_frames)
+            c2_has_te = any(f.get("type") == "turn-end" and f.get("status") == "done" for f in c2_frames)
+            check("WS multi-client #2 send streams send-result, turn-start, text-delta, and turn-end",
+                  c2_sr_ok and c2_has_ts and c2_has_delta and c2_has_te,
+                  c2_frames)
+            ws_c2.close()
+            ws_c1.close()
         finally:
             m25_proc.terminate()
             try:
