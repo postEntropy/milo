@@ -23,6 +23,17 @@ paired runs with a warmup discarded and medians of the remaining samples.
 13. [x] W1 · Native HTTP/SSE API server (`milo-blood serve`, loopback-only REST + SSE)
 14. [x] W2 · Embedded Web Chat UI served by `milo-blood serve` at `GET /` (zero Node/Vite/CDN)
 15. [x] W3 · Full Settings parity (10 sections, 13 color palettes, live preview, atomic `config.yml`/`secrets.json` persistence, Provider/Memory/Session/MCP CRUD, Skills scanner)
+16. [x] ChatGPT Codex OAuth & multi-account auth (`~/.milo/auth.json`, token refresh, `chatgpt-account-id`, `POST /api/chatgpt/switch`)
+17. [x] Interactive Web tool approvals, server-side cancel & non-blocking control loop (`POST /api/sessions/:id/permission`, `/cancel`, inline Web approval cards)
+18. [x] Native `git`, `apply_patch` & Web Folder Inspector (`/api/workspace/tree|file|diff|rules`, right-side drawer)
+19. [x] Native `fetch_url`, `web_search`, `view_image` & `bwrap` workspace sandbox (`sandbox: off|workspace`)
+20. [x] Native `read_skill`, Routines, Task Lists (`todo` tool) & Web UI views (`/api/routines/*`, `/api/task-lists/*`, idle scheduler)
+21. [x] Hybrid semantic memory (cosine embeddings + `memory.derive`), Turn Analytics/Traces & Analytics Web UI (`GET`/`DELETE /api/analytics`)
+22. [x] Native Telegram & Discord chat gateways (`milo-blood gateway`, scoped Sessions, shared-chat tool restrictions, Settings Gateways UI)
+23. [x] Native Google Gmail & Drive tools + Email Web UI (grant-gated `gmail_modify`/`gmail_draft`/`gmail_send`, local `mail_labels`, read-only Drive, `/api/email/*`)
+24. [x] Native Browser CDP, Computer Use, Crew & GenUI (`browser_*`, `computer_*`, `crew`, `/api/crew`, `/api/browser/status`, XSS-safe `genui` blocks)
+25. [x] Device Pairing, Authenticated LAN Bind, TLS status & `milo-blood.service` installer (`--allow-lan`, SHA-256 `devices.json`, `pair`/`devices`/`service` CLI, Web & Devices Settings)
+26. [x] Native WebSocket `/ws` (RFC 6455) + Milo Protocol v21 for iOS app (`POST /pair/claim`, `GET /ws`, `hello`/`ready`/`send`/`turn-*`/`permission`/`cancel`) + Blood terminal & Web UI hints
 
 ## Headline deltas (Node baseline vs Blood)
 
@@ -50,6 +61,11 @@ section (local loopback fixtures, warmup discarded).
 | W2 → W3 · Web UI + 10-section Settings (`web/dist` vs `GET /`) | Total payload (KiB) | 1129.6 | 160.0 | -85.8% (7.1×) |
 | W3 · Full API + Settings server (`milo web` vs `serve`) | Startup to listening (ms) | 348.78 | 1.04 | -99.7% (335.4×) |
 | W3 · Full API + Settings server (`milo web` vs `serve`) | Idle RSS (MiB) | 103.29 | 3.66 | -96.5% (28.2×) |
+| 16–25 · Full 100%-Blood server (all 25 milestones) | Startup to listening (ms) | 348.25 | 1.16 | -99.7% (300.2×) |
+| 16–25 · Full 100%-Blood server (all 25 milestones) | Idle RSS (MiB) | 102.00 | 4.41 | -95.7% (23.1×) |
+| 16–25 · Full 100%-Blood server (all 25 milestones) | Warm RSS after 10 reqs (MiB) | 107.41 | 4.56 | -95.8% (23.6×) |
+| 16–25 · Full 100%-Blood server (all 25 milestones) | Status API latency (ms) | 4.15 | 0.26 | -93.7% (16.0×) |
+| 16–25 · Complete multi-view Web app (`web/dist` vs `GET /`) | Total payload (KiB) | 1129.6 | 277.7 | -75.4% (4.1×) |
 
 ## 2026-12-29 · 01 · One-shot CLI
 
@@ -565,3 +581,40 @@ CLI integration checks, and 123 native integration checks. Caveat: `web/dist`
 covers Milo's full multi-screen React app (GenUI, Email, Routines, Crew,
 Analytics, Settings, FolderInspector), while W2 covers core chat, Sessions,
 Markdown, and tool cards.
+
+## 2026-12-29 · 16–25 · Full 100% Blood parity
+
+| Median of 5 | Node (`milo web`) | Blood (`milo-blood serve`) | Delta |
+| --- | ---: | ---: | ---: |
+| Startup to listening (ms) | 348.25 | 1.16 | -99.7% (300.2×) |
+| Idle RSS (MiB) | 102.00 | 4.41 | -95.7% (23.1×) |
+| Warm RSS after 10 reqs (MiB) | 107.41 | 4.56 | -95.8% (23.6×) |
+| Status API latency (ms) | 4.15 | 0.26 | -93.7% (16.0×) |
+| Full multi-view Web UI payload (KiB) | 1129.6 | 277.7 | -75.4% (4.1×) |
+
+[Samples](blood-results/m25-serve-1798594519510753632.json)
+
+**Scope & validation.** Completes milestones 16 through 25 across `50,841` lines
+of Blood in `cli-blood/` compiled into a single `3.2 MiB` (`3,300,688` bytes)
+native binary with zero Node.js runtime dependency:
+- ChatGPT Codex OAuth & multi-account switching ([native_chatgpt_auth.blood](../cli-blood/native_chatgpt_auth.blood))
+- Interactive Web tool approvals, server-side cancel & non-blocking control loop ([native_server.blood](../cli-blood/native_server.blood))
+- Native `git`, `apply_patch` & Web Folder Inspector ([native_workspace_tools.blood](../cli-blood/native_workspace_tools.blood))
+- Native `fetch_url`, `web_search`, `view_image` & `bwrap` workspace sandbox ([native_web_tools.blood](../cli-blood/native_web_tools.blood))
+- Native `read_skill`, Routines, Task Lists (`todo`) & Web views ([native_automation.blood](../cli-blood/native_automation.blood))
+- Hybrid semantic memory (cosine embeddings + `memory.derive`), Turn Analytics & Traces ([native_analytics.blood](../cli-blood/native_analytics.blood))
+- Native Telegram & Discord gateways (`milo-blood gateway`) ([native_gateways.blood](../cli-blood/native_gateways.blood))
+- Grant-gated Gmail & read-only Drive tools + Email Web UI ([native_google.blood](../cli-blood/native_google.blood))
+- Loopback Browser CDP, Computer Use, Crew & XSS-safe GenUI blocks ([native_browser_crew.blood](../cli-blood/native_browser_crew.blood))
+- Device pairing (SHA-256 `devices.json`), authenticated `--allow-lan` bind, TLS status & `milo-blood.service` installer ([native_pairing.blood](../cli-blood/native_pairing.blood))
+- Native RFC 6455 WebSocket `/ws` & Milo Protocol v21 for iOS (`POST /pair/claim`, `GET /ws`) ([native_ws.blood](../cli-blood/native_ws.blood))
+
+All checks passed on the final binary (`3.3 MiB`, `3,381,584` bytes): `blood check` OK, `blood lint` `0`
+findings, `189` Blood unit tests (`0` failed), `38` CLI integration checks,
+`234` native integration checks, `scripts/check-blood-providers.py` (including
+local TLS trust), `scripts/check-blood-agent.py`, `node --check` on the live
+served `GET /` `<script>`, and a read-only boot check against `~/.milo/config.yml`
+confirming automatic `401` enforcement when `gateways.web` is configured.
+Transport note: `http://` runs on Blood's native TCP keep-alive client while
+`https://` uses `curl --config -` over stdin until standalone Blood `std-store`
+bundles `pkg/tls`.
