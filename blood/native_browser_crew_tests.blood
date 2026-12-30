@@ -20,16 +20,16 @@ test "validates loopback-only CDP base URLs and rejects remote hosts" {
 }
 
 test "validates browser open URLs and percent-encodes query strings" {
-    let .Ok(ok_http) = validate_browser_open_url("http://127.0.0.1:8080/test") else { assert false }
+    let .Ok(ok_http) = validate_browser_url("http://127.0.0.1:8080/test") else { assert false }
     assert ok_http == "http://127.0.0.1:8080/test"
 
-    let .Ok(ok_https) = validate_browser_open_url("https://example.com/a?b=1&c=2") else { assert false }
+    let .Ok(ok_https) = validate_browser_url("https://example.com/a?b=1&c=2") else { assert false }
     assert ok_https == "https://example.com/a?b=1&c=2"
 
-    assert validate_browser_open_url("file:///etc/passwd") is .Err(_)
-    assert validate_browser_open_url("javascript:alert(1)") is .Err(_)
-    assert validate_browser_open_url("https://example.com/bad url") is .Err(_)
-    assert validate_browser_open_url("") is .Err(_)
+    assert validate_browser_url("file:///etc/passwd") is .Err(_)
+    assert validate_browser_url("javascript:alert(1)") is .Err(_)
+    assert validate_browser_url("https://example.com/bad url") is .Err(_)
+    assert validate_browser_url("") is .Err(_)
 
     assert cdp_percent_encode("https://a.test/x?y=1&z=2") == "https%3A%2F%2Fa.test%2Fx%3Fy%3D1%26z%3D2"
 }
@@ -199,4 +199,32 @@ test "formats actionable CDP disconnect hint and rejects invalid browser open an
         assert bad_cdp.is_error
         assert bad_cdp.content.contains("non-loopback")
     }
+}
+
+test "validates browser URLs and formats honest CDP snapshots without fake DOM refs" {
+    let .Ok(u) = validate_browser_url("https://example.com/docs") else { assert false }
+    assert u == "https://example.com/docs"
+    assert validate_browser_url("") is .Err(_)
+    assert validate_browser_url("ftp://example.com/file") is .Err(_)
+    assert validate_browser_url("https://example.com/\nline") is .Err(_)
+
+    let snap = format_browser_snapshot(CdpTarget {
+        id: "tab-42",
+        target_type: "page",
+        title: "Milo Docs",
+        url: "https://example.com/docs",
+    })
+    assert snap.contains("Type: page")
+    assert snap.contains("Title: Milo Docs")
+    assert snap.contains("URL: https://example.com/docs")
+    assert snap.contains("Target ID: tab-42")
+    assert snap.contains("no DOM refs were extracted")
+
+    let untitled = format_browser_snapshot(CdpTarget {
+        id: "tab-99",
+        target_type: "page",
+        title: "",
+        url: "https://example.com",
+    })
+    assert untitled.contains("Title: (untitled)")
 }
