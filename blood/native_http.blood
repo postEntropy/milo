@@ -10,7 +10,7 @@ const HTTP_MAX_TRAILER_BYTES: u64 = 16384
 
 // Standalone std provides std.sys.Net (TCP) and std.sys.TlsRoots.system_roots(),
 // while Blood's TLS client (http.ClientTls / tls.*) lives in the separate pkg/
-// tree that is not bundled in cli-blood. Use native TCP for loopback http://
+// tree that is not bundled in blood. Use native TCP for loopback http://
 // and keep curl as the fallback for https:// until pkg/tls is linked.
 pub fn native_http_supports_scheme(is_https: bool) -> bool {
     !is_https

@@ -5,7 +5,7 @@
 # Milo Blood migration log
 
 This branch keeps the original Node CLI available alongside the Blood client. Run
-`./scripts/milo-blood` from the worktree root after following the [build instructions](../cli-blood/README.md).
+`./scripts/milo-blood` from the worktree root after following the [build instructions](../blood/README.md).
 The [raw reports](blood-results/) include individual samples, executable fingerprints
 and host details. Files with one sample are smoke checks. The tables below use
 paired runs with a warmup discarded and medians of the remaining samples.
@@ -370,7 +370,7 @@ confinement and sandboxing are added.
 
 **Scope & method.** Replaces the per-round `curl` subprocess on loopback
 `http://` endpoints with a native Blood HTTP/1.1 streaming client
-([native_http.blood](../cli-blood/native_http.blood)) built on `std.sys.Net`
+([native_http.blood](../blood/native_http.blood)) built on `std.sys.Net`
 with chunked + `Content-Length` framing, 3xx redirect refusal, bounded headers
 (`64 KiB`), and keep-alive connection pooling (`NativeHttpPool`). Because
 Blood 0.0.26's standalone `std-store` does not yet bundle `pkg/tls`, `https://`
@@ -438,9 +438,9 @@ observed peak RSS fell 70.4% (12.62 to 3.73 MiB, 26.1× less than Node).
 [Samples](blood-results/tui-direct-1798574119743125851.json)
 
 Adds terminal Markdown rendering with syntax-highlighted fenced code blocks
-([tui_markdown.blood](../cli-blood/tui_markdown.blood)), `PageUp`/`PageDown`
+([tui_markdown.blood](../blood/tui_markdown.blood)), `PageUp`/`PageDown`
 scrollback with status indicator, and interactive fuzzy `/sessions` picker
-([tui_widgets.blood](../cli-blood/tui_widgets.blood)) alongside native HTTP
+([tui_widgets.blood](../blood/tui_widgets.blood)) alongside native HTTP
 keep-alive. Despite rendering Markdown on every streamed frame, two interactive
 turns used 2.63 ms total CPU (-81.2% vs stage 04's 13.97 ms with `curl`, and
 -99.8% vs Ink's 1461.09 ms) and 3.27 MiB peak RSS (-73.3% vs stage 04's 12.25
@@ -461,10 +461,10 @@ and all protocol/agent probes.
 [Samples](blood-results/stage11-1798575074941541753.json)
 
 **Scope & method.** Adds an integer-scaled BM25 lexical memory store with EN/PT
-stopwords and Latin-1 accent folding ([native_memory.blood](../cli-blood/native_memory.blood)),
+stopwords and Latin-1 accent folding ([native_memory.blood](../blood/native_memory.blood)),
 durable atomic storage under `<milo_home>/memory/native.json`, `remember`/`recall`
 tools, automatic top-5 recall injection into the system prompt, and
-turn-preserving context compaction ([native_compaction.blood](../cli-blood/native_compaction.blood))
+turn-preserving context compaction ([native_compaction.blood](../blood/native_compaction.blood))
 that never splits `tool_call`/`tool_result` pairs. Each sample runs two
 sequential invocations against a fresh `$MILO_HOME` (`sessions.generateTitles: false`,
 `memory.derive: false`): turn 1 persists a preference via `remember`, and turn 2
@@ -489,7 +489,7 @@ fact extraction yet) and uses its own JSON store rather than Milo's SQLite DB.
 [Samples](blood-results/stage12-1798575116276067634.json)
 
 **Scope & method.** Adds a native stdio JSON-RPC 2.0 MCP client
-([native_mcp.blood](../cli-blood/native_mcp.blood)) reading `<milo_home>/mcp.json`,
+([native_mcp.blood](../blood/native_mcp.blood)) reading `<milo_home>/mcp.json`,
 expanding `${VAR}` env references with strict credential isolation, ignoring
 untrusted server `readOnlyHint` annotations in favor of the user's `readOnly`
 allowlist, gating non-read-only MCP calls through `evaluate_mcp_permission`,
@@ -552,8 +552,8 @@ also initializes WebSocket, static SPA assets, skills, and device pairing, while
 [Samples](blood-results/w3-settings-1798584714154906094.json)
 
 **Scope & security audit.** Adds full 10-section Settings parity
-([native_settings_api.blood](../cli-blood/native_settings_api.blood),
-[native_web_ui.blood](../cli-blood/native_web_ui.blood)): Provider & model
+([native_settings_api.blood](../blood/native_settings_api.blood),
+[native_web_ui.blood](../blood/native_web_ui.blood)): Provider & model
 CRUD + reasoning effort + system prompt persisted atomically to `config.yml`,
 API keys in `secrets.json` (never echoed, automatically cleared if a provider's
 `baseUrl` changes without a new key), Appearance with all 13 official Milo
@@ -575,7 +575,7 @@ final build (`2.1 MB` release binary; `blood check` OK, `blood lint` 0 findings,
 | `GET /` serve latency (median of 10, ms) | — | 0.35 | — |
 
 **Scope & validation.** Embeds a self-contained, zero-CDN Web Chat UI
-([native_web_ui.blood](../cli-blood/native_web_ui.blood)) directly inside the
+([native_web_ui.blood](../blood/native_web_ui.blood)) directly inside the
 `1.87 MB` (`1,871,544` bytes) `milo-blood` release binary, served at `GET /`
 with strict CSP, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`.
 Includes Sessions sidebar, status header (`Ask` / `Auto` / `Unrestricted`),
@@ -600,19 +600,19 @@ Markdown, and tool cards.
 [Samples](blood-results/m25-serve-1798594519510753632.json)
 
 **Scope & validation.** Completes milestones 16 through 25 across `50,841` lines
-of Blood in `cli-blood/` compiled into a single `3.2 MiB` (`3,300,688` bytes)
+of Blood in `blood/` compiled into a single `3.2 MiB` (`3,300,688` bytes)
 native binary with zero Node.js runtime dependency:
-- ChatGPT Codex OAuth & multi-account switching ([native_chatgpt_auth.blood](../cli-blood/native_chatgpt_auth.blood))
-- Interactive Web tool approvals, server-side cancel & non-blocking control loop ([native_server.blood](../cli-blood/native_server.blood))
-- Native `git`, `apply_patch` & Web Folder Inspector ([native_workspace_tools.blood](../cli-blood/native_workspace_tools.blood))
-- Native `fetch_url`, `web_search`, `view_image` & `bwrap` workspace sandbox ([native_web_tools.blood](../cli-blood/native_web_tools.blood))
-- Native `read_skill`, Routines, Task Lists (`todo`) & Web views ([native_automation.blood](../cli-blood/native_automation.blood))
-- Hybrid semantic memory (cosine embeddings + `memory.derive`), Turn Analytics & Traces ([native_analytics.blood](../cli-blood/native_analytics.blood))
-- Native Telegram & Discord gateways (`milo-blood gateway`) ([native_gateways.blood](../cli-blood/native_gateways.blood))
-- Grant-gated Gmail & read-only Drive tools + Email Web UI ([native_google.blood](../cli-blood/native_google.blood))
-- Loopback Browser CDP, Computer Use, Crew & XSS-safe GenUI blocks ([native_browser_crew.blood](../cli-blood/native_browser_crew.blood))
-- Device pairing (SHA-256 `devices.json`), authenticated `--allow-lan` bind, TLS status & `milo-blood.service` installer ([native_pairing.blood](../cli-blood/native_pairing.blood))
-- Native RFC 6455 WebSocket `/ws` & Milo Protocol v21 for iOS (`POST /pair/claim`, `GET /ws`) ([native_ws.blood](../cli-blood/native_ws.blood))
+- ChatGPT Codex OAuth & multi-account switching ([native_chatgpt_auth.blood](../blood/native_chatgpt_auth.blood))
+- Interactive Web tool approvals, server-side cancel & non-blocking control loop ([native_server.blood](../blood/native_server.blood))
+- Native `git`, `apply_patch` & Web Folder Inspector ([native_workspace_tools.blood](../blood/native_workspace_tools.blood))
+- Native `fetch_url`, `web_search`, `view_image` & `bwrap` workspace sandbox ([native_web_tools.blood](../blood/native_web_tools.blood))
+- Native `read_skill`, Routines, Task Lists (`todo`) & Web views ([native_automation.blood](../blood/native_automation.blood))
+- Hybrid semantic memory (cosine embeddings + `memory.derive`), Turn Analytics & Traces ([native_analytics.blood](../blood/native_analytics.blood))
+- Native Telegram & Discord gateways (`milo-blood gateway`) ([native_gateways.blood](../blood/native_gateways.blood))
+- Grant-gated Gmail & read-only Drive tools + Email Web UI ([native_google.blood](../blood/native_google.blood))
+- Loopback Browser CDP, Computer Use, Crew & XSS-safe GenUI blocks ([native_browser_crew.blood](../blood/native_browser_crew.blood))
+- Device pairing (SHA-256 `devices.json`), authenticated `--allow-lan` bind, TLS status & `milo-blood.service` installer ([native_pairing.blood](../blood/native_pairing.blood))
+- Native RFC 6455 WebSocket `/ws` & Milo Protocol v21 for iOS (`POST /pair/claim`, `GET /ws`) ([native_ws.blood](../blood/native_ws.blood))
 
 All checks passed on the final binary (`3.3 MiB`, `3,381,584` bytes): `blood check` OK, `blood lint` `0`
 findings, `189` Blood unit tests (`0` failed), `38` CLI integration checks,
@@ -627,7 +627,7 @@ bundles `pkg/tls`.
 ## 2026-12-30 · Simulated large-session scaling benchmarks
 
 Paired loopback runs comparing the persistent Node core (`dist/bin/cli.js run --stdio --mode yolo`)
-against the native Blood HTTP/SSE server (`cli-blood/milo-blood serve --host 127.0.0.1 --port 0 --mode yolo`)
+against the native Blood HTTP/SSE server (`blood/milo-blood serve --host 127.0.0.1 --port 0 --mode yolo`)
 on the same host (`Linux x86_64`, Python 3.12, Node 22, Blood `v0.0.26` release binary).
 Both paths ran against a fresh temporary `$MILO_HOME` and workspace with `memory.derive: false`,
 `sessions.generateTitles: false`, and zero artificial SSE chunk delay.

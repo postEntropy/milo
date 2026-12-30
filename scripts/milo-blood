@@ -2,8 +2,8 @@
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 export MILO_BACKEND="${MILO_BACKEND:-$root/dist/bin/cli.js}"
-if [[ ! -x "$root/cli-blood/milo-blood" || ( -z "${MILO_NATIVE_PROVIDER:-}" && "$MILO_BACKEND" == "$root/dist/bin/cli.js" && ! -x "$MILO_BACKEND" ) ]]; then
-  echo "Build the Blood client and, for agent mode, the Node backend first. See cli-blood/README.md." >&2
+if [[ ! -x "$root/blood/milo-blood" || ( -z "${MILO_NATIVE_PROVIDER:-}" && "$MILO_BACKEND" == "$root/dist/bin/cli.js" && ! -x "$MILO_BACKEND" ) ]]; then
+  echo "Build the Blood client and, for agent mode, the Node backend first. See blood/README.md." >&2
   exit 1
 fi
-exec "$root/cli-blood/milo-blood" "$@"
+exec "$root/blood/milo-blood" "$@"

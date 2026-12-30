@@ -756,7 +756,7 @@ fn ws_poll_cancel_nonblocking(
                     ws_send_close(fd, 1000, "")
                     return (true, true)
                 }
-                if (frame.opcode == WS_OP_TEXT) {
+                if (frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY) {
                     let text = std.text.from_utf8_lossy(frame.payload.view_of())
                     match (ws_parse_client_frame(text)) {
                         .Ok(.Cancel) => { return (true, false) }
@@ -794,7 +794,7 @@ fn ws_wait_for_approval(
         match (ws_read_frame(fd, mut rx_buf, sig_watcher, mut shutdown_requested, rem)) {
             .Err(_) => { return ("deny", true) }
             .Ok(frame) => {
-                if (frame.opcode != WS_OP_TEXT) {
+                if (frame.opcode != WS_OP_TEXT && frame.opcode != WS_OP_BINARY) {
                     continue
                 }
                 let text = std.text.from_utf8_lossy(frame.payload.view_of())
@@ -1555,7 +1555,7 @@ pub fn ws_service_all_clients(
                 let fi: u64 = 0
                 while (fi < frames.len()) {
                     let frame = frames[fi]
-                    if (frame.opcode == WS_OP_TEXT) {
+                    if (frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY) {
                         let text = std.text.from_utf8_lossy(frame.payload.view_of())
                         let (ok_open, next_pool, next_reg) = ws_dispatch_client_text(
                             config,

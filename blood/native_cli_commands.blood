@@ -832,12 +832,16 @@ pub fn resolve_update_install_root(
         }
         .None => {}
     }
-    let suffix = "/cli-blood/milo-blood"
+    let suffix = "/blood/milo-blood"
+    let legacy_suffix = "/cli-blood/milo-blood"
     match (exe_path) {
         .Some(p) => {
             let trimmed = p.trim()
             if (trimmed.ends_with(suffix) && trimmed.len() > suffix.len()) {
                 return .Ok(trimmed[0..(trimmed.len() - suffix.len())].clone())
+            }
+            if (trimmed.ends_with(legacy_suffix) && trimmed.len() > legacy_suffix.len()) {
+                return .Ok(trimmed[0..(trimmed.len() - legacy_suffix.len())].clone())
             }
         }
         .None => {}
@@ -941,7 +945,7 @@ pub fn cli_update_command(sub_args: [str]) -> Result<str, str> needs { std.sys.E
         return .Err("git pull --ff-only failed: ${reason}")
     }
 
-    let cli_dir = cli_join_path(root, "cli-blood")
+    let cli_dir = cli_join_path(root, "blood")
     let local_blood = cli_join_path(root, ".tools/blood/bin/blood")
     let has_local_blood = std.sys.Fs.exists(local_blood) catch { std.sys.IoError { .. } => false }
     let blood_bin = if (has_local_blood) { local_blood.clone() } else { "blood" }

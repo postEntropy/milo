@@ -16,7 +16,7 @@ Requires Blood 0.0.26 (`.tools/blood/bin/blood` from the repository root) with `
 npm ci
 npm run build
 export PATH="$PWD/.tools/blood/bin:/usr/lib/swift/usr/bin:$PATH"
-(cd cli-blood && BLOOD_TOOLCHAIN=local blood build --release -o milo-blood)
+(cd blood && BLOOD_TOOLCHAIN=local blood build --release -o milo-blood)
 ```
 
 ## Usage
@@ -95,7 +95,7 @@ Tool and root controls apply to both native modes:
 ```sh
 MILO_NATIVE=1 \
 MILO_NATIVE_TOOLS=all \
-./cli-blood/milo-blood run --cwd /path/to/workspace --mode auto --json "Summarize README.md"
+./blood/milo-blood run --cwd /path/to/workspace --mode auto --json "Summarize README.md"
 ```
 
 Permission modes in native mode (`--mode ask|auto|yolo`, or `--yolo` for Unrestricted):
@@ -156,7 +156,7 @@ Agent loop details
 Starts a loopback-only HTTP/1.1 + SSE API server and built-in zero-Node Web Chat UI directly from the native Blood agent core (no Node.js dependency). It loads `$MILO_HOME/config.yml` (or `MILO_NATIVE_PROVIDER` when set) automatically without requiring `MILO_NATIVE=1`. Open `http://127.0.0.1:<port>/` in a browser to use the embedded Web UI.
 
 ```sh
-./cli-blood/milo-blood serve --host 127.0.0.1 --port 3847 --mode auto
+./blood/milo-blood serve --host 127.0.0.1 --port 3847 --mode auto
 ```
 
 Supported flags: `--host <127.0.0.1|localhost|::1>` (default `127.0.0.1`; non-loopback hosts are rejected), `--port <port>` (default `3847`; `0` picks an ephemeral port), `--provider <id>`, `--model <id>` / `-m`, `--cwd <folder>`, `--mode <ask|auto|yolo>`, `--yolo`, `--help` / `-h`.
@@ -174,7 +174,7 @@ Security: validates loopback `Host` and `Origin` headers (returning `403` for cr
 
 ## Tests
 
-Run these from `cli-blood/`.
+Run these from `blood/`.
 
 Unit tests (pure parsing, backend argv building, NDJSON event streaming, exit codes, key decoding,
 input editing, history, TUI state transitions, wrapping, frame rendering, native config validation,

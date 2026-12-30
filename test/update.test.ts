@@ -437,7 +437,7 @@ describe('milo update', () => {
     const home = temp()
     const out: string[] = []
     const err: string[] = []
-    write(root, 'cli-blood/package.blood', 'Package { name: "milo_blood" }\n')
+    write(root, 'blood/package.blood', 'Package { name: "milo_blood" }\n')
     const stubBlood = path.join(root, '.tools', 'blood', 'bin', 'blood')
     write(root, '.tools/blood/bin/blood', '#!/usr/bin/env sh\necho "db=$BLOOD_DB toolchain=$BLOOD_TOOLCHAIN" > "$BLOOD_DB/seen.txt"\ncp "$0" milo-blood\n')
     chmodSync(stubBlood, 0o755)
@@ -468,13 +468,13 @@ describe('milo update', () => {
     expect(existsSync(seenDb!)).toBe(false)
     expect(read(home, '.local/bin/milo-node')).toContain('echo node')
     expect(lstatSync(nodeLauncher).isSymbolicLink()).toBe(true)
-    expect(readlinkSync(nodeLauncher)).toBe(path.join(root, 'cli-blood', 'milo-blood'))
+    expect(readlinkSync(nodeLauncher)).toBe(path.join(root, 'blood', 'milo-blood'))
   })
 
   it('does nothing when the blood compiler is absent', async () => {
     const root = temp()
     const home = temp()
-    write(root, 'cli-blood/package.blood', 'Package { name: "milo_blood" }\n')
+    write(root, 'blood/package.blood', 'Package { name: "milo_blood" }\n')
     write(home, '.local/bin/milo', '#!/usr/bin/env sh\necho node\n')
     const out: string[] = []
     const err: string[] = []
@@ -497,7 +497,7 @@ describe('milo update', () => {
     const root = temp()
     const home = temp()
     const xdg = path.join(home, '.config')
-    write(root, 'cli-blood/package.blood', 'Package { name: "milo_blood" }\n')
+    write(root, 'blood/package.blood', 'Package { name: "milo_blood" }\n')
     const stubBlood = path.join(root, '.tools', 'blood', 'bin', 'blood')
     write(root, '.tools/blood/bin/blood', '#!/usr/bin/env sh\nexit 0\n')
     chmodSync(stubBlood, 0o755)

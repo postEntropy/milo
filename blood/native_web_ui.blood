@@ -3394,7 +3394,7 @@ pub fn render_web_ui_html() -> str {
                       </summary>
                       <div class="tool-body">
                         <div class="tool-section-label">Arguments</div>
-                        <pre class="tool-pre">{"path": "cli-blood/native_server.blood"}</pre>
+                        <pre class="tool-pre">{"path": "blood/native_server.blood"}</pre>
                         <div class="tool-section-label">Result</div>
                         <pre class="tool-pre">Loaded 2181 lines.</pre>
                       </div>

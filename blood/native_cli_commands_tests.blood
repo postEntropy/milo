@@ -274,7 +274,8 @@ test "parses update flags and resolves install root" {
         .Ok(_) => { assert false }
     }
 
-    assert resolve_update_install_root(.Some("/custom/milo/"), .Some("/home/u"), .Some("/other/cli-blood/milo-blood")) is .Ok("/custom/milo")
+    assert resolve_update_install_root(.Some("/custom/milo/"), .Some("/home/u"), .Some("/other/blood/milo-blood")) is .Ok("/custom/milo")
+    assert resolve_update_install_root(.None, .Some("/home/u"), .Some("/opt/milo/blood/milo-blood")) is .Ok("/opt/milo")
     assert resolve_update_install_root(.None, .Some("/home/u"), .Some("/opt/milo/cli-blood/milo-blood")) is .Ok("/opt/milo")
     assert resolve_update_install_root(.None, .Some("/home/u"), .None) is .Ok("/home/u/.local/share/milo")
     assert resolve_update_install_root(.None, .None, .None) is .Err(_)
