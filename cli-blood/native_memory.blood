@@ -1,0 +1,1182 @@
+namespace milo_blood
+
+pub const MILO_MAX_MEMORY_BYTES: u64 = 2097152
+pub const DEFAULT_RECALL_LIMIT: u64 = 5
+pub const MAX_RECALL_LIMIT: u64 = 50
+const MEMORY_FILE_VERSION: u64 = 1
+const MEMORY_DEDUP_JACCARD_PERMILLE: u64 = 850
+
+pub struct MemoryEntry {
+    id: str
+    text: str
+    category: str
+    tags: Vec<str>
+    embedding: Vec<i64>
+    created_at: u64
+    updated_at: u64
+}
+
+pub struct MemoryStore {
+    version: u64
+    next_seq: u64
+    entries: Vec<MemoryEntry>
+}
+
+pub struct MemoryToolSpec {
+    name: str
+    description: str
+    parameters_json: str
+}
+
+pub fn new_memory_store() -> MemoryStore {
+    MemoryStore {
+        version: MEMORY_FILE_VERSION,
+        next_seq: 1,
+        entries: [],
+    }
+}
+
+pub fn is_valid_memory_category(category: str) -> bool {
+    category == "semantic"
+        || category == "preference"
+        || category == "episodic"
+        || category == "procedural"
+}
+
+pub fn memory_store_path(milo_home: str) -> str {
+    let base = strip_trailing_slashes_path(milo_home.trim())
+    if (base == "/") {
+        "/memory/native.json"
+    } else {
+        "${base}/memory/native.json"
+    }
+}
+
+fn clone_str_vec(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn clone_i64_vec(items: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        out.push(items[i])
+        i += 1
+    }
+    out
+}
+
+pub fn clone_memory_entry(entry: MemoryEntry) -> MemoryEntry {
+    MemoryEntry {
+        id: entry.id.clone(),
+        text: entry.text.clone(),
+        category: entry.category.clone(),
+        tags: clone_str_vec(entry.tags.view_of()),
+        embedding: clone_i64_vec(entry.embedding.view_of()),
+        created_at: entry.created_at,
+        updated_at: entry.updated_at,
+    }
+}
+
+fn is_ascii_upper_mem(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+fn is_ascii_alnum_mem(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_upper_mem(b) || is_ascii_digit(b)
+}
+
+// Decodes a 2-byte UTF-8 sequence starting with 0xC3 (Latin-1 Supplement)
+// and folds common Portuguese/Western European accented letters to ASCII.
+fn fold_utf8_c3_byte(second: u8) -> u8 {
+    // Uppercase A-grave..A-ring (0x80..0x85) and lowercase (0xA0..0xA5)
+    if ((second >= 0x80 && second <= 0x85) || (second >= 0xA0 && second <= 0xA5)) {
+        return 'a'
+    }
+    // C-cedilla (0x87, 0xA7)
+    if (second == 0x87 || second == 0xA7) {
+        return 'c'
+    }
+    // E-grave..E-diaeresis (0x88..0x8B, 0xA8..0xAB)
+    if ((second >= 0x88 && second <= 0x8B) || (second >= 0xA8 && second <= 0xAB)) {
+        return 'e'
+    }
+    // I-grave..I-diaeresis (0x8C..0x8F, 0xAC..0xAF)
+    if ((second >= 0x8C && second <= 0x8F) || (second >= 0xAC && second <= 0xAF)) {
+        return 'i'
+    }
+    // N-tilde (0x91, 0xB1)
+    if (second == 0x91 || second == 0xB1) {
+        return 'n'
+    }
+    // O-grave..O-diaeresis (0x92..0x96, 0xB2..0xB6)
+    if ((second >= 0x92 && second <= 0x96) || (second >= 0xB2 && second <= 0xB6)) {
+        return 'o'
+    }
+    // U-grave..U-diaeresis (0x99..0x9C, 0xB9..0xBC)
+    if ((second >= 0x99 && second <= 0x9C) || (second >= 0xB9 && second <= 0xBC)) {
+        return 'u'
+    }
+    // Y-acute / Y-diaeresis (0x9D, 0xBD, 0xBF)
+    if (second == 0x9D || second == 0xBD || second == 0xBF) {
+        return 'y'
+    }
+    0
+}
+
+// English and Portuguese stopwords aligned with src/core/memory/tokenize.ts
+// (checked after lowercase + accent folding).
+pub fn is_memory_stopword(token: str) -> bool {
+    // English filler and question words
+    if (token == "the" || token == "an" || token == "and" || token == "or"
+        || token == "but" || token == "to" || token == "of" || token == "in"
+        || token == "on" || token == "for" || token == "is" || token == "are"
+        || token == "was" || token == "were" || token == "be" || token == "been"
+        || token == "it" || token == "this" || token == "that" || token == "with"
+        || token == "as" || token == "at" || token == "by" || token == "from"
+        || token == "you" || token == "my" || token == "your" || token == "our"
+        || token == "me" || token == "what" || token == "which" || token == "who"
+        || token == "when" || token == "where" || token == "how" || token == "why"
+        || token == "do" || token == "does" || token == "did" || token == "a"
+        || token == "i") {
+        return true
+    }
+    // Portuguese filler, question words, and scaffolding verbs
+    if (token == "o" || token == "os" || token == "um" || token == "uma"
+        || token == "de" || token == "da" || token == "e" || token == "ou"
+        || token == "que" || token == "em" || token == "no" || token == "na"
+        || token == "para" || token == "por" || token == "com" || token == "se"
+        || token == "meu" || token == "minha" || token == "eu" || token == "voce"
+        || token == "qual" || token == "quais" || token == "como" || token == "quando"
+        || token == "onde" || token == "quem" || token == "quanto" || token == "quanta"
+        || token == "quantos" || token == "quantas" || token == "porque"
+        || token == "pra" || token == "pro" || token == "isso" || token == "isto"
+        || token == "aquilo" || token == "aqui" || token == "ali" || token == "la"
+        || token == "tem" || token == "ter" || token == "foi" || token == "vai"
+        || token == "vou" || token == "sao" || token == "esta" || token == "estao"
+        || token == "pode" || token == "faz" || token == "fazer" || token == "faco"
+        || token == "ja" || token == "so" || token == "mais" || token == "menos"
+        || token == "muito" || token == "nada" || token == "tudo" || token == "bem"
+        || token == "tambem" || token == "ainda" || token == "agora") {
+        return true
+    }
+    false
+}
+
+fn tokenize_raw_words(text: str, min_len: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let cur_chars: u64 = 0
+    let i: u64 = 0
+    let len = text.len()
+    while (i < len) {
+        let b = text.byte(i)
+        if (b < 128) {
+            if (is_ascii_alnum_mem(b)) {
+                let lowered = if (is_ascii_upper_mem(b)) { b + 32 } else { b }
+                if (lowered < 128) {
+                    cur.push_byte(lowered)
+                    cur_chars += 1
+                }
+            } else {
+                if (cur_chars >= min_len && !is_memory_stopword(cur)) {
+                    out.push(cur.clone())
+                }
+                cur = ""
+                cur_chars = 0
+            }
+            i += 1
+        } else if (b == 0xC3 && i + 1 < len) {
+            let folded = fold_utf8_c3_byte(text.byte(i + 1))
+            if (folded != 0 && folded < 128) {
+                cur.push_byte(folded)
+                cur_chars += 1
+            } else {
+                if (cur_chars >= min_len && !is_memory_stopword(cur)) {
+                    out.push(cur.clone())
+                }
+                cur = ""
+                cur_chars = 0
+            }
+            i += 2
+        } else {
+            // Keep non-Latin-1 UTF-8 word characters as-is, split on other punctuation.
+            let next = next_char_boundary(text, i)
+            let is_punct = b == 0xE2 // general punctuation range (dashes, quotes, ellipsis)
+            if (is_punct) {
+                if (cur_chars >= min_len && !is_memory_stopword(cur)) {
+                    out.push(cur.clone())
+                }
+                cur = ""
+                cur_chars = 0
+            } else {
+                cur.push(text[i..next])
+                cur_chars += 1
+            }
+            i = next
+        }
+    }
+    if (cur_chars >= min_len && !is_memory_stopword(cur)) {
+        out.push(cur.clone())
+    }
+    out
+}
+
+// Ordered content words (length >= 2, EN/PT stopwords removed, accents folded).
+pub fn tokenize_memory_words(text: str) -> Vec<str> {
+    tokenize_raw_words(text, 2)
+}
+
+fn contains_str(items: [str], target: str) -> bool {
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i] == target) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn dedup_str_vec(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (!contains_str(out.view_of(), items[i])) {
+            out.push(items[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+// Unique query/document terms for lexical matching.
+pub fn tokenize_memory_terms(text: str) -> Vec<str> {
+    let words = tokenize_memory_words(text)
+    dedup_str_vec(words.view_of())
+}
+
+// Content words for identity/deduplication: keeps single characters so
+// "note 0" and "note 1" are never merged as duplicates.
+fn memory_identity_terms(text: str) -> Vec<str> {
+    let words = tokenize_raw_words(text, 1)
+    dedup_str_vec(words.view_of())
+}
+
+fn normalize_tags(tags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < tags.len()) {
+        let cleaned = tags[i].trim().lower()
+        if (!cleaned.is_empty() && !contains_str(out.view_of(), cleaned)) {
+            out.push(cleaned)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn entry_search_text(entry: MemoryEntry) -> str {
+    if (entry.tags.len() == 0) {
+        return entry.text.clone()
+    }
+    let out = entry.text.clone()
+    out.push(" ")
+    out.push(std.text.join(entry.tags, " "))
+    out
+}
+
+fn count_term_occurrences(words: [str], term: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while (i < words.len()) {
+        if (words[i] == term) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+// Integer-scaled BM25 IDF approximation: ln(1 + (N - df + 0.5) / (df + 0.5)) * 1000.
+// Uses integer base-2 log with a linear mantissa interpolation so rarer terms
+// strictly outscore common terms without floating-point dependencies.
+fn bm25_idf_scaled(total_docs: u64, df: u64) -> u64 {
+    if (total_docs == 0 || df == 0) {
+        return 0
+    }
+    let n = if (df > total_docs) { df } else { total_docs }
+    // x100 = 100 * (1 + (n - df + 0.5) / (df + 0.5))
+    let num = (n - df) * 2 + 1
+    let den = df * 2 + 1
+    let ratio_x100 = 100 + (num * 100) / den
+    // Integer ln(ratio_x100 / 100) * 1000 using repeated halving (ln(2) ~= 693).
+    let val = ratio_x100
+    let log_sum: u64 = 0
+    while (val >= 200) {
+        val = val / 2
+        log_sum += 693
+    }
+    // For val in [100, 199], ln(val/100) ~= (val - 100) * 10 / (val/2 + 50)
+    if (val > 100) {
+        let diff = val - 100
+        let mid = val + 100
+        log_sum += (diff * 2000) / mid
+    }
+    if (log_sum == 0) { 1 } else { log_sum }
+}
+
+// Scores a single entry against precomputed query terms and document frequencies.
+// Returns 0 when no query term appears in the entry text or tags.
+pub fn score_memory_entry(
+    entry: MemoryEntry,
+    query_terms: [str],
+    df_counts: [u64],
+    total_docs: u64,
+    avg_dl: u64,
+) -> u64 {
+    if (query_terms.len() == 0 || total_docs == 0) {
+        return 0
+    }
+    let words = tokenize_memory_words(entry_search_text(entry))
+    if (words.len() == 0) {
+        return 0
+    }
+    let dl = words.len()
+    let denom_avg = if (avg_dl == 0) { 1 } else { avg_dl }
+    // BM25 parameters: k1 = 1.2 (1200/1000), b = 0.75 (750/1000)
+    let norm_x1000 = 250 + (750 * dl) / denom_avg
+    let k1_norm_x1000 = (1200 * norm_x1000) / 1000
+
+    let score: u64 = 0
+    let i: u64 = 0
+    while (i < query_terms.len()) {
+        let term = query_terms[i]
+        let tf = count_term_occurrences(words.view_of(), term)
+        if (tf > 0) {
+            let df = if (i < df_counts.len()) { df_counts[i] } else { 1 }
+            let idf = bm25_idf_scaled(total_docs, df)
+            let tf_x1000 = tf * 1000
+            let tf_part = (tf * 2200) / (tf_x1000 + k1_norm_x1000)
+            // Keep a minimum per-match contribution for very large/long docs.
+            let weighted = if (tf_part == 0) { idf } else { (idf * tf_part) }
+            score += weighted
+        }
+        i += 1
+    }
+    score
+}
+
+fn jaccard_permille(a: [str], b: [str]) -> u64 {
+    if (a.len() == 0 && b.len() == 0) {
+        return 1000
+    }
+    if (a.len() == 0 || b.len() == 0) {
+        return 0
+    }
+    let inter: u64 = 0
+    let i: u64 = 0
+    while (i < a.len()) {
+        if (contains_str(b, a[i])) {
+            inter += 1
+        }
+        i += 1
+    }
+    let union_size = a.len() + b.len() - inter
+    if (union_size == 0) { 0 } else { (inter * 1000) / union_size }
+}
+
+fn is_near_duplicate(existing_text: str, new_text: str) -> bool {
+    let norm_a = collapse_whitespace(existing_text).lower()
+    let norm_b = collapse_whitespace(new_text).lower()
+    if (norm_a == norm_b) {
+        return true
+    }
+    let terms_a = memory_identity_terms(existing_text)
+    let terms_b = memory_identity_terms(new_text)
+    if (terms_a.len() == 0 || terms_b.len() == 0) {
+        return false
+    }
+    jaccard_permille(terms_a.view_of(), terms_b.view_of()) >= MEMORY_DEDUP_JACCARD_PERMILLE
+}
+
+// Adds a memory entry or merges it with an exact/near-identical existing entry.
+// Returns (entry, created) where created is false when deduplicated.
+pub fn memory_remember(
+    mut store: MemoryStore,
+    text: str,
+    category: str,
+    tags: [str],
+    now_ms: u64,
+) -> Result<(MemoryEntry, bool), str> {
+    let cleaned_text = text.trim()
+    if (cleaned_text.is_empty()) {
+        return .Err("Memory text must not be empty.")
+    }
+    let cleaned_cat = if (category.trim().is_empty()) {
+        "semantic"
+    } else {
+        category.trim().lower()
+    }
+    if (!is_valid_memory_category(cleaned_cat)) {
+        return .Err("Invalid memory category \"${cleaned_cat}\". Valid values: semantic, preference, episodic, procedural.")
+    }
+    let norm_tags = normalize_tags(tags)
+
+    let i: u64 = 0
+    while (i < store.entries.len()) {
+        if (is_near_duplicate(store.entries[i].text, cleaned_text)) {
+            let merged_tags = clone_str_vec(store.entries[i].tags.view_of())
+            let ti: u64 = 0
+            while (ti < norm_tags.len()) {
+                if (!contains_str(merged_tags.view_of(), norm_tags[ti])) {
+                    merged_tags.push(norm_tags[ti].clone())
+                }
+                ti += 1
+            }
+            let updated = MemoryEntry {
+                id: store.entries[i].id.clone(),
+                text: cleaned_text.clone(),
+                category: cleaned_cat.clone(),
+                tags: merged_tags,
+                embedding: clone_i64_vec(store.entries[i].embedding.view_of()),
+                created_at: store.entries[i].created_at,
+                updated_at: now_ms,
+            }
+            store.entries[i] = clone_memory_entry(updated)
+            return .Ok((updated, false))
+        }
+        i += 1
+    }
+
+    let id = "mem-${store.next_seq}"
+    store.next_seq += 1
+    let entry = MemoryEntry {
+        id,
+        text: cleaned_text.clone(),
+        category: cleaned_cat,
+        tags: norm_tags,
+        embedding: [],
+        created_at: now_ms,
+        updated_at: now_ms,
+    }
+    store.entries.push(clone_memory_entry(entry))
+    .Ok((entry, true))
+}
+
+pub fn memory_update(
+    mut store: MemoryStore,
+    id: str,
+    text: str,
+    now_ms: u64,
+) -> Result<MemoryEntry, str> {
+    let cleaned_id = id.trim()
+    if (cleaned_id.is_empty()) {
+        return .Err("Memory id must not be empty.")
+    }
+    let cleaned_text = text.trim()
+    if (cleaned_text.is_empty()) {
+        return .Err("Memory text must not be empty.")
+    }
+    let i: u64 = 0
+    while (i < store.entries.len()) {
+        if (store.entries[i].id == cleaned_id) {
+            let updated = MemoryEntry {
+                id: store.entries[i].id.clone(),
+                text: cleaned_text.clone(),
+                category: store.entries[i].category.clone(),
+                tags: clone_str_vec(store.entries[i].tags.view_of()),
+                embedding: clone_i64_vec(store.entries[i].embedding.view_of()),
+                created_at: store.entries[i].created_at,
+                updated_at: now_ms,
+            }
+            store.entries[i] = clone_memory_entry(updated)
+            return .Ok(updated)
+        }
+        i += 1
+    }
+    .Err("Memory entry \"${cleaned_id}\" not found.")
+}
+
+pub fn memory_forget(mut store: MemoryStore, id: str) -> Result<MemoryEntry, str> {
+    let cleaned_id = id.trim()
+    if (cleaned_id.is_empty()) {
+        return .Err("Memory id must not be empty.")
+    }
+    let i: u64 = 0
+    while (i < store.entries.len()) {
+        if (store.entries[i].id == cleaned_id) {
+            let removed = clone_memory_entry(store.entries[i])
+            let next: Vec<MemoryEntry> = []
+            let j: u64 = 0
+            while (j < store.entries.len()) {
+                if (j != i) {
+                    next.push(clone_memory_entry(store.entries[j]))
+                }
+                j += 1
+            }
+            store.entries = next
+            return .Ok(removed)
+        }
+        i += 1
+    }
+    .Err("Memory entry \"${cleaned_id}\" not found.")
+}
+
+pub fn entry_comes_before_scored(
+    score_a: u64,
+    time_a: u64,
+    id_a: str,
+    score_b: u64,
+    time_b: u64,
+    id_b: str,
+) -> bool {
+    if (score_a != score_b) {
+        return score_a > score_b
+    }
+    if (time_a != time_b) {
+        return time_a > time_b
+    }
+    id_a < id_b
+}
+
+pub fn memory_recall(store: MemoryStore, query: str, limit: u64) -> Vec<MemoryEntry> {
+    let query_terms = tokenize_memory_terms(query)
+    if (query_terms.len() == 0 || store.entries.len() == 0) {
+        return []
+    }
+    let effective_limit = if (limit == 0) {
+        DEFAULT_RECALL_LIMIT
+    } else if (limit > MAX_RECALL_LIMIT) {
+        MAX_RECALL_LIMIT
+    } else {
+        limit
+    }
+
+    let total_docs = store.entries.len()
+    let total_words: u64 = 0
+    let df_counts: Vec<u64> = []
+    let qi: u64 = 0
+    while (qi < query_terms.len()) {
+        df_counts.push(0)
+        qi += 1
+    }
+
+    let di: u64 = 0
+    while (di < total_docs) {
+        let words = tokenize_memory_words(entry_search_text(store.entries[di]))
+        total_words += words.len()
+        let qj: u64 = 0
+        while (qj < query_terms.len()) {
+            if (contains_str(words.view_of(), query_terms[qj])) {
+                df_counts[qj] += 1
+            }
+            qj += 1
+        }
+        di += 1
+    }
+    let avg_dl = if (total_docs > 0) { total_words / total_docs } else { 1 }
+
+    let scored_idx: Vec<u64> = []
+    let scored_val: Vec<u64> = []
+    let ei: u64 = 0
+    while (ei < total_docs) {
+        let s = score_memory_entry(
+            store.entries[ei],
+            query_terms.view_of(),
+            df_counts.view_of(),
+            total_docs,
+            avg_dl,
+        )
+        if (s > 0) {
+            scored_idx.push(ei)
+            scored_val.push(s)
+        }
+        ei += 1
+    }
+
+    // Insertion sort (memory stores are small; deterministic tie-breaking).
+    let n = scored_idx.len()
+    let i: u64 = 1
+    while (i < n) {
+        let cur_idx = scored_idx[i]
+        let cur_score = scored_val[i]
+        let cur_time = store.entries[cur_idx].updated_at
+        let cur_id = store.entries[cur_idx].id.clone()
+        let j = i
+        while (j > 0) {
+            let prev_idx = scored_idx[j - 1]
+            let prev_score = scored_val[j - 1]
+            let prev_time = store.entries[prev_idx].updated_at
+            let prev_id = store.entries[prev_idx].id
+            if (entry_comes_before_scored(cur_score, cur_time, cur_id, prev_score, prev_time, prev_id)) {
+                scored_idx[j] = prev_idx
+                scored_val[j] = prev_score
+                j -= 1
+            } else {
+                break
+            }
+        }
+        scored_idx[j] = cur_idx
+        scored_val[j] = cur_score
+        i += 1
+    }
+
+    let out: Vec<MemoryEntry> = []
+    let k: u64 = 0
+    while (k < scored_idx.len() && k < effective_limit) {
+        out.push(clone_memory_entry(store.entries[scored_idx[k]]))
+        k += 1
+    }
+    out
+}
+
+pub fn encode_memory_store_json(store: MemoryStore) -> str {
+    let out = "{\"version\":${store.version},\"nextSeq\":${store.next_seq},\"entries\":["
+    let i: u64 = 0
+    while (i < store.entries.len()) {
+        if (i > 0) {
+            out.push(",")
+        }
+        let e = store.entries[i]
+        out.push("{\"id\":${std.json.encode(e.id)}")
+        out.push(",\"text\":${std.json.encode(e.text)}")
+        out.push(",\"category\":${std.json.encode(e.category)}")
+        out.push(",\"tags\":[")
+        let j: u64 = 0
+        while (j < e.tags.len()) {
+            if (j > 0) {
+                out.push(",")
+            }
+            out.push(std.json.encode(e.tags[j]))
+            j += 1
+        }
+        out.push("]")
+        if (e.embedding.len() > 0) {
+            out.push(",\"embedding\":[")
+            let ej: u64 = 0
+            while (ej < e.embedding.len()) {
+                if (ej > 0) {
+                    out.push(",")
+                }
+                out.push("${e.embedding[ej]}")
+                ej += 1
+            }
+            out.push("]")
+        }
+        out.push(",\"createdAt\":${e.created_at}")
+        out.push(",\"updatedAt\":${e.updated_at}}")
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
+fn decode_memory_entry_cursor(cursor: std.json.Cursor) -> Result<MemoryEntry, str> {
+    let k = cursor.kind() catch {
+        std.json.Bad { .. } => { return .Err("Memory entry is not valid JSON.") }
+    }
+    match (k) {
+        .Object => {}
+        _ => { return .Err("Memory entry must be a JSON object.") }
+    }
+
+    let id = match (cursor.opt_str("id") catch {
+        std.json.Bad { .. } => { return .Err("Memory entry id must be a string.") }
+    }) {
+        .Some(v) if !v.trim().is_empty() => v
+        _ => { return .Err("Memory entry is missing a valid id.") }
+    }
+
+    let text = match (cursor.opt_str("text") catch {
+        std.json.Bad { .. } => { return .Err("Memory entry text must be a string.") }
+    }) {
+        .Some(v) if !v.trim().is_empty() => v
+        _ => { return .Err("Memory entry is missing non-empty text.") }
+    }
+
+    let category = match (cursor.opt_str("category") catch {
+        std.json.Bad { .. } => { return .Err("Memory entry category must be a string.") }
+    }) {
+        .Some(v) if is_valid_memory_category(v) => v
+        .Some(v) => { return .Err("Memory entry has invalid category \"${v}\".") }
+        .None => { return .Err("Memory entry is missing category.") }
+    }
+
+    let tags: Vec<str> = []
+    let tags_opt = cursor.opt_field("tags") catch {
+        std.json.Bad { .. } => { return .Err("Memory entry tags field is invalid JSON.") }
+    }
+    match (tags_opt) {
+        .Some(tc_raw) => {
+            let tc = tc_raw
+            let tk = tc.kind() catch {
+                std.json.Bad { .. } => { return .Err("Memory entry tags must be valid JSON.") }
+            }
+            match (tk) {
+                .Array => {}
+                _ => { return .Err("Memory entry tags must be a JSON array.") }
+            }
+            loop {
+                let elem = tc.next_elem() catch {
+                    std.json.Bad { .. } => { return .Err("Invalid entry inside memory tags array.") }
+                }
+                let ec = match (elem) {
+                    .Some(c) => c
+                    .None => { break }
+                }
+                let tag_str = ec.as_str() catch {
+                    std.json.Bad { .. } => { return .Err("Memory tag must be a string.") }
+                }
+                let cleaned = tag_str.trim().lower()
+                if (!cleaned.is_empty() && !contains_str(tags.view_of(), cleaned)) {
+                    tags.push(cleaned)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let embedding: Vec<i64> = []
+    let emb_opt = cursor.opt_field("embedding") catch {
+        std.json.Bad { .. } => { return .Err("Memory entry embedding field is invalid JSON.") }
+    }
+    match (emb_opt) {
+        .Some(ec_raw) => {
+            let ec = ec_raw
+            let ek = ec.kind() catch {
+                std.json.Bad { .. } => { return .Err("Memory entry embedding must be valid JSON.") }
+            }
+            match (ek) {
+                .Array => {}
+                .Null => {}
+                _ => { return .Err("Memory entry embedding must be a JSON array.") }
+            }
+            if (ek is .Array) {
+                loop {
+                    let elem = ec.next_elem() catch {
+                        std.json.Bad { .. } => { return .Err("Invalid entry inside memory embedding array.") }
+                    }
+                    let vc = match (elem) {
+                        .Some(c) => c
+                        .None => { break }
+                    }
+                    let val = vc.as_i64() catch {
+                        std.json.Bad { .. } => { return .Err("Memory embedding element must be an integer.") }
+                    }
+                    embedding.push(val)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let created_at = (cursor.opt_u64("createdAt") catch {
+        std.json.Bad { .. } => { return .Err("Memory entry createdAt must be a non-negative integer.") }
+    }) ?? 0
+
+    let updated_at = (cursor.opt_u64("updatedAt") catch {
+        std.json.Bad { .. } => { return .Err("Memory entry updatedAt must be a non-negative integer.") }
+    }) ?? created_at
+
+    .Ok(MemoryEntry {
+        id,
+        text,
+        category,
+        tags,
+        embedding,
+        created_at,
+        updated_at,
+    })
+}
+
+pub fn decode_memory_store_json(raw: str) -> Result<MemoryStore, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("Memory store file is empty.")
+    }
+    match (compact_json(trimmed)) {
+        .Ok(_) => {}
+        .Err(msg) => { return .Err("Memory store file is not valid JSON (${msg}).") }
+    }
+    let cursor = std.json.Cursor.new(trimmed)
+    let root_kind = cursor.kind() catch {
+        std.json.Bad { .. } => { return .Err("Memory store file is not valid JSON.") }
+    }
+    match (root_kind) {
+        .Object => {}
+        _ => { return .Err("Memory store root must be a JSON object.") }
+    }
+
+    let version = (cursor.opt_u64("version") catch {
+        std.json.Bad { .. } => { return .Err("Memory store version must be a non-negative integer.") }
+    }) ?? MEMORY_FILE_VERSION
+
+    let next_seq = (cursor.opt_u64("nextSeq") catch {
+        std.json.Bad { .. } => { return .Err("Memory store nextSeq must be a non-negative integer.") }
+    }) ?? 1
+
+    let entries_opt = cursor.opt_field("entries") catch {
+        std.json.Bad { .. } => { return .Err("Memory store entries field is invalid JSON.") }
+    }
+    let entries_cursor = match (entries_opt) {
+        .Some(c) => c
+        .None => { return .Err("Memory store file is missing entries array.") }
+    }
+    let entries_kind = entries_cursor.kind() catch {
+        std.json.Bad { .. } => { return .Err("Memory store entries is not valid JSON.") }
+    }
+    match (entries_kind) {
+        .Array => {}
+        _ => { return .Err("Memory store entries must be a JSON array.") }
+    }
+
+    let entries: Vec<MemoryEntry> = []
+    loop {
+        let next = entries_cursor.next_elem() catch {
+            std.json.Bad { .. } => { return .Err("Invalid item inside memory entries array.") }
+        }
+        let ec = match (next) {
+            .Some(c) => c
+            .None => { break }
+        }
+        let entry = decode_memory_entry_cursor(ec)?
+        entries.push(entry)
+    }
+
+    let computed_seq = if (next_seq == 0) { 1 } else { next_seq }
+    .Ok(MemoryStore {
+        version,
+        next_seq: computed_seq,
+        entries,
+    })
+}
+
+fn parent_dir_of_path(path: str) -> str {
+    let norm = strip_trailing_slashes_path(path)
+    let len = norm.len()
+    let i = len
+    while (i > 0) {
+        i -= 1
+        if (norm.byte(i) == '/') {
+            if (i == 0) {
+                return "/"
+            }
+            return norm[0..i].clone()
+        }
+    }
+    "."
+}
+
+fn ensure_memory_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir) catch {
+        err => {
+            return .Err("Could not access memory directory \"${dir}\": ${format_fs_error(err)}.")
+        }
+    }
+    if (exists) {
+        let st = std.sys.Fs.lstat(dir) catch {
+            err => {
+                return .Err("Could not inspect memory directory \"${dir}\": ${format_fs_error(err)}.")
+            }
+        }
+        return match (st.kind) {
+            .Dir => .Ok(())
+            _ => .Err("Memory path \"${dir}\" is not a directory.")
+        }
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        err => {
+            return .Err("Could not create memory directory \"${dir}\": ${format_fs_error(err)}.")
+        }
+    }
+    .Ok(())
+}
+
+pub fn memory_load(path: str) -> Result<MemoryStore, str> needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if (trimmed.is_empty()) {
+        return .Err("Memory store path must not be empty.")
+    }
+    if (has_control_or_nul(trimmed)) {
+        return .Err("Memory store path must not contain control characters.")
+    }
+    let exists = std.sys.Fs.exists(trimmed) catch {
+        err => {
+            return .Err("Failed to check memory store \"${trimmed}\": ${format_fs_error(err)}.")
+        }
+    }
+    if (!exists) {
+        return .Ok(new_memory_store())
+    }
+    let st = std.sys.Fs.lstat(trimmed) catch {
+        err => {
+            return .Err("Failed to inspect memory store \"${trimmed}\": ${format_fs_error(err)}.")
+        }
+    }
+    match (st.kind) {
+        .File => {}
+        .Symlink => {
+            return .Err("Refusing to follow symbolic link at memory store \"${trimmed}\".")
+        }
+        _ => {
+            return .Err("Memory store \"${trimmed}\" is not a regular file.")
+        }
+    }
+    if (st.len > MILO_MAX_MEMORY_BYTES) {
+        return .Err("Memory store \"${trimmed}\" exceeds the ${MILO_MAX_MEMORY_BYTES}-byte limit.")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(trimmed, MILO_MAX_MEMORY_BYTES) catch {
+        err => {
+            return .Err("Failed to read memory store \"${trimmed}\": ${format_fs_error(err)}.")
+        }
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed => {
+            return .Err("Memory store \"${trimmed}\" is not valid UTF-8.")
+        }
+    }
+    decode_memory_store_json(text)
+}
+
+pub fn memory_save(path: str, store: MemoryStore) -> Result<(), str> needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if (trimmed.is_empty()) {
+        return .Err("Memory store path must not be empty.")
+    }
+    if (has_control_or_nul(trimmed)) {
+        return .Err("Memory store path must not contain control characters.")
+    }
+    let dir = parent_dir_of_path(trimmed)
+    ensure_memory_dir(dir)?
+    let payload = encode_memory_store_json(store)
+    let bytes = std.bytes.of_str(payload)
+    if (bytes.len() > MILO_MAX_MEMORY_BYTES) {
+        return .Err("Memory store payload exceeds the ${MILO_MAX_MEMORY_BYTES}-byte limit.")
+    }
+    std.sys.Fs.write_atomic(trimmed, bytes.view_of()) catch {
+        err => {
+            return .Err("Failed to write memory store \"${trimmed}\": ${format_fs_error(err)}.")
+        }
+    }
+    .Ok(())
+}
+
+pub fn format_recalled_memories_block(entries: [MemoryEntry]) -> Option<str> {
+    if (entries.len() == 0) {
+        return .None
+    }
+    let out = "## Recalled memories\n"
+    let i: u64 = 0
+    while (i < entries.len()) {
+        let e = entries[i]
+        out.push("- [${e.category}] ${e.text}")
+        if (e.tags.len() > 0) {
+            out.push(" (tags: ${std.text.join(e.tags, ", ")})")
+        }
+        if (i + 1 < entries.len()) {
+            out.push("\n")
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn memory_tool_specs() -> Vec<MemoryToolSpec> {
+    [
+        MemoryToolSpec {
+            name: "remember",
+            description: "Save a durable fact, preference, episodic note, or procedural instruction into lexical memory. Near-identical entries are updated instead of duplicated.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"Fact or note to remember.\"},\"category\":{\"type\":\"string\",\"enum\":[\"semantic\",\"preference\",\"episodic\",\"procedural\"],\"description\":\"Memory category (default: semantic).\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional keywords for recall.\"}},\"required\":[\"text\"],\"additionalProperties\":false}",
+        },
+        MemoryToolSpec {
+            name: "recall",
+            description: "Search lexical memory for relevant facts, preferences, notes, or procedures matching a query.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query terms.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"description\":\"Maximum number of memories to return (default: 5).\"}},\"required\":[\"query\"],\"additionalProperties\":false}",
+        },
+    ]
+}
+
+// Executes Milo's `remember` or `recall` tool against the in-memory store.
+// Returns (result, dirty) where dirty is true when the caller should persist via memory_save.
+pub fn execute_memory_tool(
+    mut store: MemoryStore,
+    name: str,
+    raw_args: str,
+    now_ms: u64,
+) -> (ToolExecutionResult, bool) {
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => {
+            return (ToolExecutionResult { content: msg, is_error: true }, false)
+        }
+    }
+    let cursor = std.json.Cursor.new(args_text)
+
+    if (name == "remember") {
+        let text_opt = cursor.opt_str("text") catch {
+            std.json.Bad { .. } => {
+                return (ToolExecutionResult {
+                    content: "Invalid \"text\" argument: expected a string.",
+                    is_error: true,
+                }, false)
+            }
+        }
+        let text = match (text_opt) {
+            .Some(v) if !v.trim().is_empty() => v
+            _ => {
+                return (ToolExecutionResult {
+                    content: "Missing required \"text\" argument.",
+                    is_error: true,
+                }, false)
+            }
+        }
+        let category = (cursor.opt_str("category") catch {
+            std.json.Bad { .. } => {
+                return (ToolExecutionResult {
+                    content: "Invalid \"category\" argument: expected a string.",
+                    is_error: true,
+                }, false)
+            }
+        }) ?? "semantic"
+
+        let tags: Vec<str> = []
+        let tags_opt = cursor.opt_field("tags") catch {
+            std.json.Bad { .. } => {
+                return (ToolExecutionResult {
+                    content: "Invalid \"tags\" argument: expected an array of strings.",
+                    is_error: true,
+                }, false)
+            }
+        }
+        match (tags_opt) {
+            .Some(tc_raw) => {
+                let tc = tc_raw
+                let tk = tc.kind() catch {
+                    std.json.Bad { .. } => {
+                        return (ToolExecutionResult {
+                            content: "Invalid \"tags\" argument: expected an array of strings.",
+                            is_error: true,
+                        }, false)
+                    }
+                }
+                match (tk) {
+                    .Array => {}
+                    _ => {
+                        return (ToolExecutionResult {
+                            content: "Invalid \"tags\" argument: expected an array of strings.",
+                            is_error: true,
+                        }, false)
+                    }
+                }
+                loop {
+                    let elem = tc.next_elem() catch {
+                        std.json.Bad { .. } => {
+                            return (ToolExecutionResult {
+                                content: "Invalid \"tags\" argument: expected an array of strings.",
+                                is_error: true,
+                            }, false)
+                        }
+                    }
+                    let ec = match (elem) {
+                        .Some(c) => c
+                        .None => { break }
+                    }
+                    let tag_s = ec.as_str() catch {
+                        std.json.Bad { .. } => {
+                            return (ToolExecutionResult {
+                                content: "Invalid \"tags\" argument: every tag must be a string.",
+                                is_error: true,
+                            }, false)
+                        }
+                    }
+                    tags.push(tag_s)
+                }
+            }
+            .None => {}
+        }
+
+        match (memory_remember(mut store, text, category, tags.view_of(), now_ms)) {
+            .Ok((entry, created)) => {
+                let verb = if (created) { "Remembered" } else { "Updated" }
+                (ToolExecutionResult {
+                    content: "${verb} ${entry.id} [${entry.category}]: ${entry.text}",
+                    is_error: false,
+                }, true)
+            }
+            .Err(msg) => {
+                (ToolExecutionResult { content: msg, is_error: true }, false)
+            }
+        }
+    } else if (name == "recall") {
+        let query_opt = cursor.opt_str("query") catch {
+            std.json.Bad { .. } => {
+                return (ToolExecutionResult {
+                    content: "Invalid \"query\" argument: expected a string.",
+                    is_error: true,
+                }, false)
+            }
+        }
+        let query = match (query_opt) {
+            .Some(v) if !v.trim().is_empty() => v
+            _ => {
+                return (ToolExecutionResult {
+                    content: "Missing required \"query\" argument.",
+                    is_error: true,
+                }, false)
+            }
+        }
+        let limit: u64 = match (cursor.opt_u64("limit") catch {
+            std.json.Bad { .. } => {
+                return (ToolExecutionResult {
+                    content: "Invalid \"limit\" argument: expected a positive integer.",
+                    is_error: true,
+                }, false)
+            }
+        }) {
+            .Some(0) => {
+                return (ToolExecutionResult {
+                    content: "Invalid \"limit\" argument: must be at least 1.",
+                    is_error: true,
+                }, false)
+            }
+            .Some(v) => v
+            .None => DEFAULT_RECALL_LIMIT
+        }
+        let hits = memory_recall(store, query, limit)
+        if (hits.len() == 0) {
+            return (ToolExecutionResult {
+                content: "No matching memories found.",
+                is_error: false,
+            }, false)
+        }
+        let lines: Vec<str> = []
+        let i: u64 = 0
+        while (i < hits.len()) {
+            let e = hits[i]
+            let line = "- ${e.id} [${e.category}] ${e.text}"
+            if (e.tags.len() > 0) {
+                line.push(" (tags: ${std.text.join(e.tags, ", ")})")
+            }
+            lines.push(line)
+            i += 1
+        }
+        (ToolExecutionResult {
+            content: std.text.join(lines, "\n"),
+            is_error: false,
+        }, false)
+    } else {
+        (ToolExecutionResult {
+            content: "Tool \"${name}\" is not a memory tool. Valid values: remember, recall.",
+            is_error: true,
+        }, false)
+    }
+}

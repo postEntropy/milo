@@ -1,0 +1,37 @@
+{
+  "scenario": "tui",
+  "platform": "Linux-7.3.11-1-omarchy-x86_64-with-glibc2.44",
+  "node": "v22.24.0",
+  "head": "8e6324e803388413968b0a8a9903a77f35776a0a",
+  "dirty": true,
+  "executables": {
+    "node": {
+      "bytes": 12061,
+      "sha256": "df1cf144fff61e5384d9334e891e55eba3937b0990992337bcbdfad6c565acdc"
+    }
+  },
+  "medians": {
+    "node": {
+      "ready_ms": 593.81,
+      "idle_mib": 147.03,
+      "warm_idle_mib": 162.37,
+      "first_reply_ms": 154.09,
+      "second_reply_ms": 70.42,
+      "cpu_ms": 1441.54,
+      "tree_rss_mib": 163.68
+    }
+  },
+  "samples": {
+    "node": [
+      {
+        "ready_ms": 593.8053589998162,
+        "idle_mib": 147.03125,
+        "warm_idle_mib": 162.3671875,
+        "first_reply_ms": 154.08799600118073,
+        "second_reply_ms": 70.41830500020296,
+        "cpu_ms": 1441.5380000000002,
+        "tree_rss_mib": 163.68359375
+      }
+    ]
+  }
+}

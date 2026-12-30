@@ -1,4 +1,5 @@
 import { statSync } from 'node:fs'
+import { createInterface } from 'node:readline'
 import type { AgentEvent } from '../core/agent/events.js'
 import { createRuntime } from '../core/bootstrap.js'
 import { DEFAULT_WORKING_DIRECTORY } from '../core/config/paths.js'
@@ -26,7 +27,7 @@ import { applyOverrides } from './overrides.js'
 /** What a one-shot run needs from a session: its name and its turn. */
 export interface RunSession {
   id: string
-  send(input: string): AsyncGenerator<AgentEvent>
+  send(input: string, opts?: { signal?: AbortSignal }): AsyncGenerator<AgentEvent>
 }
 
 /** The part of a runtime `milo run` uses. Narrow, so a test can answer without one. */
@@ -57,6 +58,8 @@ export interface RunDeps {
   runtime?: RunRuntime
   /** Swapped in tests, so nothing waits on a terminal that will never type. */
   readStdin?: () => Promise<string>
+  /** Swapped in tests, so `--stdio` can read requests without replacing `process.stdin`. */
+  input?: NodeJS.ReadableStream
   /** Swapped in tests, so a project need not be registered on this machine. */
   resolveProject?: (ref: string) => { id: string; name: string; path: string } | undefined
 }
@@ -85,6 +88,8 @@ const RUN_USAGE = [
   'Usage:',
   '  milo run "prompt"                   One turn, no UI: answer on stdout',
   '  milo run --json "prompt"            One JSON object per event',
+  '  milo run --json --emit-session "prompt"    Start the stream with the Session id',
+  '  milo run --stdio                    Persistent NDJSON loop on stdin/stdout',
   '  milo run --session <id> "prompt"    Continue a specific session (--resume also accepted)',
   '  milo run --continue "prompt"        Continue the last terminal session',
   '  milo run --project <ref> "prompt"   Work in a registered project folder',
@@ -92,6 +97,265 @@ const RUN_USAGE = [
   '  milo run --allow <tools> "prompt"   Grant tools for this unattended run',
   '  milo run --mode <mode> "prompt"     Permission mode: ask | auto | yolo',
 ].join('\n')
+
+const VALID_STDIO_TYPES = 'prompt, cancel, clear, shutdown'
+
+type StdioRequest =
+  | { type: 'prompt'; text: string }
+  | { type: 'cancel' }
+  | { type: 'clear' }
+  | { type: 'shutdown' }
+
+function parseStdioRequest(line: string): { ok: true; request: StdioRequest } | { ok: false; error: string } {
+  let raw: unknown
+  try {
+    raw = JSON.parse(line)
+  } catch {
+    return { ok: false, error: `Invalid JSON request: ${line}` }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: `Request must be a JSON object. Valid types: ${VALID_STDIO_TYPES}.` }
+  }
+  const obj = raw as Record<string, unknown>
+  const type = obj.type
+  if (typeof type !== 'string' || !type) {
+    return { ok: false, error: `Request missing "type" field. Valid types: ${VALID_STDIO_TYPES}.` }
+  }
+  switch (type) {
+    case 'prompt':
+      if (typeof obj.text !== 'string' || !obj.text.trim()) {
+        return { ok: false, error: 'Prompt request requires a non-empty "text" string.' }
+      }
+      return { ok: true, request: { type: 'prompt', text: obj.text.trim() } }
+    case 'cancel':
+      return { ok: true, request: { type: 'cancel' } }
+    case 'clear':
+      return { ok: true, request: { type: 'clear' } }
+    case 'shutdown':
+      return { ok: true, request: { type: 'shutdown' } }
+    default:
+      return { ok: false, error: `Unknown request type "${type}". Valid types: ${VALID_STDIO_TYPES}.` }
+  }
+}
+
+type StdioEvent = AgentEvent
+  | { type: 'session'; id: string }
+  | { type: 'turn-end'; ok: boolean; aborted: boolean }
+
+function writeJson(io: RunIo, event: StdioEvent): void {
+  io.out(`${JSON.stringify(event)}\n`)
+}
+
+function applyRunPermissions(
+  runtime: RunRuntime,
+  loaded: LoadedConfig,
+  args: ReturnType<typeof parseArgs>,
+): void {
+  const mode = resolveInitialMode(args)
+  if (runtime.permissions && (mode || args.allow.length > 0)) {
+    runtime.permissions.update({
+      ...(mode ? { mode } : {}),
+      allow: [...loaded.config.permissions.allow, ...args.allow],
+    })
+  }
+}
+
+async function openInitialSession(
+  runtime: RunRuntime,
+  args: ReturnType<typeof parseArgs>,
+  project: { id: string } | undefined,
+): Promise<{ ok: true; session: RunSession } | { ok: false; error: string }> {
+  const resumeId = args.session ?? args.resume
+  if (resumeId) {
+    const session = await runtime.resumeSession(RUN_SCOPE, resumeId)
+    if (!session) return { ok: false, error: `No session "${resumeId}".` }
+    return { ok: true, session }
+  }
+  if (args.continueSession) {
+    return { ok: true, session: await runtime.getSession(RUN_SCOPE) }
+  }
+  const session = await runtime.newSession(
+    RUN_SCOPE,
+    undefined,
+    project ? { project: project.id } : undefined,
+  )
+  return { ok: true, session }
+}
+
+async function runStdioLoop(
+  runtime: RunRuntime,
+  loaded: LoadedConfig,
+  args: ReturnType<typeof parseArgs>,
+  project: { id: string } | undefined,
+  io: RunIo,
+  input: NodeJS.ReadableStream,
+): Promise<number> {
+  applyRunPermissions(runtime, loaded, args)
+
+  let session: RunSession | null = null
+  const needsEagerSession = Boolean(args.session ?? args.resume ?? args.continueSession)
+  if (needsEagerSession) {
+    const opened = await openInitialSession(runtime, args, project)
+    if (!opened.ok) {
+      writeJson(io, { type: 'error', message: opened.error })
+      return 1
+    }
+    session = opened.session
+    writeJson(io, { type: 'session', id: session.id })
+  }
+
+  let activeAbort: AbortController | null = null
+  let activeTurn: Promise<void> | null = null
+  let pendingClear: Promise<boolean> | null = null
+  let closing = false
+
+  const ensureSession = async (): Promise<RunSession> => {
+    if (!session) {
+      session = await runtime.newSession(
+        RUN_SCOPE,
+        undefined,
+        project ? { project: project.id } : undefined,
+      )
+      writeJson(io, { type: 'session', id: session.id })
+    }
+    return session
+  }
+
+  const startTurn = (text: string): void => {
+    const controller = new AbortController()
+    activeAbort = controller
+    const waitClear = pendingClear
+    const turn = (async () => {
+      let failed = false
+      let aborted = false
+      let verified: boolean | undefined
+      try {
+        if (waitClear && !(await waitClear)) {
+          failed = true
+          return
+        }
+        if (controller.signal.aborted) {
+          aborted = true
+          writeJson(io, { type: 'aborted' })
+          return
+        }
+        const current = await ensureSession()
+        if (controller.signal.aborted) {
+          aborted = true
+          writeJson(io, { type: 'aborted' })
+          return
+        }
+        for await (const event of current.send(text, { signal: controller.signal })) {
+          if (event.type === 'error') failed = true
+          else if (event.type === 'aborted') aborted = true
+          else if (event.type === 'verification') verified = event.ok
+          writeJson(io, event)
+        }
+        if (controller.signal.aborted && !aborted) {
+          aborted = true
+          writeJson(io, { type: 'aborted' })
+        }
+      } catch (error) {
+        if (controller.signal.aborted) {
+          aborted = true
+          writeJson(io, { type: 'aborted' })
+        } else {
+          failed = true
+          writeJson(io, { type: 'error', message: errorMessage(error) })
+        }
+      } finally {
+        activeAbort = null
+        activeTurn = null
+        writeJson(io, {
+          type: 'turn-end',
+          ok: !failed && !aborted && verified !== false,
+          aborted,
+        })
+      }
+    })()
+    activeTurn = turn
+  }
+
+  const rl = createInterface({ input, crlfDelay: Infinity })
+  let finishLoop!: () => void
+  const closed = new Promise<void>((resolve) => {
+    finishLoop = resolve
+  })
+
+  const beginClose = (): void => {
+    if (closing) return
+    closing = true
+    activeAbort?.abort()
+    rl.close()
+    finishLoop()
+  }
+
+  const onSigTerm = (): void => beginClose()
+  process.once('SIGTERM', onSigTerm)
+
+  rl.on('line', (rawLine) => {
+    if (closing) return
+    const line = rawLine.trim()
+    if (!line) return
+    const parsed = parseStdioRequest(line)
+    if (!parsed.ok) {
+      writeJson(io, { type: 'error', message: parsed.error })
+      return
+    }
+    const req = parsed.request
+    switch (req.type) {
+      case 'prompt':
+        if (activeTurn) {
+          writeJson(io, { type: 'error', message: 'A turn is already running.' })
+          return
+        }
+        startTurn(req.text)
+        break
+      case 'cancel':
+        activeAbort?.abort()
+        break
+      case 'clear': {
+        if (activeTurn || pendingClear) {
+          writeJson(io, { type: 'error', message: 'Cannot clear while a turn is running.' })
+          return
+        }
+        // Drop the old binding before awaiting storage. A queued prompt must
+        // never fall through to the previous Session if opening a new one fails.
+        session = null
+        const clearing = ensureSession()
+          .then(() => true)
+          .catch((error) => {
+            if (!closing) writeJson(io, { type: 'error', message: errorMessage(error) })
+            return false
+          })
+          .finally(() => {
+            if (pendingClear === clearing) pendingClear = null
+          })
+        pendingClear = clearing
+        break
+      }
+      case 'shutdown':
+        beginClose()
+        break
+    }
+  })
+
+  rl.on('close', () => {
+    beginClose()
+  })
+
+  try {
+    await closed
+    if (pendingClear) await pendingClear
+    if (activeTurn) await activeTurn
+    return 0
+  } finally {
+    process.removeListener('SIGTERM', onSigTerm)
+    // readline.close() only pauses the pipe. A client may keep its end open
+    // while waiting for the shutdown request to complete.
+    if (input === process.stdin) process.stdin.destroy()
+  }
+}
 
 export async function runCommand(
   argv: string[],
@@ -102,6 +366,18 @@ export async function runCommand(
   if (args.help) {
     io.out(`${RUN_USAGE}\n`)
     return 0
+  }
+  if (args.stdio && args.emitSession) {
+    io.err('--emit-session cannot be combined with --stdio.\n')
+    return 1
+  }
+  if (args.emitSession && !args.json) {
+    io.err('--emit-session requires --json.\n')
+    return 1
+  }
+  if (args.stdio && args.prompt?.trim()) {
+    io.err('--stdio reads requests from stdin, not a prompt argument.\n')
+    return 1
   }
   const problem = validateArgs(args)
   if (problem) {
@@ -150,40 +426,34 @@ export async function runCommand(
     }
   }
 
+  const cwd = args.cwd ? resolveToolPath(process.cwd(), args.cwd) : DEFAULT_WORKING_DIRECTORY
+  if (args.stdio) {
+    const runtime: RunRuntime = deps.runtime ?? createRuntime(loaded, cwd)
+    try {
+      return await runStdioLoop(runtime, loaded, args, project, io, deps.input ?? process.stdin)
+    } finally {
+      await runtime.close()
+    }
+  }
+
   const prompt = await readPrompt(args, deps)
   if (!prompt) {
     io.err('Nothing to do: give a prompt, or pipe one in on stdin.\n')
     return 1
   }
 
-  const cwd = args.cwd ? resolveToolPath(process.cwd(), args.cwd) : DEFAULT_WORKING_DIRECTORY
   const runtime: RunRuntime = deps.runtime ?? createRuntime(loaded, cwd)
   try {
-    let session: RunSession | null
-    const resumeId = args.session ?? args.resume
-    if (resumeId) {
-      session = await runtime.resumeSession(RUN_SCOPE, resumeId)
-      if (!session) {
-        io.err(`No session "${resumeId}".\n`)
-        return 1
-      }
-    } else if (args.continueSession) {
-      session = await runtime.getSession(RUN_SCOPE)
-    } else {
-      session = await runtime.newSession(
-        RUN_SCOPE,
-        undefined,
-        project ? { project: project.id } : undefined,
-      )
+    const opened = await openInitialSession(runtime, args, project)
+    if (!opened.ok) {
+      io.err(`${opened.error}\n`)
+      return 1
     }
+    const session = opened.session
 
-    const mode = resolveInitialMode(args)
-    if (runtime.permissions && (mode || args.allow.length > 0)) {
-      runtime.permissions.update({
-        ...(mode ? { mode } : {}),
-        allow: [...loaded.config.permissions.allow, ...args.allow],
-      })
-    }
+    applyRunPermissions(runtime, loaded, args)
+
+    if (args.emitSession) io.out(`${JSON.stringify({ type: 'session', id: session.id })}\n`)
 
     let failed = false
     let aborted = false

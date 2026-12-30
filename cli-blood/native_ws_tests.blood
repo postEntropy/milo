@@ -1,0 +1,170 @@
+namespace milo_blood
+
+fn sha1_bytes_hex(digest: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < digest.len()) {
+        let b = digest[i].to_u64()
+        out.push(sha1_hex_nibble(((b >> 4) & 0xF).to_u8()))
+        out.push(sha1_hex_nibble((b & 0xF).to_u8()))
+        i += 1
+    }
+    out
+}
+
+fn sha1_hex_nibble(v: u8) -> str {
+    if (v == 0) { "0" }
+    else if (v == 1) { "1" }
+    else if (v == 2) { "2" }
+    else if (v == 3) { "3" }
+    else if (v == 4) { "4" }
+    else if (v == 5) { "5" }
+    else if (v == 6) { "6" }
+    else if (v == 7) { "7" }
+    else if (v == 8) { "8" }
+    else if (v == 9) { "9" }
+    else if (v == 10) { "a" }
+    else if (v == 11) { "b" }
+    else if (v == 12) { "c" }
+    else if (v == 13) { "d" }
+    else if (v == 14) { "e" }
+    else { "f" }
+}
+
+test "computes standard SHA-1 digests for known RFC 3174 vectors" {
+    assert sha1_bytes_hex(sha1_bytes(std.bytes.of_str("").view_of()).view_of()) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert sha1_bytes_hex(sha1_bytes(std.bytes.of_str("abc").view_of()).view_of()) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+}
+
+test "encodes Base64 strings per RFC 4648 and computes RFC 6455 accept key" {
+    assert base64_encode(std.bytes.of_str("").view_of()) == ""
+    assert base64_encode(std.bytes.of_str("f").view_of()) == "Zg=="
+    assert base64_encode(std.bytes.of_str("fo").view_of()) == "Zm8="
+    assert base64_encode(std.bytes.of_str("foo").view_of()) == "Zm9v"
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "encodes server WebSocket frames for small, 16-bit extended, pong, and close payloads" {
+    let small = ws_encode_text("hello")
+    assert small.len() == 7
+    assert small[0] == 0x81
+    assert small[1] == 5
+    assert small[2] == 'h'
+    assert small[6] == 'o'
+
+    let p126: Vec<u8> = []
+    let i: u64 = 0
+    while (i < 126) {
+        p126.push('a')
+        i += 1
+    }
+    let ext16 = ws_encode_frame(WS_OP_TEXT, p126.view_of())
+    assert ext16.len() == 130
+    assert ext16[0] == 0x81
+    assert ext16[1] == 126
+    assert ext16[2] == 0
+    assert ext16[3] == 126
+
+    let ping_body: Vec<u8> = ['p', 'i', 'n', 'g']
+    let pong = ws_encode_pong(ping_body.view_of())
+    assert pong.len() == 6
+    assert pong[0] == 0x8A
+    assert pong[1] == 4
+
+    let close = ws_encode_close(1000, "bye")
+    assert close.len() == 7
+    assert close[0] == 0x88
+    assert close[1] == 5
+    assert close[2] == 0x03
+    assert close[3] == 0xE8
+}
+
+fn ws_test_mask_client_frame(opcode: u8, payload: [u8], m0: u8, m1: u8, m2: u8, m3: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push((0x80 | opcode.to_u64()).to_u8())
+    let len = payload.len()
+    if (len < 126) {
+        out.push((0x80 | len).to_u8())
+    } else {
+        out.push(0x80 | 126)
+        out.push(((len >> 8) & 0xFF).to_u8())
+        out.push((len & 0xFF).to_u8())
+    }
+    out.push(m0)
+    out.push(m1)
+    out.push(m2)
+    out.push(m3)
+    let i: u64 = 0
+    while (i < len) {
+        let mk = i & 3
+        let mb: u64 = if (mk == 0) { m0.to_u64() } else if (mk == 1) { m1.to_u64() } else if (mk == 2) { m2.to_u64() } else { m3.to_u64() }
+        out.push((payload[i].to_u64() ^ mb).to_u8())
+        i += 1
+    }
+    out
+}
+
+test "decodes masked client WebSocket frames and rejects unmasked frames" {
+    let hello = std.bytes.of_str("hello")
+    let masked = ws_test_mask_client_frame(WS_OP_TEXT, hello.view_of(), 0x37, 0xFA, 0x21, 0x3D)
+    let .Ok(.Some((frame, consumed))) = ws_decode_client_frame(masked.view_of()) else { assert false; return }
+    assert consumed == masked.len()
+    assert frame.fin
+    assert frame.opcode == WS_OP_TEXT
+    assert std.text.from_utf8_lossy(frame.payload.view_of()) == "hello"
+
+    // 126-byte extended payload round-trip
+    let p126: Vec<u8> = []
+    let i: u64 = 0
+    while (i < 126) {
+        p126.push('Z')
+        i += 1
+    }
+    let masked126 = ws_test_mask_client_frame(WS_OP_BINARY, p126.view_of(), 0x11, 0x22, 0x33, 0x44)
+    let .Ok(.Some((f126, c126))) = ws_decode_client_frame(masked126.view_of()) else { assert false; return }
+    assert c126 == masked126.len()
+    assert f126.opcode == WS_OP_BINARY
+    assert f126.payload.len() == 126
+    assert f126.payload[0] == 'Z'
+    assert f126.payload[125] == 'Z'
+
+    // Unmasked client frame must be rejected per RFC 6455 §5.1
+    let unmasked = ws_encode_text("nope")
+    assert ws_decode_client_frame(unmasked.view_of()) is .Err(_)
+
+    // Truncated frame asks for more bytes
+    let partial: Vec<u8> = [0x81]
+    let .Ok(none_res) = ws_decode_client_frame(partial.view_of()) else { assert false; return }
+    assert none_res is .None
+}
+
+test "formats Milo Protocol v21 refusal, ready, send-result, and event frames" {
+    let refusal = ws_protocol_refusal(10)
+    assert refusal == "This client speaks protocol 10 and this server speaks 21. Update the client, or restart the server, and reconnect."
+
+    let sr_ok = ws_send_result_ok_json("req-1", false)
+    assert sr_ok == "{\"type\":\"send-result\",\"requestId\":\"req-1\",\"ok\":true,\"steered\":false}"
+
+    let ts = ws_turn_start_json("turn-1", "hi", .Some("req-1"))
+    assert ts.contains("\"type\":\"turn-start\"")
+    assert ts.contains("\"id\":\"turn-1\"")
+    assert ts.contains("\"text\":\"hi\"")
+    assert ts.contains("\"requestId\":\"req-1\"")
+
+    let te = ws_turn_end_json("turn-1", "done")
+    assert te == "{\"type\":\"turn-end\",\"id\":\"turn-1\",\"status\":\"done\"}"
+
+    let perm = ws_permission_frame_json("p1", "bash", "Run ls", 9999)
+    assert perm.contains("\"type\":\"permission\"")
+    assert perm.contains("\"tool\":\"bash\"")
+    assert perm.contains("\"expiresAt\":9999")
+
+    let .Ok(hello) = ws_parse_client_frame("{\"type\":\"hello\",\"version\":21,\"chatId\":\"abc-123\"}") else { assert false; return }
+    assert hello is .Hello { version: 21, .. }
+
+    let .Ok(send_f) = ws_parse_client_frame("{\"type\":\"send\",\"text\":\"ping\",\"requestId\":\"r1\"}") else { assert false; return }
+    assert send_f is .Send { text: "ping", .. }
+
+    let .Ok(ctrl_f) = ws_parse_client_frame("{\"type\":\"control\",\"action\":\"allow\",\"id\":\"p1\"}") else { assert false; return }
+    assert ctrl_f is .Control { action: "allow", .. }
+}

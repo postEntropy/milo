@@ -1,0 +1,243 @@
+namespace milo_blood
+
+test "tokenizes English and Portuguese text while filtering stopwords and folding accents" {
+    let en = tokenize_memory_words("What is the release tag for our Go DB?")
+    assert en.len() == 4
+    assert en[0] == "release"
+    assert en[1] == "tag"
+    assert en[2] == "go"
+    assert en[3] == "db"
+
+    let pt = tokenize_memory_words("Qual é a configuração de produção que você está usando?")
+    assert pt.len() == 3
+    assert pt[0] == "configuracao"
+    assert pt[1] == "producao"
+    assert pt[2] == "usando"
+
+    let only_stop = tokenize_memory_words("the and or qual como para por")
+    assert only_stop.len() == 0
+
+    let unique = tokenize_memory_terms("release tag release TAG db")
+    assert unique.len() == 3
+    assert unique[0] == "release"
+    assert unique[1] == "tag"
+    assert unique[2] == "db"
+}
+
+test "remembers entries with categories, tags, and near-duplicate deduplication" {
+    let store = new_memory_store()
+
+    let .Ok((e1, created1)) = memory_remember(mut store, "User prefers concise TypeScript diffs", "preference", ["ts", "Style", "ts"], 1000) else { assert false }
+    assert created1
+    assert e1.id == "mem-1"
+    assert e1.category == "preference"
+    assert e1.tags.len() == 2
+    assert e1.tags[0] == "ts"
+    assert e1.tags[1] == "style"
+
+    // Exact/whitespace-normalized duplicate updates instead of inserting.
+    let .Ok((e1_upd, created_dup)) = memory_remember(mut store, "  User   prefers concise TypeScript diffs  ", "preference", ["diffs"], 2000) else { assert false }
+    assert !created_dup
+    assert e1_upd.id == "mem-1"
+    assert e1_upd.created_at == 1000
+    assert e1_upd.updated_at == 2000
+    assert e1_upd.tags.len() == 3
+    assert store.entries.len() == 1
+
+    // Distinct single-digit notes must not collapse into duplicates.
+    let .Ok((n0, c0)) = memory_remember(mut store, "Release checklist note 0", "procedural", [], 3000) else { assert false }
+    let .Ok((n1, c1)) = memory_remember(mut store, "Release checklist note 1", "procedural", [], 3001) else { assert false }
+    assert c0
+    assert c1
+    assert n0.id != n1.id
+    assert store.entries.len() == 3
+
+    // Rejects invalid category and empty text.
+    assert memory_remember(mut store, "Valid text", "unknown", [], 4000) is .Err(_)
+    assert memory_remember(mut store, "   ", "semantic", [], 4000) is .Err(_)
+}
+
+test "ranks recalled memories with BM25 relevance and recency tie-breaking" {
+    let store = new_memory_store()
+    let .Ok((_a, _)) = memory_remember(mut store, "The coffee machine on floor 3 needs descaling", "episodic", ["office"], 1000) else { assert false }
+    let .Ok((_b, _)) = memory_remember(mut store, "Deploy database migrations with blood migrate before release tag", "procedural", ["deploy", "db"], 2000) else { assert false }
+    let .Ok((_c, _)) = memory_remember(mut store, "Release tag format is vMAJOR.MINOR.PATCH with signed git tag", "semantic", ["release", "git"], 3000) else { assert false }
+    let .Ok((_d, _)) = memory_remember(mut store, "Prefer pnpm over npm for workspace builds", "preference", ["node"], 4000) else { assert false }
+
+    let hits = memory_recall(store, "What is the release tag format?", 2)
+    assert hits.len() == 2
+    assert hits[0].id == "mem-3"
+    assert hits[1].id == "mem-2"
+
+    let no_hits = memory_recall(store, "kubernetes helm chart", 5)
+    assert no_hits.len() == 0
+
+    let block = format_recalled_memories_block(hits.view_of())
+    assert block is .Some(_)
+    let .Some(rendered) = block else { assert false }
+    assert rendered.contains("## Recalled memories")
+    assert rendered.contains("[semantic]")
+    assert format_recalled_memories_block([]) is .None
+}
+
+test "round-trips memory store atomically and reports corrupt JSON errors" {
+    provide { std.sys.MemFs } {
+        let path = memory_store_path("/milo")
+        assert path == "/milo/memory/native.json"
+
+        // Missing file loads as an empty store.
+        let .Ok(empty) = memory_load(path) else { assert false }
+        assert empty.entries.len() == 0
+
+        let .Ok((_e1, _)) = memory_remember(mut empty, "Always run blood lint after editing \"native\" code", "procedural", ["blood", "lint"], 1700000000000) else { assert false }
+        assert memory_save(path, empty) is .Ok(())
+
+        let .Ok(reloaded) = memory_load(path) else { assert false }
+        assert reloaded.entries.len() == 1
+        assert reloaded.entries[0].id == "mem-1"
+        assert reloaded.entries[0].category == "procedural"
+        assert reloaded.entries[0].text == "Always run blood lint after editing \"native\" code"
+        assert reloaded.entries[0].tags.len() == 2
+
+        // Corrupt JSON must return an error, never silently reset.
+        let bad_bytes = std.bytes.of_str("{not valid json")
+        let _w = std.sys.Fs.write_atomic(path, bad_bytes.view_of()) catch { _ => { assert false } }
+        assert memory_load(path) is .Err(_)
+
+        // Invalid category inside valid JSON must also return an error.
+        let bad_cat = std.bytes.of_str("{\"version\":1,\"nextSeq\":2,\"entries\":[{\"id\":\"mem-1\",\"text\":\"hi\",\"category\":\"bogus\",\"tags\":[],\"createdAt\":1,\"updatedAt\":1}]}")
+        let _w2 = std.sys.Fs.write_atomic(path, bad_cat.view_of()) catch { _ => { assert false } }
+        assert memory_load(path) is .Err(_)
+    }
+}
+
+test "executes remember and recall tools with strict JSON validation" {
+    let specs = memory_tool_specs()
+    assert specs.len() == 2
+    assert specs[0].name == "remember"
+    assert specs[1].name == "recall"
+
+    let store = new_memory_store()
+
+    let (bad_json, d_bad) = execute_memory_tool(mut store, "remember", "{broken", 100)
+    assert bad_json.is_error
+    assert !d_bad
+
+    let (bad_root, d_root) = execute_memory_tool(mut store, "remember", "[\"not-object\"]", 100)
+    assert bad_root.is_error
+    assert !d_root
+
+    let (bad_cat, d_cat) = execute_memory_tool(mut store, "remember", "{\"text\":\"fact\",\"category\":\"invalid\"}", 100)
+    assert bad_cat.is_error
+    assert !d_cat
+
+    let (ok_rem, d_rem) = execute_memory_tool(mut store, "remember", "{\"text\":\"Backend port defaults to 4321\",\"category\":\"semantic\",\"tags\":[\"server\",\"port\"]}", 100)
+    assert !ok_rem.is_error
+    assert d_rem
+    assert ok_rem.content.contains("Remembered mem-1")
+
+    let (ok_rec, d_rec) = execute_memory_tool(mut store, "recall", "{\"query\":\"backend port\",\"limit\":3}", 200)
+    assert !ok_rec.is_error
+    assert !d_rec
+    assert ok_rec.content.contains("4321")
+
+    let (bad_lim, d_lim) = execute_memory_tool(mut store, "recall", "{\"query\":\"port\",\"limit\":0}", 200)
+    assert bad_lim.is_error
+    assert !d_lim
+
+    let (unknown, d_unk) = execute_memory_tool(mut store, "forget_all", "{}", 200)
+    assert unknown.is_error
+    assert !d_unk
+}
+
+test "estimates tokens and triggers compaction threshold" {
+    assert estimate_text_tokens("") == 0
+    assert estimate_text_tokens("abcd") == 1
+    assert estimate_text_tokens("abcde") == 2
+
+    let msgs: Vec<ChatMessage> = [
+        user_message("12345678"),
+        assistant_message("1234", [
+            ToolCall { id: "c1", name: "read_file", raw_args: "{\"path\":\"a.txt\"}" },
+        ]),
+        tool_message([
+            ToolResult { id: "c1", name: "read_file", content: "1\thello world!", is_error: false },
+        ]),
+    ]
+    let expected_chars: u64 = 8 + 4 + 9 + 16 + 14
+    assert estimate_messages_tokens(msgs.view_of()) == (expected_chars + 3) / 4
+
+    let cfg = CompactionConfig { context_window: 2048, compact_at_pct: 50, keep_turns: 2 }
+    assert compaction_budget(cfg) == 1024
+    assert !needs_compaction(msgs.view_of(), .None, cfg)
+
+    let big_sys = ""
+    let k: u64 = 0
+    while (k < 4200) {
+        big_sys.push("a")
+        k += 1
+    }
+    assert needs_compaction(msgs.view_of(), .Some(big_sys), cfg)
+}
+
+test "compacts older turns while keeping recent turns and tool call pairs intact" {
+    let long_blob = ""
+    let n: u64 = 0
+    while (n < 1200) {
+        long_blob.push("x")
+        n += 1
+    }
+
+    let msgs: Vec<ChatMessage> = [
+        system_message("You are Milo."),
+        user_message("Inspect the old build configuration"),
+        assistant_message("Reading config.", [
+            ToolCall { id: "t1", name: "read_file", raw_args: "{\"path\":\"build.json\"}" },
+        ]),
+        tool_message([
+            ToolResult { id: "t1", name: "read_file", content: long_blob, is_error: false },
+        ]),
+        assistant_message("Old build uses strict mode.", []),
+        user_message("Check the test suite status"),
+        assistant_message("Tests passed with 0 failures.", []),
+        user_message("Now inspect main.blood"),
+        assistant_message("Opening main.blood.", [
+            ToolCall { id: "t2", name: "read_file", raw_args: "{\"path\":\"main.blood\"}" },
+        ]),
+        tool_message([
+            ToolResult { id: "t2", name: "read_file", content: "1\tnamespace milo_blood", is_error: false },
+        ]),
+        assistant_message("main.blood looks clean.", []),
+    ]
+
+    let cfg = CompactionConfig { context_window: 128000, compact_at_pct: 75, keep_turns: 2 }
+    let outcome = compact_messages(msgs.view_of(), cfg)
+    assert outcome.compacted
+    assert outcome.dropped_turns == 1
+    assert outcome.after_tokens < outcome.before_tokens
+
+    // System message + summary + 2 verbatim turns (2 messages + 4 messages) = 8 messages.
+    assert outcome.messages.len() == 8
+    assert outcome.messages[0].role == "system"
+    assert outcome.messages[0].content == "You are Milo."
+    assert outcome.messages[1].role == "user"
+    assert outcome.messages[1].content.contains("[Earlier Session summary]")
+    assert outcome.messages[1].content.contains("Inspect the old build configuration")
+    assert outcome.messages[1].content.contains("read_file")
+
+    // Kept turns preserve tool_call / tool_result pairing verbatim.
+    assert outcome.messages[2].content == "Check the test suite status"
+    assert outcome.messages[4].content == "Now inspect main.blood"
+    assert outcome.messages[5].tool_calls.len() == 1
+    assert outcome.messages[5].tool_calls[0].id == "t2"
+    assert outcome.messages[6].role == "tool"
+    assert outcome.messages[6].tool_results.len() == 1
+    assert outcome.messages[6].tool_results[0].id == "t2"
+
+    // When turns <= keep_turns, nothing is compacted.
+    let no_op_cfg = CompactionConfig { context_window: 128000, compact_at_pct: 75, keep_turns: 4 }
+    let no_op = compact_messages(msgs.view_of(), no_op_cfg)
+    assert !no_op.compacted
+    assert no_op.dropped_turns == 0
+    assert no_op.before_tokens == no_op.after_tokens
+}

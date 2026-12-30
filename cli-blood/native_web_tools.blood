@@ -1,0 +1,1237 @@
+namespace milo_blood
+
+pub const NATIVE_FETCH_DEFAULT_MAX_CHARS: u64 = 20000
+pub const NATIVE_FETCH_MAX_CHARS: u64 = 40000
+pub const NATIVE_FETCH_MAX_BYTES: u64 = 2097152
+pub const NATIVE_FETCH_TIMEOUT_SEC: u64 = 30
+pub const NATIVE_FETCH_MAX_REDIRS: u64 = 3
+pub const NATIVE_SEARCH_DEFAULT_LIMIT: u64 = 5
+pub const NATIVE_SEARCH_MAX_LIMIT: u64 = 10
+pub const NATIVE_SEARCH_MAX_BYTES: u64 = 1048576
+pub const NATIVE_IMAGE_MAX_BYTES: u64 = 5242880
+
+@derive(Copy, Eq)
+pub enum SandboxMode {
+    Off
+    Workspace
+}
+
+pub fn parse_sandbox_mode(raw: str) -> Result<SandboxMode, str> {
+    let trimmed = raw.trim()
+    if (trimmed == "off") {
+        .Ok(.Off)
+    } else if (trimmed == "workspace") {
+        .Ok(.Workspace)
+    } else {
+        .Err("Invalid sandbox mode \"${trimmed}\". Valid values: off, workspace.")
+    }
+}
+
+pub fn sandbox_mode_value(mode: SandboxMode) -> str {
+    match (mode) {
+        .Off => "off"
+        .Workspace => "workspace"
+    }
+}
+
+pub fn sandbox_mode_label(mode: SandboxMode) -> str {
+    match (mode) {
+        .Off => "Off"
+        .Workspace => "Workspace (bwrap)"
+    }
+}
+
+pub fn build_bwrap_args(root: str, resolved_cwd: str, command: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "--ro-bind", "/usr", "/usr",
+        "--ro-bind", "/bin", "/bin",
+        "--ro-bind", "/lib", "/lib",
+        "--ro-bind-try", "/lib64", "/lib64",
+        "--ro-bind-try", "/etc", "/etc",
+        "--tmpfs", "/tmp",
+        "--proc", "/proc",
+        "--dev", "/dev",
+        "--unshare-net",
+        "--die-with-parent",
+        "--bind", root.clone(), root.clone(),
+        "--chdir", resolved_cwd.clone(),
+        "--",
+        "/bin/sh", "-c", command.clone(),
+    ]
+    args
+}
+
+pub struct WebToolSpec {
+    name: str
+    description: str
+    parameters_json: str
+}
+
+priv fn web_tool_specs(
+    allow_fetch_url: bool,
+    allow_web_search: bool,
+    allow_view_image: bool,
+) -> Vec<WebToolSpec> {
+    let specs: Vec<WebToolSpec> = []
+    if (allow_fetch_url) {
+        specs.push(WebToolSpec {
+            name: "fetch_url",
+            description: "Fetch an HTTPS URL (or loopback HTTP URL) and return readable text extracted from HTML or plain text. Rejects private/link-local addresses and non-HTTP schemes.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"HTTPS URL (or loopback http:// URL) to fetch.\"},\"max_chars\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":40000,\"description\":\"Maximum characters to return (default 20000, max 40000).\"}},\"required\":[\"url\"],\"additionalProperties\":false}",
+        })
+    }
+    if (allow_web_search) {
+        specs.push(WebToolSpec {
+            name: "web_search",
+            description: "Search the web using a configured Tavily or Brave Search API key (from $$MILO_HOME/auth.json or TAVILY_API_KEY / BRAVE_API_KEY). Returns titled results with URL and snippet.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query string.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10,\"description\":\"Maximum number of results to return (default 5, max 10).\"}},\"required\":[\"query\"],\"additionalProperties\":false}",
+        })
+    }
+    if (allow_view_image) {
+        specs.push(WebToolSpec {
+            name: "view_image",
+            description: "Inspect an image file (PNG, JPEG, GIF, or WebP) confined to the allowed root directory and return its format, byte size, and dimensions.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Image file path, relative to the allowed root directory (or absolute within it).\"}},\"required\":[\"path\"],\"additionalProperties\":false}",
+        })
+    }
+    specs
+}
+
+// --- URL validation & SSRF protection ---
+
+fn wt_url_ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn wt_parse_ipv4_octet(s: str) -> Option<u64> {
+    if (s.is_empty() || s.len() > 3) {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b < '0' || b > '9') {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if (val > 255) {
+        .None
+    } else {
+        .Some(val)
+    }
+}
+
+fn wt_parse_ipv4(host: str) -> Option<(u64, u64, u64, u64)> {
+    let parts = host.split(".")
+    if (parts.len() != 4) {
+        return .None
+    }
+    let a = wt_parse_ipv4_octet(parts[0])?
+    let b = wt_parse_ipv4_octet(parts[1])?
+    let c = wt_parse_ipv4_octet(parts[2])?
+    let d = wt_parse_ipv4_octet(parts[3])?
+    .Some((a, b, c, d))
+}
+
+fn wt_is_loopback_host(host_lower: str) -> bool {
+    if (host_lower == "localhost" || host_lower == "::1") {
+        return true
+    }
+    match (wt_parse_ipv4(host_lower)) {
+        .Some((a, _, _, _)) => a == 127
+        .None => false
+    }
+}
+
+fn wt_is_private_or_link_local(host_lower: str) -> bool {
+    if (host_lower == "0.0.0.0" || host_lower == "::") {
+        return true
+    }
+    if (host_lower.starts_with("fe80:") || host_lower.starts_with("fc") || host_lower.starts_with("fd")) {
+        // IPv6 link-local / unique-local
+        if (host_lower.contains(":")) {
+            return true
+        }
+    }
+    if (host_lower.ends_with(".local") || host_lower.ends_with(".internal")) {
+        return true
+    }
+    match (wt_parse_ipv4(host_lower)) {
+        .Some((a, b, _, _)) => {
+            if (a == 0) {
+                true
+            } else if (a == 10) {
+                true
+            } else if (a == 100 && b >= 64 && b <= 127) {
+                true
+            } else if (a == 169 && b == 254) {
+                true
+            } else if (a == 172 && b >= 16 && b <= 31) {
+                true
+            } else if (a == 192 && b == 168) {
+                true
+            } else {
+                false
+            }
+        }
+        .None => false
+    }
+}
+
+fn wt_extract_host_from_authority(authority: str) -> Result<str, str> {
+    if (authority.is_empty()) {
+        return .Err("URL must include a host.")
+    }
+    if (authority.contains("@")) {
+        return .Err("URL must not contain userinfo (@).")
+    }
+    let host = if (authority.starts_with("[")) {
+        let close = authority.find("]") catch {
+            NotFound => { return .Err("URL has an unclosed IPv6 bracket.") }
+        }
+        if (close <= 1) {
+            return .Err("URL has an empty IPv6 host.")
+        }
+        if (close + 1 < authority.len() && authority.byte(close + 1) != ':') {
+            return .Err("URL has unexpected characters after IPv6 host.")
+        }
+        if (close + 1 < authority.len()) {
+            let port = authority[close + 2..authority.len()]
+            if (!parse_valid_port(port)) {
+                return .Err("URL has an invalid port \"${port}\".")
+            }
+        }
+        authority[1..close].clone()
+    } else {
+        let colon_pos = authority.find(":") catch {
+            NotFound => authority.len()
+        }
+        if (colon_pos < authority.len()) {
+            let port = authority[colon_pos + 1..authority.len()]
+            if (!parse_valid_port(port)) {
+                return .Err("URL has an invalid port \"${port}\".")
+            }
+        }
+        authority[0..colon_pos].clone()
+    }
+    if (host.is_empty()) {
+        return .Err("URL must include a host.")
+    }
+    .Ok(host)
+}
+
+pub fn validate_fetch_url(raw_url: str) -> Result<str, str> {
+    let trimmed = raw_url.trim()
+    if (trimmed.is_empty()) {
+        return .Err("URL must not be empty.")
+    }
+    if (has_control_or_nul(trimmed) || has_whitespace(trimmed)) {
+        return .Err("URL must not contain control characters or whitespace.")
+    }
+
+    let scheme_end = trimmed.find("://") catch {
+        NotFound => { return .Err("URL must start with https:// (or loopback http://).") }
+    }
+    let scheme = wt_url_ascii_lower(trimmed[0..scheme_end])
+    if (scheme != "https" && scheme != "http") {
+        return .Err("Unsupported URL scheme \"${scheme}://\". Only https:// and loopback http:// are allowed.")
+    }
+
+    let rest = trimmed[scheme_end + 3..trimmed.len()]
+    let auth_end = rest.len()
+    let i: u64 = 0
+    while (i < rest.len()) {
+        let b = rest.byte(i)
+        if (b == '/' || b == '?' || b == '#') {
+            auth_end = i
+            break
+        }
+        i += 1
+    }
+    let authority = rest[0..auth_end]
+    let host = wt_extract_host_from_authority(authority)?
+    let host_lower = wt_url_ascii_lower(host)
+
+    let is_loopback = wt_is_loopback_host(host_lower)
+    if (scheme == "http" && !is_loopback) {
+        return .Err("Plain http:// is only allowed for loopback addresses (127.0.0.1, localhost, [::1]); use https:// instead.")
+    }
+    if (!is_loopback && wt_is_private_or_link_local(host_lower)) {
+        return .Err("Refusing to fetch private or link-local address \"${host}\".")
+    }
+    .Ok(trimmed.clone())
+}
+
+// --- HTML to readable text / Markdown ---
+
+fn wt_decode_html_entities(text: str) -> str {
+    if (!text.contains("&")) {
+        return text.clone()
+    }
+    let out = ""
+    let i: u64 = 0
+    let len = text.len()
+    while (i < len) {
+        let b = text.byte(i)
+        if (b == '&') {
+            let semi: u64 = 0
+            let found = false
+            let k = i + 1
+            while (k < len && k < i + 10) {
+                if (text.byte(k) == ';') {
+                    semi = k
+                    found = true
+                    break
+                }
+                k += 1
+            }
+            if (found) {
+                let ent = text[i + 1..semi]
+                if (ent == "amp") {
+                    out.push("&")
+                    i = semi + 1
+                    continue
+                } else if (ent == "lt") {
+                    out.push("<")
+                    i = semi + 1
+                    continue
+                } else if (ent == "gt") {
+                    out.push(">")
+                    i = semi + 1
+                    continue
+                } else if (ent == "quot") {
+                    out.push("\"")
+                    i = semi + 1
+                    continue
+                } else if (ent == "#39" || ent == "apos") {
+                    out.push("'")
+                    i = semi + 1
+                    continue
+                } else if (ent == "nbsp") {
+                    out.push(" ")
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        if (b < 128) {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let next = next_char_boundary(text, i)
+            out.push(text[i..next])
+            i = next
+        }
+    }
+    out
+}
+
+fn wt_extract_tag_name(raw_tag: str) -> (bool, str) {
+    let trimmed = raw_tag.trim()
+    if (trimmed.is_empty()) {
+        return (false, "")
+    }
+    let is_close = false
+    let start: u64 = 0
+    if (trimmed.byte(0) == '/') {
+        is_close = true
+        start = 1
+        while (start < trimmed.len() && (trimmed.byte(start) == ' ' || trimmed.byte(start) == '\t')) {
+            start += 1
+        }
+    }
+    let end = start
+    while (end < trimmed.len()) {
+        let b = trimmed.byte(end)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if (!ok) {
+            break
+        }
+        end += 1
+    }
+    if (end == start) {
+        return (is_close, "")
+    }
+    (is_close, wt_url_ascii_lower(trimmed[start..end]))
+}
+
+fn wt_extract_href_attr(raw_tag: str) -> Option<str> {
+    let lower = wt_url_ascii_lower(raw_tag)
+    let pos = lower.find("href=") catch {
+        NotFound => { return .None }
+    }
+    let val_start = pos + 5
+    if (val_start >= raw_tag.len()) {
+        return .None
+    }
+    let q = raw_tag.byte(val_start)
+    if (q == '"' || q == '\'') {
+        let end = val_start + 1
+        while (end < raw_tag.len() && raw_tag.byte(end) != q) {
+            end += 1
+        }
+        if (end <= val_start + 1) {
+            return .None
+        }
+        let href = raw_tag[val_start + 1..end].trim()
+        let href_low = wt_url_ascii_lower(href)
+        if (href_low.starts_with("https://") || href_low.starts_with("http://")) {
+            return .Some(href.clone())
+        }
+        return .None
+    }
+    let end = val_start
+    while (end < raw_tag.len()) {
+        let b = raw_tag.byte(end)
+        if (b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '>') {
+            break
+        }
+        end += 1
+    }
+    if (end <= val_start) {
+        return .None
+    }
+    let href = raw_tag[val_start..end].trim()
+    let href_low = wt_url_ascii_lower(href)
+    if (href_low.starts_with("https://") || href_low.starts_with("http://")) {
+        .Some(href.clone())
+    } else {
+        .None
+    }
+}
+
+fn wt_normalize_readable_lines(raw: str) -> str {
+    let decoded = wt_decode_html_entities(raw)
+    let lines = decoded.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let out_lines: Vec<str> = []
+    let blank_run: u64 = 0
+    for line in lines {
+        // Collapse internal runs of spaces/tabs.
+        let collapsed = ""
+        let prev_space = false
+        let i: u64 = 0
+        while (i < line.len()) {
+            let b = line.byte(i)
+            if (b == ' ' || b == '\t') {
+                if (!prev_space) {
+                    collapsed.push(" ")
+                    prev_space = true
+                }
+                i += 1
+            } else if (b < 128) {
+                collapsed.push_byte(b)
+                prev_space = false
+                i += 1
+            } else {
+                let next = next_char_boundary(line, i)
+                collapsed.push(line[i..next])
+                prev_space = false
+                i = next
+            }
+        }
+        let trimmed = collapsed.trim()
+        if (trimmed.is_empty()) {
+            if (out_lines.len() > 0 && blank_run == 0) {
+                out_lines.push("")
+                blank_run += 1
+            }
+        } else {
+            out_lines.push(trimmed.clone())
+            blank_run = 0
+        }
+    }
+    while (out_lines.len() > 0 && out_lines[out_lines.len() - 1].is_empty()) {
+        out_lines = out_lines.slice(0, out_lines.len() - 1)
+    }
+    std.text.join(out_lines, "\n")
+}
+
+fn wt_clip_web_text(text: str, max_chars: u64) -> str {
+    if (char_count(text) <= max_chars) {
+        return text.clone()
+    }
+    let idx: u64 = 0
+    let seen: u64 = 0
+    while (idx < text.len() && seen < max_chars) {
+        idx = next_char_boundary(text, idx)
+        seen += 1
+    }
+    "${text[0..idx]}\n… (truncated at ${max_chars} chars)"
+}
+
+pub fn html_to_readable_text(html: str, max_chars: u64) -> str {
+    let cap = if (max_chars == 0 || max_chars > NATIVE_FETCH_MAX_CHARS) {
+        NATIVE_FETCH_DEFAULT_MAX_CHARS
+    } else {
+        max_chars
+    }
+    let out = ""
+    let skip_tag = ""
+    let pending_href: Option<str> = .None
+    let i: u64 = 0
+    let len = html.len()
+
+    while (i < len) {
+        let b = html.byte(i)
+        if (b == '<') {
+            if (i + 4 <= len && html[i..i + 4] == "<!--") {
+                let end_c = html.find_from("-->", i + 4) catch {
+                    NotFound => { break }
+                }
+                i = end_c + 3
+                continue
+            }
+            let gt = html.find_from(">", i + 1) catch {
+                NotFound => { break }
+            }
+            let raw_tag = html[i + 1..gt]
+            let (is_close, tag) = wt_extract_tag_name(raw_tag)
+            i = gt + 1
+
+            if (!skip_tag.is_empty()) {
+                if (is_close && tag == skip_tag) {
+                    skip_tag = ""
+                }
+                continue
+            }
+
+            if (!is_close && (tag == "script" || tag == "style" || tag == "noscript")) {
+                skip_tag = tag
+                continue
+            }
+
+            if (tag == "h1") {
+                if (!is_close) { out.push("\n\n# ") } else { out.push("\n\n") }
+            } else if (tag == "h2") {
+                if (!is_close) { out.push("\n\n## ") } else { out.push("\n\n") }
+            } else if (tag == "h3") {
+                if (!is_close) { out.push("\n\n### ") } else { out.push("\n\n") }
+            } else if (tag == "h4" || tag == "h5" || tag == "h6") {
+                if (!is_close) { out.push("\n\n#### ") } else { out.push("\n\n") }
+            } else if (tag == "li") {
+                if (!is_close) { out.push("\n- ") } else { out.push("\n") }
+            } else if (tag == "br") {
+                out.push("\n")
+            } else if (tag == "p" || tag == "div" || tag == "section" || tag == "article" || tag == "header" || tag == "footer" || tag == "main" || tag == "ul" || tag == "ol" || tag == "tr" || tag == "blockquote") {
+                out.push("\n")
+            } else if (tag == "td" || tag == "th") {
+                out.push(" ")
+            } else if (tag == "a") {
+                if (!is_close) {
+                    pending_href = wt_extract_href_attr(raw_tag)
+                } else {
+                    if (pending_href is .Some(href)) {
+                        out.push(" (${href})")
+                        pending_href = .None
+                    }
+                }
+            }
+            continue
+        }
+
+        if (!skip_tag.is_empty()) {
+            i += 1
+            continue
+        }
+
+        if (b < 128) {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let next = next_char_boundary(html, i)
+            out.push(html[i..next])
+            i = next
+        }
+    }
+
+    let normalized = wt_normalize_readable_lines(out)
+    wt_clip_web_text(normalized, cap)
+}
+
+// --- Curl transport helpers (config via stdin, never argv) ---
+
+fn wt_split_http_headers_and_body(raw_resp: str) -> (i64, str, str) {
+    let normalized = raw_resp.replace("\r\n", "\n")
+    let rest = normalized.clone()
+    let last_status: i64 = 0
+    let last_ct = ""
+
+    loop {
+        if (!rest.starts_with("HTTP/")) {
+            break
+        }
+        let sep = rest.find("\n\n") catch {
+            NotFound => {
+                return (last_status, last_ct, "")
+            }
+        }
+        let header_block = rest[0..sep].clone()
+        let hlines = header_block.split("\n")
+        if (hlines.len() > 0) {
+            let parts = hlines[0].split(" ")
+            if (parts.len() >= 2) {
+                let code_str = parts[1].trim()
+                if (code_str.len() == 3) {
+                    let parsed: i64 = 0
+                    let valid = true
+                    let ci: u64 = 0
+                    while (ci < 3) {
+                        let ch = code_str.byte(ci)
+                        if (ch >= '0' && ch <= '9') {
+                            parsed = parsed * 10 + (ch - '0').to_i64()
+                        } else {
+                            valid = false
+                            break
+                        }
+                        ci += 1
+                    }
+                    if (valid) {
+                        last_status = parsed
+                    }
+                }
+            }
+            let hi: u64 = 1
+            let ct = ""
+            while (hi < hlines.len()) {
+                let hl = hlines[hi]
+                let colon = hl.find(":") catch {
+                    NotFound => {
+                        hi += 1
+                        continue
+                    }
+                }
+                let hname = wt_url_ascii_lower(hl[0..colon].trim())
+                if (hname == "content-type") {
+                    ct = wt_url_ascii_lower(hl[colon + 1..hl.len()].trim())
+                }
+                hi += 1
+            }
+            last_ct = ct
+        }
+        rest = rest[sep + 2..rest.len()].clone()
+        if (!rest.starts_with("HTTP/")) {
+            break
+        }
+    }
+    (last_status, last_ct, rest)
+}
+
+fn wt_run_curl_config(cfg: str, max_bytes: u64, timeout_sec: u64) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    cmd.args = [
+        "-q", "-sS", "-i", "--globoff", "--suppress-connect-headers",
+        "--proto", "=http,https", "--proto-redir", "=http,https",
+        "--max-redirs", "0",
+        "--max-filesize", "${max_bytes}",
+        "--max-time", "${timeout_sec}",
+        "--config", "-",
+    ]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        err => { return .Err(format_curl_io_error(err)) }
+    }
+    let cfg_bytes = std.bytes.of_str(cfg)
+    child.write_all(cfg_bytes.view_of()) catch {
+        err => {
+            child.abort()
+            return .Err(format_curl_io_error(err))
+        }
+    }
+    child.close_stdin()
+
+    let out_bytes = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    let timeout_ns = (timeout_sec + 5) * 1000000000
+    loop {
+        buf.clear()
+        let n = child.read_stdout_within(mut buf, timeout_ns) catch {
+            err => {
+                child.abort()
+                return .Err(format_curl_io_error(err))
+            }
+        }
+        if (n == 0) {
+            break
+        }
+        if (out_bytes.len() + n > max_bytes + 65536) {
+            child.abort()
+            return .Err("Response exceeded maximum size limit (${max_bytes} bytes).")
+        }
+        let view = buf.view_of()
+        out_bytes.push_bytes(view[0..n])
+    }
+    let status = child.wait() catch {
+        err => { return .Err(format_curl_io_error(err)) }
+    }
+    let exit_code: i64 = match (status) {
+        .Code { code } => code.to_i64()
+        _ => 1
+    }
+    if (exit_code != 0) {
+        return .Err("Request failed (curl exited with status ${exit_code}).")
+    }
+    let raw = std.text.from_utf8_lossy(out_bytes.view_of())
+    .Ok(raw)
+}
+
+fn wt_extract_location_header(raw_resp: str) -> Option<str> {
+    let sep = raw_resp.find("\r\n\r\n") catch {
+        NotFound => {
+            raw_resp.find("\n\n") catch {
+                NotFound => { return .None }
+            }
+        }
+    }
+    let header_block = raw_resp[0..sep].clone()
+    let normalized = header_block.replace("\r\n", "\n")
+    let hlines = normalized.split("\n")
+    let hi: u64 = 1
+    while (hi < hlines.len()) {
+        let hl = hlines[hi]
+        let colon = hl.find(":") catch {
+            NotFound => {
+                hi += 1
+                continue
+            }
+        }
+        let hname = wt_url_ascii_lower(hl[0..colon].trim())
+        if (hname == "location") {
+            let loc = hl[colon + 1..hl.len()].trim()
+            if (!loc.is_empty()) {
+                return .Some(loc.clone())
+            }
+        }
+        hi += 1
+    }
+    .None
+}
+
+fn wt_resolve_and_validate_redirect(base_url: str, location: str) -> Result<str, str> {
+    let loc = location.trim()
+    if (loc.is_empty()) {
+        return .Err("Redirect Location header is empty.")
+    }
+    let candidate = if (loc.contains("://")) {
+        loc.clone()
+    } else if (loc.starts_with("//")) {
+        let scheme_end = base_url.find("://") catch {
+            NotFound => { return .Err("Cannot resolve protocol-relative redirect from \"${base_url}\".") }
+        }
+        "${base_url[0..scheme_end]}:${loc}"
+    } else if (loc.starts_with("/")) {
+        let scheme_end = base_url.find("://") catch {
+            NotFound => { return .Err("Cannot resolve relative redirect from \"${base_url}\".") }
+        }
+        let after = base_url[scheme_end + 3..base_url.len()]
+        let slash = after.find("/") catch {
+            NotFound => after.len()
+        }
+        "${base_url[0..scheme_end + 3 + slash]}${loc}"
+    } else {
+        return .Err("Unsupported relative redirect target \"${loc}\".")
+    }
+    let validated = validate_fetch_url(candidate)?
+    let base_scheme_end = base_url.find("://") catch { NotFound => 0 }
+    let base_rest = base_url[base_scheme_end + 3..base_url.len()]
+    let base_slash = base_rest.find("/") catch { NotFound => base_rest.len() }
+    let base_host = match (wt_extract_host_from_authority(base_rest[0..base_slash])) {
+        .Ok(h) => wt_url_ascii_lower(h)
+        .Err(_) => ""
+    }
+    let next_scheme_end = validated.find("://") catch { NotFound => 0 }
+    let next_rest = validated[next_scheme_end + 3..validated.len()]
+    let next_slash = next_rest.find("/") catch { NotFound => next_rest.len() }
+    let next_host = match (wt_extract_host_from_authority(next_rest[0..next_slash])) {
+        .Ok(h) => wt_url_ascii_lower(h)
+        .Err(_) => ""
+    }
+    if (!wt_is_loopback_host(base_host) && wt_is_loopback_host(next_host)) {
+        return .Err("Refusing redirect from external host \"${base_host}\" to loopback address \"${next_host}\".")
+    }
+    .Ok(validated)
+}
+
+// --- fetch_url tool ---
+
+fn exec_fetch_url(raw_args: str) -> ToolExecutionResult needs { std.sys.Process } {
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cursor = std.json.Cursor.new(args_text)
+    let raw_url = match (cursor.opt_str("url") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"url\" argument: expected a string.", is_error: true }
+        }
+    }) {
+        .Some(u) if !u.trim().is_empty() => u
+        _ => {
+            return ToolExecutionResult { content: "Missing required \"url\" argument.", is_error: true }
+        }
+    }
+
+    let max_chars = match (cursor.opt_u64("max_chars") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"max_chars\" argument: expected a positive integer.", is_error: true }
+        }
+    }) {
+        .Some(0) => {
+            return ToolExecutionResult { content: "Invalid \"max_chars\" argument: must be at least 1.", is_error: true }
+        }
+        .Some(v) => if (v > NATIVE_FETCH_MAX_CHARS) { NATIVE_FETCH_MAX_CHARS } else { v }
+        .None => NATIVE_FETCH_DEFAULT_MAX_CHARS
+    }
+
+    let current_url = match (validate_fetch_url(raw_url)) {
+        .Ok(u) => u
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+
+    let hops: u64 = 0
+    let status: i64 = 0
+    let content_type = ""
+    let body = ""
+    loop {
+        let cfg = "url = \"${escape_curl_config_value(current_url)}\"\nheader = \"User-Agent: milo-blood/1.0\"\n"
+        let raw_resp = match (wt_run_curl_config(cfg, NATIVE_FETCH_MAX_BYTES, NATIVE_FETCH_TIMEOUT_SEC)) {
+            .Ok(r) => r
+            .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+        }
+        let (st, ct, bd) = wt_split_http_headers_and_body(raw_resp)
+        status = st
+        content_type = ct
+        body = bd
+        if (status >= 300 && status < 400) {
+            let loc = match (wt_extract_location_header(raw_resp)) {
+                .Some(l) => l
+                .None => {
+                    return ToolExecutionResult {
+                        content: "HTTP ${status} redirect without Location header while fetching ${current_url}.",
+                        is_error: true,
+                    }
+                }
+            }
+            if (hops >= 3) {
+                return ToolExecutionResult {
+                    content: "Too many redirects (more than 3) while fetching ${current_url} (last Location: ${loc}).",
+                    is_error: true,
+                }
+            }
+            current_url = match (wt_resolve_and_validate_redirect(current_url, loc)) {
+                .Ok(next_u) => next_u
+                .Err(msg) => {
+                    return ToolExecutionResult {
+                        content: "Blocked redirect from ${current_url} to ${loc}: ${msg}",
+                        is_error: true,
+                    }
+                }
+            }
+            hops += 1
+            continue
+        }
+        break
+    }
+
+    let url = current_url
+    if (status < 200 || status >= 400) {
+        return ToolExecutionResult {
+            content: "HTTP ${status} while fetching ${url}.",
+            is_error: true,
+        }
+    }
+
+    let is_html = content_type.contains("text/html") || content_type.contains("application/xhtml")
+        || wt_url_ascii_lower(body).contains("<html") || wt_url_ascii_lower(body).contains("<!doctype html")
+    let rendered = if (is_html) {
+        html_to_readable_text(body, max_chars)
+    } else {
+        wt_clip_web_text(body.trim(), max_chars)
+    }
+    let out = if (rendered.is_empty()) {
+        "HTTP ${status} ${url}\n(empty body)"
+    } else {
+        "HTTP ${status} ${url}\n\n${rendered}"
+    }
+    ToolExecutionResult { content: out, is_error: false }
+}
+
+// --- web_search tool ---
+
+fn wt_load_search_auth_key(milo_home: str, key_name: str) -> Option<str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .None
+    }
+    let auth_path = milo_auth_path(milo_home)
+    let raw = match (read_optional_regular_text(auth_path, MILO_MAX_CONFIG_BYTES)) {
+        .Ok(.Some(s)) => s
+        _ => { return .None }
+    }
+    if (raw.trim().is_empty()) {
+        return .None
+    }
+    let cursor = std.json.Cursor.new(raw)
+    let search_opt = cursor.opt_field("search") catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    if (search_opt is .Some(search_cur)) {
+        let val = search_cur.opt_str(key_name) catch {
+            std.json.Bad { .. } => .None
+        }
+        if (val is .Some(k) && !k.trim().is_empty()) {
+            return .Some(k.trim())
+        }
+    }
+    .None
+}
+
+fn wt_resolve_search_provider(milo_home: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    match (std.sys.Env.var("TAVILY_API_KEY")) {
+        .Some(k) if !k.trim().is_empty() => { return .Some(("tavily", k.trim())) }
+        _ => {}
+    }
+    match (wt_load_search_auth_key(milo_home, "tavily")) {
+        .Some(k) => { return .Some(("tavily", k)) }
+        .None => {}
+    }
+    match (std.sys.Env.var("BRAVE_API_KEY")) {
+        .Some(k) if !k.trim().is_empty() => { return .Some(("brave", k.trim())) }
+        _ => {}
+    }
+    match (wt_load_search_auth_key(milo_home, "brave")) {
+        .Some(k) => { return .Some(("brave", k)) }
+        .None => {}
+    }
+    .None
+}
+
+fn wt_url_encode(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let hex = "0123456789ABCDEF"
+    let bytes = std.bytes.of_str(input)
+    let i: u64 = 0
+    while (i < bytes.len()) {
+        let b = bytes[i]
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if (unreserved) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(((b >> 4) & 15).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn wt_format_search_results(provider: str, query: str, body: str, limit: u64) -> Result<str, str> {
+    let cursor = std.json.Cursor.new(body)
+    let arr_opt = if (provider == "tavily") {
+        cursor.opt_field("results") catch {
+            std.json.Bad { .. } => { return .Err("Invalid JSON response from Tavily search.") }
+        }
+    } else {
+        let web_opt = cursor.opt_field("web") catch {
+            std.json.Bad { .. } => { return .Err("Invalid JSON response from Brave Search.") }
+        }
+        match (web_opt) {
+            .Some(web_cur) => web_cur.opt_field("results") catch {
+                std.json.Bad { .. } => { return .Err("Invalid JSON response from Brave Search.") }
+            }
+            .None => Option<std.json.Cursor>.None
+        }
+    }
+    let arr_cur = match (arr_opt) {
+        .Some(c) => c
+        .None => { return .Ok("No search results for \"${query}\".") }
+    }
+    let lines: Vec<str> = []
+    let count: u64 = 0
+    loop {
+        if (count >= limit) {
+            break
+        }
+        let next = arr_cur.next_elem() catch {
+            std.json.Bad { .. } => { return .Err("Invalid item in search results array.") }
+        }
+        let item = match (next) {
+            .Some(c) => c
+            .None => { break }
+        }
+        let title = (item.opt_str("title") catch { std.json.Bad { .. } => .None }) ?? "(untitled)"
+        let url = (item.opt_str("url") catch { std.json.Bad { .. } => .None }) ?? ""
+        let snippet_key = if (provider == "tavily") { "content" } else { "description" }
+        let snippet = (item.opt_str(snippet_key) catch { std.json.Bad { .. } => .None }) ?? ""
+        count += 1
+        let block = "${count}. ${title}"
+        if (!url.is_empty()) {
+            block.push("\n   ${url}")
+        }
+        if (!snippet.trim().is_empty()) {
+            block.push("\n   ${wt_clip_web_text(snippet.trim(), 400)}")
+        }
+        lines.push(block)
+    }
+    if (lines.len() == 0) {
+        .Ok("No search results for \"${query}\".")
+    } else {
+        .Ok(std.text.join(lines, "\n\n"))
+    }
+}
+
+fn exec_web_search(milo_home: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cursor = std.json.Cursor.new(args_text)
+    let query = match (cursor.opt_str("query") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"query\" argument: expected a string.", is_error: true }
+        }
+    }) {
+        .Some(q) if !q.trim().is_empty() => q.trim()
+        _ => {
+            return ToolExecutionResult { content: "Missing required \"query\" argument.", is_error: true }
+        }
+    }
+    let limit = match (cursor.opt_u64("limit") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"limit\" argument: expected an integer between 1 and ${NATIVE_SEARCH_MAX_LIMIT}.", is_error: true }
+        }
+    }) {
+        .Some(0) => {
+            return ToolExecutionResult { content: "Invalid \"limit\" argument: must be between 1 and ${NATIVE_SEARCH_MAX_LIMIT}.", is_error: true }
+        }
+        .Some(v) => if (v > NATIVE_SEARCH_MAX_LIMIT) { NATIVE_SEARCH_MAX_LIMIT } else { v }
+        .None => NATIVE_SEARCH_DEFAULT_LIMIT
+    }
+
+    let (provider, api_key) = match (wt_resolve_search_provider(milo_home)) {
+        .Some(pair) => pair
+        .None => {
+            return ToolExecutionResult {
+                content: "No web search API key is configured. Set TAVILY_API_KEY or BRAVE_API_KEY in the environment (or search.tavily / search.brave in $$MILO_HOME/auth.json).",
+                is_error: true,
+            }
+        }
+    }
+
+    let cfg = if (provider == "tavily") {
+        let req_body = "{\"query\":${std.json.encode(query)},\"max_results\":${limit}}"
+        "url = \"https://api.tavily.com/search\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = \"Authorization: Bearer ${escape_curl_config_value(api_key)}\"\ndata-raw = \"${escape_curl_config_value(req_body)}\"\n"
+    } else {
+        let encoded_q = wt_url_encode(query)
+        let url = "https://api.search.brave.com/res/v1/web/search?q=${encoded_q}&count=${limit}"
+        "url = \"${escape_curl_config_value(url)}\"\nheader = \"Accept: application/json\"\nheader = \"X-Subscription-Token: ${escape_curl_config_value(api_key)}\"\n"
+    }
+
+    let raw_resp = match (wt_run_curl_config(cfg, NATIVE_SEARCH_MAX_BYTES, NATIVE_FETCH_TIMEOUT_SEC)) {
+        .Ok(r) => r
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let (status, _ct, body) = wt_split_http_headers_and_body(raw_resp)
+    if (status < 200 || status >= 300) {
+        return ToolExecutionResult {
+            content: "Web search failed (HTTP ${status} from ${provider}).",
+            is_error: true,
+        }
+    }
+    match (wt_format_search_results(provider, query, body, limit)) {
+        .Ok(text) => ToolExecutionResult { content: text, is_error: false }
+        .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+    }
+}
+
+// --- view_image tool ---
+
+pub struct ImageMetadata {
+    format: str
+    bytes: u64
+    width: Option<u64>
+    height: Option<u64>
+}
+
+fn read_u16_be(bytes: [u8], off: u64) -> u64 {
+    (bytes[off].to_u64() << 8) | bytes[off + 1].to_u64()
+}
+
+fn read_u16_le(bytes: [u8], off: u64) -> u64 {
+    bytes[off].to_u64() | (bytes[off + 1].to_u64() << 8)
+}
+
+fn read_u32_be(bytes: [u8], off: u64) -> u64 {
+    (bytes[off].to_u64() << 24)
+        | (bytes[off + 1].to_u64() << 16)
+        | (bytes[off + 2].to_u64() << 8)
+        | bytes[off + 3].to_u64()
+}
+
+fn parse_jpeg_dimensions(bytes: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 2
+    while (i + 4 < bytes.len()) {
+        if (bytes[i] != 0xFF) {
+            return .None
+        }
+        while (i < bytes.len() && bytes[i] == 0xFF) {
+            i += 1
+        }
+        if (i >= bytes.len()) {
+            return .None
+        }
+        let marker = bytes[i]
+        i += 1
+        if (marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+            continue
+        }
+        if (i + 2 > bytes.len()) {
+            return .None
+        }
+        let seg_len = read_u16_be(bytes, i)
+        if (seg_len < 2 || i + seg_len > bytes.len()) {
+            return .None
+        }
+        let is_sof = marker == 0xC0 || marker == 0xC1 || marker == 0xC2 || marker == 0xC3
+            || marker == 0xC5 || marker == 0xC6 || marker == 0xC7
+            || marker == 0xC9 || marker == 0xCA || marker == 0xCB
+            || marker == 0xCD || marker == 0xCE || marker == 0xCF
+        if (is_sof && seg_len >= 7 && i + 7 <= bytes.len()) {
+            let h = read_u16_be(bytes, i + 3)
+            let w = read_u16_be(bytes, i + 5)
+            return .Some((w, h))
+        }
+        i += seg_len
+    }
+    .None
+}
+
+pub fn parse_image_metadata(bytes: [u8]) -> Result<ImageMetadata, str> {
+    let len = bytes.len()
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (len >= 8
+        && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47
+        && bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A) {
+        let width: Option<u64> = .None
+        let height: Option<u64> = .None
+        if (len >= 24 && bytes[12] == 'I' && bytes[13] == 'H' && bytes[14] == 'D' && bytes[15] == 'R') {
+            width = .Some(read_u32_be(bytes, 16))
+            height = .Some(read_u32_be(bytes, 20))
+        }
+        return .Ok(ImageMetadata { format: "PNG", bytes: len, width, height })
+    }
+    // JPEG: FF D8 FF
+    if (len >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
+        let width: Option<u64> = .None
+        let height: Option<u64> = .None
+        if (parse_jpeg_dimensions(bytes) is .Some((w, h))) {
+            width = .Some(w)
+            height = .Some(h)
+        }
+        return .Ok(ImageMetadata { format: "JPEG", bytes: len, width, height })
+    }
+    // GIF: GIF87a or GIF89a
+    if (len >= 6
+        && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8'
+        && (bytes[4] == '7' || bytes[4] == '9') && bytes[5] == 'a') {
+        let width: Option<u64> = .None
+        let height: Option<u64> = .None
+        if (len >= 10) {
+            width = .Some(read_u16_le(bytes, 6))
+            height = .Some(read_u16_le(bytes, 8))
+        }
+        return .Ok(ImageMetadata { format: "GIF", bytes: len, width, height })
+    }
+    // WebP: RIFF....WEBP
+    if (len >= 12
+        && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+        return .Ok(ImageMetadata { format: "WebP", bytes: len, width: .None, height: .None })
+    }
+    .Err("File is not a supported image format (expected PNG, JPEG, GIF, or WebP).")
+}
+
+fn exec_view_image(root: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cursor = std.json.Cursor.new(args_text)
+    let rel_path = match (cursor.opt_str("path") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"path\" argument: expected a string.", is_error: true }
+        }
+    }) {
+        .Some(p) if !p.trim().is_empty() => p
+        _ => {
+            return ToolExecutionResult { content: "Missing required \"path\" argument.", is_error: true }
+        }
+    }
+
+    let (abs_path, display, rel_segs) = match (resolve_relative_under_root(root, rel_path)) {
+        .Ok(t) => t
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let st = match (check_no_symlink_walk(root, rel_segs.view_of(), false)) {
+        .Ok(s) => s
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    if (st.len > NATIVE_IMAGE_MAX_BYTES) {
+        return ToolExecutionResult {
+            content: "Image \"${display}\" is too large (${human_size(st.len)}); limit is ${human_size(NATIVE_IMAGE_MAX_BYTES)}.",
+            is_error: true,
+        }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(abs_path, NATIVE_IMAGE_MAX_BYTES) catch {
+        err => {
+            return ToolExecutionResult {
+                content: "Failed to read \"${display}\": ${format_fs_error(err)}.",
+                is_error: true,
+            }
+        }
+    }
+    let meta = match (parse_image_metadata(data.view_of())) {
+        .Ok(m) => m
+        .Err(msg) => { return ToolExecutionResult { content: "${display}: ${msg}", is_error: true } }
+    }
+    let dims = match ((meta.width, meta.height)) {
+        (.Some(w), .Some(h)) => "${w}x${h}"
+        _ => "unknown"
+    }
+    ToolExecutionResult {
+        content: "Image: ${display}\nFormat: ${meta.format}\nSize: ${meta.bytes} bytes (${human_size(meta.bytes)})\nDimensions: ${dims}",
+        is_error: false,
+    }
+}

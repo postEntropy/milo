@@ -1,0 +1,1181 @@
+namespace milo_blood
+
+pub const NATIVE_GIT_TIMEOUT_MS: u64 = 60000
+pub const NATIVE_GIT_MAX_OUTPUT_CHARS: u64 = 20000
+pub const NATIVE_GIT_DEFAULT_LOG_LIMIT: u64 = 20
+pub const NATIVE_GIT_MAX_LOG_LIMIT: u64 = 200
+pub const NATIVE_WORKSPACE_MAX_ENTRIES: u64 = 500
+pub const NATIVE_WORKSPACE_MAX_FILE_BYTES: u64 = 524288
+
+pub struct GitRunResult {
+    exit_code: i32
+    body: str
+}
+
+pub struct WorkspaceGitInfo {
+    is_repo: bool
+    branch: str
+    status: str
+    diff: str
+}
+
+pub struct WorkspaceToolSpec {
+    name: str
+    description: str
+    parameters_json: str
+}
+
+priv fn workspace_tool_specs(allow_git: bool, allow_apply_patch: bool) -> Vec<WorkspaceToolSpec> {
+    let specs: Vec<WorkspaceToolSpec> = []
+    if (allow_git) {
+        specs.push(WorkspaceToolSpec {
+            name: "git",
+            description: "Read a git repository without invoking a shell: working tree (status), changes (diff), history (log, show), or branches (branch). Read-only, confined to the allowed root directory.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"diff\",\"log\",\"branch\",\"show\"],\"description\":\"Which read-only git action to run.\"},\"path\":{\"type\":\"string\",\"description\":\"Optional file or directory path inside the allowed root directory (status, diff, log).\"},\"ref\":{\"type\":\"string\",\"description\":\"Optional revision — branch, tag, or commit (diff, log, show).\"},\"staged\":{\"type\":\"boolean\",\"description\":\"diff: show staged changes (--cached) instead of the working tree.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"description\":\"log: maximum number of commits (default 20, max 200).\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
+        })
+    }
+    if (allow_apply_patch) {
+        specs.push(WorkspaceToolSpec {
+            name: "apply_patch",
+            description: "Change several files in one call, atomically checked before writing. Format: \"*** Begin Patch\", then \"*** Update File: path\" with \"@@\" hunks (\" \" context, \"-\" removed, \"+\" added), \"*** Add File: path\" with \"+\" lines, or \"*** Delete File: path\", then \"*** End Patch\".",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"patch\":{\"type\":\"string\",\"description\":\"The patch in Milo strict patch format.\"}},\"required\":[\"patch\"],\"additionalProperties\":false}",
+        })
+    }
+    specs
+}
+
+// --- Read-only git tool (no shell) ---
+
+fn git_safe_env() -> Vec<str> needs { std.sys.Env } {
+    let env = shell_command_safe_env()
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env
+}
+
+pub fn run_git_readonly(cwd: str, args: [str]) -> Result<GitRunResult, str> needs { std.sys.Process, std.sys.Env } {
+    let argv: Vec<str> = ["-c", "color.ui=false", "--no-pager"]
+    let i: u64 = 0
+    while (i < args.len()) {
+        argv.push(args[i].clone())
+        i += 1
+    }
+
+    let cmd = std.sys.command("git")
+    cmd.args = argv
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(git_safe_env())
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = NATIVE_GIT_TIMEOUT_MS * 1000000
+
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            if (output.timed_out) {
+                return .Err("The git command timed out after ${NATIVE_GIT_TIMEOUT_MS}ms.")
+            }
+            let raw_body = wt_combine_output_unclipped(output.stdout, output.stderr)
+            let code: i32 = match (output.status) {
+                .Code { code } => code.to_i32()
+                .Signal { number } => -(number.to_i32())
+                .Unknown => 1
+            }
+            return .Ok(GitRunResult { exit_code: code, body: raw_body })
+        }
+        err => {
+            if (err.kind is .NotFound) {
+                return .Err("git is not installed or not on PATH.")
+            }
+            if (err.kind is .TimedOut) {
+                return .Err("The git command timed out after ${NATIVE_GIT_TIMEOUT_MS}ms.")
+            }
+            return .Err("Failed to run git: ${wt_format_fs_error(err)}.")
+        }
+    }
+
+    let raw_body = wt_combine_output_unclipped(output.stdout, output.stderr)
+    .Ok(GitRunResult { exit_code: 0, body: raw_body })
+}
+
+fn wt_combine_output_unclipped(stdout: str, stderr: str) -> str {
+    let has_out = !stdout.is_empty()
+    let has_err = !stderr.is_empty()
+    let combined = if (has_out && has_err) {
+        "${stdout}\n${stderr}"
+    } else if (has_out) {
+        stdout
+    } else {
+        stderr
+    }
+    combined.trim().clone()
+}
+
+fn git_clip_output(text: str, max_chars: u64) -> str {
+    if (text.is_empty()) {
+        return "(no output)"
+    }
+    if (char_count(text) <= max_chars) {
+        return text.clone()
+    }
+    let idx: u64 = 0
+    let seen: u64 = 0
+    while (idx < text.len() && seen < max_chars) {
+        idx = next_char_boundary(text, idx)
+        seen += 1
+    }
+    "${text[0..idx]}\n… (output truncated at ${max_chars} chars)"
+}
+
+fn render_git_result(res: GitRunResult) -> ToolExecutionResult {
+    let body = git_clip_output(res.body, NATIVE_GIT_MAX_OUTPUT_CHARS)
+    ToolExecutionResult {
+        content: "exit ${res.exit_code}\n${body}",
+        is_error: res.exit_code != 0,
+    }
+}
+
+fn exec_git_tool(root: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (wt_check_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cursor = std.json.Cursor.new(args_text)
+
+    let action = match (cursor.opt_str("action") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"action\" argument: expected a string.", is_error: true }
+        }
+    }) {
+        .Some(a) if !a.trim().is_empty() => a.trim()
+        _ => {
+            return ToolExecutionResult {
+                content: "Missing required \"action\" argument. Valid actions: status, diff, log, branch, show.",
+                is_error: true,
+            }
+        }
+    }
+
+    if (action != "status" && action != "diff" && action != "log" && action != "branch" && action != "show") {
+        return ToolExecutionResult {
+            content: "Invalid git action \"${action}\". Valid actions: status, diff, log, branch, show.",
+            is_error: true,
+        }
+    }
+
+    let raw_path_opt = cursor.opt_str("path") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"path\" argument: expected a string.", is_error: true }
+        }
+    }
+    let raw_ref_opt = cursor.opt_str("ref") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"ref\" argument: expected a string.", is_error: true }
+        }
+    }
+    let staged_opt = cursor.opt_bool("staged") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"staged\" argument: expected a boolean.", is_error: true }
+        }
+    }
+    let limit_opt = cursor.opt_u64("limit") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"limit\" argument: expected a positive integer.", is_error: true }
+        }
+    }
+
+    // Reject arguments that do not apply to the chosen action.
+    if (action == "status") {
+        if (raw_ref_opt is .Some(_)) {
+            return ToolExecutionResult { content: "git status does not take \"ref\". Valid arguments: path.", is_error: true }
+        }
+        if (staged_opt is .Some(_)) {
+            return ToolExecutionResult { content: "git status does not take \"staged\". Valid arguments: path.", is_error: true }
+        }
+        if (limit_opt is .Some(_)) {
+            return ToolExecutionResult { content: "git status does not take \"limit\". Valid arguments: path.", is_error: true }
+        }
+    } else if (action == "diff") {
+        if (limit_opt is .Some(_)) {
+            return ToolExecutionResult { content: "git diff does not take \"limit\". Valid arguments: path, ref, staged.", is_error: true }
+        }
+    } else if (action == "log") {
+        if (staged_opt is .Some(_)) {
+            return ToolExecutionResult { content: "git log does not take \"staged\". Valid arguments: path, ref, limit.", is_error: true }
+        }
+    } else if (action == "branch") {
+        if (raw_path_opt is .Some(_) || raw_ref_opt is .Some(_) || staged_opt is .Some(_) || limit_opt is .Some(_)) {
+            return ToolExecutionResult { content: "git branch takes no extra arguments.", is_error: true }
+        }
+    } else if (action == "show") {
+        if (raw_path_opt is .Some(_)) {
+            return ToolExecutionResult { content: "git show does not take \"path\". Valid arguments: ref.", is_error: true }
+        }
+        if (staged_opt is .Some(_)) {
+            return ToolExecutionResult { content: "git show does not take \"staged\". Valid arguments: ref.", is_error: true }
+        }
+        if (limit_opt is .Some(_)) {
+            return ToolExecutionResult { content: "git show does not take \"limit\". Valid arguments: ref.", is_error: true }
+        }
+    }
+
+    // Confine working directory to root and verify root is a real directory.
+    let (norm_root, _root_disp, root_segs) = match (wt_resolve_under_root(root, ".")) {
+        .Ok(t) => t
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let _rst = match (wt_check_no_symlink_walk(root, root_segs.view_of(), true)) {
+        .Ok(s) => s
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+
+    let target_rel: Option<str> = match (raw_path_opt) {
+        .Some(p) if !p.trim().is_empty() => {
+            let (_abs_p, disp_p, _segs_p) = match (wt_resolve_under_root(norm_root, p)) {
+                .Ok(t) => t
+                .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+            }
+            .Some(disp_p)
+        }
+        _ => .None
+    }
+
+    let verified_ref: Option<str> = match (raw_ref_opt) {
+        .Some(r) if !r.trim().is_empty() => {
+            let ref_trimmed = r.trim()
+            if (has_control_or_nul(ref_trimmed)) {
+                return ToolExecutionResult { content: "Invalid \"ref\" argument: must not contain control characters.", is_error: true }
+            }
+            let check = match (run_git_readonly(norm_root, ["rev-parse", "--verify", "--end-of-options", "${ref_trimmed}^{object}"])) {
+                .Ok(res) => res
+                .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+            }
+            if (check.exit_code != 0) {
+                return render_git_result(check)
+            }
+            let first_line = check.body.split("\n")[0].trim()
+            .Some(first_line.clone())
+        }
+        _ => .None
+    }
+
+    let argv: Vec<str> = []
+    if (action == "status") {
+        argv.push("status")
+        argv.push("--short")
+        argv.push("--branch")
+        if (target_rel is .Some(p)) {
+            argv.push("--")
+            argv.push(p)
+        }
+    } else if (action == "diff") {
+        argv.push("diff")
+        if (staged_opt is .Some(true)) {
+            argv.push("--cached")
+        }
+        if (verified_ref is .Some(r)) {
+            argv.push(r)
+        }
+        if (target_rel is .Some(p)) {
+            argv.push("--")
+            argv.push(p)
+        }
+    } else if (action == "log") {
+        let limit = match (limit_opt) {
+            .Some(0) => {
+                return ToolExecutionResult { content: "Invalid \"limit\" argument: must be between 1 and ${NATIVE_GIT_MAX_LOG_LIMIT}.", is_error: true }
+            }
+            .Some(v) => if (v > NATIVE_GIT_MAX_LOG_LIMIT) { NATIVE_GIT_MAX_LOG_LIMIT } else { v }
+            .None => NATIVE_GIT_DEFAULT_LOG_LIMIT
+        }
+        argv.push("log")
+        argv.push("--oneline")
+        argv.push("--max-count=${limit}")
+        if (verified_ref is .Some(r)) {
+            argv.push(r)
+        }
+        if (target_rel is .Some(p)) {
+            argv.push("--")
+            argv.push(p)
+        }
+    } else if (action == "branch") {
+        argv.push("branch")
+        argv.push("--no-color")
+    } else {
+        // show
+        argv.push("show")
+        let ref_to_show = verified_ref ?? "HEAD"
+        argv.push(ref_to_show)
+    }
+
+    match (run_git_readonly(norm_root, argv.view_of())) {
+        .Ok(res) => render_git_result(res)
+        .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+    }
+}
+
+pub fn workspace_git_status_and_diff(root: str) -> Result<WorkspaceGitInfo, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if (root.trim().is_empty()) {
+        return .Err("No workspace root is configured.")
+    }
+    let (norm_root, _disp, segs) = wt_resolve_under_root(root, ".")?
+    let _st = wt_check_no_symlink_walk(root, segs.view_of(), true)?
+
+    let check = run_git_readonly(norm_root, ["rev-parse", "--is-inside-work-tree"])?
+    if (check.exit_code != 0 || check.body != "true") {
+        return .Ok(WorkspaceGitInfo {
+            is_repo: false,
+            branch: "",
+            status: "",
+            diff: "",
+        })
+    }
+
+    let branch_res = run_git_readonly(norm_root, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    let branch = if (branch_res.exit_code == 0) { branch_res.body } else { "" }
+
+    let status_res = run_git_readonly(norm_root, ["status", "--short", "--branch"])?
+    let status = if (status_res.exit_code == 0) {
+        git_clip_output_raw(status_res.body, NATIVE_GIT_MAX_OUTPUT_CHARS)
+    } else {
+        ""
+    }
+
+    let unstaged_res = run_git_readonly(norm_root, ["diff"])?
+    let staged_res = run_git_readonly(norm_root, ["diff", "--cached"])?
+    let unstaged = if (unstaged_res.exit_code == 0) { unstaged_res.body } else { "" }
+    let staged = if (staged_res.exit_code == 0) { staged_res.body } else { "" }
+    let combined_diff = if (!staged.is_empty() && !unstaged.is_empty()) {
+        "${staged}\n${unstaged}"
+    } else if (!staged.is_empty()) {
+        staged
+    } else {
+        unstaged
+    }
+    let diff = git_clip_output_raw(combined_diff, NATIVE_GIT_MAX_OUTPUT_CHARS)
+
+    .Ok(WorkspaceGitInfo {
+        is_repo: true,
+        branch,
+        status,
+        diff,
+    })
+}
+
+fn git_clip_output_raw(text: str, max_chars: u64) -> str {
+    if (text.is_empty() || char_count(text) <= max_chars) {
+        return text.clone()
+    }
+    let idx: u64 = 0
+    let seen: u64 = 0
+    while (idx < text.len() && seen < max_chars) {
+        idx = next_char_boundary(text, idx)
+        seen += 1
+    }
+    "${text[0..idx]}\n… (output truncated at ${max_chars} chars)"
+}
+
+pub fn format_workspace_diff_json(info: WorkspaceGitInfo) -> str {
+    let is_repo_s = if (info.is_repo) { "true" } else { "false" }
+    "{\"isRepo\":${is_repo_s},\"branch\":${std.json.encode(info.branch)},\"status\":${std.json.encode(info.status)},\"diff\":${std.json.encode(info.diff)}}"
+}
+
+// --- Atomic apply_patch tool ---
+
+@derive(Copy)
+enum PatchOpKind {
+    Update
+    Add
+    Delete
+}
+
+struct PatchHunk {
+    lines: Vec<str>
+}
+
+struct PatchOperation {
+    kind: PatchOpKind
+    path: str
+    hunks: Vec<PatchHunk>
+    add_lines: Vec<str>
+}
+
+struct PreparedPatchOp {
+    kind: PatchOpKind
+    abs_path: str
+    display: str
+    rel_segs: Vec<str>
+    content: str
+    hunk_count: u64
+}
+
+fn patch_trim_blank_outer(lines: [str]) -> Vec<str> {
+    let start: u64 = 0
+    while (start < lines.len() && lines[start].trim().is_empty()) {
+        start += 1
+    }
+    let end = lines.len()
+    while (end > start && lines[end - 1].trim().is_empty()) {
+        end -= 1
+    }
+    let out: Vec<str> = []
+    let i = start
+    while (i < end) {
+        out.push(lines[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn parse_patch_hunks(body: [str], start: u64) -> Result<(Vec<PatchHunk>, u64), str> {
+    let hunks: Vec<PatchHunk> = []
+    let index = start
+
+    while (index < body.len() && !body[index].starts_with("*** ")) {
+        let line = body[index]
+        if (line.trim().is_empty()) {
+            index += 1
+            continue
+        }
+        if (!line.starts_with("@@")) {
+            return .Err("a hunk starts with \"@@\", found \"${line}\".")
+        }
+        let hunk_lines: Vec<str> = []
+        let has_anchor = false
+        index += 1
+        while (index < body.len() && !body[index].starts_with("@@") && !body[index].starts_with("*** ")) {
+            let content = body[index]
+            if (content.is_empty()) {
+                hunk_lines.push(" ")
+                has_anchor = true
+            } else if (content.starts_with(" ") || content.starts_with("-")) {
+                hunk_lines.push(content.clone())
+                has_anchor = true
+            } else if (content.starts_with("+")) {
+                hunk_lines.push(content.clone())
+            } else {
+                return .Err("a hunk line starts with \" \", \"+\" or \"-\", found \"${content}\".")
+            }
+            index += 1
+        }
+        if (!has_anchor) {
+            return .Err("a hunk needs at least one context or removed line to anchor it.")
+        }
+        hunks.push(PatchHunk { lines: hunk_lines })
+    }
+
+    .Ok((hunks, index))
+}
+
+pub fn parse_patch(input: str) -> Result<Vec<PatchOperation>, str> {
+    let normalized = input.replace("\r\n", "\n")
+    let raw_lines = normalized.split("\n")
+    let lines = patch_trim_blank_outer(raw_lines.view_of())
+
+    if (lines.len() == 0 || lines[0].trim() != "*** Begin Patch") {
+        return .Err("the patch must start with \"*** Begin Patch\".")
+    }
+    if (lines[lines.len() - 1].trim() != "*** End Patch") {
+        return .Err("the patch must end with \"*** End Patch\".")
+    }
+
+    let body: Vec<str> = []
+    let bi: u64 = 1
+    while (bi + 1 < lines.len()) {
+        body.push(lines[bi].clone())
+        bi += 1
+    }
+
+    let ops: Vec<PatchOperation> = []
+    let index: u64 = 0
+    while (index < body.len()) {
+        let line = body[index]
+        if (line.trim().is_empty()) {
+            index += 1
+            continue
+        }
+
+        if (line.starts_with("*** Update File:")) {
+            let target = line[16..line.len()].trim()
+            if (target.is_empty()) {
+                return .Err("an update header requires a file path.")
+            }
+            let (hunks, next_idx) = parse_patch_hunks(body.view_of(), index + 1)?
+            if (hunks.len() == 0) {
+                return .Err("${target}: an update needs at least one \"@@\" hunk.")
+            }
+            ops.push(PatchOperation {
+                kind: .Update,
+                path: target.clone(),
+                hunks,
+                add_lines: [],
+            })
+            index = next_idx
+            continue
+        }
+
+        if (line.starts_with("*** Add File:")) {
+            let target = line[13..line.len()].trim()
+            if (target.is_empty()) {
+                return .Err("an add header requires a file path.")
+            }
+            let collected: Vec<str> = []
+            let cursor = index + 1
+            while (cursor < body.len() && !body[cursor].starts_with("*** ")) {
+                let content = body[cursor]
+                if (!content.is_empty() && !content.starts_with("+")) {
+                    return .Err("${target}: an added file takes lines that start with \"+\", found \"${content}\".")
+                }
+                if (content.starts_with("+")) {
+                    collected.push(content[1..content.len()].clone())
+                }
+                cursor += 1
+            }
+            ops.push(PatchOperation {
+                kind: .Add,
+                path: target.clone(),
+                hunks: [],
+                add_lines: collected,
+            })
+            index = cursor
+            continue
+        }
+
+        if (line.starts_with("*** Delete File:")) {
+            let target = line[16..line.len()].trim()
+            if (target.is_empty()) {
+                return .Err("a delete header requires a file path.")
+            }
+            let cursor = index + 1
+            while (cursor < body.len() && body[cursor].trim().is_empty()) {
+                cursor += 1
+            }
+            if (cursor < body.len() && !body[cursor].starts_with("*** ")) {
+                return .Err("${target}: a deleted file takes no content.")
+            }
+            ops.push(PatchOperation {
+                kind: .Delete,
+                path: target.clone(),
+                hunks: [],
+                add_lines: [],
+            })
+            index = cursor
+            continue
+        }
+
+        return .Err("unexpected line \"${line}\" — expected a \"*** ... File:\" header.")
+    }
+
+    if (ops.len() == 0) {
+        return .Err("the patch changes nothing.")
+    }
+    .Ok(ops)
+}
+
+fn apply_patch_hunks(content: str, hunks: [PatchHunk]) -> Result<str, str> {
+    let lines = content.split("\n")
+    let search_from: u64 = 0
+
+    let hi: u64 = 0
+    while (hi < hunks.len()) {
+        let hunk = hunks[hi]
+        let old_lines: Vec<str> = []
+        let new_lines: Vec<str> = []
+        let li: u64 = 0
+        while (li < hunk.lines.len()) {
+            let entry = hunk.lines[li]
+            if (entry.starts_with(" ") || entry.starts_with("-")) {
+                old_lines.push(entry[1..entry.len()].clone())
+            }
+            if (entry.starts_with(" ") || entry.starts_with("+")) {
+                new_lines.push(entry[1..entry.len()].clone())
+            }
+            li += 1
+        }
+
+        let matches: Vec<u64> = []
+        let idx = search_from
+        while (idx + old_lines.len() <= lines.len()) {
+            let matched = true
+            let off: u64 = 0
+            while (off < old_lines.len()) {
+                if (lines[idx + off] != old_lines[off]) {
+                    matched = false
+                    break
+                }
+                off += 1
+            }
+            if (matched) {
+                matches.push(idx)
+            }
+            idx += 1
+        }
+
+        if (matches.len() == 0) {
+            return .Err("hunk ${hi + 1} does not match the file. Read it and make the context exact.")
+        }
+        if (matches.len() > 1) {
+            return .Err("hunk ${hi + 1} matches ${matches.len()} places — include more context to make it unique.")
+        }
+
+        let at = matches[0]
+        let next_lines: Vec<str> = []
+        let k: u64 = 0
+        while (k < at) {
+            next_lines.push(lines[k].clone())
+            k += 1
+        }
+        let n: u64 = 0
+        while (n < new_lines.len()) {
+            next_lines.push(new_lines[n].clone())
+            n += 1
+        }
+        let tail = at + old_lines.len()
+        while (tail < lines.len()) {
+            next_lines.push(lines[tail].clone())
+            tail += 1
+        }
+        lines = next_lines
+        search_from = at + new_lines.len()
+        hi += 1
+    }
+
+    .Ok(std.text.join(lines, "\n"))
+}
+
+fn check_no_symlink_parent_for_add(root: str, rel_segs: [str]) -> Result<(), str> needs { std.sys.Fs } {
+    let cur = wt_strip_trailing_slashes(root)
+    let root_st = std.sys.Fs.lstat(cur) catch {
+        err => { return .Err("Failed to inspect root directory: ${wt_format_fs_error(err)}.") }
+    }
+    if (root_st.kind is .Symlink) {
+        return .Err("Refusing to follow symbolic link at allowed root.")
+    }
+    if (!(root_st.kind is .Dir)) {
+        return .Err("Allowed root is not a directory.")
+    }
+    if (rel_segs.len() <= 1) {
+        return .Ok(())
+    }
+    let i: u64 = 0
+    let rel_so_far = ""
+    while (i + 1 < rel_segs.len()) {
+        let seg = rel_segs[i]
+        cur = if (cur == "/") { "/${seg}" } else { "${cur}/${seg}" }
+        rel_so_far = if (i == 0) { seg.clone() } else { "${rel_so_far}/${seg}" }
+        let st = std.sys.Fs.lstat(cur) catch {
+            err => {
+                if (err.kind is .NotFound) {
+                    return .Ok(())
+                }
+                return .Err("Failed to access \"${rel_so_far}\": ${wt_format_fs_error(err)}.")
+            }
+        }
+        if (st.kind is .Symlink) {
+            return .Err("Refusing to follow symbolic link \"${rel_so_far}\".")
+        }
+        if (!(st.kind is .Dir)) {
+            return .Err("Path component \"${rel_so_far}\" is not a directory.")
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+fn exec_apply_patch(root: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (wt_check_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cursor = std.json.Cursor.new(args_text)
+    let patch_text = match (cursor.opt_str("patch") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"patch\" argument: expected a string.", is_error: true }
+        }
+    }) {
+        .Some(p) if !p.trim().is_empty() => p
+        _ => {
+            return ToolExecutionResult { content: "Missing required \"patch\" argument.", is_error: true }
+        }
+    }
+
+    let ops = match (parse_patch(patch_text)) {
+        .Ok(o) => o
+        .Err(msg) => {
+            return ToolExecutionResult { content: "The patch was not applied: ${msg}", is_error: true }
+        }
+    }
+
+    // Phase 1: Validate every path, symlink, and hunk before touching disk.
+    let prepared: Vec<PreparedPatchOp> = []
+    let oi: u64 = 0
+    while (oi < ops.len()) {
+        let op = ops[oi]
+        let (abs_path, display, rel_segs) = match (wt_resolve_under_root(root, op.path)) {
+            .Ok(t) => t
+            .Err(msg) => {
+                return ToolExecutionResult { content: "The patch was not applied: ${msg}", is_error: true }
+            }
+        }
+        if (rel_segs.len() == 0) {
+            return ToolExecutionResult { content: "The patch was not applied: \".\" is a directory, not a file.", is_error: true }
+        }
+
+        match (op.kind) {
+            .Add => {
+                match (check_no_symlink_parent_for_add(root, rel_segs.view_of())) {
+                    .Ok(_) => {}
+                    .Err(msg) => {
+                        return ToolExecutionResult { content: "The patch was not applied: ${msg}", is_error: true }
+                    }
+                }
+                let exists_err = false
+                let _st = std.sys.Fs.lstat(abs_path) catch {
+                    err => {
+                        if (err.kind is .NotFound) {
+                            exists_err = true
+                            std.sys.Stat {
+                                kind: .Other,
+                                len: 0,
+                                modified: std.time.Timestamp { ns: 0 },
+                                inode: 0,
+                            }
+                        } else {
+                            return ToolExecutionResult {
+                                content: "The patch was not applied: could not inspect ${display}: ${wt_format_fs_error(err)}.",
+                                is_error: true,
+                            }
+                        }
+                    }
+                }
+                if (!exists_err) {
+                    return ToolExecutionResult {
+                        content: "The patch was not applied: ${display} already exists.",
+                        is_error: true,
+                    }
+                }
+                let content = if (op.add_lines.len() > 0) {
+                    "${std.text.join(op.add_lines, "\n")}\n"
+                } else {
+                    ""
+                }
+                let add_bytes = std.bytes.of_str(content)
+                if (add_bytes.len() > NATIVE_WRITE_MAX_BYTES) {
+                    return ToolExecutionResult {
+                        content: "The patch was not applied: ${display} exceeds maximum size (${NATIVE_WRITE_MAX_BYTES} bytes).",
+                        is_error: true,
+                    }
+                }
+                if (wt_has_nul(add_bytes.view_of())) {
+                    return ToolExecutionResult {
+                        content: "The patch was not applied: ${display} contains NUL bytes.",
+                        is_error: true,
+                    }
+                }
+                prepared.push(PreparedPatchOp {
+                    kind: .Add,
+                    abs_path,
+                    display,
+                    rel_segs,
+                    content,
+                    hunk_count: 0,
+                })
+            }
+            .Delete => {
+                match (wt_check_no_symlink_walk(root, rel_segs.view_of(), false)) {
+                    .Ok(_) => {}
+                    .Err(msg) => {
+                        return ToolExecutionResult { content: "The patch was not applied: ${msg}", is_error: true }
+                    }
+                }
+                prepared.push(PreparedPatchOp {
+                    kind: .Delete,
+                    abs_path,
+                    display,
+                    rel_segs,
+                    content: "",
+                    hunk_count: 0,
+                })
+            }
+            .Update => {
+                let st = match (wt_check_no_symlink_walk(root, rel_segs.view_of(), false)) {
+                    .Ok(s) => s
+                    .Err(msg) => {
+                        return ToolExecutionResult { content: "The patch was not applied: ${msg}", is_error: true }
+                    }
+                }
+                if (st.len > NATIVE_WRITE_MAX_BYTES) {
+                    return ToolExecutionResult {
+                        content: "The patch was not applied: ${display} is too large (${wt_human_size(st.len)}).",
+                        is_error: true,
+                    }
+                }
+                let data = std.sys.Fs.read_regular_bounded_nofollow(abs_path, NATIVE_WRITE_MAX_BYTES) catch {
+                    err => {
+                        return ToolExecutionResult {
+                            content: "The patch was not applied: could not read ${display}: ${wt_format_fs_error(err)}.",
+                            is_error: true,
+                        }
+                    }
+                }
+                if (wt_has_nul(data.view_of())) {
+                    return ToolExecutionResult {
+                        content: "The patch was not applied: ${display} is a binary file.",
+                        is_error: true,
+                    }
+                }
+                let existing_text = std.text.from_utf8_slice(data.view_of()) catch {
+                    std.Malformed => {
+                        return ToolExecutionResult {
+                            content: "The patch was not applied: ${display} is not valid UTF-8.",
+                            is_error: true,
+                        }
+                    }
+                }
+                let updated = match (apply_patch_hunks(existing_text, op.hunks.view_of())) {
+                    .Ok(u) => u
+                    .Err(msg) => {
+                        return ToolExecutionResult {
+                            content: "The patch was not applied: ${display}: ${msg}",
+                            is_error: true,
+                        }
+                    }
+                }
+                prepared.push(PreparedPatchOp {
+                    kind: .Update,
+                    abs_path,
+                    display,
+                    rel_segs,
+                    content: updated,
+                    hunk_count: op.hunks.len(),
+                })
+            }
+        }
+        oi += 1
+    }
+
+    // Phase 2: All checks passed — apply writes and deletes.
+    let report: Vec<str> = []
+    let pi: u64 = 0
+    while (pi < prepared.len()) {
+        let item = prepared[pi]
+        match (item.kind) {
+            .Delete => {
+                std.sys.Fs.remove(item.abs_path) catch {
+                    err => {
+                        let tail = if (report.len() > 0) { "\nAlready applied:\n${std.text.join(report, "\n")}" } else { "" }
+                        return ToolExecutionResult {
+                            content: "The patch failed while deleting ${item.display}: ${wt_format_fs_error(err)}.${tail}",
+                            is_error: true,
+                        }
+                    }
+                }
+                report.push("- ${item.display}: deleted")
+            }
+            .Add => {
+                match (wt_ensure_parent_dirs_no_symlink(root, item.rel_segs.view_of())) {
+                    .Ok(_) => {}
+                    .Err(msg) => {
+                        let tail = if (report.len() > 0) { "\nAlready applied:\n${std.text.join(report, "\n")}" } else { "" }
+                        return ToolExecutionResult {
+                            content: "The patch failed while preparing ${item.display}: ${msg}${tail}",
+                            is_error: true,
+                        }
+                    }
+                }
+                match (wt_write_atomic(item.abs_path, item.content)) {
+                    .Ok(_) => {}
+                    .Err(msg) => {
+                        let tail = if (report.len() > 0) { "\nAlready applied:\n${std.text.join(report, "\n")}" } else { "" }
+                        return ToolExecutionResult {
+                            content: "The patch failed while writing ${item.display}: ${msg}${tail}",
+                            is_error: true,
+                        }
+                    }
+                }
+                report.push("- ${item.display}: added, ${wt_count_lines(item.content)} line(s)")
+            }
+            .Update => {
+                match (wt_write_atomic(item.abs_path, item.content)) {
+                    .Ok(_) => {}
+                    .Err(msg) => {
+                        let tail = if (report.len() > 0) { "\nAlready applied:\n${std.text.join(report, "\n")}" } else { "" }
+                        return ToolExecutionResult {
+                            content: "The patch failed while writing ${item.display}: ${msg}${tail}",
+                            is_error: true,
+                        }
+                    }
+                }
+                report.push("- ${item.display}: ${item.hunk_count} hunk(s) applied")
+            }
+        }
+        pi += 1
+    }
+
+    ToolExecutionResult {
+        content: "Patch applied:\n${std.text.join(report, "\n")}",
+        is_error: false,
+    }
+}
+
+// --- Workspace / Folder Inspector helpers (reused by HTTP server) ---
+
+fn ws_hex_nibble(b: u8) -> Option<u8> {
+    if (b >= '0' && b <= '9') {
+        .Some(b - '0')
+    } else if (b >= 'a' && b <= 'f') {
+        .Some(b - 'a' + 10)
+    } else if (b >= 'A' && b <= 'F') {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+pub fn url_decode_query_value(raw: str) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while (i < raw.len()) {
+        let b = raw.byte(i)
+        if (b == '+') {
+            out.push_byte(' ')
+            i += 1
+        } else if (b == '%') {
+            if (i + 2 >= raw.len()) {
+                return .Err("Malformed percent-encoding in query parameter.")
+            }
+            let hi = match (ws_hex_nibble(raw.byte(i + 1))) {
+                .Some(v) => v
+                .None => { return .Err("Malformed percent-encoding in query parameter.") }
+            }
+            let lo = match (ws_hex_nibble(raw.byte(i + 2))) {
+                .Some(v) => v
+                .None => { return .Err("Malformed percent-encoding in query parameter.") }
+            }
+            out.push_byte((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let decoded = std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed => { return .Err("Query parameter is not valid UTF-8.") }
+    }
+    .Ok(decoded)
+}
+
+pub fn extract_query_param(target: str, key: str) -> Result<Option<str>, str> {
+    let q_pos = target.find("?") catch {
+        NotFound => { return .Ok(.None) }
+    }
+    let query = target[q_pos + 1..target.len()].clone()
+    if (query.is_empty()) {
+        return .Ok(.None)
+    }
+    let pairs = query.split("&")
+    let i: u64 = 0
+    while (i < pairs.len()) {
+        let pair = pairs[i]
+        if (!pair.is_empty()) {
+            let eq_pos = pair.find("=") catch {
+                NotFound => {
+                    let k = url_decode_query_value(pair)?
+                    if (k == key) {
+                        return .Ok(.Some(""))
+                    }
+                    i += 1
+                    continue
+                }
+            }
+            let k = url_decode_query_value(pair[0..eq_pos])?
+            if (k == key) {
+                let v = url_decode_query_value(pair[eq_pos + 1..pair.len()])?
+                return .Ok(.Some(v))
+            }
+        }
+        i += 1
+    }
+    .Ok(.None)
+}
+
+pub fn workspace_tree_json(root: str, raw_rel: str) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    if (root.trim().is_empty()) {
+        return .Ok((400, "{\"error\":\"No workspace root is configured.\"}"))
+    }
+    let (abs_path, display, rel_segs) = match (wt_resolve_under_root(root, raw_rel)) {
+        .Ok(t) => t
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let (norm_root, _rd, _rsegs) = match (wt_resolve_under_root(root, ".")) {
+        .Ok(t) => t
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let _st = match (wt_check_no_symlink_walk(root, rel_segs.view_of(), true)) {
+        .Ok(s) => s
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+
+    let entries = std.sys.Fs.list(abs_path) catch {
+        err => {
+            if (err.kind is .NotFound) {
+                return .Ok((404, "{\"error\":\"Directory not found.\"}"))
+            }
+            return .Ok((500, "{\"error\":${std.json.encode("Failed to list directory: ${wt_format_fs_error(err)}.")}}"))
+        }
+    }
+
+    let dirs: Vec<str> = []
+    let files: Vec<(str, u64)> = []
+    for entry in entries {
+        if (wt_is_default_ignore(entry.name)) {
+            continue
+        }
+        match (entry.kind) {
+            .Dir => {
+                dirs.push(entry.name.clone())
+            }
+            .File => {
+                let child = if (abs_path == "/") { "/${entry.name}" } else { "${abs_path}/${entry.name}" }
+                let st_res = std.sys.Fs.lstat(child) catch {
+                    err => {
+                        if (err.kind is .NotFound) {
+                            continue
+                        }
+                        return .Ok((500, "{\"error\":${std.json.encode("Failed to inspect \"${entry.name}\": ${wt_format_fs_error(err)}.")}}"))
+                    }
+                }
+                if (st_res.kind is .File) {
+                    files.push((entry.name.clone(), st_res.len))
+                }
+            }
+            _ => {
+                continue
+            }
+        }
+    }
+
+    dirs.sort()
+    files.sort_by(|a, b| a.0.cmp(b.0))
+
+    let items_json = "["
+    let count: u64 = 0
+    for d in dirs {
+        if (count >= NATIVE_WORKSPACE_MAX_ENTRIES) {
+            break
+        }
+        if (count > 0) {
+            items_json.push(",")
+        }
+        items_json.push("{\"name\":${std.json.encode(d)},\"kind\":\"dir\",\"size\":0}")
+        count += 1
+    }
+    for (name, size) in files {
+        if (count >= NATIVE_WORKSPACE_MAX_ENTRIES) {
+            break
+        }
+        if (count > 0) {
+            items_json.push(",")
+        }
+        items_json.push("{\"name\":${std.json.encode(name)},\"kind\":\"file\",\"size\":${size}}")
+        count += 1
+    }
+    items_json.push("]")
+
+    let out_path = if (display == ".") { "" } else { display }
+    .Ok((200, "{\"root\":${std.json.encode(norm_root)},\"path\":${std.json.encode(out_path)},\"entries\":${items_json}}"))
+}
+
+pub fn workspace_file_json(root: str, raw_rel: str) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    if (root.trim().is_empty()) {
+        return .Ok((400, "{\"error\":\"No workspace root is configured.\"}"))
+    }
+    if (raw_rel.trim().is_empty()) {
+        return .Ok((400, "{\"error\":\"Missing required \\\"path\\\" query parameter.\"}"))
+    }
+    let (abs_path, display, rel_segs) = match (wt_resolve_under_root(root, raw_rel)) {
+        .Ok(t) => t
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    if (rel_segs.len() == 0) {
+        return .Ok((400, "{\"error\":\"Path \\\".\\\" is a directory, not a regular file.\"}"))
+    }
+    let st = match (wt_check_no_symlink_walk(root, rel_segs.view_of(), false)) {
+        .Ok(s) => s
+        .Err(msg) => {
+            if (msg.contains("not found")) {
+                return .Ok((404, "{\"error\":${std.json.encode(msg)}}"))
+            }
+            return .Ok((400, "{\"error\":${std.json.encode(msg)}}"))
+        }
+    }
+    if (st.len > NATIVE_WORKSPACE_MAX_FILE_BYTES) {
+        return .Ok((400, "{\"error\":${std.json.encode("File \"${display}\" is too large (${wt_human_size(st.len)}); limit is ${wt_human_size(NATIVE_WORKSPACE_MAX_FILE_BYTES)}.")}}"))
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(abs_path, NATIVE_WORKSPACE_MAX_FILE_BYTES) catch {
+        err => {
+            if (err.kind is .NotFound) {
+                return .Ok((404, "{\"error\":\"File not found.\"}"))
+            }
+            return .Ok((400, "{\"error\":${std.json.encode("Failed to read \"${display}\": ${wt_format_fs_error(err)}.")}}"))
+        }
+    }
+    if (wt_has_nul(data.view_of())) {
+        return .Ok((400, "{\"error\":${std.json.encode("Refusing to display binary file \"${display}\".")}}"))
+    }
+    let content = std.text.from_utf8_slice(data.view_of()) catch {
+        std.Malformed => {
+            return .Ok((400, "{\"error\":${std.json.encode("File \"${display}\" is not valid UTF-8 text.")}}"))
+        }
+    }
+    .Ok((200, "{\"path\":${std.json.encode(display)},\"content\":${std.json.encode(content)}}"))
+}
+
+pub fn workspace_rules_json(root: str) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    if (root.trim().is_empty()) {
+        return .Ok((400, "{\"error\":\"No workspace root is configured.\"}"))
+    }
+    let candidates: [str; 2] = ["AGENTS.md", "CLAUDE.md"]
+    let i: u64 = 0
+    while (i < candidates.len()) {
+        let name = candidates[i]
+        let (abs_path, _disp, rel_segs) = match (wt_resolve_under_root(root, name)) {
+            .Ok(t) => t
+            .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+        }
+        let st_res = wt_check_no_symlink_walk(root, rel_segs.view_of(), false)
+        match (st_res) {
+            .Ok(st) => {
+                if (st.len > NATIVE_WORKSPACE_MAX_FILE_BYTES) {
+                    return .Ok((400, "{\"error\":${std.json.encode("Rules file \"${name}\" exceeds size limit.")}}"))
+                }
+                let data = std.sys.Fs.read_regular_bounded_nofollow(abs_path, NATIVE_WORKSPACE_MAX_FILE_BYTES) catch {
+                    err => {
+                        return .Ok((500, "{\"error\":${std.json.encode("Failed to read \"${name}\": ${wt_format_fs_error(err)}.")}}"))
+                    }
+                }
+                if (wt_has_nul(data.view_of())) {
+                    return .Ok((400, "{\"error\":${std.json.encode("Rules file \"${name}\" is binary.")}}"))
+                }
+                let content = std.text.from_utf8_slice(data.view_of()) catch {
+                    std.Malformed => {
+                        return .Ok((400, "{\"error\":${std.json.encode("Rules file \"${name}\" is not valid UTF-8.")}}"))
+                    }
+                }
+                return .Ok((200, "{\"found\":true,\"file\":${std.json.encode(name)},\"content\":${std.json.encode(content)}}"))
+            }
+            .Err(msg) => {
+                if (msg.contains("not found")) {
+                    i += 1
+                    continue
+                }
+                return .Ok((400, "{\"error\":${std.json.encode(msg)}}"))
+            }
+        }
+        i += 1
+    }
+    .Ok((200, "{\"found\":false,\"file\":\"\",\"content\":\"\"}"))
+}

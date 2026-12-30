@@ -607,6 +607,8 @@ struct ActiveTurn: Decodable {
 
 struct Ready: Decodable {
     let version: Int
+    /// Optional backend runtime identifier (e.g. "blood" for the native Milo Blood daemon).
+    let runtime: String?
     let sessionId: String
     let messages: [WireMessage]
     let thinking: String

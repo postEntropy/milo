@@ -1,0 +1,1073 @@
+namespace milo_blood
+
+const CLI_LOG_DEFAULT_LINES: u64 = 50
+const CLI_LOG_MAX_LINES: u64 = 1000
+const CLI_LOG_MAX_BYTES: u64 = 2097152
+const CLI_PROJECTS_MAX_BYTES: u64 = 262144
+
+fn cli_join_path(base: str, child: str) -> str {
+    let trimmed = strip_trailing_slashes_path(base.trim())
+    if (trimmed == "/") { "/${child}" } else { "${trimmed}/${child}" }
+}
+
+fn cli_has_help_flag(args: [str]) -> bool {
+    let i: u64 = 0
+    while (i < args.len()) {
+        if (args[i] == "--help" || args[i] == "-h") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn cli_parse_bounded_u64(raw: str, min_val: u64, max_val: u64, label: str) -> Result<u64, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty() || trimmed.len() > 10) {
+        return .Err("Invalid ${label} \"${trimmed}\". Expected an integer between ${min_val} and ${max_val}.")
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < trimmed.len()) {
+        let b = trimmed.byte(i)
+        if (b < '0' || b > '9') {
+            return .Err("Invalid ${label} \"${trimmed}\". Expected an integer between ${min_val} and ${max_val}.")
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if (val < min_val || val > max_val) {
+        return .Err("Invalid ${label} \"${trimmed}\". Expected an integer between ${min_val} and ${max_val}.")
+    }
+    .Ok(val)
+}
+
+fn cli_subcommand_help(name: str) -> Option<str> {
+    match (name) {
+        "model" => .Some("""
+            Usage:
+              milo-blood model                 Show the active provider and model
+              milo-blood model <new-model>     Update the default model in config.yml
+            """)
+        "history" => .Some("""
+            Usage:
+              milo-blood history [list]        List saved Sessions
+              milo-blood history show <id>     Show a saved Session
+              milo-blood history delete <id>   Delete a saved Session
+            """)
+        "skills" => .Some("""
+            Usage:
+              milo-blood skills [list]         List installed skills
+              milo-blood skills show <name>    Show the contents of a skill
+            """)
+        "routines" => .Some("""
+            Usage:
+              milo-blood routines [list]                        List configured routines
+              milo-blood routines create <name> <schedule> <prompt>  Create a routine
+              milo-blood routines toggle <id>                   Enable or disable a routine
+              milo-blood routines delete <id>                   Delete a routine
+            """)
+        "mcp" => .Some("""
+            Usage:
+              milo-blood mcp [list]            List configured MCP servers
+              milo-blood mcp enable <name>     Enable an MCP server in mcp.json
+              milo-blood mcp disable <name>    Disable an MCP server in mcp.json
+            """)
+        "chatgpt" => .Some("""
+            Usage:
+              milo-blood chatgpt [status]      Show active ChatGPT account status
+              milo-blood chatgpt accounts      List signed-in ChatGPT accounts
+              milo-blood chatgpt use <target>  Switch active ChatGPT account by id or email
+            """)
+        "accounts" => .Some("""
+            Usage:
+              milo-blood accounts [list]       List configured providers and presets
+              milo-blood accounts use <id>     Set the active provider in config.yml
+            """)
+        "google" => .Some("""
+            Usage:
+              milo-blood google [status]       Show connected Google account status
+            """)
+        "projects" => .Some("""
+            Usage:
+              milo-blood projects [list]       List saved projects
+            """)
+        "log" => .Some("""
+            Usage:
+              milo-blood log [-n|--lines <count>]  Show the last lines from milo.log (default: 50, max: 1000)
+            """)
+        "update" => .Some("""
+            Usage:
+              milo-blood update            Pull latest commits, rebuild, and restart service if active
+              milo-blood update --check    Check for incoming commits without installing them
+              milo-blood update --help     Show this help
+            """)
+        "completions" => .Some("""
+            Usage:
+              milo-blood completions <bash|zsh|fish>  Print a shell completion script
+            """)
+        _ => .None
+    }
+}
+
+// --- model ---
+
+pub fn cli_model_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    if (sub_args.len() == 0) {
+        let parsed = load_parsed_config_or_empty(milo_home)?
+        let prov = match (parsed.provider) {
+            .Some(p) if !p.trim().is_empty() => p.trim().clone()
+            _ => "(unset)"
+        }
+        let model = match (parsed.model) {
+            .Some(m) if !m.trim().is_empty() => m.trim().clone()
+            _ => "(unset)"
+        }
+        return .Ok("Provider: ${prov}\nModel: ${model}\n")
+    }
+    if (sub_args[0].starts_with("-")) {
+        return .Err("Unknown flag \"${sub_args[0]}\" for `model`. Valid flags: --help (-h).")
+    }
+    if (sub_args.len() > 1) {
+        return .Err("Unexpected argument \"${sub_args[1]}\" for `model`. Usage: milo-blood model [new-model].")
+    }
+    let next_model = sub_args[0].trim()
+    if (next_model.is_empty()) {
+        return .Err("Model name cannot be empty.")
+    }
+    if (has_control_or_nul(next_model)) {
+        return .Err("Model name contains invalid control characters.")
+    }
+    let parsed = load_parsed_config_or_empty(milo_home)?
+    parsed.model = .Some(next_model.clone())
+    save_parsed_config(milo_home, parsed)?
+    .Ok("Updated model to ${next_model}.\n")
+}
+
+// --- history ---
+
+pub fn cli_history_command(sessions_dir: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let action = if (sub_args.len() == 0) { "list" } else { sub_args[0] }
+    if (action.starts_with("-")) {
+        return .Err("Unknown flag \"${action}\" for `history`. Valid actions: list, show, delete.")
+    }
+    match (action) {
+        "list" => {
+            if (sub_args.len() > 1) {
+                return .Err("Unexpected argument \"${sub_args[1]}\" for `history list`.")
+            }
+            let res = session_list(sessions_dir)?
+            if (res.summaries.len() == 0) {
+                return .Ok("No saved Sessions.\n")
+            }
+            let out = ""
+            let i: u64 = 0
+            while (i < res.summaries.len()) {
+                let s = res.summaries[i]
+                let label = match (s.title) {
+                    .Some(t) if !t.trim().is_empty() => t.trim().clone()
+                    _ => {
+                        if (s.preview.trim().is_empty()) { "(untitled)" } else { s.preview.trim().clone() }
+                    }
+                }
+                out.push("${s.id}\t${s.message_count} msgs\t${label}\n")
+                i += 1
+            }
+            .Ok(out)
+        }
+        "show" => {
+            if (sub_args.len() < 2) {
+                return .Err("Missing Session id for `history show`. Usage: milo-blood history show <id>.")
+            }
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `history show`.")
+            }
+            let sess = session_load(sessions_dir, sub_args[1].trim())?
+            let title = match (sess.title) {
+                .Some(t) if !t.trim().is_empty() => t.trim().clone()
+                _ => "(untitled)"
+            }
+            let out = "Session: ${sess.id}\nTitle: ${title}\nMessages: ${sess.messages.len()}\n"
+            let i: u64 = 0
+            while (i < sess.messages.len()) {
+                let m = sess.messages[i]
+                out.push("\n[${m.role}]\n${m.content}\n")
+                i += 1
+            }
+            .Ok(out)
+        }
+        "delete" => {
+            if (sub_args.len() < 2) {
+                return .Err("Missing Session id for `history delete`. Usage: milo-blood history delete <id>.")
+            }
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `history delete`.")
+            }
+            let id = sub_args[1].trim()
+            session_delete(sessions_dir, id)?
+            .Ok("Deleted Session \"${id}\".\n")
+        }
+        _ => .Err("Unknown history action \"${action}\". Valid actions: list, show, delete.")
+    }
+}
+
+// --- skills ---
+
+pub fn cli_skills_command(milo_home: str, workspace_root: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let action = if (sub_args.len() == 0) { "list" } else { sub_args[0] }
+    if (action.starts_with("-")) {
+        return .Err("Unknown flag \"${action}\" for `skills`. Valid actions: list, show.")
+    }
+    match (action) {
+        "list" => {
+            if (sub_args.len() > 1) {
+                return .Err("Unexpected argument \"${sub_args[1]}\" for `skills list`.")
+            }
+            let skills = scan_installed_skills(milo_home, workspace_root)
+            if (skills.len() == 0) {
+                return .Ok("No installed skills.\n")
+            }
+            let out = ""
+            let i: u64 = 0
+            while (i < skills.len()) {
+                let sk = skills[i]
+                let desc = if (sk.description.trim().is_empty()) { "" } else { "\t${sk.description.trim()}" }
+                out.push("${sk.name}\t[${sk.source}]${desc}\n")
+                i += 1
+            }
+            .Ok(out)
+        }
+        "show" => {
+            if (sub_args.len() < 2) {
+                return .Err("Missing skill name for `skills show`. Usage: milo-blood skills show <name>.")
+            }
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `skills show`.")
+            }
+            let name = sub_args[1].trim()
+            let args_json = "{\"name\":${std.json.encode(name)}}"
+            let res = exec_read_skill(milo_home, workspace_root, args_json)
+            if (res.is_error) {
+                return .Err(res.content)
+            }
+            .Ok("${res.content}\n")
+        }
+        _ => .Err("Unknown skills action \"${action}\". Valid actions: list, show.")
+    }
+}
+
+// --- routines ---
+
+pub fn cli_routines_command(milo_home: str, sub_args: [str], now_ms: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let action = if (sub_args.len() == 0) { "list" } else { sub_args[0] }
+    if (action.starts_with("-")) {
+        return .Err("Unknown flag \"${action}\" for `routines`. Valid actions: list, create, toggle, delete.")
+    }
+    let store_path = routines_store_path(milo_home)
+    match (action) {
+        "list" => {
+            if (sub_args.len() > 1) {
+                return .Err("Unexpected argument \"${sub_args[1]}\" for `routines list`.")
+            }
+            let routines = routines_load(store_path)?
+            if (routines.len() == 0) {
+                return .Ok("No routines configured.\n")
+            }
+            let out = ""
+            let i: u64 = 0
+            while (i < routines.len()) {
+                let r = routines[i]
+                let state = if (r.enabled) { "enabled" } else { "disabled" }
+                out.push("${r.id}\t${state}\t${r.schedule}\t${r.name}\n")
+                i += 1
+            }
+            .Ok(out)
+        }
+        "create" => {
+            if (sub_args.len() < 4) {
+                return .Err("Usage: milo-blood routines create <name> <schedule> <prompt>.")
+            }
+            if (sub_args.len() > 4) {
+                return .Err("Unexpected argument \"${sub_args[4]}\" for `routines create`.")
+            }
+            let routines = routines_load(store_path)?
+            let (next_routines, created) = routine_create(
+                routines.view_of(),
+                sub_args[1],
+                sub_args[2],
+                sub_args[3],
+                [],
+                now_ms,
+            )?
+            routines_save(store_path, next_routines.view_of())?
+            .Ok("Created routine \"${created.id}\" (${created.name}, ${created.schedule}).\n")
+        }
+        "toggle" => {
+            if (sub_args.len() < 2) {
+                return .Err("Missing routine id for `routines toggle`. Usage: milo-blood routines toggle <id>.")
+            }
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `routines toggle`.")
+            }
+            let routines = routines_load(store_path)?
+            let (next_routines, updated) = routine_toggle(routines.view_of(), sub_args[1], now_ms)?
+            routines_save(store_path, next_routines.view_of())?
+            let state = if (updated.enabled) { "enabled" } else { "disabled" }
+            .Ok("Routine \"${updated.id}\" is now ${state}.\n")
+        }
+        "delete" => {
+            if (sub_args.len() < 2) {
+                return .Err("Missing routine id for `routines delete`. Usage: milo-blood routines delete <id>.")
+            }
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `routines delete`.")
+            }
+            let id = sub_args[1].trim()
+            let routines = routines_load(store_path)?
+            let next_routines = routine_delete(routines.view_of(), id)?
+            routines_save(store_path, next_routines.view_of())?
+            .Ok("Deleted routine \"${id}\".\n")
+        }
+        _ => .Err("Unknown routines action \"${action}\". Valid actions: list, create, toggle, delete.")
+    }
+}
+
+// --- mcp ---
+
+pub fn cli_mcp_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let action = if (sub_args.len() == 0) { "list" } else { sub_args[0] }
+    if (action.starts_with("-")) {
+        return .Err("Unknown flag \"${action}\" for `mcp`. Valid actions: list, enable, disable.")
+    }
+    match (action) {
+        "list" => {
+            if (sub_args.len() > 1) {
+                return .Err("Unexpected argument \"${sub_args[1]}\" for `mcp list`.")
+            }
+            let cfg = read_mcp_config(milo_home)?
+            if (cfg.servers.len() == 0) {
+                return .Ok("No MCP servers configured.\n")
+            }
+            let out = ""
+            let i: u64 = 0
+            while (i < cfg.servers.len()) {
+                let s = cfg.servers[i]
+                let state = if (s.enabled) { "enabled" } else { "disabled" }
+                out.push("${s.name}\t${state}\t${s.command}\n")
+                i += 1
+            }
+            .Ok(out)
+        }
+        "enable" => {
+            if (sub_args.len() < 2) {
+                return .Err("Missing server name for `mcp enable`. Usage: milo-blood mcp enable <name>.")
+            }
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `mcp enable`.")
+            }
+            let name = sub_args[1].trim()
+            toggle_mcp_server_enabled(milo_home, name, true)?
+            .Ok("Enabled MCP server \"${name}\".\n")
+        }
+        "disable" => {
+            if (sub_args.len() < 2) {
+                return .Err("Missing server name for `mcp disable`. Usage: milo-blood mcp disable <name>.")
+            }
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `mcp disable`.")
+            }
+            let name = sub_args[1].trim()
+            toggle_mcp_server_enabled(milo_home, name, false)?
+            .Ok("Disabled MCP server \"${name}\".\n")
+        }
+        _ => .Err("Unknown mcp action \"${action}\". Valid actions: list, enable, disable.")
+    }
+}
+
+// --- chatgpt ---
+
+fn format_chatgpt_account_line(acct: ChatGptAccount, is_active: bool) -> str {
+    let key = chatgpt_account_key(acct)
+    let marker = if (is_active) { "* " } else { "  " }
+    let label = match (acct.email) {
+        .Some(em) if !em.trim().is_empty() => "${em.trim()} (${key})"
+        _ => key
+    }
+    let plan = match (chatgpt_plan_name(acct.plan_type)) {
+        .Some(p) => "\t${p}"
+        .None => ""
+    }
+    "${marker}${label}${plan}\n"
+}
+
+pub fn cli_chatgpt_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let action = if (sub_args.len() == 0) { "status" } else { sub_args[0] }
+    if (action.starts_with("-")) {
+        return .Err("Unknown flag \"${action}\" for `chatgpt`. Valid actions: status, accounts, use.")
+    }
+    match (action) {
+        "status" => {
+            if (sub_args.len() > 1) {
+                return .Err("Unexpected argument \"${sub_args[1]}\" for `chatgpt status`.")
+            }
+            let state = load_chatgpt_auth_from_home(milo_home)?
+            match (state.active) {
+                .Some(act) => {
+                    let key = chatgpt_account_key(act)
+                    let email_line = match (act.email) {
+                        .Some(em) if !em.trim().is_empty() => "Email: ${em.trim()}\n"
+                        _ => ""
+                    }
+                    let plan_line = match (chatgpt_plan_name(act.plan_type)) {
+                        .Some(p) => "Plan: ${p}\n"
+                        .None => ""
+                    }
+                    .Ok("Status: signed in\n${email_line}Account: ${key}\n${plan_line}Accounts: ${state.accounts.len()}\n")
+                }
+                .None => .Ok("Status: not signed in\nAccounts: 0\n")
+            }
+        }
+        "accounts" => {
+            if (sub_args.len() > 1) {
+                return .Err("Unexpected argument \"${sub_args[1]}\" for `chatgpt accounts`.")
+            }
+            let state = load_chatgpt_auth_from_home(milo_home)?
+            if (state.accounts.len() == 0) {
+                return .Ok("No ChatGPT accounts signed in.\n")
+            }
+            let out = ""
+            let i: u64 = 0
+            while (i < state.accounts.len()) {
+                let acct = state.accounts[i]
+                let key = chatgpt_account_key(acct)
+                let is_active = match (state.active_key) {
+                    .Some(ak) => ak == key
+                    .None => false
+                }
+                out.push(format_chatgpt_account_line(acct, is_active))
+                i += 1
+            }
+            .Ok(out)
+        }
+        "use" => {
+            if (sub_args.len() < 2) {
+                return .Err("Missing account target for `chatgpt use`. Usage: milo-blood chatgpt use <target>.")
+            }
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `chatgpt use`.")
+            }
+            let chosen = switch_chatgpt_account(milo_home, sub_args[1])?
+            let key = chatgpt_account_key(chosen)
+            let label = match (chosen.email) {
+                .Some(em) if !em.trim().is_empty() => "${em.trim()} (${key})"
+                _ => key
+            }
+            .Ok("Active ChatGPT account set to ${label}.\n")
+        }
+        _ => .Err("Unknown chatgpt action \"${action}\". Valid actions: status, accounts, use.")
+    }
+}
+
+// --- accounts ---
+
+fn cli_provider_exists(parsed: MiloParsedConfig, provider_id: str) -> bool {
+    if (find_milo_preset(provider_id) is .Some(_)) {
+        return true
+    }
+    sa_map_get_provider(parsed.providers, provider_id) is .Some(_)
+}
+
+pub fn cli_accounts_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let action = if (sub_args.len() == 0) { "list" } else { sub_args[0] }
+    if (action.starts_with("-")) {
+        return .Err("Unknown flag \"${action}\" for `accounts`. Valid actions: list, use.")
+    }
+    match (action) {
+        "list" => {
+            if (sub_args.len() > 1) {
+                return .Err("Unexpected argument \"${sub_args[1]}\" for `accounts list`.")
+            }
+            let parsed = load_parsed_config_or_empty(milo_home)?
+            let active = match (parsed.provider) {
+                .Some(p) => p.trim().clone()
+                .None => ""
+            }
+            let seen: Vec<str> = []
+            let out = ""
+            let presets = preset_ids()
+            let i: u64 = 0
+            while (i < presets.len()) {
+                let pid = presets[i]
+                seen.push(pid.clone())
+                let marker = if (pid == active) { "* " } else { "  " }
+                let label = match (find_milo_preset(pid)) {
+                    .Some(pr) => pr.name
+                    .None => pid.clone()
+                }
+                let configured = if (sa_map_get_provider(parsed.providers, pid) is .Some(_)) { "configured" } else { "preset" }
+                out.push("${marker}${pid}\t${label}\t[${configured}]\n")
+                i += 1
+            }
+            for (pid, entry) in parsed.providers.entries() {
+                let already = false
+                let si: u64 = 0
+                while (si < seen.len()) {
+                    if (seen[si] == pid) {
+                        already = true
+                        break
+                    }
+                    si += 1
+                }
+                if (already) {
+                    continue
+                }
+                let marker = if (pid == active) { "* " } else { "  " }
+                let label = match (entry.name) {
+                    .Some(n) if !n.trim().is_empty() => n.trim().clone()
+                    _ => pid.clone()
+                }
+                out.push("${marker}${pid}\t${label}\t[configured]\n")
+            }
+            .Ok(out)
+        }
+        "use" => {
+            if (sub_args.len() < 2) {
+                return .Err("Missing provider id for `accounts use`. Usage: milo-blood accounts use <provider-id>.")
+            }
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `accounts use`.")
+            }
+            let pid = sub_args[1].trim()
+            if (pid.is_empty() || has_control_or_nul(pid)) {
+                return .Err("Invalid provider id \"${pid}\".")
+            }
+            let parsed = load_parsed_config_or_empty(milo_home)?
+            if (!cli_provider_exists(parsed, pid)) {
+                let valid = std.text.join(preset_ids(), ", ")
+                return .Err("Unknown provider \"${pid}\". Known presets: ${valid}.")
+            }
+            parsed.provider = .Some(pid.clone())
+            save_parsed_config(milo_home, parsed)?
+            .Ok("Active provider set to ${pid}.\n")
+        }
+        _ => .Err("Unknown accounts action \"${action}\". Valid actions: list, use.")
+    }
+}
+
+// --- google ---
+
+pub fn cli_google_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let action = if (sub_args.len() == 0) { "status" } else { sub_args[0] }
+    if (action.starts_with("-")) {
+        return .Err("Unknown flag \"${action}\" for `google`. Valid actions: status.")
+    }
+    if (action != "status") {
+        return .Err("Unknown google action \"${action}\". Valid actions: status.")
+    }
+    if (sub_args.len() > 1) {
+        return .Err("Unexpected argument \"${sub_args[1]}\" for `google status`.")
+    }
+    let acct_opt = load_google_account(milo_home, .None)?
+    let labels = mail_labels_load(milo_home)
+    match (acct_opt) {
+        .Some(acct) => {
+            let email = if (acct.email.trim().is_empty()) { "(unknown)" } else { acct.email.trim().clone() }
+            let tier = google_access_label(acct.access)
+            .Ok("Status: connected\nEmail: ${email}\nAccess: ${tier}\nLabels: ${labels.labels.len()}\n")
+        }
+        .None => {
+            .Ok("Status: not connected\nLabels: ${labels.labels.len()}\n")
+        }
+    }
+}
+
+// --- projects ---
+
+fn cli_format_project_cursor(cur: std.json.Cursor) -> Option<str> {
+    let name_opt = cur.opt_str("name") catch { std.json.Bad { .. } => { return .None } }
+    let path_opt = cur.opt_str("path") catch { std.json.Bad { .. } => { return .None } }
+    let name = match (name_opt) {
+        .Some(n) if !n.trim().is_empty() => n.trim().clone()
+        _ => ""
+    }
+    let path = match (path_opt) {
+        .Some(p) if !p.trim().is_empty() => p.trim().clone()
+        _ => ""
+    }
+    if (name.is_empty() && path.is_empty()) {
+        return .None
+    }
+    if (name.is_empty()) {
+        return .Some(path)
+    }
+    if (path.is_empty()) {
+        return .Some(name)
+    }
+    .Some("${name}\t${path}")
+}
+
+fn cli_parse_projects_json(raw: str) -> Result<Vec<str>, str> {
+    let compacted = compact_json(raw)?
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Invalid projects.json format.") }
+    }
+    let arr_cur = match (kind) {
+        .Array => cur
+        .Object => {
+            let field_opt = cur.opt_field("projects") catch {
+                std.json.Bad { .. } => { return .Err("Invalid projects.json format.") }
+            }
+            match (field_opt) {
+                .Some(c) => c
+                .None => { return .Ok([]) }
+            }
+        }
+        _ => { return .Err("Invalid projects.json format.") }
+    }
+    let lines: Vec<str> = []
+    loop {
+        let elem = arr_cur.next_elem() catch {
+            std.json.Bad { .. } => { return .Err("Invalid projects.json array.") }
+        }
+        match (elem) {
+            .None => { break }
+            .Some(item) => {
+                if (cli_format_project_cursor(item) is .Some(line)) {
+                    lines.push(line)
+                }
+            }
+        }
+    }
+    .Ok(lines)
+}
+
+pub fn cli_projects_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let action = if (sub_args.len() == 0) { "list" } else { sub_args[0] }
+    if (action.starts_with("-")) {
+        return .Err("Unknown flag \"${action}\" for `projects`. Valid actions: list.")
+    }
+    if (action != "list") {
+        return .Err("Unknown projects action \"${action}\". Valid actions: list.")
+    }
+    if (sub_args.len() > 1) {
+        return .Err("Unexpected argument \"${sub_args[1]}\" for `projects list`.")
+    }
+    if (milo_home.trim().is_empty()) {
+        return .Ok("No saved projects.\n")
+    }
+    let path = cli_join_path(milo_home, "projects.json")
+    let raw_opt = read_optional_regular_text(path, CLI_PROJECTS_MAX_BYTES)?
+    let raw = match (raw_opt) {
+        .Some(t) if !t.trim().is_empty() => t
+        _ => { return .Ok("No saved projects.\n") }
+    }
+    let lines = cli_parse_projects_json(raw)?
+    if (lines.len() == 0) {
+        return .Ok("No saved projects.\n")
+    }
+    let out = ""
+    let i: u64 = 0
+    while (i < lines.len()) {
+        out.push("${lines[i]}\n")
+        i += 1
+    }
+    .Ok(out)
+}
+
+// --- log ---
+
+fn cli_tail_lines(text: str, count: u64) -> str {
+    let lines: Vec<str> = []
+    for part in text.split("\n") {
+        lines.push(part.clone())
+    }
+    // Avoid returning an extra empty line from a single trailing newline.
+    let end_idx = lines.len()
+    while (end_idx > 0 && lines[end_idx - 1].is_empty()) {
+        end_idx -= 1
+    }
+    if (end_idx == 0) {
+        return ""
+    }
+    let start: u64 = if (end_idx > count) { end_idx - count } else { 0 }
+    let out = ""
+    let i = start
+    while (i < end_idx) {
+        out.push("${lines[i]}\n")
+        i += 1
+    }
+    out
+}
+
+pub fn cli_log_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let lines_count = CLI_LOG_DEFAULT_LINES
+    let i: u64 = 0
+    while (i < sub_args.len()) {
+        let arg = sub_args[i]
+        if (arg == "-n" || arg == "--lines") {
+            if (i + 1 >= sub_args.len()) {
+                return .Err("Missing value for ${arg}.")
+            }
+            lines_count = cli_parse_bounded_u64(sub_args[i + 1], 1, CLI_LOG_MAX_LINES, arg)?
+            i += 1
+        } else if (arg.starts_with("-")) {
+            return .Err("Unknown flag \"${arg}\" for `log`. Valid flags: -n, --lines, --help (-h).")
+        } else {
+            return .Err("Unexpected argument \"${arg}\" for `log`. Valid flags: -n, --lines, --help (-h).")
+        }
+        i += 1
+    }
+    if (milo_home.trim().is_empty()) {
+        return .Ok("No log file found.\n")
+    }
+    let primary = cli_join_path(milo_home, "milo.log")
+    let content_opt: Option<str> = match (read_optional_regular_text(primary, CLI_LOG_MAX_BYTES)?) {
+        .Some(t) => .Some(t)
+        .None => {
+            let fallback = cli_join_path(milo_home, "logs/milo.log")
+            read_optional_regular_text(fallback, CLI_LOG_MAX_BYTES)?
+        }
+    }
+    match (content_opt) {
+        .Some(text) => .Ok(cli_tail_lines(text, lines_count))
+        .None => .Ok("No log file found.\n")
+    }
+}
+
+// --- completions ---
+
+pub fn cli_completions_command(sub_args: [str]) -> Result<str, str> {
+    if (sub_args.len() == 0) {
+        return .Err("Unknown shell \"\". Valid shells: bash, zsh, fish.")
+    }
+    if (sub_args.len() > 1) {
+        return .Err("Unexpected argument \"${sub_args[1]}\" for `completions`. Valid shells: bash, zsh, fish.")
+    }
+    let shell = sub_args[0].trim()
+    let d = "$"
+    let cmds = "chat run serve web gateway pair devices service model history skills routines mcp chatgpt accounts google projects log update completions version"
+    match (shell) {
+        "bash" => .Ok("""
+            _milo_blood_completions() {
+                local cur="${d}{COMP_WORDS[COMP_CWORD]}"
+                local commands="${cmds}"
+                if [[ ${d}{COMP_CWORD} -eq 1 ]]; then
+                    COMPREPLY=( ${d}(compgen -W "${d}{commands}" -- "${d}{cur}") )
+                fi
+            }
+            complete -F _milo_blood_completions milo-blood
+            """)
+        "zsh" => .Ok("""
+            #compdef milo-blood
+            _milo_blood() {
+                local -a commands
+                commands=(
+                    'chat:Open interactive chat'
+                    'run:Run one turn'
+                    'serve:Start the native HTTP/SSE API server'
+                    'web:Print the authenticated Web UI URL'
+                    'gateway:Run the native chat gateway loop'
+                    'pair:Open a 6-digit device pairing code'
+                    'devices:List paired devices'
+                    'service:Manage the systemd user unit'
+                    'model:Show or update the default model'
+                    'history:List, show, or delete saved Sessions'
+                    'skills:List or show installed skills'
+                    'routines:List, create, toggle, or delete routines'
+                    'mcp:List, enable, or disable MCP servers'
+                    'chatgpt:Manage ChatGPT OAuth accounts'
+                    'accounts:List providers or switch active provider'
+                    'google:Show connected Google account status'
+                    'projects:List saved projects'
+                    'log:Show recent lines from milo.log'
+                    'update:Pull latest commits and rebuild'
+                    'completions:Print a shell completion script'
+                    'version:Show the version'
+                )
+                if (( CURRENT == 2 )); then
+                    _describe 'command' commands
+                fi
+            }
+            _milo_blood "${d}@"
+            """)
+        "fish" => .Ok("""
+            set -l __milo_blood_cmds ${cmds}
+            complete -c milo-blood -f -n "not __fish_seen_subcommand_from ${d}__milo_blood_cmds" -a "${d}__milo_blood_cmds"
+            """)
+        _ => .Err("Unknown shell \"${shell}\". Valid shells: bash, zsh, fish.")
+    }
+}
+
+// --- update ---
+
+const CLI_UPDATE_DB_DIR: str = "/tmp/milo-blood-db-self-update"
+
+pub fn parse_update_args(sub_args: [str]) -> Result<bool, str> {
+    let check_only = false
+    let i: u64 = 0
+    while (i < sub_args.len()) {
+        let arg = sub_args[i]
+        if (arg == "--check") {
+            check_only = true
+        } else {
+            return .Err("Unknown option \"${arg}\" for `update`. Valid flags: --check, --help (-h).")
+        }
+        i += 1
+    }
+    .Ok(check_only)
+}
+
+pub fn resolve_update_install_root(
+    env_root: Option<str>,
+    home_dir: Option<str>,
+    exe_path: Option<str>,
+) -> Result<str, str> {
+    match (env_root) {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if (!trimmed.is_empty()) {
+                return .Ok(strip_trailing_slashes_path(trimmed))
+            }
+        }
+        .None => {}
+    }
+    let suffix = "/cli-blood/milo-blood"
+    match (exe_path) {
+        .Some(p) => {
+            let trimmed = p.trim()
+            if (trimmed.ends_with(suffix) && trimmed.len() > suffix.len()) {
+                return .Ok(trimmed[0..(trimmed.len() - suffix.len())].clone())
+            }
+        }
+        .None => {}
+    }
+    match (home_dir) {
+        .Some(h) => {
+            let trimmed = h.trim()
+            if (!trimmed.is_empty()) {
+                return .Ok(cli_join_path(trimmed, ".local/share/milo"))
+            }
+        }
+        .None => {}
+    }
+    .Err("Could not determine Milo install root. Set MILO_INSTALL_ROOT to your checkout path.")
+}
+
+pub fn format_update_check_output(count: u64) -> str {
+    if (count == 0) {
+        "Already up to date.\n"
+    } else if (count == 1) {
+        "1 commit available. Run `milo update` to install.\n"
+    } else {
+        "${count} commits available. Run `milo update` to install.\n"
+    }
+}
+
+fn cli_update_resolve_self_exe() -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("readlink")
+    cmd.args = ["-f", "/proc/self/exe"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 5000 * 1000000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => { return .None }
+        std.sys.IoError { .. } => { return .None }
+    }
+    let text = out.stdout.trim()
+    if (text.is_empty()) { .None } else { .Some(text.clone()) }
+}
+
+fn cli_update_run_cmd(
+    program: str,
+    args: [str],
+    timeout_ms: u64,
+) -> Result<(i64, str, str), str> needs { std.sys.Process } {
+    let argv: Vec<str> = []
+    let i: u64 = 0
+    while (i < args.len()) {
+        argv.push(args[i].clone())
+        i += 1
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = argv
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_ms * 1000000
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let code: i64 = match (output.status) {
+                .Code { code } => code.to_i64()
+                .Signal { number } => -(number.to_i64())
+                _ => -1
+            }
+            return .Ok((code, output.stdout.clone(), output.stderr.clone()))
+        }
+        err => {
+            return .Err("Failed to run ${program}: ${format_fs_error(err)}.")
+        }
+    }
+    .Ok((0, output.stdout.clone(), output.stderr.clone()))
+}
+
+pub fn cli_update_command(sub_args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let check_only = parse_update_args(sub_args)?
+    let env_root = std.sys.Env.var("MILO_INSTALL_ROOT")
+    let home_dir = std.sys.Env.var("HOME")
+    let exe_path = cli_update_resolve_self_exe()
+    let root = resolve_update_install_root(env_root, home_dir, exe_path)?
+
+    if (check_only) {
+        let (fetch_code, _fout, ferr) = cli_update_run_cmd("git", ["-C", root.clone(), "fetch", "--quiet"], 60000)?
+        if (fetch_code != 0) {
+            let detail = ferr.trim()
+            let reason = if (detail.is_empty()) { "exit ${fetch_code}" } else { detail }
+            return .Err("git fetch failed: ${reason}")
+        }
+        let (cnt_code, cout, cerr) = cli_update_run_cmd("git", ["-C", root, "rev-list", "--count", "HEAD..@{u}"], 30000)?
+        if (cnt_code != 0) {
+            let detail = cerr.trim()
+            let reason = if (detail.is_empty()) { "exit ${cnt_code}" } else { detail }
+            return .Err("git rev-list failed: ${reason}")
+        }
+        let count = cli_parse_bounded_u64(cout, 0, 1000000, "commit count")?
+        return .Ok(format_update_check_output(count))
+    }
+
+    let (pull_code, pout, perr) = cli_update_run_cmd("git", ["-C", root.clone(), "pull", "--ff-only"], 120000)?
+    if (pull_code != 0) {
+        let detail = if (!perr.trim().is_empty()) { perr.trim() } else { pout.trim() }
+        let reason = if (detail.is_empty()) { "exit ${pull_code}" } else { detail }
+        return .Err("git pull --ff-only failed: ${reason}")
+    }
+
+    let cli_dir = cli_join_path(root, "cli-blood")
+    let local_blood = cli_join_path(root, ".tools/blood/bin/blood")
+    let has_local_blood = std.sys.Fs.exists(local_blood) catch { std.sys.IoError { .. } => false }
+    let blood_bin = if (has_local_blood) { local_blood.clone() } else { "blood" }
+    let local_flag = if (has_local_blood) { "1" } else { "0" }
+    let local_bin_dir = cli_join_path(root, ".tools/blood/bin")
+    let build_script = "set -eu; db=\"$$1\"; trap 'rm -rf \"$$db\"' EXIT; cd \"$$2\"; if [ \"$$4\" = \"1\" ]; then export BLOOD_TOOLCHAIN=local; export PATH=\"$$5:/usr/lib/swift/usr/bin:$$PATH\"; fi; export BLOOD_DB=\"$$db\"; \"$$3\" build --release -o milo-blood"
+    let (build_code, bout, berr) = cli_update_run_cmd(
+        "/bin/sh",
+        ["-c", build_script, "milo-update-build", CLI_UPDATE_DB_DIR, cli_dir.clone(), blood_bin, local_flag, local_bin_dir],
+        300000,
+    )?
+    if (build_code != 0) {
+        let detail = if (!berr.trim().is_empty()) { berr.trim() } else { bout.trim() }
+        let reason = if (detail.is_empty()) { "exit ${build_code}" } else { detail }
+        return .Err("Blood build failed: ${reason}")
+    }
+
+    let built_bin = cli_join_path(cli_dir, "milo-blood")
+    match (home_dir) {
+        .Some(h) if !h.trim().is_empty() => {
+            let link_dir = cli_join_path(h.trim(), ".local/bin")
+            let link_path = cli_join_path(link_dir, "milo")
+            let backup_path = cli_join_path(link_dir, "milo-node")
+            let link_script = "set -eu; mkdir -p \"$$1\"; target=\"$$2\"; link=\"$$3\"; backup=\"$$4\"; if [ -e \"$$link\" ] && [ ! -L \"$$link\" ]; then mv \"$$link\" \"$$backup\"; fi; ln -sfn \"$$target\" \"$$link\""
+            let (link_code, _lout, lerr) = cli_update_run_cmd(
+                "/bin/sh",
+                ["-c", link_script, "milo-update-link", link_dir, built_bin, link_path, backup_path],
+                10000,
+            )?
+            if (link_code != 0) {
+                let detail = lerr.trim()
+                let reason = if (detail.is_empty()) { "exit ${link_code}" } else { detail }
+                return .Err("Failed to update milo symlink: ${reason}")
+            }
+        }
+        _ => {}
+    }
+
+    let service_note = match (run_systemctl_user(["try-restart", SYSTEMD_USER_UNIT_NAME])) {
+        .Ok(0) => " Restarted milo-blood.service."
+        _ => ""
+    }
+    .Ok("Updated milo-blood from ${root}.${service_note}\n")
+}
+
+// --- dispatch ---
+
+pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    if (cli_has_help_flag(sub_args)) {
+        match (cli_subcommand_help(name)) {
+            .Some(help) => {
+                std.sys.Stdio.write_out("${help}\n") catch {
+                    std.sys.IoError { .. } => { return 1 }
+                }
+                return 0
+            }
+            .None => {}
+        }
+    }
+    if (name == "completions") {
+        return match (cli_completions_command(sub_args)) {
+            .Ok(out) => {
+                std.sys.Stdio.write_out(out) catch {
+                    std.sys.IoError { .. } => { return 1 }
+                }
+                0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+        }
+    }
+    if (name == "update") {
+        return match (cli_update_command(sub_args)) {
+            .Ok(out) => {
+                std.sys.Stdio.write_out(out) catch {
+                    std.sys.IoError { .. } => { return 1 }
+                }
+                0
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                1
+            }
+        }
+    }
+    let home_dir = match (milo_home_dir()) {
+        .Ok(h) => h
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let result: Result<str, str> = match (name) {
+        "model" => cli_model_command(home_dir, sub_args)
+        "history" => match (resolve_native_sessions_dir()) {
+            .Ok(sdir) => cli_history_command(sdir, sub_args)
+            .Err(msg) => .Err(msg)
+        }
+        "skills" => {
+            let ws = match (std.sys.Env.var("PWD")) {
+                .Some(p) => p.trim().clone()
+                .None => ""
+            }
+            cli_skills_command(home_dir, ws, sub_args)
+        }
+        "routines" => cli_routines_command(home_dir, sub_args, wall_now_ms())
+        "mcp" => cli_mcp_command(home_dir, sub_args)
+        "chatgpt" => cli_chatgpt_command(home_dir, sub_args)
+        "accounts" => cli_accounts_command(home_dir, sub_args)
+        "google" => cli_google_command(home_dir, sub_args)
+        "projects" => cli_projects_command(home_dir, sub_args)
+        "log" => cli_log_command(home_dir, sub_args)
+        _ => .Err("Unknown command \"${name}\".")
+    }
+    match (result) {
+        .Ok(out) => {
+            std.sys.Stdio.write_out(out) catch {
+                std.sys.IoError { .. } => { return 1 }
+            }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}

@@ -1,0 +1,2283 @@
+namespace milo_blood
+
+pub const MILO_MAX_CONFIG_BYTES: u64 = 262144
+pub const MILO_MAX_INSTRUCTIONS_BYTES: u64 = 16384
+
+pub struct MiloProviderEntry {
+    id: str
+    name: Option<str>
+    base_url: Option<str>
+    wire: Option<str>
+    oauth: Option<str>
+    api_key: Option<str>
+    api_key_env: Option<str>
+    keyless: bool
+    headers: Map<str, str>
+}
+
+pub struct MiloParsedConfig {
+    provider: Option<str>
+    model: Option<str>
+    reasoning_effort: Option<str>
+    permission_mode: Option<str>
+    sandbox: Option<str>
+    system_prompt: Option<str>
+    max_tokens: Option<u64>
+    max_steps: Option<u64>
+    compaction: Option<CompactionConfig>
+    memory_derive: Option<bool>
+    providers: Map<str, MiloProviderEntry>
+    extra_json_fields: Vec<(str, str)>
+    extra_yaml_blocks: Vec<str>
+    was_yaml: bool
+}
+
+pub struct MiloProviderPreset {
+    id: str
+    name: str
+    base_url: str
+    wire: str
+    oauth: Option<str>
+    key_env: Option<str>
+    keyless: bool
+}
+
+pub enum MiloResolvedConfigResult {
+    Ok {
+        config: NativeConfig
+        system_prompt: Option<str>
+        max_tokens: Option<u64>
+        max_steps: Option<u64>
+        provider_id: str
+    }
+    Err { message: str }
+}
+
+pub fn empty_milo_provider_entry(id: str) -> MiloProviderEntry {
+    MiloProviderEntry {
+        id: id.clone(),
+        name: .None,
+        base_url: .None,
+        wire: .None,
+        oauth: .None,
+        api_key: .None,
+        api_key_env: .None,
+        keyless: false,
+        headers: Map.new<str, str>(),
+    }
+}
+
+pub fn empty_milo_parsed_config() -> MiloParsedConfig {
+    MiloParsedConfig {
+        provider: .None,
+        model: .None,
+        reasoning_effort: .None,
+        permission_mode: .None,
+        sandbox: .None,
+        system_prompt: .None,
+        max_tokens: .None,
+        max_steps: .None,
+        compaction: .None,
+        memory_derive: .None,
+        providers: Map.new<str, MiloProviderEntry>(),
+        extra_json_fields: [],
+        extra_yaml_blocks: [],
+        was_yaml: false,
+    }
+}
+
+fn mc_has_control_or_nul(s: str) -> bool {
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b < 32 || b == 127) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn mc_strip_trailing_slashes(p: str) -> str {
+    let end = p.len()
+    while (end > 1 && p.byte(end - 1) == '/') {
+        end -= 1
+    }
+    p[0..end].clone()
+}
+
+fn mc_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn mc_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn mc_ascii_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            out.push_byte(b + 32)
+        } else if (b < 128) {
+            out.push_byte(b)
+        } else {
+            let next = next_char_boundary(s, i)
+            out.push(s[i..next])
+            i = next
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+fn mc_strip_bom(s: str) -> str {
+    if (s.len() >= 3 && s.byte(0) == 239 && s.byte(1) == 187 && s.byte(2) == 191) {
+        s[3..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+fn mc_map_get_str(map: Map<str, str>, key: str) -> Option<str> {
+    let val = map.get(key) catch {
+        std.NotFound { .. } => { return .None }
+    }
+    .Some(val.clone())
+}
+
+fn mc_map_get_provider(map: Map<str, MiloProviderEntry>, key: str) -> Option<MiloProviderEntry> {
+    let val = map.get(key) catch {
+        std.NotFound { .. } => { return .None }
+    }
+    .Some(val.clone())
+}
+
+fn mc_parse_u64(raw: str) -> Result<u64, str> {
+    let s = raw.trim()
+    if (s.is_empty()) {
+        return .Err("expected an unsigned integer, got empty value")
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (!mc_is_digit(b)) {
+            return .Err("expected a positive integer, got \"${s}\"")
+        }
+        let digit = (b - '0').to_u64()
+        if (val > 1844674407370955160) {
+            return .Err("integer overflow in \"${s}\"")
+        }
+        val = val * 10 + digit
+        i += 1
+    }
+    .Ok(val)
+}
+
+fn mc_parse_bool(raw: str) -> Result<bool, str> {
+    let lower = mc_ascii_lower(raw.trim())
+    if (lower == "true") {
+        .Ok(true)
+    } else if (lower == "false") {
+        .Ok(false)
+    } else {
+        .Err("expected a boolean (true or false), got \"${raw.trim()}\"")
+    }
+}
+
+// --- Home & path resolution ---
+
+pub fn resolve_milo_home(milo_home_env: Option<str>, home_env: Option<str>) -> Result<str, str> {
+    match (milo_home_env) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if (!trimmed.is_empty()) {
+                if (mc_has_control_or_nul(trimmed)) {
+                    return .Err("MILO_HOME must not contain control characters.")
+                }
+                return .Ok(mc_strip_trailing_slashes(trimmed))
+            }
+        }
+        .None => {}
+    }
+    match (home_env) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if (!trimmed.is_empty()) {
+                if (mc_has_control_or_nul(trimmed)) {
+                    return .Err("HOME must not contain control characters.")
+                }
+                let base = mc_strip_trailing_slashes(trimmed)
+                if (base == "/") {
+                    return .Ok("/.milo")
+                }
+                return .Ok("${base}/.milo")
+            }
+        }
+        .None => {}
+    }
+    .Err("Cannot determine Milo home directory: neither MILO_HOME nor HOME is set.")
+}
+
+pub fn milo_home_dir() -> Result<str, str> needs { std.sys.Env } {
+    resolve_milo_home(std.sys.Env.var("MILO_HOME"), std.sys.Env.var("HOME"))
+}
+
+pub fn milo_config_path(milo_home: str) -> str {
+    let base = mc_strip_trailing_slashes(milo_home)
+    if (base == "/") {
+        "/config.yml"
+    } else {
+        "${base}/config.yml"
+    }
+}
+
+pub fn milo_secrets_path(milo_home: str) -> str {
+    let base = mc_strip_trailing_slashes(milo_home)
+    if (base == "/") {
+        "/secrets.json"
+    } else {
+        "${base}/secrets.json"
+    }
+}
+
+pub fn milo_auth_path(milo_home: str) -> str {
+    let base = mc_strip_trailing_slashes(milo_home)
+    if (base == "/") {
+        "/auth.json"
+    } else {
+        "${base}/auth.json"
+    }
+}
+
+// --- Built-in provider presets (aligned with src/core/config/presets.ts) ---
+
+pub fn find_milo_preset(id: str) -> Option<MiloProviderPreset> {
+    if (id == "commandcode") {
+        .Some(MiloProviderPreset {
+            id: "commandcode",
+            name: "Command Code",
+            base_url: "https://api.commandcode.ai/provider/v1",
+            wire: "auto",
+            oauth: .None,
+            key_env: .Some("COMMANDCODE_API_KEY"),
+            keyless: false,
+        })
+    } else if (id == "opencode") {
+        .Some(MiloProviderPreset {
+            id: "opencode",
+            name: "OpenCode Zen",
+            base_url: "https://opencode.ai/zen/v1",
+            wire: "auto",
+            oauth: .None,
+            key_env: .Some("OPENCODE_API_KEY"),
+            keyless: false,
+        })
+    } else if (id == "openrouter") {
+        .Some(MiloProviderPreset {
+            id: "openrouter",
+            name: "OpenRouter",
+            base_url: "https://openrouter.ai/api/v1",
+            wire: "openai",
+            oauth: .None,
+            key_env: .Some("OPENROUTER_API_KEY"),
+            keyless: false,
+        })
+    } else if (id == "openai") {
+        .Some(MiloProviderPreset {
+            id: "openai",
+            name: "OpenAI",
+            base_url: "https://api.openai.com/v1",
+            wire: "openai",
+            oauth: .None,
+            key_env: .Some("OPENAI_API_KEY"),
+            keyless: false,
+        })
+    } else if (id == "chatgpt") {
+        .Some(MiloProviderPreset {
+            id: "chatgpt",
+            name: "ChatGPT (Codex)",
+            base_url: "https://chatgpt.com/backend-api/codex",
+            wire: "responses",
+            oauth: .Some("chatgpt"),
+            key_env: .None,
+            keyless: false,
+        })
+    } else if (id == "anthropic") {
+        .Some(MiloProviderPreset {
+            id: "anthropic",
+            name: "Anthropic",
+            base_url: "https://api.anthropic.com/v1",
+            wire: "anthropic",
+            oauth: .None,
+            key_env: .Some("ANTHROPIC_API_KEY"),
+            keyless: false,
+        })
+    } else if (id == "ollama") {
+        .Some(MiloProviderPreset {
+            id: "ollama",
+            name: "Ollama (local)",
+            base_url: "http://localhost:11434/v1",
+            wire: "openai",
+            oauth: .None,
+            key_env: .None,
+            keyless: true,
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn standard_provider_env_vars(provider_id: str) -> Vec<str> {
+    if (provider_id == "commandcode") {
+        ["COMMANDCODE_API_KEY", "CMD_API_KEY"]
+    } else if (provider_id == "opencode") {
+        ["OPENCODE_API_KEY"]
+    } else if (provider_id == "openrouter") {
+        ["OPENROUTER_API_KEY"]
+    } else if (provider_id == "openai") {
+        ["OPENAI_API_KEY"]
+    } else if (provider_id == "anthropic") {
+        ["ANTHROPIC_API_KEY"]
+    } else {
+        []
+    }
+}
+
+fn mc_map_wire(wire: str, model: str) -> Result<NativeProviderKind, str> {
+    let lower = mc_ascii_lower(wire.trim())
+    if (lower == "openai") {
+        .Ok(.OpenAI)
+    } else if (lower == "anthropic") {
+        .Ok(.Anthropic)
+    } else if (lower == "responses") {
+        .Ok(.Responses)
+    } else if (lower == "auto") {
+        if (mc_ascii_lower(model).contains("claude")) {
+            .Ok(.Anthropic)
+        } else {
+            .Ok(.OpenAI)
+        }
+    } else {
+        .Err("Invalid wire \"${wire}\". Valid values: openai, anthropic, responses, auto.")
+    }
+}
+
+// --- Recursive-descent JSON parser for config.yml & secrets.json ---
+
+struct McJsonReader {
+    src: str
+    pos: u64
+}
+
+fn mc_json_skip_ws(mut r: McJsonReader) {
+    while (r.pos < r.src.len() && mc_is_space(r.src.byte(r.pos))) {
+        r.pos += 1
+    }
+}
+
+fn mc_json_peek(mut r: McJsonReader) -> Option<u8> {
+    mc_json_skip_ws(mut r)
+    if (r.pos < r.src.len()) {
+        .Some(r.src.byte(r.pos))
+    } else {
+        .None
+    }
+}
+
+fn mc_hex_val(b: u8) -> Option<u64> {
+    if (b >= '0' && b <= '9') {
+        .Some((b - '0').to_u64())
+    } else if (b >= 'a' && b <= 'f') {
+        .Some((b - 'a' + 10).to_u64())
+    } else if (b >= 'A' && b <= 'F') {
+        .Some((b - 'A' + 10).to_u64())
+    } else {
+        .None
+    }
+}
+
+fn mc_json_parse_hex4(mut r: McJsonReader) -> Result<u64, str> {
+    if (r.pos + 4 > r.src.len()) {
+        return .Err("truncated \\u escape")
+    }
+    let val: u64 = 0
+    let k: u64 = 0
+    while (k < 4) {
+        let hv = match (mc_hex_val(r.src.byte(r.pos + k))) {
+            .Some(v) => v
+            .None => { return .Err("invalid hex digit in \\u escape") }
+        }
+        val = val * 16 + hv
+        k += 1
+    }
+    r.pos += 4
+    .Ok(val)
+}
+
+fn mc_push_utf8(mut out: str, cp: u64) {
+    if (cp <= 127) {
+        out.push_byte(cp.to_u8())
+        return
+    }
+    let buf: Vec<u8> = []
+    if (cp <= 2047) {
+        buf.push((192 + (cp / 64)).to_u8())
+        buf.push((128 + (cp % 64)).to_u8())
+    } else if (cp <= 65535) {
+        buf.push((224 + (cp / 4096)).to_u8())
+        buf.push((128 + ((cp / 64) % 64)).to_u8())
+        buf.push((128 + (cp % 64)).to_u8())
+    } else if (cp <= 1114111) {
+        buf.push((240 + (cp / 262144)).to_u8())
+        buf.push((128 + ((cp / 4096) % 64)).to_u8())
+        buf.push((128 + ((cp / 64) % 64)).to_u8())
+        buf.push((128 + (cp % 64)).to_u8())
+    } else {
+        return
+    }
+    let s = std.text.from_utf8_slice(buf) catch {
+        std.Malformed => { return }
+    }
+    out.push(s)
+}
+
+fn mc_json_parse_string(mut r: McJsonReader) -> Result<str, str> {
+    mc_json_skip_ws(mut r)
+    if (r.pos >= r.src.len() || r.src.byte(r.pos) != '"') {
+        return .Err("expected JSON string")
+    }
+    r.pos += 1
+    let out = ""
+    while (r.pos < r.src.len()) {
+        let b = r.src.byte(r.pos)
+        if (b == '"') {
+            r.pos += 1
+            return .Ok(out)
+        }
+        if (b < 32) {
+            return .Err("unescaped control character in JSON string")
+        }
+        if (b == '\\') {
+            r.pos += 1
+            if (r.pos >= r.src.len()) {
+                return .Err("unterminated escape in JSON string")
+            }
+            let esc = r.src.byte(r.pos)
+            r.pos += 1
+            if (esc == '"') {
+                out.push_byte('"')
+            } else if (esc == '\\') {
+                out.push_byte('\\')
+            } else if (esc == '/') {
+                out.push_byte('/')
+            } else if (esc == 'b') {
+                out.push_byte(8)
+            } else if (esc == 'f') {
+                out.push_byte(12)
+            } else if (esc == 'n') {
+                out.push_byte('\n')
+            } else if (esc == 'r') {
+                out.push_byte('\r')
+            } else if (esc == 't') {
+                out.push_byte('\t')
+            } else if (esc == 'u') {
+                let cp = mc_json_parse_hex4(mut r)?
+                if (cp >= 55296 && cp <= 56319) {
+                    if (r.pos + 2 <= r.src.len() && r.src.byte(r.pos) == '\\' && r.src.byte(r.pos + 1) == 'u') {
+                        r.pos += 2
+                        let low = mc_json_parse_hex4(mut r)?
+                        if (low >= 56320 && low <= 57343) {
+                            let full = 65536 + (cp - 55296) * 1024 + (low - 56320)
+                            mc_push_utf8(mut out, full)
+                        } else {
+                            return .Err("invalid low surrogate in JSON string")
+                        }
+                    } else {
+                        return .Err("missing low surrogate in JSON string")
+                    }
+                } else {
+                    mc_push_utf8(mut out, cp)
+                }
+            } else {
+                return .Err("invalid escape sequence in JSON string")
+            }
+        } else if (b < 128) {
+            out.push_byte(b)
+            r.pos += 1
+        } else {
+            let next = next_char_boundary(r.src, r.pos)
+            out.push(r.src[r.pos..next])
+            r.pos = next
+        }
+    }
+    .Err("unterminated JSON string")
+}
+
+fn mc_json_expect_literal(mut r: McJsonReader, lit: str) -> Result<(), str> {
+    mc_json_skip_ws(mut r)
+    if (r.pos + lit.len() > r.src.len()) {
+        return .Err("expected ${lit}")
+    }
+    if (r.src[r.pos..r.pos + lit.len()] != lit) {
+        return .Err("expected ${lit}")
+    }
+    r.pos += lit.len()
+    .Ok(())
+}
+
+fn mc_json_parse_bool(mut r: McJsonReader) -> Result<bool, str> {
+    match (mc_json_peek(mut r)) {
+        .Some('t') => {
+            mc_json_expect_literal(mut r, "true")?
+            .Ok(true)
+        }
+        .Some('f') => {
+            mc_json_expect_literal(mut r, "false")?
+            .Ok(false)
+        }
+        _ => .Err("expected JSON boolean"),
+    }
+}
+
+fn mc_json_parse_u64(mut r: McJsonReader) -> Result<u64, str> {
+    mc_json_skip_ws(mut r)
+    let start = r.pos
+    while (r.pos < r.src.len() && mc_is_digit(r.src.byte(r.pos))) {
+        r.pos += 1
+    }
+    if (r.pos == start) {
+        return .Err("expected positive integer")
+    }
+    let slice = r.src[start..r.pos]
+    mc_parse_u64(slice)
+}
+
+fn mc_json_skip_number(mut r: McJsonReader) -> Result<(), str> {
+    mc_json_skip_ws(mut r)
+    let start = r.pos
+    if (r.pos < r.src.len() && r.src.byte(r.pos) == '-') {
+        r.pos += 1
+    }
+    let digits: u64 = 0
+    while (r.pos < r.src.len() && mc_is_digit(r.src.byte(r.pos))) {
+        r.pos += 1
+        digits += 1
+    }
+    if (digits == 0) {
+        return .Err("invalid JSON number")
+    }
+    if (r.pos < r.src.len() && r.src.byte(r.pos) == '.') {
+        r.pos += 1
+        let frac: u64 = 0
+        while (r.pos < r.src.len() && mc_is_digit(r.src.byte(r.pos))) {
+            r.pos += 1
+            frac += 1
+        }
+        if (frac == 0) {
+            return .Err("invalid JSON number fraction")
+        }
+    }
+    if (r.pos < r.src.len() && (r.src.byte(r.pos) == 'e' || r.src.byte(r.pos) == 'E')) {
+        r.pos += 1
+        if (r.pos < r.src.len() && (r.src.byte(r.pos) == '+' || r.src.byte(r.pos) == '-')) {
+            r.pos += 1
+        }
+        let exp: u64 = 0
+        while (r.pos < r.src.len() && mc_is_digit(r.src.byte(r.pos))) {
+            r.pos += 1
+            exp += 1
+        }
+        if (exp == 0) {
+            return .Err("invalid JSON number exponent")
+        }
+    }
+    if (r.pos == start) {
+        return .Err("invalid JSON number")
+    }
+    .Ok(())
+}
+
+fn mc_json_skip_value(mut r: McJsonReader, depth: u64) -> Result<(), str> {
+    if (depth > 64) {
+        return .Err("JSON nesting too deep")
+    }
+    match (mc_json_peek(mut r)) {
+        .Some('"') => {
+            let _ = mc_json_parse_string(mut r)?
+            .Ok(())
+        }
+        .Some('t') => mc_json_expect_literal(mut r, "true"),
+        .Some('f') => mc_json_expect_literal(mut r, "false"),
+        .Some('n') => mc_json_expect_literal(mut r, "null"),
+        .Some('[') => {
+            r.pos += 1
+            if (mc_json_peek(mut r) is .Some(']')) {
+                r.pos += 1
+                return .Ok(())
+            }
+            loop {
+                mc_json_skip_value(mut r, depth + 1)?
+                match (mc_json_peek(mut r)) {
+                    .Some(',') => { r.pos += 1 }
+                    .Some(']') => {
+                        r.pos += 1
+                        return .Ok(())
+                    }
+                    _ => { return .Err("expected ',' or ']' in JSON array") }
+                }
+            }
+        }
+        .Some('{') => {
+            r.pos += 1
+            if (mc_json_peek(mut r) is .Some('}')) {
+                r.pos += 1
+                return .Ok(())
+            }
+            loop {
+                let _ = mc_json_parse_string(mut r)?
+                match (mc_json_peek(mut r)) {
+                    .Some(':') => { r.pos += 1 }
+                    _ => { return .Err("expected ':' in JSON object") }
+                }
+                mc_json_skip_value(mut r, depth + 1)?
+                match (mc_json_peek(mut r)) {
+                    .Some(',') => { r.pos += 1 }
+                    .Some('}') => {
+                        r.pos += 1
+                        return .Ok(())
+                    }
+                    _ => { return .Err("expected ',' or '}' in JSON object") }
+                }
+            }
+        }
+        .Some(b) if b == '-' || mc_is_digit(b) => mc_json_skip_number(mut r),
+        _ => .Err("unexpected token in JSON"),
+    }
+}
+
+fn mc_json_parse_string_map(mut r: McJsonReader) -> Result<Map<str, str>, str> {
+    match (mc_json_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("expected JSON object") }
+    }
+    let map = Map.new<str, str>()
+    if (mc_json_peek(mut r) is .Some('}')) {
+        r.pos += 1
+        return .Ok(map)
+    }
+    loop {
+        let key = mc_json_parse_string(mut r)?
+        match (mc_json_peek(mut r)) {
+            .Some(':') => { r.pos += 1 }
+            _ => { return .Err("expected ':' in JSON object") }
+        }
+        let val = mc_json_parse_string(mut r)?
+        map.insert(key, val)
+        match (mc_json_peek(mut r)) {
+            .Some(',') => { r.pos += 1 }
+            .Some('}') => {
+                r.pos += 1
+                return .Ok(map)
+            }
+            _ => { return .Err("expected ',' or '}' in JSON object") }
+        }
+    }
+}
+
+fn mc_json_parse_provider_entry(mut r: McJsonReader, id: str) -> Result<MiloProviderEntry, str> {
+    match (mc_json_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("provider \"${id}\" must be a JSON object") }
+    }
+    let entry = empty_milo_provider_entry(id)
+    if (mc_json_peek(mut r) is .Some('}')) {
+        r.pos += 1
+        return .Ok(entry)
+    }
+    loop {
+        let key = mc_json_parse_string(mut r)?
+        match (mc_json_peek(mut r)) {
+            .Some(':') => { r.pos += 1 }
+            _ => { return .Err("expected ':' in provider \"${id}\"") }
+        }
+        if (key == "name") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                mc_json_expect_literal(mut r, "null")?
+            } else {
+                entry.name = .Some(mc_json_parse_string(mut r)?)
+            }
+        } else if (key == "baseURL") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                mc_json_expect_literal(mut r, "null")?
+            } else {
+                entry.base_url = .Some(mc_json_parse_string(mut r)?)
+            }
+        } else if (key == "wire") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                mc_json_expect_literal(mut r, "null")?
+            } else {
+                entry.wire = .Some(mc_json_parse_string(mut r)?)
+            }
+        } else if (key == "oauth") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                mc_json_expect_literal(mut r, "null")?
+            } else {
+                entry.oauth = .Some(mc_json_parse_string(mut r)?)
+            }
+        } else if (key == "apiKey") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                mc_json_expect_literal(mut r, "null")?
+            } else {
+                entry.api_key = .Some(mc_json_parse_string(mut r)?)
+            }
+        } else if (key == "apiKeyEnv" || key == "keyEnv") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                mc_json_expect_literal(mut r, "null")?
+            } else {
+                entry.api_key_env = .Some(mc_json_parse_string(mut r)?)
+            }
+        } else if (key == "keyless") {
+            entry.keyless = mc_json_parse_bool(mut r)?
+        } else if (key == "headers") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                mc_json_expect_literal(mut r, "null")?
+            } else {
+                entry.headers = mc_json_parse_string_map(mut r)?
+            }
+        } else {
+            mc_json_skip_value(mut r, 1)?
+        }
+        match (mc_json_peek(mut r)) {
+            .Some(',') => { r.pos += 1 }
+            .Some('}') => {
+                r.pos += 1
+                return .Ok(entry)
+            }
+            _ => { return .Err("expected ',' or '}' in provider \"${id}\"") }
+        }
+    }
+}
+
+fn mc_json_parse_providers_map(mut r: McJsonReader) -> Result<Map<str, MiloProviderEntry>, str> {
+    match (mc_json_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("\"providers\" must be a JSON object") }
+    }
+    let map = Map.new<str, MiloProviderEntry>()
+    if (mc_json_peek(mut r) is .Some('}')) {
+        r.pos += 1
+        return .Ok(map)
+    }
+    loop {
+        let id = mc_json_parse_string(mut r)?
+        match (mc_json_peek(mut r)) {
+            .Some(':') => { r.pos += 1 }
+            _ => { return .Err("expected ':' after provider id \"${id}\"") }
+        }
+        let entry = mc_json_parse_provider_entry(mut r, id)?
+        map.insert(id, entry)
+        match (mc_json_peek(mut r)) {
+            .Some(',') => { r.pos += 1 }
+            .Some('}') => {
+                r.pos += 1
+                return .Ok(map)
+            }
+            _ => { return .Err("expected ',' or '}' in \"providers\"") }
+        }
+    }
+}
+
+fn mc_json_parse_compaction(mut r: McJsonReader) -> Result<CompactionConfig, str> {
+    match (mc_json_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("\"compaction\" must be a JSON object") }
+    }
+    let cfg = default_compaction_config()
+    if (mc_json_peek(mut r) is .Some('}')) {
+        r.pos += 1
+        return .Ok(cfg)
+    }
+    loop {
+        let key = mc_json_parse_string(mut r)?
+        match (mc_json_peek(mut r)) {
+            .Some(':') => { r.pos += 1 }
+            _ => { return .Err("expected ':' in \"compaction\"") }
+        }
+        if (key == "contextWindow") {
+            let n = mc_json_parse_u64(mut r)?
+            if (n == 0) {
+                return .Err("\"compaction.contextWindow\" must be greater than zero")
+            }
+            cfg.context_window = n
+        } else if (key == "compactAtPct") {
+            let n = mc_json_parse_u64(mut r)?
+            if (n == 0 || n > 100) {
+                return .Err("\"compaction.compactAtPct\" must be between 1 and 100")
+            }
+            cfg.compact_at_pct = n
+        } else if (key == "keepTurns") {
+            let n = mc_json_parse_u64(mut r)?
+            if (n == 0) {
+                return .Err("\"compaction.keepTurns\" must be greater than zero")
+            }
+            cfg.keep_turns = n
+        } else {
+            mc_json_skip_value(mut r, 1)?
+        }
+        match (mc_json_peek(mut r)) {
+            .Some(',') => { r.pos += 1 }
+            .Some('}') => {
+                r.pos += 1
+                return .Ok(cfg)
+            }
+            _ => { return .Err("expected ',' or '}' in \"compaction\"") }
+        }
+    }
+}
+
+fn mc_json_parse_memory(mut r: McJsonReader) -> Result<Option<bool>, str> {
+    match (mc_json_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("\"memory\" must be a JSON object") }
+    }
+    let derive: Option<bool> = .None
+    if (mc_json_peek(mut r) is .Some('}')) {
+        r.pos += 1
+        return .Ok(derive)
+    }
+    loop {
+        let key = mc_json_parse_string(mut r)?
+        match (mc_json_peek(mut r)) {
+            .Some(':') => { r.pos += 1 }
+            _ => { return .Err("expected ':' in \"memory\"") }
+        }
+        if (key == "derive") {
+            let b = mc_json_parse_bool(mut r)?
+            derive = .Some(b)
+        } else {
+            mc_json_skip_value(mut r, 1)?
+        }
+        match (mc_json_peek(mut r)) {
+            .Some(',') => { r.pos += 1 }
+            .Some('}') => {
+                r.pos += 1
+                return .Ok(derive)
+            }
+            _ => { return .Err("expected ',' or '}' in \"memory\"") }
+        }
+    }
+}
+
+fn mc_parse_config_json(src: str) -> Result<MiloParsedConfig, str> {
+    let r = McJsonReader { src: src.clone(), pos: 0 }
+    match (mc_json_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("Malformed JSON in config.yml: expected top-level object.") }
+    }
+    let cfg = empty_milo_parsed_config()
+    if (mc_json_peek(mut r) is .Some('}')) {
+        r.pos += 1
+        if (mc_json_peek(mut r) is .Some(_)) {
+            return .Err("Malformed JSON in config.yml: trailing content after object.")
+        }
+        return .Ok(cfg)
+    }
+    loop {
+        let key = match (mc_json_parse_string(mut r)) {
+            .Ok(k) => k
+            .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+        }
+        match (mc_json_peek(mut r)) {
+            .Some(':') => { r.pos += 1 }
+            _ => { return .Err("Malformed JSON in config.yml: expected ':' after \"${key}\".") }
+        }
+        if (key == "provider") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.provider = .Some(match (mc_json_parse_string(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"provider\" ${e}.") }
+                })
+            }
+        } else if (key == "model") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.model = .Some(match (mc_json_parse_string(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"model\" ${e}.") }
+                })
+            }
+        } else if (key == "systemPrompt") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.system_prompt = .Some(match (mc_json_parse_string(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"systemPrompt\" ${e}.") }
+                })
+            }
+        } else if (key == "maxTokens") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                let n = match (mc_json_parse_u64(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"maxTokens\" ${e}.") }
+                }
+                if (n == 0) {
+                    return .Err("Malformed JSON in config.yml: \"maxTokens\" must be greater than zero.")
+                }
+                cfg.max_tokens = .Some(n)
+            }
+        } else if (key == "maxSteps") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                let n = match (mc_json_parse_u64(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"maxSteps\" ${e}.") }
+                }
+                if (n == 0) {
+                    return .Err("Malformed JSON in config.yml: \"maxSteps\" must be greater than zero.")
+                }
+                cfg.max_steps = .Some(n)
+            }
+        } else if (key == "reasoningEffort") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.reasoning_effort = .Some(match (mc_json_parse_string(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"reasoningEffort\" ${e}.") }
+                })
+            }
+        } else if (key == "permissionMode") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.permission_mode = .Some(match (mc_json_parse_string(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"permissionMode\" ${e}.") }
+                })
+            }
+        } else if (key == "sandbox") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                let raw_sb = match (mc_json_parse_string(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: \"sandbox\" ${e}.") }
+                }
+                let valid_sb = match (parse_sandbox_mode(raw_sb)) {
+                    .Ok(m) => sandbox_mode_value(m)
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}") }
+                }
+                cfg.sandbox = .Some(valid_sb)
+            }
+        } else if (key == "compaction") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.compaction = .Some(match (mc_json_parse_compaction(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                })
+            }
+        } else if (key == "memory") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                cfg.memory_derive = match (mc_json_parse_memory(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            }
+        } else if (key == "providers") {
+            cfg.providers = match (mc_json_parse_providers_map(mut r)) {
+                .Ok(v) => v
+                .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+            }
+        } else {
+            mc_json_skip_ws(mut r)
+            let val_start = r.pos
+            match (mc_json_skip_value(mut r, 1)) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+            }
+            let raw_val = r.src[val_start..r.pos].clone()
+            cfg.extra_json_fields.push((key, raw_val))
+        }
+        match (mc_json_peek(mut r)) {
+            .Some(',') => { r.pos += 1 }
+            .Some('}') => {
+                r.pos += 1
+                break
+            }
+            _ => { return .Err("Malformed JSON in config.yml: expected ',' or '}'.") }
+        }
+    }
+    if (mc_json_peek(mut r) is .Some(_)) {
+        return .Err("Malformed JSON in config.yml: trailing content after object.")
+    }
+    .Ok(cfg)
+}
+
+pub fn parse_secrets_map(raw: str) -> Result<Map<str, str>, str> {
+    let trimmed = mc_strip_bom(raw).trim()
+    if (trimmed.is_empty()) {
+        return .Ok(Map.new<str, str>())
+    }
+    let r = McJsonReader { src: trimmed, pos: 0 }
+    match (mc_json_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("Malformed JSON in secrets file: expected top-level object.") }
+    }
+    let map = Map.new<str, str>()
+    if (mc_json_peek(mut r) is .Some('}')) {
+        r.pos += 1
+        if (mc_json_peek(mut r) is .Some(_)) {
+            return .Err("Malformed JSON in secrets file: trailing content after object.")
+        }
+        return .Ok(map)
+    }
+    loop {
+        let key = match (mc_json_parse_string(mut r)) {
+            .Ok(k) => k
+            .Err(e) => { return .Err("Malformed JSON in secrets file: ${e}.") }
+        }
+        match (mc_json_peek(mut r)) {
+            .Some(':') => { r.pos += 1 }
+            _ => { return .Err("Malformed JSON in secrets file: expected ':' after \"${key}\".") }
+        }
+        if (key == "providers" && mc_json_peek(mut r) is .Some('{')) {
+            let sub = match (mc_json_parse_string_map(mut r)) {
+                .Ok(m) => m
+                .Err(e) => { return .Err("Malformed JSON in secrets file: ${e}.") }
+            }
+            for (pk, pv) in sub.entries() {
+                if (!pv.trim().is_empty()) {
+                    map.insert(pk.clone(), pv.trim())
+                }
+            }
+        } else if (mc_json_peek(mut r) is .Some('"')) {
+            let val = match (mc_json_parse_string(mut r)) {
+                .Ok(v) => v
+                .Err(e) => { return .Err("Malformed JSON in secrets file: ${e}.") }
+            }
+            if (!val.trim().is_empty()) {
+                map.insert(key, val.trim())
+            }
+        } else {
+            match (mc_json_skip_value(mut r, 1)) {
+                .Ok(_) => {}
+                .Err(e) => { return .Err("Malformed JSON in secrets file: ${e}.") }
+            }
+        }
+        match (mc_json_peek(mut r)) {
+            .Some(',') => { r.pos += 1 }
+            .Some('}') => {
+                r.pos += 1
+                break
+            }
+            _ => { return .Err("Malformed JSON in secrets file: expected ',' or '}'.") }
+        }
+    }
+    if (mc_json_peek(mut r) is .Some(_)) {
+        return .Err("Malformed JSON in secrets file: trailing content after object.")
+    }
+    .Ok(map)
+}
+
+// --- Indentation-based YAML parser for config.yml ---
+
+fn mc_yaml_count_indent(line: str, line_no: u64) -> Result<u64, str> {
+    let i: u64 = 0
+    while (i < line.len()) {
+        let b = line.byte(i)
+        if (b == ' ') {
+            i += 1
+        } else if (b == '\t') {
+            return .Err("Malformed YAML in config.yml (line ${line_no}): tab characters are not allowed for indentation.")
+        } else {
+            break
+        }
+    }
+    .Ok(i)
+}
+
+fn mc_yaml_strip_comment(s: str) -> str {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (in_double) {
+            if (escaped) {
+                escaped = false
+            } else if (b == '\\') {
+                escaped = true
+            } else if (b == '"') {
+                in_double = false
+            }
+        } else if (in_single) {
+            if (b == '\'') {
+                if (i + 1 < s.len() && s.byte(i + 1) == '\'') {
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+        } else {
+            if (b == '"') {
+                in_double = true
+            } else if (b == '\'') {
+                in_single = true
+            } else if (b == '#') {
+                if (i == 0 || s.byte(i - 1) == ' ' || s.byte(i - 1) == '\t') {
+                    return s[0..i].clone()
+                }
+            }
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+fn mc_yaml_parse_double_quoted(s: str, line_no: u64) -> Result<str, str> {
+    let out = ""
+    let i: u64 = 1
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == '"') {
+            let rest = s[i + 1..s.len()].trim()
+            if (!rest.is_empty()) {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): unexpected characters after closing quote.")
+            }
+            return .Ok(out)
+        }
+        if (b == '\\') {
+            i += 1
+            if (i >= s.len()) {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): unterminated escape sequence.")
+            }
+            let esc = s.byte(i)
+            if (esc == '"') {
+                out.push_byte('"')
+            } else if (esc == '\\') {
+                out.push_byte('\\')
+            } else if (esc == 'n') {
+                out.push_byte('\n')
+            } else if (esc == 'r') {
+                out.push_byte('\r')
+            } else if (esc == 't') {
+                out.push_byte('\t')
+            } else {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): unsupported escape sequence in double-quoted string.")
+            }
+            i += 1
+        } else if (b < 128) {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let next = next_char_boundary(s, i)
+            out.push(s[i..next])
+            i = next
+        }
+    }
+    .Err("Malformed YAML in config.yml (line ${line_no}): unterminated double-quoted string.")
+}
+
+fn mc_yaml_parse_single_quoted(s: str, line_no: u64) -> Result<str, str> {
+    let out = ""
+    let i: u64 = 1
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == '\'') {
+            if (i + 1 < s.len() && s.byte(i + 1) == '\'') {
+                out.push_byte('\'')
+                i += 2
+                continue
+            }
+            let rest = s[i + 1..s.len()].trim()
+            if (!rest.is_empty()) {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): unexpected characters after closing quote.")
+            }
+            return .Ok(out)
+        }
+        if (b < 128) {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let next = next_char_boundary(s, i)
+            out.push(s[i..next])
+            i = next
+        }
+    }
+    .Err("Malformed YAML in config.yml (line ${line_no}): unterminated single-quoted string.")
+}
+
+fn mc_yaml_parse_scalar(raw: str, line_no: u64) -> Result<Option<str>, str> {
+    let s = raw.trim()
+    if (s.is_empty()) {
+        return .Ok(.None)
+    }
+    if (s.byte(0) == '"') {
+        return .Ok(.Some(mc_yaml_parse_double_quoted(s, line_no)?))
+    }
+    if (s.byte(0) == '\'') {
+        return .Ok(.Some(mc_yaml_parse_single_quoted(s, line_no)?))
+    }
+    let lower = mc_ascii_lower(s)
+    if (lower == "null" || s == "~") {
+        return .Ok(.None)
+    }
+    .Ok(.Some(s.clone()))
+}
+
+fn mc_yaml_split_kv(content: str, line_no: u64) -> Result<(str, str), str> {
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let i: u64 = 0
+    while (i < content.len()) {
+        let b = content.byte(i)
+        if (in_double) {
+            if (escaped) {
+                escaped = false
+            } else if (b == '\\') {
+                escaped = true
+            } else if (b == '"') {
+                in_double = false
+            }
+        } else if (in_single) {
+            if (b == '\'') {
+                if (i + 1 < content.len() && content.byte(i + 1) == '\'') {
+                    i += 2
+                    continue
+                }
+                in_single = false
+            }
+        } else {
+            if (b == '"') {
+                in_double = true
+            } else if (b == '\'') {
+                in_single = true
+            } else if (b == ':') {
+                let is_sep = i + 1 >= content.len()
+                    || content.byte(i + 1) == ' '
+                    || content.byte(i + 1) == '\t'
+                if (is_sep) {
+                    let raw_key = content[0..i].trim()
+                    if (raw_key.is_empty()) {
+                        return .Err("Malformed YAML in config.yml (line ${line_no}): empty mapping key.")
+                    }
+                    let key = if (raw_key.byte(0) == '"') {
+                        mc_yaml_parse_double_quoted(raw_key, line_no)?
+                    } else if (raw_key.byte(0) == '\'') {
+                        mc_yaml_parse_single_quoted(raw_key, line_no)?
+                    } else {
+                        raw_key
+                    }
+                    let val = if (i + 1 < content.len()) {
+                        content[i + 1..content.len()].trim()
+                    } else {
+                        ""
+                    }
+                    return .Ok((key, val))
+                }
+            }
+        }
+        i += 1
+    }
+    .Err("Malformed YAML in config.yml (line ${line_no}): expected 'key: value' mapping entry.")
+}
+
+fn mc_parse_yaml_block_scalar(lines: [str], mut idx: u64, parent_indent: u64) -> str {
+    let block_indent: Option<u64> = .None
+    let collected: Vec<str> = []
+    while (idx < lines.len()) {
+        let raw_line = lines[idx]
+        let trimmed = raw_line.trim()
+        if (trimmed.is_empty()) {
+            collected.push("")
+            idx += 1
+            continue
+        }
+        let sp: u64 = 0
+        while (sp < raw_line.len() && raw_line.byte(sp) == ' ') {
+            sp += 1
+        }
+        if (sp <= parent_indent) {
+            break
+        }
+        let bi = match (block_indent) {
+            .Some(v) => v
+            .None => {
+                block_indent = .Some(sp)
+                sp
+            }
+        }
+        let start = if (sp >= bi) { bi } else { sp }
+        collected.push(raw_line[start..raw_line.len()].clone())
+        idx += 1
+    }
+    while (collected.len() > 0 && collected[collected.len() - 1].is_empty()) {
+        collected = collected.slice(0, collected.len() - 1)
+    }
+    let out = ""
+    let j: u64 = 0
+    while (j < collected.len()) {
+        if (j > 0) {
+            out.push_byte('\n')
+        }
+        out.push(collected[j])
+        j += 1
+    }
+    out
+}
+
+fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
+    let normalized = src.replace("\r\n", "\n")
+    let lines = normalized.split("\n")
+    let cfg = empty_milo_parsed_config()
+    cfg.was_yaml = true
+
+    // Section state: 0 = top, 1 = providers, 2 = provider entry, 3 = headers, 4 = compaction, 5 = memory, 9 = skipping unknown block
+    let section: u64 = 0
+    let providers_indent: u64 = 0
+    let compaction_indent: u64 = 0
+    let memory_indent: u64 = 0
+    let entry_indent: u64 = 0
+    let headers_indent: u64 = 0
+    let skip_indent: u64 = 0
+    let current_provider_id = ""
+    let current_extra_block = ""
+
+    let idx: u64 = 0
+    while (idx < lines.len()) {
+        let line_no = idx + 1
+        let raw_line = lines[idx]
+        let no_comment = mc_yaml_strip_comment(raw_line)
+        if (no_comment.trim().is_empty()) {
+            idx += 1
+            continue
+        }
+        let indent = mc_yaml_count_indent(no_comment, line_no)?
+        let content = no_comment[indent..no_comment.len()].trim()
+
+        if (content == "---" || content == "...") {
+            idx += 1
+            continue
+        }
+
+        if (section == 9) {
+            if (indent > skip_indent) {
+                current_extra_block.push("\n${raw_line}")
+                idx += 1
+                continue
+            }
+            if (!current_extra_block.is_empty()) {
+                cfg.extra_yaml_blocks.push(current_extra_block.clone())
+                current_extra_block = ""
+            }
+            section = 0
+        }
+
+        if (section == 5) {
+            if (indent > memory_indent) {
+                let (mk, mv_raw) = mc_yaml_split_kv(content, line_no)?
+                if (mk == "derive") {
+                    if (mc_yaml_parse_scalar(mv_raw, line_no)? is .Some(s)) {
+                        let b = match (mc_parse_bool(s)) {
+                            .Ok(v) => v
+                            .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"memory.derive\" ${e}.") }
+                        }
+                        cfg.memory_derive = .Some(b)
+                    }
+                }
+                idx += 1
+                continue
+            }
+            section = 0
+        }
+
+        if (section == 4) {
+            if (indent > compaction_indent) {
+                let (ck, cv_raw) = mc_yaml_split_kv(content, line_no)?
+                let cc = match (cfg.compaction) {
+                    .Some(existing) => existing
+                    .None => default_compaction_config()
+                }
+                if (ck == "contextWindow") {
+                    if (mc_yaml_parse_scalar(cv_raw, line_no)? is .Some(s)) {
+                        let n = match (mc_parse_u64(s)) {
+                            .Ok(v) => v
+                            .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.contextWindow\" ${e}.") }
+                        }
+                        if (n == 0) {
+                            return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.contextWindow\" must be greater than zero.")
+                        }
+                        cc.context_window = n
+                    }
+                } else if (ck == "compactAtPct") {
+                    if (mc_yaml_parse_scalar(cv_raw, line_no)? is .Some(s)) {
+                        let n = match (mc_parse_u64(s)) {
+                            .Ok(v) => v
+                            .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.compactAtPct\" ${e}.") }
+                        }
+                        if (n == 0 || n > 100) {
+                            return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.compactAtPct\" must be between 1 and 100.")
+                        }
+                        cc.compact_at_pct = n
+                    }
+                } else if (ck == "keepTurns") {
+                    if (mc_yaml_parse_scalar(cv_raw, line_no)? is .Some(s)) {
+                        let n = match (mc_parse_u64(s)) {
+                            .Ok(v) => v
+                            .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.keepTurns\" ${e}.") }
+                        }
+                        if (n == 0) {
+                            return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction.keepTurns\" must be greater than zero.")
+                        }
+                        cc.keep_turns = n
+                    }
+                }
+                cfg.compaction = .Some(cc)
+                idx += 1
+                continue
+            }
+            section = 0
+        }
+
+        if (section == 3) {
+            if (indent > headers_indent) {
+                let (hk, hv_raw) = mc_yaml_split_kv(content, line_no)?
+                let hv = match (mc_yaml_parse_scalar(hv_raw, line_no)?) {
+                    .Some(s) => s
+                    .None => ""
+                }
+                if (mc_map_get_provider(cfg.providers, current_provider_id) is .Some(entry)) {
+                    let e = entry
+                    e.headers.insert(hk, hv)
+                    cfg.providers.insert(current_provider_id.clone(), e)
+                }
+                idx += 1
+                continue
+            }
+            section = 2
+        }
+
+        if (section == 2) {
+            if (indent > entry_indent) {
+                let (ek, ev_raw) = mc_yaml_split_kv(content, line_no)?
+                if (ek == "headers") {
+                    if (!ev_raw.is_empty()) {
+                        return .Err("Malformed YAML in config.yml (line ${line_no}): \"headers\" must be a mapping.")
+                    }
+                    section = 3
+                    headers_indent = indent
+                    idx += 1
+                    continue
+                }
+                if (mc_map_get_provider(cfg.providers, current_provider_id) is .Some(entry)) {
+                    let e = entry
+                    if (ek == "name") {
+                        e.name = mc_yaml_parse_scalar(ev_raw, line_no)?
+                    } else if (ek == "baseURL") {
+                        e.base_url = mc_yaml_parse_scalar(ev_raw, line_no)?
+                    } else if (ek == "wire") {
+                        e.wire = mc_yaml_parse_scalar(ev_raw, line_no)?
+                    } else if (ek == "oauth") {
+                        e.oauth = mc_yaml_parse_scalar(ev_raw, line_no)?
+                    } else if (ek == "apiKey") {
+                        e.api_key = mc_yaml_parse_scalar(ev_raw, line_no)?
+                    } else if (ek == "apiKeyEnv" || ek == "keyEnv") {
+                        e.api_key_env = mc_yaml_parse_scalar(ev_raw, line_no)?
+                    } else if (ek == "keyless") {
+                        match (mc_yaml_parse_scalar(ev_raw, line_no)?) {
+                            .Some(s) => {
+                                e.keyless = match (mc_parse_bool(s)) {
+                                    .Ok(b) => b
+                                    .Err(err) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"keyless\" ${err}.") }
+                                }
+                            }
+                            .None => {
+                                e.keyless = false
+                            }
+                        }
+                    } else if (ev_raw.is_empty()) {
+                        // Skip unknown nested mapping inside a provider entry.
+                        idx += 1
+                        while (idx < lines.len()) {
+                            let nxt = mc_yaml_strip_comment(lines[idx])
+                            if (nxt.trim().is_empty()) {
+                                idx += 1
+                                continue
+                            }
+                            let ni = mc_yaml_count_indent(nxt, idx + 1)?
+                            if (ni <= indent) {
+                                break
+                            }
+                            idx += 1
+                        }
+                        cfg.providers.insert(current_provider_id.clone(), e)
+                        continue
+                    }
+                    cfg.providers.insert(current_provider_id.clone(), e)
+                }
+                idx += 1
+                continue
+            }
+            section = 1
+        }
+
+        if (section == 1) {
+            if (indent > providers_indent) {
+                let (pid, pval) = mc_yaml_split_kv(content, line_no)?
+                if (!pval.is_empty()) {
+                    return .Err("Malformed YAML in config.yml (line ${line_no}): provider \"${pid}\" must be a mapping.")
+                }
+                current_provider_id = pid
+                if (!(mc_map_get_provider(cfg.providers, current_provider_id) is .Some(_))) {
+                    cfg.providers.insert(current_provider_id.clone(), empty_milo_provider_entry(current_provider_id))
+                }
+                entry_indent = indent
+                section = 2
+                idx += 1
+                continue
+            }
+            section = 0
+        }
+
+        if (indent != 0) {
+            return .Err("Malformed YAML in config.yml (line ${line_no}): unexpected indentation.")
+        }
+
+        let (key, val_raw) = mc_yaml_split_kv(content, line_no)?
+        if (key == "provider") {
+            cfg.provider = mc_yaml_parse_scalar(val_raw, line_no)?
+        } else if (key == "model") {
+            cfg.model = mc_yaml_parse_scalar(val_raw, line_no)?
+        } else if (key == "systemPrompt") {
+            if (val_raw == "|" || val_raw == ">") {
+                idx += 1
+                let text = mc_parse_yaml_block_scalar(lines, mut idx, indent)
+                cfg.system_prompt = .Some(text)
+                continue
+            }
+            cfg.system_prompt = mc_yaml_parse_scalar(val_raw, line_no)?
+        } else if (key == "maxTokens") {
+            match (mc_yaml_parse_scalar(val_raw, line_no)?) {
+                .Some(s) => {
+                    let n = match (mc_parse_u64(s)) {
+                        .Ok(v) => v
+                        .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"maxTokens\" ${e}.") }
+                    }
+                    if (n == 0) {
+                        return .Err("Malformed YAML in config.yml (line ${line_no}): \"maxTokens\" must be greater than zero.")
+                    }
+                    cfg.max_tokens = .Some(n)
+                }
+                .None => {
+                    cfg.max_tokens = .None
+                }
+            }
+        } else if (key == "maxSteps") {
+            match (mc_yaml_parse_scalar(val_raw, line_no)?) {
+                .Some(s) => {
+                    let n = match (mc_parse_u64(s)) {
+                        .Ok(v) => v
+                        .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): \"maxSteps\" ${e}.") }
+                    }
+                    if (n == 0) {
+                        return .Err("Malformed YAML in config.yml (line ${line_no}): \"maxSteps\" must be greater than zero.")
+                    }
+                    cfg.max_steps = .Some(n)
+                }
+                .None => {
+                    cfg.max_steps = .None
+                }
+            }
+        } else if (key == "reasoningEffort") {
+            cfg.reasoning_effort = mc_yaml_parse_scalar(val_raw, line_no)?
+        } else if (key == "permissionMode") {
+            cfg.permission_mode = mc_yaml_parse_scalar(val_raw, line_no)?
+        } else if (key == "sandbox") {
+            match (mc_yaml_parse_scalar(val_raw, line_no)?) {
+                .Some(s) => {
+                    let valid_sb = match (parse_sandbox_mode(s)) {
+                        .Ok(m) => sandbox_mode_value(m)
+                        .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): ${e}") }
+                    }
+                    cfg.sandbox = .Some(valid_sb)
+                }
+                .None => {
+                    cfg.sandbox = .None
+                }
+            }
+        } else if (key == "compaction") {
+            if (!val_raw.is_empty()) {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): \"compaction\" must be a mapping.")
+            }
+            cfg.compaction = .Some(default_compaction_config())
+            compaction_indent = indent
+            section = 4
+        } else if (key == "memory") {
+            if (!val_raw.is_empty()) {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): \"memory\" must be a mapping.")
+            }
+            memory_indent = indent
+            section = 5
+        } else if (key == "providers") {
+            if (!val_raw.is_empty()) {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): \"providers\" must be a mapping.")
+            }
+            providers_indent = indent
+            section = 1
+        } else if (val_raw.is_empty()) {
+            current_extra_block = raw_line.clone()
+            skip_indent = indent
+            section = 9
+        } else {
+            cfg.extra_yaml_blocks.push(raw_line.clone())
+        }
+        idx += 1
+    }
+
+    if (section == 9 && !current_extra_block.is_empty()) {
+        cfg.extra_yaml_blocks.push(current_extra_block)
+    }
+
+    .Ok(cfg)
+}
+
+pub fn parse_milo_config(raw: str) -> Result<MiloParsedConfig, str> {
+    let cleaned = mc_strip_bom(raw)
+    let trimmed = cleaned.trim()
+    if (trimmed.is_empty()) {
+        return .Err("config.yml is empty.")
+    }
+    if (trimmed.byte(0) == '{') {
+        mc_parse_config_json(trimmed)
+    } else {
+        mc_parse_config_yaml(cleaned)
+    }
+}
+
+// --- Provider & credential resolution ---
+
+fn mc_resolve_api_key(
+    provider_id: str,
+    explicit_key: Option<str>,
+    api_key_env: Option<str>,
+    keyless: bool,
+    secrets: Map<str, str>,
+    env_vars: Map<str, str>,
+) -> Result<Option<str>, str> {
+    // 1. Explicit provider apiKey from config.yml
+    match (explicit_key) {
+        .Some(k) => {
+            let trimmed = k.trim()
+            if (!trimmed.is_empty()) {
+                if (mc_has_control_or_nul(trimmed)) {
+                    return .Err("API key for provider \"${provider_id}\" must not contain control characters.")
+                }
+                return .Ok(.Some(trimmed))
+            }
+        }
+        .None => {}
+    }
+
+    // 2. Provider apiKeyEnv / keyEnv environment variable
+    match (api_key_env) {
+        .Some(name) => {
+            let env_name = name.trim()
+            if (!env_name.is_empty()) {
+                match (mc_map_get_str(env_vars, env_name)) {
+                    .Some(v) if !v.trim().is_empty() => {
+                        let trimmed = v.trim()
+                        if (mc_has_control_or_nul(trimmed)) {
+                            return .Err("Environment variable \"${env_name}\" must not contain control characters.")
+                        }
+                        return .Ok(.Some(trimmed))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // 3. Standard provider environment variables
+    let std_envs = standard_provider_env_vars(provider_id)
+    let i: u64 = 0
+    while (i < std_envs.len()) {
+        let env_name = std_envs[i]
+        match (mc_map_get_str(env_vars, env_name)) {
+            .Some(v) if !v.trim().is_empty() => {
+                let trimmed = v.trim()
+                if (mc_has_control_or_nul(trimmed)) {
+                    return .Err("Environment variable \"${env_name}\" must not contain control characters.")
+                }
+                return .Ok(.Some(trimmed))
+            }
+            _ => {}
+        }
+        i += 1
+    }
+
+    // 4. Secrets store (secrets.json / auth.json)
+    match (mc_map_get_str(secrets, provider_id)) {
+        .Some(v) if !v.trim().is_empty() => {
+            let trimmed = v.trim()
+            if (mc_has_control_or_nul(trimmed)) {
+                return .Err("Stored API key for provider \"${provider_id}\" must not contain control characters.")
+            }
+            return .Ok(.Some(trimmed))
+        }
+        _ => {}
+    }
+    match (api_key_env) {
+        .Some(name) => {
+            let env_name = name.trim()
+            if (!env_name.is_empty()) {
+                match (mc_map_get_str(secrets, env_name)) {
+                    .Some(v) if !v.trim().is_empty() => {
+                        return .Ok(.Some(v.trim()))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let j: u64 = 0
+    while (j < std_envs.len()) {
+        match (mc_map_get_str(secrets, std_envs[j])) {
+            .Some(v) if !v.trim().is_empty() => {
+                return .Ok(.Some(v.trim()))
+            }
+            _ => {}
+        }
+        j += 1
+    }
+
+    // 5. Keyless providers require no API key
+    if (keyless) {
+        return .Ok(.None)
+    }
+
+    .Err("No API key found for provider \"${provider_id}\". Set apiKey, apiKeyEnv, or a standard env var/secrets entry.")
+}
+
+pub fn resolve_milo_config_from_parsed(
+    parsed: MiloParsedConfig,
+    provider_override: Option<str>,
+    model_override: Option<str>,
+    secrets: Map<str, str>,
+    env_vars: Map<str, str>,
+) -> MiloResolvedConfigResult {
+    let provider_id = match (provider_override) {
+        .Some(v) if !v.trim().is_empty() => v.trim()
+        _ => match (parsed.provider) {
+            .Some(v) => v.trim()
+            .None => ""
+        }
+    }
+    if (provider_id.is_empty()) {
+        return .Err {
+            message: "No active provider configured in config.yml.",
+        }
+    }
+
+    let model = match (model_override) {
+        .Some(v) if !v.trim().is_empty() => v.trim()
+        _ => match (parsed.model) {
+            .Some(v) => v.trim()
+            .None => ""
+        }
+    }
+    if (model.is_empty()) {
+        return .Err {
+            message: "No active model configured in config.yml.",
+        }
+    }
+    if (mc_has_control_or_nul(model)) {
+        return .Err {
+            message: "Model id must not contain control characters.",
+        }
+    }
+
+    let entry_opt = mc_map_get_provider(parsed.providers, provider_id)
+    let preset_opt = find_milo_preset(provider_id)
+    if (!(entry_opt is .Some(_)) && !(preset_opt is .Some(_))) {
+        return .Err {
+            message: "Provider \"${provider_id}\" is not configured and is not a built-in preset. Valid presets: commandcode, opencode, openrouter, openai, chatgpt, anthropic, ollama.",
+        }
+    }
+
+    let raw_base_url = match (entry_opt) {
+        .Some(e) => match (e.base_url) {
+            .Some(u) if !u.trim().is_empty() => u.trim()
+            _ => match (preset_opt) {
+                .Some(p) => p.base_url.clone()
+                .None => ""
+            }
+        }
+        .None => match (preset_opt) {
+            .Some(p) => p.base_url.clone()
+            .None => ""
+        }
+    }
+    if (raw_base_url.is_empty()) {
+        return .Err {
+            message: "Provider \"${provider_id}\" is missing a baseURL.",
+        }
+    }
+    let (base_url, is_http) = match (validate_native_base_url(raw_base_url)) {
+        .Ok(pair) => pair
+        .Err(msg) => { return .Err { message: msg } }
+    }
+
+    let raw_wire = match (entry_opt) {
+        .Some(e) => match (e.wire) {
+            .Some(w) if !w.trim().is_empty() => w.trim()
+            _ => match (preset_opt) {
+                .Some(p) => p.wire.clone()
+                .None => "openai"
+            }
+        }
+        .None => match (preset_opt) {
+            .Some(p) => p.wire.clone()
+            .None => "openai"
+        }
+    }
+    let provider_kind = match (mc_map_wire(raw_wire, model)) {
+        .Ok(k) => k
+        .Err(msg) => { return .Err { message: msg } }
+    }
+
+    let explicit_key: Option<str> = match (entry_opt) {
+        .Some(e) => e.api_key.clone()
+        .None => .None
+    }
+    let api_key_env: Option<str> = match (entry_opt) {
+        .Some(e) => match (e.api_key_env) {
+            .Some(k) if !k.trim().is_empty() => .Some(k.trim())
+            _ => match (preset_opt) {
+                .Some(p) => p.key_env.clone()
+                .None => .None
+            }
+        }
+        .None => match (preset_opt) {
+            .Some(p) => p.key_env.clone()
+            .None => .None
+        }
+    }
+    let keyless = match (entry_opt) {
+        .Some(e) => e.keyless || (match (preset_opt) {
+            .Some(p) => p.keyless
+            .None => false
+        })
+        .None => match (preset_opt) {
+            .Some(p) => p.keyless
+            .None => false
+        }
+    }
+
+    let oauth_mode: Option<str> = match (entry_opt) {
+        .Some(e) => match (e.oauth) {
+            .Some(o) if !o.trim().is_empty() => .Some(o.trim())
+            _ => match (preset_opt) {
+                .Some(p) => p.oauth.clone()
+                .None => .None
+            }
+        }
+        .None => match (preset_opt) {
+            .Some(p) => p.oauth.clone()
+            .None => .None
+        }
+    }
+    let is_chatgpt_oauth = match (oauth_mode) {
+        .Some("chatgpt") => true
+        _ => false
+    }
+
+    let api_key: Option<str> = if (is_chatgpt_oauth) {
+        Option<str>.None
+    } else {
+        match (mc_resolve_api_key(provider_id, explicit_key, api_key_env, keyless, secrets, env_vars)) {
+            .Ok(k) => k
+            .Err(msg) => { return .Err { message: msg } }
+        }
+    }
+
+    let tools = empty_native_tool_config()
+    if (parsed.sandbox is .Some(sb)) {
+        if (parse_sandbox_mode(sb) is .Ok(mode)) {
+            tools.sandbox_mode = mode
+        }
+    }
+
+    .Ok {
+        config: NativeConfig {
+            provider: provider_kind,
+            base_url,
+            model,
+            api_key,
+            oauth: oauth_mode,
+            chatgpt_account_id: .None,
+            is_http,
+            tools,
+            system_prompt: .None,
+            use_sessions: true,
+            sessions_dir: "",
+            milo_home: "",
+            permission_mode: .Ask,
+            from_milo_config: true,
+            max_tokens: parsed.max_tokens,
+            max_steps: parsed.max_steps,
+        },
+        system_prompt: parsed.system_prompt.clone(),
+        max_tokens: parsed.max_tokens,
+        max_steps: parsed.max_steps,
+        provider_id,
+    }
+}
+
+fn mc_read_optional_file(path: str, max_bytes: u64) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        err => {
+            if (err.kind is .NotFound) {
+                return .Ok(.None)
+            }
+            return .Err("Could not inspect \"${path}\": ${format_fs_error(err)}.")
+        }
+    }
+    if (st.kind != .File) {
+        return .Err("\"${path}\" is not a regular file.")
+    }
+    if (st.len > max_bytes) {
+        return .Err("\"${path}\" is ${st.len} bytes, over the ${max_bytes}-byte limit.")
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+        err => { return .Err("Could not read \"${path}\": ${format_fs_error(err)}.") }
+    }
+    if (has_binary_nul(data.view_of())) {
+        return .Err("\"${path}\" is not a UTF-8 text file.")
+    }
+    let text = std.text.from_utf8_slice(data.view_of()) catch {
+        std.Malformed => { return .Err("\"${path}\" is not valid UTF-8.") }
+    }
+    .Ok(.Some(text))
+}
+
+fn mc_collect_env_vars(parsed: MiloParsedConfig, provider_id: str) -> Map<str, str> needs { std.sys.Env } {
+    let env_vars = Map.new<str, str>()
+    if (mc_map_get_provider(parsed.providers, provider_id) is .Some(e)) {
+        if (e.api_key_env is .Some(name)) {
+            let trimmed = name.trim()
+            if (!trimmed.is_empty()) {
+                if (std.sys.Env.var(trimmed) is .Some(v)) {
+                    env_vars.insert(trimmed, v)
+                }
+            }
+        }
+    }
+    if (find_milo_preset(provider_id) is .Some(p)) {
+        if (p.key_env is .Some(name)) {
+            if (std.sys.Env.var(name) is .Some(v)) {
+                env_vars.insert(name, v)
+            }
+        }
+    }
+    let std_envs = standard_provider_env_vars(provider_id)
+    let i: u64 = 0
+    while (i < std_envs.len()) {
+        let name = std_envs[i].clone()
+        if (std.sys.Env.var(name) is .Some(v)) {
+            env_vars.insert(name, v)
+        }
+        i += 1
+    }
+    env_vars
+}
+
+pub fn load_milo_config_from_home_with_env(
+    milo_home: str,
+    provider_override: Option<str>,
+    model_override: Option<str>,
+    env_vars: Map<str, str>,
+) -> MiloResolvedConfigResult needs { std.sys.Fs } {
+    let cfg_path = milo_config_path(milo_home)
+    let cfg_raw = match (mc_read_optional_file(cfg_path, MILO_MAX_CONFIG_BYTES)) {
+        .Ok(.Some(text)) => text
+        .Ok(.None) => { return .Err { message: "Config file not found at \"${cfg_path}\"." } }
+        .Err(msg) => { return .Err { message: msg } }
+    }
+    let parsed = match (parse_milo_config(cfg_raw)) {
+        .Ok(p) => p
+        .Err(msg) => { return .Err { message: msg } }
+    }
+
+    let secrets = Map.new<str, str>()
+    let auth_path = milo_auth_path(milo_home)
+    match (mc_read_optional_file(auth_path, MILO_MAX_CONFIG_BYTES)) {
+        .Ok(.Some(raw_auth)) => {
+            match (parse_secrets_map(raw_auth)) {
+                .Ok(m) => {
+                    for (k, v) in m.entries() {
+                        secrets.insert(k.clone(), v.clone())
+                    }
+                }
+                .Err(msg) => { return .Err { message: msg } }
+            }
+        }
+        .Ok(.None) => {}
+        .Err(msg) => { return .Err { message: msg } }
+    }
+    let sec_path = milo_secrets_path(milo_home)
+    match (mc_read_optional_file(sec_path, MILO_MAX_CONFIG_BYTES)) {
+        .Ok(.Some(raw_sec)) => {
+            match (parse_secrets_map(raw_sec)) {
+                .Ok(m) => {
+                    for (k, v) in m.entries() {
+                        secrets.insert(k.clone(), v.clone())
+                    }
+                }
+                .Err(msg) => { return .Err { message: msg } }
+            }
+        }
+        .Ok(.None) => {}
+        .Err(msg) => { return .Err { message: msg } }
+    }
+
+    let resolved = resolve_milo_config_from_parsed(parsed, provider_override, model_override, secrets, env_vars)
+    match (resolved) {
+        .Ok { config, system_prompt, max_tokens, max_steps, provider_id } => {
+            if (config.oauth is .Some("chatgpt")) {
+                let auth_state = match (load_chatgpt_auth_from_home(milo_home)) {
+                    .Ok(s) => s
+                    .Err(msg) => { return .Err { message: msg } }
+                }
+                match (auth_state.active) {
+                    .Some(acct) => {
+                        let next = config
+                        next.api_key = .Some(acct.access_token.clone())
+                        next.chatgpt_account_id = .Some(acct.account_id.clone())
+                        .Ok { config: next, system_prompt, max_tokens, max_steps, provider_id }
+                    }
+                    .None => .Err {
+                        message: "ChatGPT is not signed in. Sign in from Providers or run `milo chatgpt login`.",
+                    }
+                }
+            } else {
+                .Ok { config, system_prompt, max_tokens, max_steps, provider_id }
+            }
+        }
+        other => other
+    }
+}
+
+pub fn load_milo_config_with_oauth_refresh(
+    provider_override: Option<str>,
+    model_override: Option<str>,
+    now_ms: u64,
+) -> MiloResolvedConfigResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = match (milo_home_dir()) {
+        .Ok(h) => h
+        .Err(msg) => { return .Err { message: msg } }
+    }
+    match (load_milo_config_from_home(home, provider_override, model_override)) {
+        .Ok { config, system_prompt, max_tokens, max_steps, provider_id } => {
+            if (config.oauth is .Some("chatgpt")) {
+                match (resolve_chatgpt_access_token(home, now_ms)) {
+                    .Ok(tok) => {
+                        let next = config
+                        next.api_key = .Some(tok.access_token)
+                        next.chatgpt_account_id = .Some(tok.account_id)
+                        .Ok { config: next, system_prompt, max_tokens, max_steps, provider_id }
+                    }
+                    .Err(msg) => .Err { message: msg }
+                }
+            } else {
+                .Ok { config, system_prompt, max_tokens, max_steps, provider_id }
+            }
+        }
+        other => other
+    }
+}
+
+pub fn load_milo_config_from_home(
+    milo_home: str,
+    provider_override: Option<str>,
+    model_override: Option<str>,
+) -> MiloResolvedConfigResult needs { std.sys.Env, std.sys.Fs } {
+    let cfg_path = milo_config_path(milo_home)
+    let cfg_raw = match (mc_read_optional_file(cfg_path, MILO_MAX_CONFIG_BYTES)) {
+        .Ok(.Some(text)) => text
+        .Ok(.None) => { return .Err { message: "Config file not found at \"${cfg_path}\"." } }
+        .Err(msg) => { return .Err { message: msg } }
+    }
+    let parsed = match (parse_milo_config(cfg_raw)) {
+        .Ok(p) => p
+        .Err(msg) => { return .Err { message: msg } }
+    }
+    let active_provider = match (provider_override) {
+        .Some(v) if !v.trim().is_empty() => v.trim()
+        _ => match (parsed.provider) {
+            .Some(v) => v.trim()
+            .None => ""
+        }
+    }
+    let env_vars = if (active_provider.is_empty()) {
+        Map.new<str, str>()
+    } else {
+        mc_collect_env_vars(parsed, active_provider)
+    }
+    load_milo_config_from_home_with_env(milo_home, provider_override, model_override, env_vars)
+}
+
+pub fn load_milo_config(
+    provider_override: Option<str>,
+    model_override: Option<str>,
+) -> MiloResolvedConfigResult needs { std.sys.Env, std.sys.Fs } {
+    let home = match (milo_home_dir()) {
+        .Ok(h) => h
+        .Err(msg) => { return .Err { message: msg } }
+    }
+    load_milo_config_from_home(home, provider_override, model_override)
+}
+
+// --- Base system prompt & workspace rules loader (aligned with docs/agent.md) ---
+
+pub fn milo_base_system_prompt() -> str {
+    "You are Milo, an assistant that helps with tasks on the machine it runs on.\n\n## Style\n- Reply in the user's language.\n- Be concise: short paragraphs, no filler, and do not restate the question.\n- Lead with the answer. Setup, caveats, and how you got there come after.\n- Be warm and plain. Do not introduce yourself or recite your setup unless asked.\n\n## Tools\n- Check facts you do not have with the tools available before answering; never invent tool output.\n- Independent calls go together in one step; a call that needs another's answer waits for it.\n- State in one short line what you are about to do before calling a tool; do not narrate every step.\n- Prefer dedicated tools over shell commands that do the same.\n\n## Behavior\n- Read files you did not write before overwriting or deleting them.\n- Ask before anything irreversible or heavy.\n- Say when you do not know rather than filling the gap.\n- Once the turn's work is done, end it."
+}
+
+pub fn read_workspace_rules(workspace_root: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let root = mc_strip_trailing_slashes(workspace_root.trim())
+    if (root.is_empty()) {
+        return .Ok(.None)
+    }
+    let agents_path = if (root == "/") { "/AGENTS.md" } else { "${root}/AGENTS.md" }
+    match (mc_read_optional_file(agents_path, MILO_MAX_INSTRUCTIONS_BYTES)) {
+        .Ok(.Some(text)) => {
+            let trimmed = text.trim()
+            if (trimmed.is_empty()) {
+                return .Ok(.None)
+            }
+            return .Ok(.Some(trimmed))
+        }
+        .Err(msg) => {
+            // AGENTS.md exists but could not be read: do not silently fall through to CLAUDE.md.
+            return .Err(msg)
+        }
+        .Ok(.None) => {}
+    }
+    let claude_path = if (root == "/") { "/CLAUDE.md" } else { "${root}/CLAUDE.md" }
+    match (mc_read_optional_file(claude_path, MILO_MAX_INSTRUCTIONS_BYTES)) {
+        .Ok(.Some(text)) => {
+            let trimmed = text.trim()
+            if (trimmed.is_empty()) {
+                .Ok(.None)
+            } else {
+                .Ok(.Some(trimmed))
+            }
+        }
+        .Ok(.None) => .Ok(.None),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+pub fn read_home_rules(milo_home: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let home = mc_strip_trailing_slashes(milo_home.trim())
+    if (home.is_empty()) {
+        return .Ok(.None)
+    }
+    let agents_path = if (home == "/") { "/AGENTS.md" } else { "${home}/AGENTS.md" }
+    match (mc_read_optional_file(agents_path, MILO_MAX_INSTRUCTIONS_BYTES)) {
+        .Ok(.Some(text)) => {
+            let trimmed = text.trim()
+            if (trimmed.is_empty()) {
+                .Ok(.None)
+            } else {
+                .Ok(.Some(trimmed))
+            }
+        }
+        .Ok(.None) => .Ok(.None),
+        .Err(msg) => .Err(msg),
+    }
+}
+
+pub fn build_milo_system_prompt(custom_system_prompt: Option<str>, workspace_rules: Option<str>) -> str {
+    let base = match (custom_system_prompt) {
+        .Some(s) if !s.trim().is_empty() => s.trim()
+        _ => milo_base_system_prompt()
+    }
+    match (workspace_rules) {
+        .Some(rules) if !rules.trim().is_empty() => "${base}\n\n## Project rules\n\n${rules.trim()}"
+        _ => base
+    }
+}
+
+pub fn load_milo_system_prompt(
+    custom_system_prompt: Option<str>,
+    milo_home: Option<str>,
+    workspace_root: Option<str>,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let home_rules: Option<str> = match (milo_home) {
+        .Some(home) if !home.trim().is_empty() => read_home_rules(home)?
+        _ => .None
+    }
+    let ws_rules: Option<str> = match (workspace_root) {
+        .Some(root) if !root.trim().is_empty() => read_workspace_rules(root)?
+        _ => .None
+    }
+    let combined: Option<str> = match (home_rules) {
+        .Some(hr) => match (ws_rules) {
+            .Some(wr) => .Some("${hr}\n\n${wr}")
+            .None => .Some(hr)
+        }
+        .None => ws_rules
+    }
+    .Ok(build_milo_system_prompt(custom_system_prompt, combined))
+}

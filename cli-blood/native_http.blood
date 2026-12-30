@@ -1,0 +1,1044 @@
+namespace milo_blood
+
+pub const HTTP_MAX_HEADER_BYTES: u64 = 65536
+pub const HTTP_DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30000
+pub const HTTP_DEFAULT_IDLE_TIMEOUT_MS: u64 = 60000
+pub const HTTP_DEFAULT_TOTAL_TIMEOUT_MS: u64 = 600000
+pub const HTTP_READ_CHUNK_BYTES: u64 = 16384
+const HTTP_MAX_CHUNK_LINE_BYTES: u64 = 8192
+const HTTP_MAX_TRAILER_BYTES: u64 = 16384
+
+// Standalone std provides std.sys.Net (TCP) and std.sys.TlsRoots.system_roots(),
+// while Blood's TLS client (http.ClientTls / tls.*) lives in the separate pkg/
+// tree that is not bundled in cli-blood. Use native TCP for loopback http://
+// and keep curl as the fallback for https:// until pkg/tls is linked.
+pub fn native_http_supports_scheme(is_https: bool) -> bool {
+    !is_https
+}
+
+pub struct ParsedHttpUrl {
+    scheme: str
+    host: str
+    port: u16
+    path: str
+    is_https: bool
+    is_loopback: bool
+}
+
+fn parse_port_u16(port: str) -> Result<u16, str> {
+    if (port.is_empty() || port.len() > 5) {
+        return .Err("Invalid port \"${port}\".")
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < port.len()) {
+        let b = port.byte(i)
+        if (!is_ascii_digit(b)) {
+            return .Err("Invalid port \"${port}\".")
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if (val < 1 || val > 65535) {
+        return .Err("Port \"${port}\" is out of range (1-65535).")
+    }
+    .Ok(val.to_u16())
+}
+
+pub fn parse_http_url(raw: str) -> Result<ParsedHttpUrl, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("HTTP URL must not be empty.")
+    }
+    if (has_control_or_nul(trimmed) || has_whitespace(trimmed)) {
+        return .Err("HTTP URL must not contain whitespace or control characters.")
+    }
+    if (trimmed.contains("#")) {
+        return .Err("HTTP URL must not contain a fragment.")
+    }
+
+    let scheme_end = trimmed.find("://") catch {
+        NotFound => {
+            return .Err("HTTP URL must start with https:// or loopback http://.")
+        }
+    }
+    let scheme = ascii_lower_str(trimmed[0..scheme_end])
+    let is_https = if (scheme == "https") {
+        true
+    } else if (scheme == "http") {
+        false
+    } else {
+        return .Err("Unsupported scheme \"${scheme}\". Use https:// or loopback http://.")
+    }
+
+    let after_scheme = trimmed[scheme_end + 3..trimmed.len()]
+    let slash_pos = after_scheme.find("/") catch {
+        NotFound => after_scheme.len()
+    }
+    let query_pos = after_scheme.find("?") catch {
+        NotFound => after_scheme.len()
+    }
+    let auth_end = if (slash_pos < query_pos) { slash_pos } else { query_pos }
+    let authority = after_scheme[0..auth_end].clone()
+    let raw_tail = after_scheme[auth_end..after_scheme.len()]
+    let path = if (raw_tail.is_empty()) {
+        "/"
+    } else if (raw_tail.starts_with("?")) {
+        "/${raw_tail}"
+    } else {
+        raw_tail.clone()
+    }
+
+    let (host, port_opt) = split_authority_host_port(authority)?
+    let default_port: u16 = if (is_https) { 443 } else { 80 }
+    let port = match (port_opt) {
+        .Some(p) => parse_port_u16(p)?
+        .None => default_port
+    }
+    let is_loopback = is_loopback_host(host)
+    if (!is_https && !is_loopback) {
+        return .Err("Plain HTTP is only allowed on loopback hosts (localhost, 127.0.0.1, [::1]). Use https:// for remote endpoints.")
+    }
+
+    .Ok(ParsedHttpUrl {
+        scheme,
+        host,
+        port,
+        path,
+        is_https,
+        is_loopback,
+    })
+}
+
+pub fn http_url_host_header(url: ParsedHttpUrl) -> str {
+    let host_part = if (url.host.contains(":")) {
+        "[${url.host}]"
+    } else {
+        url.host.clone()
+    }
+    let default_port: u16 = if (url.is_https) { 443 } else { 80 }
+    if (url.port == default_port) {
+        host_part
+    } else {
+        "${host_part}:${url.port}"
+    }
+}
+
+pub fn build_http_post_request(
+    url: ParsedHttpUrl,
+    config: NativeConfig,
+    body: str,
+    keep_alive: bool,
+) -> Result<str, str> {
+    if (has_control_or_nul(url.path) || has_whitespace(url.path)) {
+        return .Err("HTTP request path contains invalid characters.")
+    }
+    if (has_control_or_nul(url.host) || has_whitespace(url.host)) {
+        return .Err("HTTP Host header contains invalid characters.")
+    }
+    let host_hdr = http_url_host_header(url)
+    let conn_val = if (keep_alive) { "keep-alive" } else { "close" }
+
+    let out = ""
+    out.push("POST ${url.path} HTTP/1.1\r\n")
+    out.push("Host: ${host_hdr}\r\n")
+    out.push("Content-Type: application/json\r\n")
+    out.push("Accept: text/event-stream\r\n")
+    out.push("Content-Length: ${body.len()}\r\n")
+    out.push("Connection: ${conn_val}\r\n")
+    match (config.provider) {
+        .Anthropic => {
+            out.push("anthropic-version: 2023-06-01\r\n")
+            if (config.api_key is .Some(key)) {
+                if (has_control_or_nul(key)) {
+                    return .Err("MILO_NATIVE_API_KEY must not contain control characters.")
+                }
+                out.push("x-api-key: ${key}\r\n")
+            }
+        }
+        .OpenAI | .Responses => {
+            if (config.api_key is .Some(key)) {
+                if (has_control_or_nul(key)) {
+                    return .Err("MILO_NATIVE_API_KEY must not contain control characters.")
+                }
+                out.push("Authorization: Bearer ${key}\r\n")
+            }
+            if (config.chatgpt_account_id is .Some(acct_id)) {
+                let trimmed_id = acct_id.trim()
+                if (!trimmed_id.is_empty()) {
+                    if (has_control_or_nul(trimmed_id)) {
+                        return .Err("ChatGPT account id must not contain control characters.")
+                    }
+                    out.push("ChatGPT-Account-Id: ${trimmed_id}\r\n")
+                    out.push("originator: codex_cli_rs\r\n")
+                }
+            }
+        }
+    }
+    out.push("\r\n")
+    out.push(body)
+    .Ok(out)
+}
+
+@derive(Copy)
+pub enum HttpBodyFraming {
+    ContentLength { remaining: u64 }
+    Chunked
+    UntilClose
+    Empty
+}
+
+@derive(Copy)
+pub struct HttpResponseHead {
+    status_code: u64
+    framing: HttpBodyFraming
+    keep_alive: bool
+}
+
+fn parse_decimal_u64(raw: str) -> Result<u64, str> {
+    let s = raw.trim()
+    if (s.is_empty()) {
+        return .Err("Invalid Content-Length header.")
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (!is_ascii_digit(b)) {
+            return .Err("Invalid Content-Length header \"${s}\".")
+        }
+        let digit = (b - '0').to_u64()
+        if (val > 1844674407370955161 || (val == 1844674407370955161 && digit > 5)) {
+            return .Err("Content-Length header overflowed.")
+        }
+        val = val * 10 + digit
+        i += 1
+    }
+    .Ok(val)
+}
+
+fn parse_hex_u64(raw: str) -> Result<u64, str> {
+    let s = raw.trim()
+    if (s.is_empty()) {
+        return .Err("Empty HTTP chunk size.")
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        let digit: u64 = if (b >= '0' && b <= '9') {
+            (b - '0').to_u64()
+        } else if (b >= 'a' && b <= 'f') {
+            (b - 'a').to_u64() + 10
+        } else if (b >= 'A' && b <= 'F') {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .Err("Invalid HTTP chunk size \"${s}\".")
+        }
+        if (val > 0x0FFFFFFFFFFFFFFF) {
+            return .Err("HTTP chunk size overflowed.")
+        }
+        val = (val * 16) + digit
+        i += 1
+    }
+    .Ok(val)
+}
+
+fn header_has_token(value: str, target_lower: str) -> bool {
+    let lower = ascii_lower_str(value)
+    let parts = lower.split(",")
+    let i: u64 = 0
+    while (i < parts.len()) {
+        if (parts[i].trim() == target_lower) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn parse_http_response_head(header_block: str) -> Result<HttpResponseHead, str> {
+    let first_end = header_block.find("\n") catch {
+        NotFound => header_block.len()
+    }
+    let status_line = header_block[0..first_end].trim()
+    let status_code = parse_http_status_line(status_line)?
+
+    let is_http_10 = status_line.starts_with("HTTP/1.0")
+    let saw_conn_close = false
+    let saw_conn_keep_alive = false
+    let saw_chunked = false
+    let content_length: Option<u64> = .None
+
+    let pos: u64 = if (first_end < header_block.len()) { first_end + 1 } else { header_block.len() }
+    while (pos < header_block.len()) {
+        let rest = header_block[pos..header_block.len()]
+        let rel_end = rest.find("\n") catch {
+            NotFound => rest.len()
+        }
+        let line = rest[0..rel_end].trim()
+        pos = if (rel_end < rest.len()) { pos + rel_end + 1 } else { header_block.len() }
+        if (line.is_empty()) {
+            continue
+        }
+        let colon = line.find(":") catch {
+            NotFound => {
+                return .Err("Malformed HTTP response header line.")
+            }
+        }
+        let name = ascii_lower_str(line[0..colon].trim())
+        let value = line[colon + 1..line.len()].trim()
+        if (name == "connection") {
+            if (header_has_token(value, "close")) {
+                saw_conn_close = true
+            }
+            if (header_has_token(value, "keep-alive")) {
+                saw_conn_keep_alive = true
+            }
+        } else if (name == "transfer-encoding") {
+            let lower = ascii_lower_str(value)
+            let parts = lower.split(",")
+            let i: u64 = 0
+            while (i < parts.len()) {
+                let tok = parts[i].trim()
+                if (tok == "chunked") {
+                    saw_chunked = true
+                } else if (!tok.is_empty() && tok != "identity") {
+                    return .Err("Unsupported Transfer-Encoding \"${tok}\".")
+                }
+                i += 1
+            }
+        } else if (name == "content-length") {
+            let parsed = parse_decimal_u64(value)?
+            match (content_length) {
+                .Some(prev) if prev != parsed => {
+                    return .Err("Conflicting Content-Length headers in HTTP response.")
+                }
+                _ => {
+                    content_length = .Some(parsed)
+                }
+            }
+        }
+    }
+
+    if (saw_chunked && content_length is .Some(_)) {
+        return .Err("HTTP response contains both Transfer-Encoding: chunked and Content-Length.")
+    }
+
+    let keep_alive = if (saw_conn_close) {
+        false
+    } else if (saw_conn_keep_alive) {
+        true
+    } else {
+        !is_http_10
+    }
+
+    let framing: HttpBodyFraming = if (status_code == 204 || status_code == 304) {
+        .Empty
+    } else if (saw_chunked) {
+        .Chunked
+    } else {
+        match (content_length) {
+            .Some(0) => .Empty
+            .Some(len) => .ContentLength { remaining: len }
+            .None => .UntilClose
+        }
+    }
+
+    let final_keep_alive = match (framing) {
+        .UntilClose => false
+        _ => keep_alive
+    }
+
+    .Ok(HttpResponseHead {
+        status_code,
+        framing,
+        keep_alive: final_keep_alive,
+    })
+}
+
+pub struct HttpBodyDecoder {
+    headers_done: bool
+    status_code: u64
+    framing: HttpBodyFraming
+    keep_alive: bool
+    body_done: bool
+    failed: bool
+    error_message: str
+    header_buf: std.bytes.Bytes
+    // Chunked decoder states: 0 = size line, 1 = chunk data, 2 = CRLF after data, 3 = trailer lines
+    chunk_state: u8
+    chunk_remaining: u64
+    trailer_bytes: u64
+    line_buf: std.bytes.Bytes
+    after_cr: bool
+    leftover: std.bytes.Bytes
+}
+
+pub fn new_http_body_decoder() -> HttpBodyDecoder {
+    HttpBodyDecoder {
+        headers_done: false,
+        status_code: 0,
+        framing: .UntilClose,
+        keep_alive: false,
+        body_done: false,
+        failed: false,
+        error_message: "",
+        header_buf: std.bytes.Bytes.new(),
+        chunk_state: 0,
+        chunk_remaining: 0,
+        trailer_bytes: 0,
+        line_buf: std.bytes.Bytes.new(),
+        after_cr: false,
+        leftover: std.bytes.Bytes.new(),
+    }
+}
+
+fn fail_body_decoder(mut dec: HttpBodyDecoder, message: str) -> Result<std.bytes.Bytes, str> {
+    dec.failed = true
+    dec.error_message = message.clone()
+    .Err(message.clone())
+}
+
+fn consume_chunked_bytes(mut dec: HttpBodyDecoder, data: [u8], mut out: std.bytes.Bytes) -> Result<(), str> {
+    let i: u64 = 0
+    while (i < data.len() && !dec.body_done) {
+        if (dec.chunk_state == 1) {
+            let avail = data.len() - i
+            let take = if (avail < dec.chunk_remaining) { avail } else { dec.chunk_remaining }
+            out.push_bytes(data[i..i + take])
+            i += take
+            dec.chunk_remaining -= take
+            if (dec.chunk_remaining == 0) {
+                dec.chunk_state = 2
+                dec.after_cr = false
+            }
+            continue
+        }
+
+        let b = data[i]
+        i += 1
+        if (dec.chunk_state == 2) {
+            if (b == '\r') {
+                dec.after_cr = true
+            } else if (b == '\n') {
+                dec.after_cr = false
+                dec.chunk_state = 0
+            } else {
+                dec.failed = true
+                dec.error_message = "Expected CRLF after HTTP chunk data."
+                return .Err(dec.error_message.clone())
+            }
+            continue
+        }
+
+        // States 0 (chunk size line) and 3 (trailer lines) read until LF.
+        if (b == '\r') {
+            dec.after_cr = true
+            continue
+        }
+        if (b == '\n') {
+            dec.after_cr = false
+            let line = std.text.from_utf8_lossy(dec.line_buf.view_of())
+            dec.line_buf.clear()
+            if (dec.chunk_state == 0) {
+                let semi = line.find(";") catch {
+                    NotFound => line.len()
+                }
+                let size_part = line[0..semi]
+                let chunk_len = match (parse_hex_u64(size_part)) {
+                    .Ok(n) => n
+                    .Err(msg) => {
+                        dec.failed = true
+                        dec.error_message = msg.clone()
+                        return .Err(msg)
+                    }
+                }
+                if (chunk_len == 0) {
+                    dec.chunk_state = 3
+                    dec.trailer_bytes = 0
+                } else {
+                    dec.chunk_remaining = chunk_len
+                    dec.chunk_state = 1
+                }
+            } else {
+                if (line.is_empty()) {
+                    dec.body_done = true
+                }
+            }
+            continue
+        }
+
+        if (dec.after_cr) {
+            dec.failed = true
+            dec.error_message = "Invalid bare CR in HTTP chunk framing."
+            return .Err(dec.error_message.clone())
+        }
+        if (dec.chunk_state == 0) {
+            if (dec.line_buf.len() >= HTTP_MAX_CHUNK_LINE_BYTES) {
+                dec.failed = true
+                dec.error_message = "HTTP chunk size line exceeded maximum allowed size."
+                return .Err(dec.error_message.clone())
+            }
+        } else {
+            dec.trailer_bytes += 1
+            if (dec.trailer_bytes > HTTP_MAX_TRAILER_BYTES) {
+                dec.failed = true
+                dec.error_message = "HTTP chunk trailers exceeded maximum allowed size."
+                return .Err(dec.error_message.clone())
+            }
+        }
+        dec.line_buf.push_byte(b)
+    }
+
+    if (dec.body_done && i < data.len()) {
+        dec.leftover.push_bytes(data[i..data.len()])
+    }
+    .Ok(())
+}
+
+fn consume_body_payload(mut dec: HttpBodyDecoder, data: [u8], mut out: std.bytes.Bytes) -> Result<(), str> {
+    if (dec.body_done || data.len() == 0) {
+        if (dec.body_done && data.len() > 0) {
+            dec.leftover.push_bytes(data)
+        }
+        return .Ok(())
+    }
+    match (dec.framing) {
+        .Empty => {
+            dec.body_done = true
+            dec.leftover.push_bytes(data)
+            .Ok(())
+        }
+        .UntilClose => {
+            out.push_bytes(data)
+            .Ok(())
+        }
+        .ContentLength { remaining } => {
+            let take = if (data.len() < remaining) { data.len() } else { remaining }
+            out.push_bytes(data[0..take])
+            let left = remaining - take
+            if (left == 0) {
+                dec.framing = .ContentLength { remaining: 0 }
+                dec.body_done = true
+                if (take < data.len()) {
+                    dec.leftover.push_bytes(data[take..data.len()])
+                }
+            } else {
+                dec.framing = .ContentLength { remaining: left }
+            }
+            .Ok(())
+        }
+        .Chunked => {
+            consume_chunked_bytes(mut dec, data, mut out)
+        }
+    }
+}
+
+pub fn feed_http_body(mut dec: HttpBodyDecoder, chunk: [u8]) -> Result<std.bytes.Bytes, str> {
+    let out = std.bytes.Bytes.new()
+    if (dec.failed) {
+        return .Err(dec.error_message.clone())
+    }
+    if (chunk.len() == 0) {
+        return .Ok(out)
+    }
+
+    if (!dec.headers_done) {
+        if (dec.header_buf.len() + chunk.len() > HTTP_MAX_HEADER_BYTES) {
+            dec.header_buf.clear()
+            return fail_body_decoder(mut dec, "HTTP response headers exceeded maximum allowed size.")
+        }
+        dec.header_buf.push_bytes(chunk)
+        loop {
+            match (find_header_end(dec.header_buf.view_of())) {
+                .None => { return .Ok(out) }
+                .Some((header_end, body_start)) => {
+                    let header_text = std.text.from_utf8_lossy(dec.header_buf.view_of()[0..header_end])
+                    let head = match (parse_http_response_head(header_text)) {
+                        .Ok(h) => h
+                        .Err(msg) => {
+                            return fail_body_decoder(mut dec, msg)
+                        }
+                    }
+
+                    let rest = std.bytes.Bytes.new()
+                    let view = dec.header_buf.view_of()
+                    if (body_start < view.len()) {
+                        rest.push_bytes(view[body_start..view.len()])
+                    }
+                    dec.header_buf = rest
+
+                    // Skip informational 1xx blocks (e.g. 100 Continue).
+                    if (head.status_code >= 100 && head.status_code < 200) {
+                        continue
+                    }
+
+                    dec.headers_done = true
+                    dec.status_code = head.status_code
+                    dec.framing = head.framing
+                    dec.keep_alive = head.keep_alive
+
+                    if (head.status_code >= 300 && head.status_code < 400) {
+                        return fail_body_decoder(
+                            mut dec,
+                            "HTTP redirect (${head.status_code}) refused: redirects are disabled.",
+                        )
+                    }
+
+                    if (dec.framing is .Empty) {
+                        dec.body_done = true
+                    }
+
+                    if (dec.header_buf.len() > 0) {
+                        let initial = dec.header_buf.view_of()
+                        consume_body_payload(mut dec, initial, mut out)?
+                        dec.header_buf.clear()
+                    }
+                    return .Ok(out)
+                }
+            }
+        }
+    }
+
+    consume_body_payload(mut dec, chunk, mut out)?
+    .Ok(out)
+}
+
+pub fn finish_http_body(mut dec: HttpBodyDecoder) -> Result<(), str> {
+    if (dec.failed) {
+        return .Err(dec.error_message.clone())
+    }
+    if (!dec.headers_done) {
+        dec.failed = true
+        dec.error_message = "Connection closed before HTTP response headers were received."
+        return .Err(dec.error_message.clone())
+    }
+    match (dec.framing) {
+        .Empty => {
+            dec.body_done = true
+            .Ok(())
+        }
+        .UntilClose => {
+            dec.body_done = true
+            .Ok(())
+        }
+        .ContentLength { remaining } => {
+            if (remaining > 0) {
+                dec.failed = true
+                dec.error_message = "Connection closed before Content-Length body finished (${remaining} bytes remaining)."
+                .Err(dec.error_message.clone())
+            } else {
+                dec.body_done = true
+                .Ok(())
+            }
+        }
+        .Chunked => {
+            if (!dec.body_done) {
+                dec.failed = true
+                dec.error_message = "Connection closed before terminating HTTP chunk arrived."
+                .Err(dec.error_message.clone())
+            } else {
+                .Ok(())
+            }
+        }
+    }
+}
+
+pub fn http_body_can_reuse_conn(dec: HttpBodyDecoder) -> bool {
+    dec.headers_done && dec.body_done && !dec.failed && dec.keep_alive && dec.leftover.len() == 0
+}
+
+fn format_net_io_error(err: std.sys.IoError, action: str) -> str {
+    match (err.kind) {
+        .TimedOut => "HTTP ${action} timed out."
+        .BrokenPipe => "HTTP connection closed by peer during ${action}."
+        .UnexpectedEof => "HTTP connection ended unexpectedly during ${action}."
+        .Denied => "Permission denied during HTTP ${action}."
+        .NotPermitted => "Operation not permitted during HTTP ${action}."
+        .Other { code } => "HTTP ${action} failed (OS error ${code})."
+        _ => "HTTP ${action} failed."
+    }
+}
+
+fn ms_to_timespec(ms: u64) -> std.os.Timespec {
+    let sec = (ms / 1000).to_i64()
+    let nsec = ((ms % 1000) * 1000000).to_i64()
+    std.os.Timespec { sec, nsec }
+}
+
+fn clock_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+pub enum HttpReadChunk {
+    Data { bytes: std.bytes.Bytes }
+    Eof
+    Timeout
+}
+
+pub fn native_http_connect(url: ParsedHttpUrl, connect_timeout_ms: u64) -> Result<std.os.Fd, str> needs { std.sys.Net } {
+    if (!native_http_supports_scheme(url.is_https)) {
+        return .Err("Native TLS is not available in standalone std; use curl fallback for https:// endpoints.")
+    }
+
+    let addrs: Vec<std.sys.SocketAddr> = []
+    let direct = std.sys.SocketAddr.parse_ip(url.host, url.port) catch {
+        std.Malformed { .. } => {
+            match (std.sys.SocketAddr.from_dns([url.host.clone()], url.port) catch {
+                std.Malformed { .. } => {
+                    return .Err("Failed to resolve host \"${url.host}\".")
+                }
+            }) {
+                resolved => {
+                    let i: u64 = 0
+                    while (i < resolved.len()) {
+                        addrs.push(resolved[i])
+                        i += 1
+                    }
+                    return connect_first_addr(addrs, connect_timeout_ms)
+                }
+            }
+        }
+    }
+    addrs.push(direct)
+    connect_first_addr(addrs, connect_timeout_ms)
+}
+
+fn connect_first_addr(addrs: [std.sys.SocketAddr], connect_timeout_ms: u64) -> Result<std.os.Fd, str> needs { std.sys.Net } {
+    if (addrs.len() == 0) {
+        return .Err("No addresses found for HTTP host.")
+    }
+    let timeout_opt: Option<std.os.Timespec> = if (connect_timeout_ms > 0) {
+        .Some(ms_to_timespec(connect_timeout_ms))
+    } else {
+        .None
+    }
+    let last_err = "Failed to connect to HTTP host."
+    let i: u64 = 0
+    while (i < addrs.len()) {
+        let fd = std.sys.Net.connect(addrs[i], timeout_opt) catch {
+            err => {
+                last_err = format_net_io_error(err, "connect")
+                i += 1
+                continue
+            }
+        }
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            err => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(format_net_io_error(err, "socket setup"))
+            }
+        }
+        return .Ok(fd)
+    }
+    .Err(last_err)
+}
+
+fn raw_fd_of(fd: view std.os.Fd) -> i32 {
+    std.os.Fd.borrow(fd).raw_fd()
+}
+
+pub fn native_http_send_all(
+    fd: view std.os.Fd,
+    data: [u8],
+    timeout_ms: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(data)
+    let sent: u64 = 0
+    let deadline_ms = clock_now_ms() + timeout_ms
+    let raw_fd = raw_fd_of(fd)
+
+    while (sent < tx.len()) {
+        let n = std.sys.Net.send_from(fd, tx, sent) catch {
+            err => {
+                if (err.kind is .WouldBlock) {
+                    let now = clock_now_ms()
+                    if (timeout_ms > 0 && now >= deadline_ms) {
+                        return .Err("HTTP send timed out.")
+                    }
+                    let wait_ms: i32 = if (timeout_ms == 0) {
+                        50
+                    } else {
+                        let rem = deadline_ms - now
+                        if (rem > 250) { 250 } else { rem.to_i32() }
+                    }
+                    let p = std.os.term_poll(raw_fd, std.os.POLLOUT, wait_ms)
+                    if (p < 0) {
+                        return .Err("HTTP send poll failed.")
+                    }
+                    continue
+                }
+                if (err.is_interrupted()) {
+                    continue
+                }
+                return .Err(format_net_io_error(err, "send"))
+            }
+        }
+        if (n == 0) {
+            return .Err("HTTP connection closed while sending request.")
+        }
+        sent += n
+    }
+    .Ok(())
+}
+
+pub fn native_http_read_chunk(
+    fd: view std.os.Fd,
+    max_bytes: u64,
+    timeout_ms: u64,
+) -> Result<HttpReadChunk, str> needs { std.sys.Net, std.os.Libc } {
+    let raw_fd = raw_fd_of(fd)
+    let wait_ms: i32 = if (timeout_ms > 2147483647) { 2147483647 } else { timeout_ms.to_i32() }
+    let p = std.os.term_poll(raw_fd, std.os.POLLIN, wait_ms)
+    if (p == 0) {
+        return .Ok(.Timeout)
+    }
+    if (p < 0) {
+        return .Err("HTTP read poll failed.")
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(fd, mut buf, max_bytes) catch {
+        err => {
+            if (err.kind is .WouldBlock) {
+                return .Ok(.Timeout)
+            }
+            if (err.is_interrupted()) {
+                return .Ok(.Timeout)
+            }
+            return .Err(format_net_io_error(err, "read"))
+        }
+    }
+    if (n == 0) {
+        .Ok(.Eof)
+    } else {
+        .Ok(.Data { bytes: buf })
+    }
+}
+
+fn is_idle_socket_stale(fd: view std.os.Fd) -> bool needs { std.os.Libc } {
+    let raw_fd = raw_fd_of(fd)
+    // An idle HTTP keep-alive socket should have neither EOF/errors nor unread bytes.
+    let p = std.os.term_poll(raw_fd, std.os.POLLIN | std.os.POLLERR | std.os.POLLHUP, 0)
+    p != 0
+}
+
+pub linear struct NativeHttpPool {
+    conn: Option<std.os.Fd>
+    host: str
+    port: u16
+    is_https: bool
+}
+
+pub fn new_native_http_pool() -> NativeHttpPool {
+    NativeHttpPool {
+        conn: .None,
+        host: "",
+        port: 0,
+        is_https: false,
+    }
+}
+
+priv fn native_http_pool_has_idle(pool: view NativeHttpPool) -> bool {
+    pool.conn is .Some(_)
+}
+
+priv fn native_http_pool_matches(pool: view NativeHttpPool, url: ParsedHttpUrl) -> bool {
+    if (!(pool.conn is .Some(_))) {
+        return false
+    }
+    pool.host == url.host && pool.port == url.port && pool.is_https == url.is_https
+}
+
+pub fn native_http_pool_close(move pool: NativeHttpPool) needs { std.sys.Net } {
+    let NativeHttpPool { conn, host: _, port: _, is_https: _ } = pool
+    match (conn) {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+        }
+        .None => {}
+    }
+}
+
+pub linear struct NativeHttpStream {
+    fd: std.os.Fd
+    url: ParsedHttpUrl
+    decoder: HttpBodyDecoder
+    reused: bool
+    started_ms: u64
+    last_activity_ms: u64
+    idle_timeout_ms: u64
+    total_timeout_ms: u64
+    done: bool
+}
+
+pub enum NativeHttpOpenOutcome {
+    Opened { stream: NativeHttpStream }
+    Failed { pool: NativeHttpPool, message: str }
+}
+
+pub fn native_http_open_stream(
+    move pool: NativeHttpPool,
+    url: ParsedHttpUrl,
+    config: NativeConfig,
+    body: str,
+    connect_timeout_ms: u64,
+    idle_timeout_ms: u64,
+    total_timeout_ms: u64,
+    keep_alive: bool,
+) -> NativeHttpOpenOutcome needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (!native_http_supports_scheme(url.is_https)) {
+        return .Failed {
+            pool,
+            message: "Native TLS is not available in standalone std; use curl fallback for https:// endpoints.",
+        }
+    }
+
+    let req_str = match (build_http_post_request(url, config, body, keep_alive)) {
+        .Ok(r) => r
+        .Err(msg) => {
+            return .Failed { pool, message: msg }
+        }
+    }
+
+    let now_ms = clock_now_ms()
+    let NativeHttpPool { conn, host, port, is_https } = pool
+    let same_target = host == url.host && port == url.port && is_https == url.is_https
+    let reused_fd: Option<std.os.Fd> = match (conn) {
+        .Some(fd) => {
+            if (same_target && !is_idle_socket_stale(fd)) {
+                .Some(fd)
+            } else {
+                std.sys.Net.close_quiet(move fd)
+                .None
+            }
+        }
+        .None => .None
+    }
+
+    let req_bytes = std.bytes.of_str(req_str)
+    match (reused_fd) {
+        .Some(fd) => {
+            match (native_http_send_all(fd, req_bytes.view_of(), connect_timeout_ms)) {
+                .Ok(()) => {
+                    return .Opened {
+                        stream: NativeHttpStream {
+                            fd,
+                            url: url.clone(),
+                            decoder: new_http_body_decoder(),
+                            reused: true,
+                            started_ms: now_ms,
+                            last_activity_ms: now_ms,
+                            idle_timeout_ms,
+                            total_timeout_ms,
+                            done: false,
+                        },
+                    }
+                }
+                .Err(_) => {
+                    // Pooled socket went stale between poll and send; reconnect once.
+                    std.sys.Net.close_quiet(move fd)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let fd = match (native_http_connect(url, connect_timeout_ms)) {
+        .Ok(f) => f
+        .Err(msg) => {
+            return .Failed {
+                pool: new_native_http_pool(),
+                message: msg,
+            }
+        }
+    }
+
+    match (native_http_send_all(fd, req_bytes.view_of(), connect_timeout_ms)) {
+        .Ok(()) => {
+            .Opened {
+                stream: NativeHttpStream {
+                    fd,
+                    url: url.clone(),
+                    decoder: new_http_body_decoder(),
+                    reused: false,
+                    started_ms: now_ms,
+                    last_activity_ms: now_ms,
+                    idle_timeout_ms,
+                    total_timeout_ms,
+                    done: false,
+                },
+            }
+        }
+        .Err(msg) => {
+            std.sys.Net.close_quiet(move fd)
+            .Failed {
+                pool: new_native_http_pool(),
+                message: msg,
+            }
+        }
+    }
+}
+
+pub fn native_http_stream_poll_body(
+    mut stream: NativeHttpStream,
+    poll_ms: u64,
+) -> Result<HttpReadChunk, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (stream.done) {
+        return .Ok(.Eof)
+    }
+
+    let now_ms = clock_now_ms()
+    if (stream.total_timeout_ms > 0 && now_ms - stream.started_ms >= stream.total_timeout_ms) {
+        return .Err("HTTP request exceeded total timeout.")
+    }
+    if (stream.idle_timeout_ms > 0 && now_ms - stream.last_activity_ms >= stream.idle_timeout_ms) {
+        return .Err("HTTP stream exceeded inactivity timeout.")
+    }
+
+    match (native_http_read_chunk(stream.fd, HTTP_READ_CHUNK_BYTES, poll_ms)?) {
+        .Timeout => .Ok(.Timeout)
+        .Eof => {
+            finish_http_body(mut stream.decoder)?
+            stream.done = true
+            .Ok(.Eof)
+        }
+        .Data { bytes } => {
+            stream.last_activity_ms = clock_now_ms()
+            let decoded = feed_http_body(mut stream.decoder, bytes.view_of())?
+            if (stream.decoder.body_done) {
+                stream.done = true
+            }
+            if (decoded.len() == 0 && stream.done) {
+                .Ok(.Eof)
+            } else if (decoded.len() == 0) {
+                .Ok(.Timeout)
+            } else {
+                .Ok(.Data { bytes: decoded })
+            }
+        }
+    }
+}
+
+pub fn native_http_stream_finish(move stream: NativeHttpStream) -> NativeHttpPool needs { std.sys.Net } {
+    let NativeHttpStream { fd, url, decoder, reused: _, started_ms: _, last_activity_ms: _, idle_timeout_ms: _, total_timeout_ms: _, done } = stream
+    if (done && http_body_can_reuse_conn(decoder)) {
+        NativeHttpPool {
+            conn: .Some(fd),
+            host: url.host,
+            port: url.port,
+            is_https: url.is_https,
+        }
+    } else {
+        std.sys.Net.close_quiet(move fd)
+        new_native_http_pool()
+    }
+}
+
+pub fn native_http_stream_abort(move stream: NativeHttpStream) -> NativeHttpPool needs { std.sys.Net } {
+    let NativeHttpStream { fd, url: _, decoder: _, reused: _, started_ms: _, last_activity_ms: _, idle_timeout_ms: _, total_timeout_ms: _, done: _ } = stream
+    std.sys.Net.close_quiet(move fd)
+    new_native_http_pool()
+}

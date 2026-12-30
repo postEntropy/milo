@@ -1,0 +1,267 @@
+namespace milo_blood
+
+test "google access tiers parse, label, and compare in order" {
+    assert parse_google_access("none") is .Ok(.None)
+    assert parse_google_access("modify") is .Ok(.Modify)
+    assert parse_google_access("compose") is .Ok(.Compose)
+    assert parse_google_access("send") is .Ok(.Send)
+    assert parse_google_access("invalid") is .Err(_)
+
+    assert google_access_value(.None) == "none"
+    assert google_access_value(.Modify) == "modify"
+    assert google_access_value(.Compose) == "compose"
+    assert google_access_value(.Send) == "send"
+
+    assert google_access_label(.None) == "Read only"
+    assert google_access_label(.Modify) == "Tidy up"
+    assert google_access_label(.Compose) == "Write drafts"
+    assert google_access_label(.Send) == "Send mail"
+
+    assert google_tier_at_least(.Send, .None)
+    assert google_tier_at_least(.Send, .Modify)
+    assert google_tier_at_least(.Send, .Compose)
+    assert google_tier_at_least(.Send, .Send)
+    assert google_tier_at_least(.Compose, .Modify)
+    assert !google_tier_at_least(.Modify, .Compose)
+    assert !google_tier_at_least(.None, .Modify)
+}
+
+test "google account name validation rejects reserved and bad names" {
+    assert is_valid_google_account_name("work")
+    assert is_valid_google_account_name("team-2")
+    assert !is_valid_google_account_name("default")
+    assert !is_valid_google_account_name("none")
+    assert !is_valid_google_account_name("constructor")
+    assert !is_valid_google_account_name("Work")
+    assert !is_valid_google_account_name("1work")
+    assert !is_valid_google_account_name("")
+}
+
+test "google auth.json parses default and named accounts without fallback" {
+    let raw = "{\"google\":{\"email\":\"me@example.com\",\"access\":\"modify\",\"accessToken\":\"tok-secret-123\",\"refreshToken\":\"ref-secret-456\",\"clientId\":\"cid\",\"clientSecret\":\"csec-789\",\"expiresAt\":9999999999999},\"googleAccounts\":{\"work\":{\"email\":\"work@example.com\",\"access\":\"compose\",\"accessToken\":\"work-tok\",\"refreshToken\":\"work-ref\"}},\"anthropic\":{\"apiKey\":\"sk-keep\"}}"
+
+    let def_res = parse_google_auth_json(raw, .None)
+    assert def_res is .Ok(.Some(_))
+    if (def_res is .Ok(.Some(acct))) {
+        assert acct.name == "default"
+        assert acct.email == "me@example.com"
+        assert acct.access == .Modify
+        assert acct.access_token == "tok-secret-123"
+    }
+
+    let work_res = parse_google_auth_json(raw, .Some("work"))
+    assert work_res is .Ok(.Some(_))
+    if (work_res is .Ok(.Some(acct))) {
+        assert acct.name == "work"
+        assert acct.email == "work@example.com"
+        assert acct.access == .Compose
+    }
+
+    let missing_res = parse_google_auth_json(raw, .Some("other"))
+    assert missing_res is .Ok(.None)
+}
+
+test "google api base supports loopback override" {
+    let (gm_def, dr_def) = google_api_base(.None)
+    assert gm_def == "https://gmail.googleapis.com"
+    assert dr_def == "https://www.googleapis.com"
+
+    let (gm_ov, dr_ov) = google_api_base(.Some("http://127.0.0.1:9999/"))
+    assert gm_ov == "http://127.0.0.1:9999"
+    assert dr_ov == "http://127.0.0.1:9999"
+    assert google_token_url(.Some("http://127.0.0.1:9999/")) == "http://127.0.0.1:9999/token"
+}
+
+test "google status json never leaks tokens" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/milo-blood-google-status-test"
+        std.sys.Fs.make_dir_all(dir) catch { _ => { assert false } }
+        let auth_path = "${dir}/auth.json"
+        let raw = "{\"google\":{\"email\":\"safe@example.com\",\"access\":\"compose\",\"accessToken\":\"TOP_SECRET_ACCESS\",\"refreshToken\":\"TOP_SECRET_REFRESH\",\"clientSecret\":\"TOP_SECRET_CLIENT\"}}"
+        assert write_text_atomic(auth_path, raw) is .Ok(_)
+        let status = format_google_status_json(dir)
+        assert status.contains("\"connected\":true")
+        assert status.contains("\"email\":\"safe@example.com\"")
+        assert status.contains("\"access\":\"compose\"")
+        assert status.contains("\"accessLabel\":\"Write drafts\"")
+        assert status.contains("\"canModify\":true")
+        assert status.contains("\"canCompose\":true")
+        assert status.contains("\"canSend\":false")
+        assert !status.contains("TOP_SECRET_ACCESS")
+        assert !status.contains("TOP_SECRET_REFRESH")
+        assert !status.contains("TOP_SECRET_CLIENT")
+        std.sys.Fs.remove(auth_path) catch { _ => { assert false } }
+        std.sys.Fs.remove(dir) catch { _ => { assert false } }
+    }
+}
+
+test "google token rewrite preserves unrelated keys" {
+    let raw = "{\"anthropic\":{\"apiKey\":\"sk-ant-keep\"},\"google\":{\"email\":\"me@example.com\",\"access\":\"send\",\"accessToken\":\"old\",\"refreshToken\":\"ref-keep\",\"expiresAt\":100}}"
+    let updated_res = google_rewrite_account_tokens_json(raw, "default", "new-tok", 2000)
+    assert updated_res is .Ok(_)
+    if (updated_res is .Ok(updated)) {
+        assert updated.contains("sk-ant-keep")
+        assert updated.contains("ref-keep")
+        assert updated.contains("\"accessToken\":\"new-tok\"")
+        assert updated.contains("\"expiresAt\":2000")
+        assert !updated.contains("\"accessToken\":\"old\"")
+    }
+}
+
+test "google base64url and rfc2822 round trip" {
+    let sample = "Hello, Milo Google!"
+    let enc = google_base64url_encode(sample)
+    assert !enc.contains("=")
+    assert !enc.contains("+")
+    assert !enc.contains("/")
+    assert google_base64url_decode(enc) == sample
+
+    let raw_msg = google_build_raw_rfc2822("ana@example.com", "Hi\r\nInjected", "Body text")
+    let decoded = google_base64url_decode(raw_msg)
+    assert decoded.contains("To: ana@example.com\r\n")
+    assert decoded.contains("Subject: Hi  Injected\r\n")
+    assert decoded.contains("Body text")
+}
+
+test "google gmail parsers handle list and multipart message" {
+    let list_json = "{\"messages\":[{\"id\":\"m1\",\"threadId\":\"t1\"},{\"id\":\"m2\",\"threadId\":\"t2\"}]}"
+    let ids_res = google_parse_gmail_list_ids(list_json)
+    assert ids_res is .Ok(_)
+    if (ids_res is .Ok(ids)) {
+        assert ids.len() == 2
+        assert ids[0] == "m1"
+        assert ids[1] == "m2"
+    }
+
+    let plain_b64 = google_base64url_encode("Plain text hello")
+    let html_b64 = google_base64url_encode("<p>HTML hello</p>")
+    let msg_json = "{\"id\":\"m1\",\"threadId\":\"t1\",\"snippet\":\"Plain\",\"labelIds\":[\"INBOX\",\"UNREAD\"],\"payload\":{\"headers\":[{\"name\":\"From\",\"value\":\"Ana <ana@example.com>\"},{\"name\":\"Subject\",\"value\":\"Weekly update\"},{\"name\":\"Date\",\"value\":\"Mon, 1 Jan 2026\"}],\"parts\":[{\"mimeType\":\"text/html\",\"body\":{\"data\":\"${html_b64}\"}},{\"mimeType\":\"text/plain\",\"body\":{\"data\":\"${plain_b64}\"}}]}}"
+    let parsed_res = google_parse_gmail_message_json(msg_json, 0)
+    assert parsed_res is .Ok(_)
+    if (parsed_res is .Ok(msg)) {
+        assert msg.id == "m1"
+        assert msg.sender == "Ana <ana@example.com>"
+        assert msg.subject == "Weekly update"
+        assert msg.body == "Plain text hello"
+        assert !msg.is_html
+        assert !msg.truncated
+        assert msg.label_ids.len() == 2
+    }
+}
+
+test "google drive parsers preserve incomplete flag" {
+    let raw = "{\"incompleteSearch\":true,\"files\":[{\"id\":\"f1\",\"name\":\"Budget\",\"mimeType\":\"application/vnd.google-apps.spreadsheet\",\"modifiedTime\":\"2026-01-01T00:00:00Z\",\"size\":\"1024\"}]}"
+    let res = google_parse_drive_search_json("name contains 'Budget'", raw)
+    assert res is .Ok(_)
+    if (res is .Ok(found)) {
+        assert found.incomplete
+        assert found.files.len() == 1
+        assert found.files[0].id == "f1"
+        assert found.files[0].name == "Budget"
+    }
+}
+
+test "mail labels crud persists locally" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/milo-blood-mail-labels-test"
+        std.sys.Fs.make_dir_all(dir) catch { _ => { assert false } }
+        assert mail_label_create(dir, "Receipts", "invalid-color") is .Err(_)
+        let c1 = mail_label_create(dir, "Receipts", "sage")
+        assert c1 is .Ok(_)
+        assert mail_label_create(dir, "Receipts", "sage") is .Err(_)
+
+        let a1 = mail_label_assign(dir, "msg-1", "receipts", true)
+        assert a1 is .Ok(_)
+        if (a1 is .Ok(store)) {
+            assert store.labels.len() == 1
+            assert store.assignments.len() == 1
+        }
+
+        let d1 = mail_label_delete(dir, "receipts")
+        assert d1 is .Ok(_)
+        if (d1 is .Ok(store)) {
+            assert store.labels.len() == 0
+            assert store.assignments.len() == 0
+        }
+        std.sys.Fs.remove("${dir}/labels.json") catch { _ => { assert false } }
+        std.sys.Fs.remove(dir) catch { _ => { assert false } }
+    }
+}
+
+test "google tools do not require root and send always asks" {
+    provide { std.sys.MemFs } {
+        let cfg_res = resolve_native_tool_config(.Some("google"), .None)
+        assert cfg_res is .Ok(_)
+        if (cfg_res is .Ok(cfg)) {
+            assert cfg.allow_gmail_search
+            assert cfg.allow_gmail_read
+            assert cfg.allow_gmail_modify
+            assert cfg.allow_gmail_draft
+            assert cfg.allow_gmail_send
+            assert cfg.allow_mail_labels
+            assert cfg.allow_drive_search
+            assert cfg.allow_drive_read
+            assert !cfg.allow_read_file
+        }
+
+        let ro_res = resolve_native_tool_config(.Some("gmail_search,drive_read"), .None)
+        assert ro_res is .Ok(_)
+    }
+
+    let store = new_permission_store()
+    assert evaluate_permission(.Ask, store, "gmail_search", "{\"query\":\"is:unread\"}", "") is .Allow
+    assert evaluate_permission(.Ask, store, "gmail_read", "{\"id\":\"m1\"}", "") is .Allow
+    assert evaluate_permission(.Ask, store, "drive_search", "{\"query\":\"test\"}", "") is .Allow
+    assert evaluate_permission(.Ask, store, "drive_read", "{\"id\":\"f1\"}", "") is .Allow
+
+    assert evaluate_permission(.Ask, store, "gmail_modify", "{\"id\":\"m1\",\"op\":\"archive\"}", "") is .Ask { .. }
+    assert evaluate_permission(.Auto, store, "gmail_modify", "{\"id\":\"m1\",\"op\":\"archive\"}", "") is .Ask { .. }
+    assert evaluate_permission(.Yolo, store, "gmail_modify", "{\"id\":\"m1\",\"op\":\"archive\"}", "") is .Allow
+    assert evaluate_permission(.Ask, store, "gmail_draft", "{\"to\":\"a@b.com\",\"subject\":\"Hi\",\"body\":\"Hello\"}", "") is .Ask { .. }
+    assert evaluate_permission(.Auto, store, "gmail_draft", "{\"to\":\"a@b.com\",\"subject\":\"Hi\",\"body\":\"Hello\"}", "") is .Ask { .. }
+    assert evaluate_permission(.Ask, store, "mail_labels", "{\"action\":\"list\"}", "") is .Allow
+    assert evaluate_permission(.Ask, store, "mail_labels", "{\"action\":\"create\",\"name\":\"News\",\"color\":\"sky\"}", "") is .Ask { .. }
+    assert evaluate_permission(.Auto, store, "mail_labels", "{\"action\":\"create\",\"name\":\"News\",\"color\":\"sky\"}", "") is .Ask { .. }
+
+    let send_dec = evaluate_permission(.Auto, store, "gmail_send", "{\"to\":\"ana@example.com\",\"subject\":\"Invoice\",\"body\":\"Please review the attached total.\"}", "")
+    assert send_dec is .Ask { .. }
+    if (send_dec is .Ask { request }) {
+        assert request.dangerous
+        assert request.approval_scope is .None
+        assert request.summary.contains("ana@example.com")
+        assert request.summary.contains("Invoice")
+        assert request.summary.contains("Please review the attached total.")
+    }
+}
+
+test "mail_labels requires modify grant for mutating actions while list stays read-only" {
+    provide { std.sys.MemFs } {
+        let home = "/milo-labels-grant-test"
+        std.sys.Fs.make_dir_all(home) catch { std.sys.IoError { .. } => { assert false } }
+
+        // Not connected: list works, mutating actions fail naming modify grant.
+        let list_ok = exec_mail_labels(home, "{\"action\":\"list\"}")
+        assert !list_ok.is_error
+        let create_no_acct = exec_mail_labels(home, "{\"action\":\"create\",\"name\":\"News\",\"color\":\"sky\"}")
+        assert create_no_acct.is_error
+        assert create_no_acct.content.contains("modify")
+
+        // Connected with Read only (access: "none"): mutating actions rejected.
+        let auth_ro = "{\"google\":{\"email\":\"me@example.com\",\"access\":\"none\",\"accessToken\":\"t\",\"refreshToken\":\"r\"}}"
+        std.sys.write_text("${home}/auth.json", auth_ro) catch { std.sys.IoError { .. } => { assert false } }
+        let create_denied = exec_mail_labels(home, "{\"action\":\"create\",\"name\":\"News\",\"color\":\"sky\"}")
+        assert create_denied.is_error
+        assert create_denied.content.contains("modify")
+        let delete_denied = exec_mail_labels(home, "{\"action\":\"delete\",\"id\":\"lbl_1\"}")
+        assert delete_denied.is_error
+        let assign_denied = exec_mail_labels(home, "{\"action\":\"assign\",\"id\":\"m1\",\"label\":\"News\",\"on\":true}")
+        assert assign_denied.is_error
+
+        // Connected with Modify grant: create succeeds.
+        let auth_mod = "{\"google\":{\"email\":\"me@example.com\",\"access\":\"modify\",\"accessToken\":\"t\",\"refreshToken\":\"r\"}}"
+        std.sys.write_text("${home}/auth.json", auth_mod) catch { std.sys.IoError { .. } => { assert false } }
+        let create_ok = exec_mail_labels(home, "{\"action\":\"create\",\"name\":\"News\",\"color\":\"sky\"}")
+        assert !create_ok.is_error
+        assert create_ok.content.contains("News")
+    }
+}

@@ -1,0 +1,285 @@
+namespace milo_blood
+
+test "parses chat and all roadmap 27 CLI subcommands" {
+    assert parse_args(["chat"]) is .Chat
+    assert parse_args(["chat", "--help"]) is .Help
+    assert parse_args(["chat", "extra"]) is .Error { .. }
+
+    match (parse_args(["model", "gpt-next"])) {
+        .CliSub { name, sub_args } => {
+            assert name == "model"
+            assert sub_args.len() == 1
+            assert sub_args[0] == "gpt-next"
+        }
+        _ => { assert false }
+    }
+    match (parse_args(["history", "show", "calm-fox-1"])) {
+        .CliSub { name, sub_args } => {
+            assert name == "history"
+            assert sub_args.len() == 2
+            assert sub_args[0] == "show"
+            assert sub_args[1] == "calm-fox-1"
+        }
+        _ => { assert false }
+    }
+    assert parse_args(["skills"]) is .CliSub { name: "skills", .. }
+    assert parse_args(["routines", "list"]) is .CliSub { name: "routines", .. }
+    assert parse_args(["mcp", "enable", "fs"]) is .CliSub { name: "mcp", .. }
+    assert parse_args(["chatgpt", "status"]) is .CliSub { name: "chatgpt", .. }
+    assert parse_args(["accounts", "use", "openai"]) is .CliSub { name: "accounts", .. }
+    assert parse_args(["google", "status"]) is .CliSub { name: "google", .. }
+    assert parse_args(["projects", "list"]) is .CliSub { name: "projects", .. }
+    assert parse_args(["log", "-n", "20"]) is .CliSub { name: "log", .. }
+    assert parse_args(["update", "--check"]) is .CliSub { name: "update", .. }
+    assert parse_args(["completions", "bash"]) is .CliSub { name: "completions", .. }
+
+    match (parse_args(["bogus"])) {
+        .Error { message } => {
+            assert message.contains("chat")
+            assert message.contains("model")
+            assert message.contains("history")
+            assert message.contains("skills")
+            assert message.contains("routines")
+            assert message.contains("mcp")
+            assert message.contains("chatgpt")
+            assert message.contains("accounts")
+            assert message.contains("google")
+            assert message.contains("projects")
+            assert message.contains("log")
+            assert message.contains("update")
+            assert message.contains("completions")
+        }
+        _ => { assert false }
+    }
+}
+
+test "generates bash zsh and fish completions and rejects unknown shells" {
+    let d = "$"
+    let .Ok(bash) = cli_completions_command(["bash"]) else { assert false }
+    assert bash.contains("_milo_blood_completions")
+    assert bash.contains("${d}{COMP_WORDS[COMP_CWORD]}")
+    assert bash.contains("completions")
+
+    let .Ok(zsh) = cli_completions_command(["zsh"]) else { assert false }
+    assert zsh.contains("#compdef milo-blood")
+    assert zsh.contains("history:")
+
+    let .Ok(fish) = cli_completions_command(["fish"]) else { assert false }
+    assert fish.contains("complete -c milo-blood")
+    assert fish.contains("$$__milo_blood_cmds")
+
+    match (cli_completions_command(["powershell"])) {
+        .Err(msg) => {
+            assert msg == "Unknown shell \"powershell\". Valid shells: bash, zsh, fish."
+        }
+        .Ok(_) => { assert false }
+    }
+    match (cli_completions_command([])) {
+        .Err(msg) => {
+            assert msg == "Unknown shell \"\". Valid shells: bash, zsh, fish."
+        }
+        .Ok(_) => { assert false }
+    }
+}
+
+test "reads and updates model in config.yml atomically while preserving fields" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-model"
+        assert write_text_atomic("${home}/config.yml", "{\"provider\":\"openai\",\"model\":\"old-model\",\"maxTokens\":4096}\n") is .Ok(())
+
+        let .Ok(initial) = cli_model_command(home, []) else { assert false }
+        assert initial.contains("Provider: openai")
+        assert initial.contains("Model: old-model")
+
+        let .Ok(updated) = cli_model_command(home, ["new-model"]) else { assert false }
+        assert updated.contains("new-model")
+
+        let .Ok(after) = load_parsed_config_or_empty(home) else { assert false }
+        assert after.provider == .Some("openai")
+        assert after.model == .Some("new-model")
+        assert after.max_tokens == .Some(4096)
+
+        assert cli_model_command(home, ["   "]) is .Err(_)
+        assert cli_model_command(home, ["bad\nmodel"]) is .Err(_)
+        assert cli_model_command(home, ["--nope"]) is .Err(_)
+    }
+}
+
+test "lists shows and deletes Sessions via history command" {
+    provide { std.sys.MemFs } {
+        let dir = "/cli-test-sessions"
+        let .Ok(empty_out) = cli_history_command(dir, []) else { assert false }
+        assert empty_out.contains("No saved Sessions.")
+
+        let sess = NativeSession {
+            id: "calm-fox-1",
+            title: .Some("Morning check"),
+            created_at: 1000,
+            updated_at: 2000,
+            version: 1,
+            messages: [user_message("Hello")],
+        }
+        assert session_save(dir, sess) is .Ok(_)
+
+        let .Ok(list_out) = cli_history_command(dir, ["list"]) else { assert false }
+        assert list_out.contains("calm-fox-1")
+        assert list_out.contains("Morning check")
+
+        let .Ok(show_out) = cli_history_command(dir, ["show", "calm-fox-1"]) else { assert false }
+        assert show_out.contains("Session: calm-fox-1")
+        assert show_out.contains("Hello")
+
+        let .Ok(del_out) = cli_history_command(dir, ["delete", "calm-fox-1"]) else { assert false }
+        assert del_out.contains("Deleted Session \"calm-fox-1\".")
+
+        let .Ok(after) = cli_history_command(dir, []) else { assert false }
+        assert after.contains("No saved Sessions.")
+
+        assert cli_history_command(dir, ["unknown"]) is .Err(_)
+    }
+}
+
+test "creates lists toggles and deletes routines via CLI handler" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-routines"
+        let .Ok(empty_out) = cli_routines_command(home, [], 1000) else { assert false }
+        assert empty_out.contains("No routines configured.")
+
+        let .Ok(created) = cli_routines_command(home, ["create", "Digest", "every 1h", "Summarize inbox"], 1000) else { assert false }
+        assert created.contains("Created routine")
+
+        let store = routines_store_path(home)
+        let .Ok(loaded) = routines_load(store) else { assert false }
+        assert loaded.len() == 1
+        let rid = loaded[0].id.clone()
+
+        let .Ok(list_out) = cli_routines_command(home, ["list"], 1500) else { assert false }
+        assert list_out.contains(rid)
+        assert list_out.contains("enabled")
+
+        let .Ok(toggled) = cli_routines_command(home, ["toggle", rid.clone()], 2000) else { assert false }
+        assert toggled.contains("disabled")
+
+        let .Ok(deleted) = cli_routines_command(home, ["delete", rid], 2500) else { assert false }
+        assert deleted.contains("Deleted routine")
+
+        let .Ok(final_out) = cli_routines_command(home, [], 3000) else { assert false }
+        assert final_out.contains("No routines configured.")
+
+        assert cli_routines_command(home, ["bogus"], 3000) is .Err(_)
+    }
+}
+
+test "lists enables and disables MCP servers via CLI handler" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-mcp"
+        let cfg_json = "{\"servers\":{\"fs\":{\"command\":\"node\",\"args\":[\"fs.js\"],\"enabled\":true}}}\n"
+        assert write_text_atomic("${home}/mcp.json", cfg_json) is .Ok(())
+
+        let .Ok(list_out) = cli_mcp_command(home, []) else { assert false }
+        assert list_out.contains("fs")
+        assert list_out.contains("enabled")
+
+        let .Ok(dis_out) = cli_mcp_command(home, ["disable", "fs"]) else { assert false }
+        assert dis_out.contains("Disabled MCP server \"fs\".")
+
+        let .Ok(list_after_dis) = cli_mcp_command(home, ["list"]) else { assert false }
+        assert list_after_dis.contains("disabled")
+
+        let .Ok(en_out) = cli_mcp_command(home, ["enable", "fs"]) else { assert false }
+        assert en_out.contains("Enabled MCP server \"fs\".")
+
+        assert cli_mcp_command(home, ["remove", "fs"]) is .Err(_)
+    }
+}
+
+test "lists providers and switches active provider via accounts command" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-accounts"
+        assert write_text_atomic("${home}/config.yml", "{\"provider\":\"openai\",\"model\":\"gpt-4o\"}\n") is .Ok(())
+
+        let .Ok(list_out) = cli_accounts_command(home, []) else { assert false }
+        assert list_out.contains("* openai")
+        assert list_out.contains("anthropic")
+
+        let .Ok(use_out) = cli_accounts_command(home, ["use", "anthropic"]) else { assert false }
+        assert use_out.contains("Active provider set to anthropic.")
+
+        let .Ok(after) = load_parsed_config_or_empty(home) else { assert false }
+        assert after.provider == .Some("anthropic")
+
+        assert cli_accounts_command(home, ["use", "does-not-exist"]) is .Err(_)
+        assert cli_accounts_command(home, ["delete", "openai"]) is .Err(_)
+    }
+}
+
+test "reports google status without leaking tokens" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-google"
+        let .Ok(dis) = cli_google_command(home, []) else { assert false }
+        assert dis.contains("Status: not connected")
+        assert dis.contains("Labels: 0")
+
+        let auth = "{\"google\":{\"email\":\"dev@example.com\",\"access\":\"modify\",\"accessToken\":\"secret-tok-123\",\"refreshToken\":\"refresh-tok-456\"}}\n"
+        assert write_text_atomic("${home}/auth.json", auth) is .Ok(())
+        let labels = "{\"labels\":[{\"id\":\"l1\",\"name\":\"Work\",\"color\":\"#fff\"}],\"hidden\":[],\"assignments\":[]}\n"
+        assert write_text_atomic("${home}/labels.json", labels) is .Ok(())
+
+        let .Ok(conn) = cli_google_command(home, ["status"]) else { assert false }
+        assert conn.contains("Status: connected")
+        assert conn.contains("Email: dev@example.com")
+        assert conn.contains("Labels: 1")
+        assert !conn.contains("secret-tok-123")
+        assert !conn.contains("refresh-tok-456")
+
+        assert cli_google_command(home, ["revoke"]) is .Err(_)
+    }
+}
+
+test "reads projects.json and tails milo.log with bounds" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-proj-log"
+        let .Ok(no_proj) = cli_projects_command(home, []) else { assert false }
+        assert no_proj.contains("No saved projects.")
+
+        let proj_json = "[{\"name\":\"Milo\",\"path\":\"/work/milo\"}]\n"
+        assert write_text_atomic("${home}/projects.json", proj_json) is .Ok(())
+        let .Ok(proj_out) = cli_projects_command(home, ["list"]) else { assert false }
+        assert proj_out.contains("Milo\t/work/milo")
+
+        let .Ok(no_log) = cli_log_command(home, []) else { assert false }
+        assert no_log.contains("No log file found.")
+
+        assert write_text_atomic("${home}/milo.log", "line1\nline2\nline3\nline4\n") is .Ok(())
+        let .Ok(tail_out) = cli_log_command(home, ["-n", "2"]) else { assert false }
+        assert !tail_out.contains("line1")
+        assert !tail_out.contains("line2")
+        assert tail_out.contains("line3")
+        assert tail_out.contains("line4")
+
+        assert cli_log_command(home, ["--lines", "0"]) is .Err(_)
+        assert cli_log_command(home, ["--lines", "1001"]) is .Err(_)
+        assert cli_log_command(home, ["--bad"]) is .Err(_)
+    }
+}
+
+test "parses update flags and resolves install root" {
+    assert parse_update_args([]) is .Ok(false)
+    assert parse_update_args(["--check"]) is .Ok(true)
+    match (parse_update_args(["--unknown"])) {
+        .Err(msg) => {
+            assert msg.contains("--check")
+            assert msg.contains("--help")
+        }
+        .Ok(_) => { assert false }
+    }
+
+    assert resolve_update_install_root(.Some("/custom/milo/"), .Some("/home/u"), .Some("/other/cli-blood/milo-blood")) is .Ok("/custom/milo")
+    assert resolve_update_install_root(.None, .Some("/home/u"), .Some("/opt/milo/cli-blood/milo-blood")) is .Ok("/opt/milo")
+    assert resolve_update_install_root(.None, .Some("/home/u"), .None) is .Ok("/home/u/.local/share/milo")
+    assert resolve_update_install_root(.None, .None, .None) is .Err(_)
+
+    assert format_update_check_output(0).contains("Already up to date")
+    assert format_update_check_output(1).contains("1 commit available")
+    assert format_update_check_output(3).contains("3 commits available")
+}

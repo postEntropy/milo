@@ -1,0 +1,73 @@
+{
+  "scenario": "previous-tui",
+  "platform": "Linux-7.3.11-1-omarchy-x86_64-with-glibc2.44",
+  "node": "v22.24.0",
+  "head": "8e6324e803388413968b0a8a9903a77f35776a0a",
+  "dirty": true,
+  "executables": {
+    "blood": {
+      "bytes": 646888,
+      "sha256": "0a9c4c0d09aa1f7a6cc38e35c2ead1498995a22d8dcc8e0a1032dde16bcc8c59"
+    }
+  },
+  "medians": {
+    "blood": {
+      "cpu_ms": 1142.69,
+      "warm_idle_mib": 2.57,
+      "ready_ms": 0.91,
+      "idle_mib": 2.55,
+      "first_reply_ms": 497.35,
+      "second_reply_ms": 381.91,
+      "tree_rss_mib": 131.46
+    }
+  },
+  "samples": {
+    "blood": [
+      {
+        "cpu_ms": 1206.1540000000002,
+        "warm_idle_mib": 2.57421875,
+        "ready_ms": 0.9136540011240868,
+        "idle_mib": 2.5546875,
+        "first_reply_ms": 535.4854590004834,
+        "second_reply_ms": 392.18497600086266,
+        "tree_rss_mib": 129.0703125
+      },
+      {
+        "cpu_ms": 1142.6920000000002,
+        "warm_idle_mib": 2.5703125,
+        "ready_ms": 0.845472999571939,
+        "idle_mib": 2.55078125,
+        "first_reply_ms": 495.08931300078984,
+        "second_reply_ms": 389.88043400058814,
+        "tree_rss_mib": 131.796875
+      },
+      {
+        "cpu_ms": 1159.2309999999998,
+        "warm_idle_mib": 2.5703125,
+        "ready_ms": 0.9170299999823328,
+        "idle_mib": 2.55078125,
+        "first_reply_ms": 529.217579998658,
+        "second_reply_ms": 381.9106170012674,
+        "tree_rss_mib": 128.9375
+      },
+      {
+        "cpu_ms": 1110.8960000000004,
+        "warm_idle_mib": 2.56640625,
+        "ready_ms": 0.8528279995516641,
+        "idle_mib": 2.54296875,
+        "first_reply_ms": 492.7729890005139,
+        "second_reply_ms": 371.8200959992828,
+        "tree_rss_mib": 131.45703125
+      },
+      {
+        "cpu_ms": 1134.370999999999,
+        "warm_idle_mib": 2.55859375,
+        "ready_ms": 0.9353540008305572,
+        "idle_mib": 2.53515625,
+        "first_reply_ms": 497.351924999748,
+        "second_reply_ms": 376.7650669997238,
+        "tree_rss_mib": 137.13671875
+      }
+    ]
+  }
+}

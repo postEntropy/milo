@@ -1,0 +1,313 @@
+namespace milo_blood
+
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 128000
+pub const DEFAULT_COMPACT_AT_PCT: u64 = 75
+pub const DEFAULT_KEEP_TURNS: u64 = 4
+const COMPACTION_MIN_BUDGET: u64 = 1024
+const COMPACTION_SUMMARY_MAX_CHARS: u64 = 4000
+const COMPACTION_LINE_MAX_CHARS: u64 = 240
+
+@derive(Copy)
+pub struct CompactionConfig {
+    context_window: u64
+    compact_at_pct: u64
+    keep_turns: u64
+}
+
+pub struct CompactionOutcome {
+    compacted: bool
+    messages: Vec<ChatMessage>
+    dropped_turns: u64
+    before_tokens: u64
+    after_tokens: u64
+}
+
+pub fn default_compaction_config() -> CompactionConfig {
+    CompactionConfig {
+        context_window: DEFAULT_CONTEXT_WINDOW,
+        compact_at_pct: DEFAULT_COMPACT_AT_PCT,
+        keep_turns: DEFAULT_KEEP_TURNS,
+    }
+}
+
+// Rough token estimate (~4 chars per token), matching src/core/sessions/compact.ts.
+pub fn estimate_text_tokens(text: str) -> u64 {
+    if (text.is_empty()) {
+        return 0
+    }
+    (text.len() + 3) / 4
+}
+
+// Counts text, tool-call name + raw_args, and tool-result content across messages.
+pub fn estimate_messages_tokens(messages: [ChatMessage]) -> u64 {
+    let chars: u64 = 0
+    let i: u64 = 0
+    while (i < messages.len()) {
+        let msg = messages[i]
+        chars += msg.content.len()
+        let j: u64 = 0
+        while (j < msg.tool_calls.len()) {
+            let tc = msg.tool_calls[j]
+            chars += tc.name.len() + tc.raw_args.len()
+            j += 1
+        }
+        let k: u64 = 0
+        while (k < msg.tool_results.len()) {
+            chars += msg.tool_results[k].content.len()
+            k += 1
+        }
+        i += 1
+    }
+    if (chars == 0) {
+        0
+    } else {
+        (chars + 3) / 4
+    }
+}
+
+pub fn compaction_budget(cfg: CompactionConfig) -> u64 {
+    let pct = if (cfg.compact_at_pct == 0 || cfg.compact_at_pct > 100) {
+        DEFAULT_COMPACT_AT_PCT
+    } else {
+        cfg.compact_at_pct
+    }
+    let window = if (cfg.context_window == 0) {
+        DEFAULT_CONTEXT_WINDOW
+    } else {
+        cfg.context_window
+    }
+    let budget = (window * pct) / 100
+    if (budget < COMPACTION_MIN_BUDGET) {
+        COMPACTION_MIN_BUDGET
+    } else {
+        budget
+    }
+}
+
+pub fn needs_compaction(
+    messages: [ChatMessage],
+    system_prompt: Option<str>,
+    cfg: CompactionConfig,
+) -> bool {
+    let sys_tokens = match (system_prompt) {
+        .Some(s) => estimate_text_tokens(s)
+        .None => 0
+    }
+    let total = sys_tokens + estimate_messages_tokens(messages)
+    total >= compaction_budget(cfg)
+}
+
+fn summarize_dropped_messages(dropped: [ChatMessage]) -> str {
+    let header = "[Earlier Session summary]"
+    let lines: Vec<str> = []
+    let used_chars: u64 = header.len()
+
+    let i: u64 = 0
+    while (i < dropped.len()) {
+        let msg = dropped[i]
+        let candidate = ""
+        if (msg.role == "user") {
+            let t = collapse_whitespace(msg.content)
+            if (!t.is_empty()) {
+                candidate = "- User: ${truncate_chars(t, COMPACTION_LINE_MAX_CHARS)}"
+            }
+        } else if (msg.role == "assistant") {
+            let parts: Vec<str> = []
+            if (msg.tool_calls.len() > 0) {
+                let names: Vec<str> = []
+                let j: u64 = 0
+                while (j < msg.tool_calls.len()) {
+                    names.push(msg.tool_calls[j].name.clone())
+                    j += 1
+                }
+                parts.push("called ${std.text.join(names, ", ")}")
+            }
+            let t = collapse_whitespace(msg.content)
+            if (!t.is_empty()) {
+                parts.push(truncate_chars(t, COMPACTION_LINE_MAX_CHARS))
+            }
+            if (parts.len() > 0) {
+                candidate = "- Assistant: ${truncate_chars(std.text.join(parts, "; "), COMPACTION_LINE_MAX_CHARS)}"
+            }
+        } else if (msg.role == "tool") {
+            let err_count: u64 = 0
+            let names: Vec<str> = []
+            let k: u64 = 0
+            while (k < msg.tool_results.len()) {
+                let tr = msg.tool_results[k]
+                if (!tr.name.is_empty()) {
+                    names.push(tr.name.clone())
+                }
+                if (tr.is_error) {
+                    err_count += 1
+                }
+                k += 1
+            }
+            if (msg.tool_results.len() > 0) {
+                let label = if (names.len() > 0) {
+                    std.text.join(names, ", ")
+                } else {
+                    "${msg.tool_results.len()} tool result(s)"
+                }
+                if (err_count > 0) {
+                    candidate = "- Tool results (${label}): ${err_count} error(s)"
+                } else {
+                    candidate = "- Tool results (${label}): ok"
+                }
+            }
+        }
+
+        if (!candidate.is_empty()) {
+            let next_len = used_chars + 1 + candidate.len()
+            if (next_len > COMPACTION_SUMMARY_MAX_CHARS) {
+                let remaining = COMPACTION_SUMMARY_MAX_CHARS - used_chars
+                if (remaining > 20) {
+                    lines.push("- … (older turns omitted)")
+                }
+                break
+            }
+            lines.push(candidate)
+            used_chars = next_len
+        }
+        i += 1
+    }
+
+    if (lines.len() == 0) {
+        return "${header}\n- Earlier turns compacted."
+    }
+    "${header}\n${std.text.join(lines, "\n")}"
+}
+
+// Deterministically compacts older user-anchored turns into a concise summary
+// message while keeping the latest `cfg.keep_turns` turns verbatim.
+// Because every cut lands on a `user` message boundary, an assistant message
+// with `tool_calls` is never separated from its following `tool` results.
+pub fn compact_messages(messages: [ChatMessage], cfg: CompactionConfig) -> CompactionOutcome {
+    let before_tokens = estimate_messages_tokens(messages)
+    let keep = if (cfg.keep_turns == 0) { 1 } else { cfg.keep_turns }
+
+    // Collect indices of user messages (turn anchors).
+    let user_indices: Vec<u64> = []
+    let i: u64 = 0
+    while (i < messages.len()) {
+        if (messages[i].role == "user") {
+            user_indices.push(i)
+        }
+        i += 1
+    }
+
+    if (user_indices.len() <= keep) {
+        return CompactionOutcome {
+            compacted: false,
+            messages: clone_messages(messages),
+            dropped_turns: 0,
+            before_tokens,
+            after_tokens: before_tokens,
+        }
+    }
+
+    let dropped_turns = user_indices.len() - keep
+    let cut_idx = user_indices[dropped_turns]
+    let first_user_idx = user_indices[0]
+
+    // Preserve any leading system messages verbatim before the summary.
+    let kept: Vec<ChatMessage> = []
+    let dropped: Vec<ChatMessage> = []
+    let p: u64 = 0
+    while (p < cut_idx) {
+        if (p < first_user_idx && messages[p].role == "system") {
+            let sys = messages[p]
+            kept.push(system_message(sys.content))
+        } else {
+            let m = messages[p]
+            let calls: Vec<ToolCall> = []
+            let j: u64 = 0
+            while (j < m.tool_calls.len()) {
+                let tc = m.tool_calls[j]
+                calls.push(ToolCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    raw_args: tc.raw_args.clone(),
+                })
+                j += 1
+            }
+            let results: Vec<ToolResult> = []
+            let k: u64 = 0
+            while (k < m.tool_results.len()) {
+                let tr = m.tool_results[k]
+                results.push(ToolResult {
+                    id: tr.id.clone(),
+                    name: tr.name.clone(),
+                    content: tr.content.clone(),
+                    is_error: tr.is_error,
+                })
+                k += 1
+            }
+            dropped.push(ChatMessage {
+                role: m.role.clone(),
+                content: m.content.clone(),
+                tool_calls: calls,
+                tool_results: results,
+            })
+        }
+        p += 1
+    }
+
+    if (dropped.len() == 0) {
+        return CompactionOutcome {
+            compacted: false,
+            messages: clone_messages(messages),
+            dropped_turns: 0,
+            before_tokens,
+            after_tokens: before_tokens,
+        }
+    }
+
+    let summary_text = summarize_dropped_messages(dropped.view_of())
+    kept.push(user_message(summary_text))
+
+    let tail = clone_messages(messages[cut_idx..messages.len()])
+    let t: u64 = 0
+    while (t < tail.len()) {
+        let m = tail[t]
+        let calls: Vec<ToolCall> = []
+        let j: u64 = 0
+        while (j < m.tool_calls.len()) {
+            let tc = m.tool_calls[j]
+            calls.push(ToolCall {
+                id: tc.id.clone(),
+                name: tc.name.clone(),
+                raw_args: tc.raw_args.clone(),
+            })
+            j += 1
+        }
+        let results: Vec<ToolResult> = []
+        let k: u64 = 0
+        while (k < m.tool_results.len()) {
+            let tr = m.tool_results[k]
+            results.push(ToolResult {
+                id: tr.id.clone(),
+                name: tr.name.clone(),
+                content: tr.content.clone(),
+                is_error: tr.is_error,
+            })
+            k += 1
+        }
+        kept.push(ChatMessage {
+            role: m.role.clone(),
+            content: m.content.clone(),
+            tool_calls: calls,
+            tool_results: results,
+        })
+        t += 1
+    }
+
+    let after_tokens = estimate_messages_tokens(kept.view_of())
+    CompactionOutcome {
+        compacted: true,
+        messages: kept,
+        dropped_turns,
+        before_tokens,
+        after_tokens,
+    }
+}

@@ -1,0 +1,106 @@
+namespace milo_blood
+
+pub const NATIVE_MAX_ROUNDS: u64 = 12
+pub const NATIVE_MAX_TOOL_CALLS: u64 = 32
+pub const NATIVE_REPEAT_WARN: u64 = 3
+pub const NATIVE_REPEAT_STOP: u64 = 6
+
+@derive(Copy)
+pub enum LoopGuardAction {
+    Continue
+    Warn
+    Stop
+}
+
+pub struct LoopBudget {
+    rounds: u64
+    total_tool_calls: u64
+    prev_signature: str
+    repetitions: u64
+    max_rounds: u64
+    max_tool_calls: u64
+}
+
+pub fn new_loop_budget(max_rounds: u64, max_tool_calls: u64) -> LoopBudget {
+    LoopBudget {
+        rounds: 0,
+        total_tool_calls: 0,
+        prev_signature: "",
+        repetitions: 0,
+        max_rounds,
+        max_tool_calls,
+    }
+}
+
+pub fn default_loop_budget() -> LoopBudget {
+    new_loop_budget(NATIVE_MAX_ROUNDS, NATIVE_MAX_TOOL_CALLS)
+}
+
+pub fn loop_budget_for_config(config: NativeConfig) -> LoopBudget {
+    let max_rounds: u64 = match (config.max_steps) {
+        .Some(n) if n > 0 => n
+        _ => NATIVE_MAX_ROUNDS
+    }
+    new_loop_budget(max_rounds, NATIVE_MAX_TOOL_CALLS)
+}
+
+pub fn compute_round_signature(calls: [ToolCall], results: [ToolResult]) -> str {
+    if (calls.len() == 0 || calls.len() != results.len()) {
+        return ""
+    }
+    let out = ""
+    let i: u64 = 0
+    while (i < calls.len()) {
+        if (i > 0) {
+            out.push("|")
+        }
+        let err_flag = if (results[i].is_error) { "1" } else { "0" }
+        out.push(std.json.encode(calls[i].name))
+        out.push(":")
+        out.push(std.json.encode(calls[i].raw_args.trim()))
+        out.push(":")
+        out.push(err_flag)
+        out.push(":")
+        out.push(std.json.encode(results[i].content))
+        i += 1
+    }
+    out
+}
+
+pub fn record_round_budget(
+    mut budget: LoopBudget,
+    calls: [ToolCall],
+    results: [ToolResult],
+) -> LoopGuardAction {
+    budget.rounds += 1
+    let sig = compute_round_signature(calls, results)
+    if (!sig.is_empty() && sig == budget.prev_signature) {
+        budget.repetitions += 1
+    } else if (!sig.is_empty()) {
+        budget.prev_signature = sig
+        budget.repetitions = 1
+    } else {
+        budget.prev_signature = ""
+        budget.repetitions = 0
+    }
+
+    if (budget.repetitions >= NATIVE_REPEAT_STOP) {
+        .Stop
+    } else if (budget.repetitions == NATIVE_REPEAT_WARN) {
+        .Warn
+    } else {
+        .Continue
+    }
+}
+
+pub fn truncate_history_to(mut history: Vec<ChatMessage>, target_len: u64) {
+    while (history.len() > target_len) {
+        let _ = history.pop() catch {
+            NotFound => { return }
+        }
+    }
+}
+
+pub fn repeat_warning_message() -> str {
+    "The same action has repeatedly returned the same result. Change strategy now or explain what prevents progress."
+}

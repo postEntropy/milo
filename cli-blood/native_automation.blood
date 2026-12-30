@@ -1,0 +1,1550 @@
+namespace milo_blood
+
+pub const AUTOMATION_SKILL_MAX_BYTES: u64 = 65536
+pub const AUTOMATION_STORE_MAX_BYTES: u64 = 1048576
+pub const AUTOMATION_MAX_ROUTINES: u64 = 200
+pub const AUTOMATION_MAX_LISTS: u64 = 100
+pub const AUTOMATION_MAX_ITEMS_PER_LIST: u64 = 500
+pub const AUTOMATION_MAX_ROUTINE_STEPS: u64 = 8
+pub const AUTOMATION_MAX_SUMMARY_CHARS: u64 = 2000
+
+// --- Data types ---
+
+pub struct RoutineRecord {
+    id: str
+    name: str
+    schedule: str
+    prompt: str
+    enabled: bool
+    allow_tools: Vec<str>
+    last_run_at: Option<u64>
+    last_status: str
+    last_summary: str
+    created_at: u64
+    updated_at: u64
+}
+
+pub struct TaskItem {
+    id: str
+    title: str
+    done: bool
+    created_at: u64
+    updated_at: u64
+}
+
+pub struct TaskList {
+    id: str
+    name: str
+    items: Vec<TaskItem>
+    created_at: u64
+    updated_at: u64
+}
+
+pub struct AutomationToolSpec {
+    name: str
+    description: str
+    parameters_json: str
+}
+
+// --- Tool specs ---
+
+priv fn automation_tool_specs(allow_read_skill: bool, allow_todo: bool) -> Vec<AutomationToolSpec> {
+    let specs: Vec<AutomationToolSpec> = []
+    if (allow_read_skill) {
+        specs.push(AutomationToolSpec {
+            name: "read_skill",
+            description: "Read the full SKILL.md instructions for an installed skill by name.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Installed skill name to read.\"}},\"required\":[\"name\"],\"additionalProperties\":false}",
+        })
+    }
+    if (allow_todo) {
+        specs.push(AutomationToolSpec {
+            name: "todo",
+            description: "Manage Milo task lists and items. Supports list, add, toggle, and delete actions.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"add\",\"toggle\",\"delete\"],\"description\":\"Operation to perform.\"},\"list\":{\"type\":\"string\",\"description\":\"Task list name or id (optional; defaults to Default).\"},\"title\":{\"type\":\"string\",\"description\":\"Task title for add.\"},\"id\":{\"type\":\"string\",\"description\":\"Task item id for toggle or delete.\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
+        })
+    }
+    specs
+}
+
+// --- Paths & ID helpers ---
+
+pub fn routines_store_path(milo_home: str) -> str {
+    let trimmed = milo_home.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    let base = strip_trailing_slashes_path(trimmed)
+    if (base == "/") {
+        "/routines/native.json"
+    } else {
+        "${base}/routines/native.json"
+    }
+}
+
+pub fn task_lists_store_path(milo_home: str) -> str {
+    let trimmed = milo_home.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    let base = strip_trailing_slashes_path(trimmed)
+    if (base == "/") {
+        "/task-lists/native.json"
+    } else {
+        "${base}/task-lists/native.json"
+    }
+}
+
+pub fn is_valid_automation_id(id: str) -> bool {
+    let trimmed = id.trim()
+    if (trimmed.is_empty() || trimmed.len() > 80) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < trimmed.len()) {
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        if (!ok) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn auto_ascii_lower(text: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while (i < text.len()) {
+        let b = text.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn slugify_automation_name(prefix: str, raw: str, now_ms: u64, seq: u64) -> str {
+    let lower = auto_ascii_lower(raw.trim())
+    let buf = std.bytes.Bytes.with_capacity(lower.len())
+    let last_dash = true
+    let i: u64 = 0
+    while (i < lower.len() && buf.len() < 28) {
+        let b = lower.byte(i)
+        if ((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+            buf.push_byte(b)
+            last_dash = false
+        } else if (!last_dash && buf.len() > 0) {
+            buf.push_byte('-')
+            last_dash = true
+        }
+        i += 1
+    }
+    let slug = std.text.from_utf8_lossy(buf.view_of())
+    while (slug.ends_with("-")) {
+        slug = slug[0..(slug.len() - 1)].clone()
+    }
+    if (slug.is_empty()) {
+        "${prefix}-${now_ms}-${seq}"
+    } else {
+        "${prefix}-${slug}-${seq}"
+    }
+}
+
+fn next_unique_routine_id(routines: [RoutineRecord], name: str, now_ms: u64) -> str {
+    let seq: u64 = routines.len() + 1
+    loop {
+        let cand = slugify_automation_name("rtn", name, now_ms, seq)
+        let clash = false
+        let i: u64 = 0
+        while (i < routines.len()) {
+            if (routines[i].id == cand) {
+                clash = true
+                break
+            }
+            i += 1
+        }
+        if (!clash) {
+            return cand
+        }
+        seq += 1
+    }
+}
+
+fn next_unique_list_id(lists: [TaskList], name: str, now_ms: u64) -> str {
+    let seq: u64 = lists.len() + 1
+    loop {
+        let cand = slugify_automation_name("lst", name, now_ms, seq)
+        let clash = false
+        let i: u64 = 0
+        while (i < lists.len()) {
+            if (lists[i].id == cand) {
+                clash = true
+                break
+            }
+            i += 1
+        }
+        if (!clash) {
+            return cand
+        }
+        seq += 1
+    }
+}
+
+fn next_unique_item_id(items: [TaskItem], title: str, now_ms: u64) -> str {
+    let seq: u64 = items.len() + 1
+    loop {
+        let cand = slugify_automation_name("tsk", title, now_ms, seq)
+        let clash = false
+        let i: u64 = 0
+        while (i < items.len()) {
+            if (items[i].id == cand) {
+                clash = true
+                break
+            }
+            i += 1
+        }
+        if (!clash) {
+            return cand
+        }
+        seq += 1
+    }
+}
+
+fn clip_automation_summary(text: str, max_chars: u64) -> str {
+    if (char_count(text) <= max_chars) {
+        return text.clone()
+    }
+    let idx: u64 = 0
+    let seen: u64 = 0
+    while (idx < text.len() && seen < max_chars) {
+        idx = next_char_boundary(text, idx)
+        seen += 1
+    }
+    "${text[0..idx]} …"
+}
+
+fn parse_positive_u64(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while (i < trimmed.len()) {
+        let b = trimmed.byte(i)
+        if (b < '0' || b > '9') {
+            return .None
+        }
+        let digit: u64 = (b - '0').to_u64()
+        if (acc > 1000000000000) {
+            return .None
+        }
+        acc = acc * 10 + digit
+        i += 1
+    }
+    if (acc == 0) { .None } else { .Some(acc) }
+}
+
+fn parse_nonneg_u64(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while (i < trimmed.len()) {
+        let b = trimmed.byte(i)
+        if (b < '0' || b > '9') {
+            return .None
+        }
+        let digit: u64 = (b - '0').to_u64()
+        if (acc > 1000000000000) {
+            return .None
+        }
+        acc = acc * 10 + digit
+        i += 1
+    }
+    .Some(acc)
+}
+
+fn split_non_empty_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = text.len()
+    while (i < n) {
+        while (i < n && (text.byte(i) == ' ' || text.byte(i) == '\t')) {
+            i += 1
+        }
+        let start = i
+        while (i < n && text.byte(i) != ' ' && text.byte(i) != '\t') {
+            i += 1
+        }
+        if (i > start) {
+            out.push(text[start..i].clone())
+        }
+    }
+    out
+}
+
+fn is_valid_cron_atom(atom: str, min_val: u64, max_val: u64) -> bool {
+    if (atom == "*") {
+        return true
+    }
+    let slash_pos: Option<u64> = .None
+    let i: u64 = 0
+    while (i < atom.len()) {
+        if (atom.byte(i) == '/') {
+            slash_pos = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let range_part = match (slash_pos) {
+        .Some(pos) => {
+            let step_str = atom[(pos + 1)..atom.len()]
+            if (parse_positive_u64(step_str) is .None) {
+                return false
+            }
+            atom[0..pos]
+        }
+        .None => atom
+    }
+    if (range_part == "*") {
+        return true
+    }
+    let dash_pos: Option<u64> = .None
+    let j: u64 = 0
+    while (j < range_part.len()) {
+        if (range_part.byte(j) == '-') {
+            dash_pos = .Some(j)
+            break
+        }
+        j += 1
+    }
+    match (dash_pos) {
+        .Some(pos) => {
+            let a = match (parse_nonneg_u64(range_part[0..pos])) {
+                .Some(v) => v
+                .None => { return false }
+            }
+            let b = match (parse_nonneg_u64(range_part[(pos + 1)..range_part.len()])) {
+                .Some(v) => v
+                .None => { return false }
+            }
+            a >= min_val && b <= max_val && a <= b
+        }
+        .None => {
+            match (parse_nonneg_u64(range_part)) {
+                .Some(v) => v >= min_val && v <= max_val
+                .None => false
+            }
+        }
+    }
+}
+
+fn is_valid_cron_field(field: str, min_val: u64, max_val: u64) -> bool {
+    if (field.is_empty()) {
+        return false
+    }
+    let parts = field.split(",")
+    for part in parts {
+        if (part.is_empty() || !is_valid_cron_atom(part, min_val, max_val)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_cron_expression(raw: str) -> bool {
+    let fields = split_non_empty_ws(raw.trim())
+    if (fields.len() != 5) {
+        return false
+    }
+    is_valid_cron_field(fields[0], 0, 59)
+        && is_valid_cron_field(fields[1], 0, 23)
+        && is_valid_cron_field(fields[2], 1, 31)
+        && is_valid_cron_field(fields[3], 1, 12)
+        && is_valid_cron_field(fields[4], 0, 7)
+}
+
+/// Parses an interval schedule like `"every 5m"`, `"every 1h"`, `"every 24h"`, `"every 30s"`, `"every 2d"`.
+/// Returns `Ok(Some(ms))` for interval schedules, `Ok(None)` for valid 5-field cron expressions,
+/// and `Err(message)` for invalid schedules.
+pub fn parse_routine_interval_ms(schedule: str) -> Result<Option<u64>, str> {
+    let trimmed = schedule.trim()
+    if (trimmed.is_empty()) {
+        return .Err("Schedule is required (for example \"every 1h\" or a 5-field cron expression).")
+    }
+    let lower = auto_ascii_lower(trimmed)
+    if (lower.starts_with("every ")) {
+        let rest = lower[6..lower.len()].trim()
+        if (rest.len() < 2) {
+            return .Err("Invalid interval schedule \"${trimmed}\". Use \"every 5m\", \"every 1h\", or \"every 24h\".")
+        }
+        let unit = rest.byte(rest.len() - 1)
+        let num_str = rest[0..(rest.len() - 1)].trim()
+        let count = match (parse_positive_u64(num_str)) {
+            .Some(v) => v
+            .None => {
+                return .Err("Invalid interval number in schedule \"${trimmed}\".")
+            }
+        }
+        let mult: u64 = if (unit == 's') {
+            1000
+        } else if (unit == 'm') {
+            60000
+        } else if (unit == 'h') {
+            3600000
+        } else if (unit == 'd') {
+            86400000
+        } else {
+            return .Err("Invalid interval unit in schedule \"${trimmed}\". Use s, m, h, or d.")
+        }
+        if (count > 10000) {
+            return .Err("Interval schedule \"${trimmed}\" is too large.")
+        }
+        return .Ok(.Some(count * mult))
+    }
+    if (is_valid_cron_expression(trimmed)) {
+        return .Ok(.None)
+    }
+    .Err("Invalid schedule \"${trimmed}\". Use \"every 5m\", \"every 1h\", \"every 24h\", or a 5-field cron expression.")
+}
+
+// Converts Unix epoch days (1970-01-01 = 0) to UTC (year, month 1..12, day 1..31, dow 0=Sun..6=Sat).
+fn utc_date_from_epoch_days(days_since_epoch: u64) -> (u64, u64, u64) {
+    let z = days_since_epoch + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month: u64 = if (mp < 10) { mp + 3 } else { mp - 9 }
+    // day-of-week: 1970-01-01 was Thursday (4).
+    let dow = (days_since_epoch + 4) % 7
+    (month, day, dow)
+}
+
+fn cron_atom_matches(atom: str, value: u64, min_val: u64, max_val: u64, is_dow: bool) -> bool {
+    let slash_pos: Option<u64> = .None
+    let i: u64 = 0
+    while (i < atom.len()) {
+        if (atom.byte(i) == '/') {
+            slash_pos = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let range_part = match (slash_pos) {
+        .Some(pos) => atom[0..pos]
+        .None => atom
+    }
+    let step: u64 = match (slash_pos) {
+        .Some(pos) => {
+            match (parse_positive_u64(atom[(pos + 1)..atom.len()])) {
+                .Some(s) => s
+                .None => { return false }
+            }
+        }
+        .None => 1
+    }
+    let (start_v, end_v) = if (range_part == "*") {
+        (min_val, max_val)
+    } else {
+        let dash_pos: Option<u64> = .None
+        let j: u64 = 0
+        while (j < range_part.len()) {
+            if (range_part.byte(j) == '-') {
+                dash_pos = .Some(j)
+                break
+            }
+            j += 1
+        }
+        match (dash_pos) {
+            .Some(pos) => {
+                let a = match (parse_nonneg_u64(range_part[0..pos])) {
+                    .Some(v) => v
+                    .None => { return false }
+                }
+                let b = match (parse_nonneg_u64(range_part[(pos + 1)..range_part.len()])) {
+                    .Some(v) => v
+                    .None => { return false }
+                }
+                if (a < min_val || b > max_val || a > b) {
+                    return false
+                }
+                (a, b)
+            }
+            .None => {
+                let v = match (parse_nonneg_u64(range_part)) {
+                    .Some(v) => v
+                    .None => { return false }
+                }
+                if (v < min_val || v > max_val) {
+                    return false
+                }
+                (v, v)
+            }
+        }
+    }
+    let check_val = if (is_dow && value == 0 && start_v <= 7 && end_v == 7 && start_v != 0) {
+        7
+    } else {
+        value
+    }
+    if (check_val >= start_v && check_val <= end_v && (check_val - start_v) % step == 0) {
+        return true
+    }
+    if (is_dow && value == 0) {
+        let alt: u64 = 7
+        if (alt >= start_v && alt <= end_v && (alt - start_v) % step == 0) {
+            return true
+        }
+    }
+    false
+}
+
+fn cron_field_matches(field: str, value: u64, min_val: u64, max_val: u64, is_dow: bool) -> bool {
+    if (field.is_empty()) {
+        return false
+    }
+    let parts = field.split(",")
+    for part in parts {
+        if (!part.is_empty() && cron_atom_matches(part, value, min_val, max_val, is_dow)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn cron_matches_epoch_ms(expr: str, now_ms: u64) -> bool {
+    let fields = split_non_empty_ws(expr.trim())
+    if (fields.len() != 5) {
+        return false
+    }
+    if (!is_valid_cron_expression(expr)) {
+        return false
+    }
+    let total_minutes = now_ms / 60000
+    let minute = total_minutes % 60
+    let total_hours = total_minutes / 60
+    let hour = total_hours % 24
+    let days = total_hours / 24
+    let (month, day, dow) = utc_date_from_epoch_days(days)
+    cron_field_matches(fields[0], minute, 0, 59, false)
+        && cron_field_matches(fields[1], hour, 0, 23, false)
+        && cron_field_matches(fields[2], day, 1, 31, false)
+        && cron_field_matches(fields[3], month, 1, 12, false)
+        && cron_field_matches(fields[4], dow, 0, 7, true)
+}
+
+pub fn due_routine_ids(routines: [RoutineRecord], now_ms: u64) -> Vec<str> {
+    let due: Vec<str> = []
+    let now_min = now_ms / 60000
+    let i: u64 = 0
+    while (i < routines.len()) {
+        let r = routines[i]
+        i += 1
+        if (!r.enabled) {
+            continue
+        }
+        match (parse_routine_interval_ms(r.schedule)) {
+            .Ok(.Some(interval_ms)) => {
+                let last_ms: u64 = match (r.last_run_at) {
+                    .Some(ts) => ts
+                    .None => r.created_at
+                }
+                if (now_ms >= last_ms && (now_ms - last_ms) >= interval_ms) {
+                    due.push(r.id.clone())
+                }
+            }
+            .Ok(.None) => {
+                let already_ran_this_minute = match (r.last_run_at) {
+                    .Some(ts) => (ts / 60000) == now_min
+                    .None => false
+                }
+                if (!already_ran_this_minute && cron_matches_epoch_ms(r.schedule, now_ms)) {
+                    due.push(r.id.clone())
+                }
+            }
+            .Err(_) => { continue }
+        }
+    }
+    due
+}
+
+// --- `read_skill` tool ---
+
+pub fn exec_read_skill(milo_home: str, workspace_root: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cursor = std.json.Cursor.new(args_text)
+    let name_opt = cursor.opt_str("name") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"name\" argument: expected a string.", is_error: true }
+        }
+    }
+    let wanted = match (name_opt) {
+        .Some(n) if !n.trim().is_empty() => n.trim().clone()
+        _ => {
+            return ToolExecutionResult { content: "Missing required \"name\" argument.", is_error: true }
+        }
+    }
+
+    let skills = scan_installed_skills(milo_home, workspace_root)
+    let names: Vec<str> = []
+    let matched_path: Option<str> = .None
+    let matched_source = ""
+    let i: u64 = 0
+    while (i < skills.len()) {
+        let s = skills[i]
+        names.push(s.name.clone())
+        if (s.name == wanted && matched_path is .None) {
+            matched_path = .Some(s.path.clone())
+            matched_source = s.source.clone()
+        }
+        i += 1
+    }
+
+    let skill_path = match (matched_path) {
+        .Some(p) => p
+        .None => {
+            if (names.len() == 0) {
+                return ToolExecutionResult {
+                    content: "Skill \"${wanted}\" not found. No skills are currently installed.",
+                    is_error: true,
+                }
+            }
+            return ToolExecutionResult {
+                content: "Skill \"${wanted}\" not found. Installed skills: ${std.text.join(names, ", ")}.",
+                is_error: true,
+            }
+        }
+    }
+
+    let st = std.sys.Fs.lstat(skill_path) catch {
+        err => {
+            return ToolExecutionResult {
+                content: "Failed to inspect skill \"${wanted}\": ${format_fs_error(err)}.",
+                is_error: true,
+            }
+        }
+    }
+    if (st.kind != .File) {
+        return ToolExecutionResult {
+            content: "Skill \"${wanted}\" file is not a regular file.",
+            is_error: true,
+        }
+    }
+    if (st.len > AUTOMATION_SKILL_MAX_BYTES) {
+        return ToolExecutionResult {
+            content: "Skill \"${wanted}\" exceeds the ${AUTOMATION_SKILL_MAX_BYTES}-byte limit.",
+            is_error: true,
+        }
+    }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(skill_path, AUTOMATION_SKILL_MAX_BYTES) catch {
+        err => {
+            return ToolExecutionResult {
+                content: "Failed to read skill \"${wanted}\": ${format_fs_error(err)}.",
+                is_error: true,
+            }
+        }
+    }
+    if (has_binary_nul(data.view_of())) {
+        return ToolExecutionResult {
+            content: "Skill \"${wanted}\" is not valid UTF-8 text.",
+            is_error: true,
+        }
+    }
+    let text = std.text.from_utf8_slice(data.view_of()) catch {
+        std.Malformed => {
+            return ToolExecutionResult {
+                content: "Skill \"${wanted}\" is not valid UTF-8 text.",
+                is_error: true,
+            }
+        }
+    }
+    let out = "# Skill: ${wanted} (${matched_source})\n\n${text}"
+    ToolExecutionResult { content: out, is_error: false }
+}
+
+// --- Routines JSON codec & store ---
+
+pub fn format_routine_json(r: RoutineRecord) -> str {
+    let tools_json: Vec<str> = []
+    let i: u64 = 0
+    while (i < r.allow_tools.len()) {
+        tools_json.push(std.json.encode(r.allow_tools[i]))
+        i += 1
+    }
+    let last_run_str = match (r.last_run_at) {
+        .Some(ts) => "${ts}"
+        .None => "null"
+    }
+    "{\"id\":${std.json.encode(r.id)},\"name\":${std.json.encode(r.name)},\"schedule\":${std.json.encode(r.schedule)},\"prompt\":${std.json.encode(r.prompt)},\"enabled\":${if (r.enabled) { "true" } else { "false" }},\"allowTools\":[${std.text.join(tools_json, ",")}],\"lastRunAt\":${last_run_str},\"lastStatus\":${std.json.encode(r.last_status)},\"lastSummary\":${std.json.encode(r.last_summary)},\"createdAt\":${r.created_at},\"updatedAt\":${r.updated_at}}"
+}
+
+pub fn format_routines_json(routines: [RoutineRecord]) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while (i < routines.len()) {
+        parts.push(format_routine_json(routines[i]))
+        i += 1
+    }
+    "{\"routines\":[${std.text.join(parts, ",")}]}"
+}
+
+fn parse_required_str(cur: std.json.Cursor, key: str, err_msg: str) -> Result<str, str> {
+    let opt = cur.opt_str(key) catch {
+        std.json.Bad { .. } => { return .Err(err_msg.clone()) }
+    }
+    match (opt) {
+        .Some(v) => .Ok(v)
+        .None => .Err(err_msg.clone())
+    }
+}
+
+fn parse_routine_record_cursor(cur: std.json.Cursor) -> Result<RoutineRecord, str> {
+    let id = parse_required_str(cur, "id", "Routine is missing valid string \"id\".")?
+    let name = parse_required_str(cur, "name", "Routine \"${id}\" is missing valid string \"name\".")?
+    let schedule = parse_required_str(cur, "schedule", "Routine \"${id}\" is missing valid string \"schedule\".")?
+    let prompt = parse_required_str(cur, "prompt", "Routine \"${id}\" is missing valid string \"prompt\".")?
+    let enabled = (cur.opt_bool("enabled") catch {
+        std.json.Bad { .. } => { return .Err("Routine \"${id}\" has invalid \"enabled\" flag.") }
+    }) ?? true
+    let allow_tools: Vec<str> = []
+    let tools_opt = cur.opt_field("allowTools") catch {
+        std.json.Bad { .. } => { return .Err("Routine \"${id}\" has invalid \"allowTools\".") }
+    }
+    if (tools_opt is .Some(tcur_val)) {
+        let tcur = tcur_val
+        loop {
+            let elem = tcur.next_elem() catch {
+                std.json.Bad { .. } => { return .Err("Routine \"${id}\" field \"allowTools\" must be an array.") }
+            }
+            match (elem) {
+                .None => { break }
+                .Some(item_cur) => {
+                    let item = item_cur.as_str() catch {
+                        std.json.Bad { .. } => { return .Err("Routine \"${id}\" field \"allowTools\" items must be strings.") }
+                    }
+                    if (!item.trim().is_empty()) {
+                        allow_tools.push(item.trim().clone())
+                    }
+                }
+            }
+        }
+    }
+    let last_run_at: Option<u64> = cur.opt_u64("lastRunAt") catch {
+        std.json.Bad { .. } => { return .Err("Routine \"${id}\" has invalid \"lastRunAt\".") }
+    }
+    let last_status = (cur.opt_str("lastStatus") catch {
+        std.json.Bad { .. } => { return .Err("Routine \"${id}\" has invalid \"lastStatus\".") }
+    }) ?? "idle"
+    let last_summary = (cur.opt_str("lastSummary") catch {
+        std.json.Bad { .. } => { return .Err("Routine \"${id}\" has invalid \"lastSummary\".") }
+    }) ?? ""
+    let created_at = (cur.opt_u64("createdAt") catch {
+        std.json.Bad { .. } => { return .Err("Routine \"${id}\" has invalid \"createdAt\".") }
+    }) ?? 0
+    let updated_at = (cur.opt_u64("updatedAt") catch {
+        std.json.Bad { .. } => { return .Err("Routine \"${id}\" has invalid \"updatedAt\".") }
+    }) ?? created_at
+    .Ok(RoutineRecord {
+        id,
+        name,
+        schedule,
+        prompt,
+        enabled,
+        allow_tools,
+        last_run_at,
+        last_status,
+        last_summary,
+        created_at,
+        updated_at,
+    })
+}
+
+pub fn routines_load(path: str) -> Result<Vec<RoutineRecord>, str> needs { std.sys.Fs } {
+    if (path.trim().is_empty()) {
+        return .Ok([])
+    }
+    let text_opt = read_optional_regular_text(path, AUTOMATION_STORE_MAX_BYTES)?
+    let text = match (text_opt) {
+        .Some(t) if !t.trim().is_empty() => t
+        _ => { return .Ok([]) }
+    }
+    let compacted = compact_json(text)?
+    let cur = std.json.Cursor.new(compacted)
+    let arr_opt = cur.opt_field("routines") catch {
+        std.json.Bad { .. } => { return .Err("Invalid routines store JSON.") }
+    }
+    let arr_cur = match (arr_opt) {
+        .Some(c) => c
+        .None => { return .Ok([]) }
+    }
+    let out: Vec<RoutineRecord> = []
+    loop {
+        let elem = arr_cur.next_elem() catch {
+            std.json.Bad { .. } => { return .Err("Routines store field \"routines\" must be an array.") }
+        }
+        match (elem) {
+            .None => { break }
+            .Some(item_cur) => {
+                out.push(parse_routine_record_cursor(item_cur)?)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn routines_save(path: str, routines: [RoutineRecord]) -> Result<(), str> needs { std.sys.Fs } {
+    if (path.trim().is_empty()) {
+        return .Err("Routines store path is not configured.")
+    }
+    let body = format_routines_json(routines)
+    if (body.len() > AUTOMATION_STORE_MAX_BYTES) {
+        return .Err("Routines store exceeds the ${AUTOMATION_STORE_MAX_BYTES}-byte limit.")
+    }
+    write_text_atomic(path, body)
+}
+
+pub fn routine_create(
+    routines: [RoutineRecord],
+    name: str,
+    schedule: str,
+    prompt: str,
+    allow_tools: Vec<str>,
+    now_ms: u64,
+) -> Result<(Vec<RoutineRecord>, RoutineRecord), str> {
+    let clean_name = name.trim()
+    if (clean_name.is_empty()) {
+        return .Err("Routine name is required.")
+    }
+    let clean_schedule = schedule.trim()
+    let _ = parse_routine_interval_ms(clean_schedule)?
+    let clean_prompt = prompt.trim()
+    if (clean_prompt.is_empty()) {
+        return .Err("Routine prompt is required.")
+    }
+    if (routines.len() >= AUTOMATION_MAX_ROUTINES) {
+        return .Err("Maximum number of routines (${AUTOMATION_MAX_ROUTINES}) reached.")
+    }
+    let clean_tools: Vec<str> = []
+    let ti: u64 = 0
+    while (ti < allow_tools.len()) {
+        let t = allow_tools[ti].trim()
+        if (!t.is_empty()) {
+            clean_tools.push(t.clone())
+        }
+        ti += 1
+    }
+    let rec = RoutineRecord {
+        id: next_unique_routine_id(routines, clean_name, now_ms),
+        name: clean_name.clone(),
+        schedule: clean_schedule.clone(),
+        prompt: clean_prompt.clone(),
+        enabled: true,
+        allow_tools: clean_tools,
+        last_run_at: .None,
+        last_status: "idle",
+        last_summary: "",
+        created_at: now_ms,
+        updated_at: now_ms,
+    }
+    let next: Vec<RoutineRecord> = []
+    let i: u64 = 0
+    while (i < routines.len()) {
+        next.push(routines[i].clone())
+        i += 1
+    }
+    next.push(rec.clone())
+    .Ok((next, rec))
+}
+
+pub fn routine_toggle(
+    routines: [RoutineRecord],
+    id: str,
+    now_ms: u64,
+) -> Result<(Vec<RoutineRecord>, RoutineRecord), str> {
+    let target = id.trim()
+    let next_list: Vec<RoutineRecord> = []
+    let updated_opt: Option<RoutineRecord> = .None
+    let i: u64 = 0
+    while (i < routines.len()) {
+        if (routines[i].id == target) {
+            let next = routines[i].clone()
+            next.enabled = !next.enabled
+            next.updated_at = now_ms
+            updated_opt = .Some(next.clone())
+            next_list.push(next)
+        } else {
+            next_list.push(routines[i].clone())
+        }
+        i += 1
+    }
+    match (updated_opt) {
+        .Some(updated) => .Ok((next_list, updated))
+        .None => .Err("Routine \"${target}\" not found.")
+    }
+}
+
+pub fn routine_delete(routines: [RoutineRecord], id: str) -> Result<Vec<RoutineRecord>, str> {
+    let target = id.trim()
+    let out: Vec<RoutineRecord> = []
+    let found = false
+    let i: u64 = 0
+    while (i < routines.len()) {
+        if (routines[i].id == target) {
+            found = true
+        } else {
+            out.push(routines[i].clone())
+        }
+        i += 1
+    }
+    if (!found) {
+        return .Err("Routine \"${target}\" not found.")
+    }
+    .Ok(out)
+}
+
+pub fn routine_record_run(
+    routines: [RoutineRecord],
+    id: str,
+    status: str,
+    summary: str,
+    now_ms: u64,
+) -> Result<(Vec<RoutineRecord>, RoutineRecord), str> {
+    let target = id.trim()
+    let clean_status = if (status.trim().is_empty()) { "ok" } else { status.trim().clone() }
+    let clean_summary = clip_automation_summary(summary.trim(), AUTOMATION_MAX_SUMMARY_CHARS)
+    let next_list: Vec<RoutineRecord> = []
+    let updated_opt: Option<RoutineRecord> = .None
+    let i: u64 = 0
+    while (i < routines.len()) {
+        if (routines[i].id == target) {
+            let next = routines[i].clone()
+            next.last_run_at = .Some(now_ms)
+            next.last_status = clean_status.clone()
+            next.last_summary = clean_summary.clone()
+            next.updated_at = now_ms
+            updated_opt = .Some(next.clone())
+            next_list.push(next)
+        } else {
+            next_list.push(routines[i].clone())
+        }
+        i += 1
+    }
+    match (updated_opt) {
+        .Some(updated) => .Ok((next_list, updated))
+        .None => .Err("Routine \"${target}\" not found.")
+    }
+}
+
+pub fn find_routine(routines: [RoutineRecord], id: str) -> Option<RoutineRecord> {
+    let target = id.trim()
+    let i: u64 = 0
+    while (i < routines.len()) {
+        if (routines[i].id == target) {
+            return .Some(routines[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn routine_tool_config(base: NativeToolConfig, allow_tools: [str]) -> NativeToolConfig {
+    let cfg = empty_native_tool_config()
+    cfg.root = base.root.clone()
+    cfg.milo_home = base.milo_home.clone()
+    cfg.sandbox_mode = base.sandbox_mode
+    let i: u64 = 0
+    while (i < allow_tools.len()) {
+        let t = allow_tools[i].trim()
+        if (t == "read_file" && base.allow_read_file) {
+            cfg.allow_read_file = true
+        } else if (t == "list_dir" && base.allow_list_dir) {
+            cfg.allow_list_dir = true
+        } else if (t == "glob" && base.allow_glob) {
+            cfg.allow_glob = true
+        } else if (t == "grep" && base.allow_grep) {
+            cfg.allow_grep = true
+        } else if (t == "git" && base.allow_git) {
+            cfg.allow_git = true
+        } else if (t == "read_skill" && base.allow_read_skill) {
+            cfg.allow_read_skill = true
+        } else if (t == "todo" && base.allow_todo) {
+            cfg.allow_todo = true
+        } else if (t == "fetch_url" && base.allow_fetch_url) {
+            cfg.allow_fetch_url = true
+        } else if (t == "web_search" && base.allow_web_search) {
+            cfg.allow_web_search = true
+        } else if (t == "view_image" && base.allow_view_image) {
+            cfg.allow_view_image = true
+        } else if (t == "write_file" && base.allow_write_file) {
+            cfg.allow_write_file = true
+        } else if (t == "edit_file" && base.allow_edit_file) {
+            cfg.allow_edit_file = true
+        } else if (t == "apply_patch" && base.allow_apply_patch) {
+            cfg.allow_apply_patch = true
+        } else if (t == "shell_command" && base.allow_shell_command) {
+            cfg.allow_shell_command = true
+        }
+        i += 1
+    }
+    cfg
+}
+
+// --- Task Lists JSON codec & store ---
+
+pub fn format_task_item_json(item: TaskItem) -> str {
+    "{\"id\":${std.json.encode(item.id)},\"title\":${std.json.encode(item.title)},\"done\":${if (item.done) { "true" } else { "false" }},\"createdAt\":${item.created_at},\"updatedAt\":${item.updated_at}}"
+}
+
+pub fn format_task_list_json(list: TaskList) -> str {
+    let items: Vec<str> = []
+    let i: u64 = 0
+    while (i < list.items.len()) {
+        items.push(format_task_item_json(list.items[i]))
+        i += 1
+    }
+    "{\"id\":${std.json.encode(list.id)},\"name\":${std.json.encode(list.name)},\"items\":[${std.text.join(items, ",")}],\"createdAt\":${list.created_at},\"updatedAt\":${list.updated_at}}"
+}
+
+pub fn format_task_lists_json(lists: [TaskList]) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while (i < lists.len()) {
+        parts.push(format_task_list_json(lists[i]))
+        i += 1
+    }
+    "{\"lists\":[${std.text.join(parts, ",")}]}"
+}
+
+fn parse_task_item_cursor(cur: std.json.Cursor) -> Result<TaskItem, str> {
+    let id = parse_required_str(cur, "id", "Task item is missing valid string \"id\".")?
+    let title = parse_required_str(cur, "title", "Task item \"${id}\" is missing valid string \"title\".")?
+    let done = (cur.opt_bool("done") catch {
+        std.json.Bad { .. } => { return .Err("Task item \"${id}\" has invalid \"done\" flag.") }
+    }) ?? false
+    let created_at = (cur.opt_u64("createdAt") catch {
+        std.json.Bad { .. } => { return .Err("Task item \"${id}\" has invalid \"createdAt\".") }
+    }) ?? 0
+    let updated_at = (cur.opt_u64("updatedAt") catch {
+        std.json.Bad { .. } => { return .Err("Task item \"${id}\" has invalid \"updatedAt\".") }
+    }) ?? created_at
+    .Ok(TaskItem {
+        id,
+        title,
+        done,
+        created_at,
+        updated_at,
+    })
+}
+
+fn parse_task_list_cursor(cur: std.json.Cursor) -> Result<TaskList, str> {
+    let id = parse_required_str(cur, "id", "Task list is missing valid string \"id\".")?
+    let name = parse_required_str(cur, "name", "Task list \"${id}\" is missing valid string \"name\".")?
+    let items: Vec<TaskItem> = []
+    let items_opt = cur.opt_field("items") catch {
+        std.json.Bad { .. } => { return .Err("Task list \"${id}\" has invalid \"items\".") }
+    }
+    if (items_opt is .Some(icur_val)) {
+        let icur = icur_val
+        loop {
+            let elem = icur.next_elem() catch {
+                std.json.Bad { .. } => { return .Err("Task list \"${id}\" field \"items\" must be an array.") }
+            }
+            match (elem) {
+                .None => { break }
+                .Some(item_cur) => {
+                    items.push(parse_task_item_cursor(item_cur)?)
+                }
+            }
+        }
+    }
+    let created_at = (cur.opt_u64("createdAt") catch {
+        std.json.Bad { .. } => { return .Err("Task list \"${id}\" has invalid \"createdAt\".") }
+    }) ?? 0
+    let updated_at = (cur.opt_u64("updatedAt") catch {
+        std.json.Bad { .. } => { return .Err("Task list \"${id}\" has invalid \"updatedAt\".") }
+    }) ?? created_at
+    .Ok(TaskList {
+        id,
+        name,
+        items,
+        created_at,
+        updated_at,
+    })
+}
+
+pub fn task_lists_load(path: str) -> Result<Vec<TaskList>, str> needs { std.sys.Fs } {
+    if (path.trim().is_empty()) {
+        return .Ok([])
+    }
+    let text_opt = read_optional_regular_text(path, AUTOMATION_STORE_MAX_BYTES)?
+    let text = match (text_opt) {
+        .Some(t) if !t.trim().is_empty() => t
+        _ => { return .Ok([]) }
+    }
+    let compacted = compact_json(text)?
+    let cur = std.json.Cursor.new(compacted)
+    let arr_opt = cur.opt_field("lists") catch {
+        std.json.Bad { .. } => { return .Err("Invalid task lists store JSON.") }
+    }
+    let arr_cur = match (arr_opt) {
+        .Some(c) => c
+        .None => { return .Ok([]) }
+    }
+    let out: Vec<TaskList> = []
+    loop {
+        let elem = arr_cur.next_elem() catch {
+            std.json.Bad { .. } => { return .Err("Task lists store field \"lists\" must be an array.") }
+        }
+        match (elem) {
+            .None => { break }
+            .Some(item_cur) => {
+                out.push(parse_task_list_cursor(item_cur)?)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn task_lists_save(path: str, lists: [TaskList]) -> Result<(), str> needs { std.sys.Fs } {
+    if (path.trim().is_empty()) {
+        return .Err("Task lists store path is not configured.")
+    }
+    let body = format_task_lists_json(lists)
+    if (body.len() > AUTOMATION_STORE_MAX_BYTES) {
+        return .Err("Task lists store exceeds the ${AUTOMATION_STORE_MAX_BYTES}-byte limit.")
+    }
+    write_text_atomic(path, body)
+}
+
+pub fn task_list_create(
+    lists: [TaskList],
+    name: str,
+    now_ms: u64,
+) -> Result<(Vec<TaskList>, TaskList), str> {
+    let clean_name = name.trim()
+    if (clean_name.is_empty()) {
+        return .Err("Task list name is required.")
+    }
+    if (lists.len() >= AUTOMATION_MAX_LISTS) {
+        return .Err("Maximum number of task lists (${AUTOMATION_MAX_LISTS}) reached.")
+    }
+    let list = TaskList {
+        id: next_unique_list_id(lists, clean_name, now_ms),
+        name: clean_name.clone(),
+        items: [],
+        created_at: now_ms,
+        updated_at: now_ms,
+    }
+    let next: Vec<TaskList> = []
+    let i: u64 = 0
+    while (i < lists.len()) {
+        next.push(lists[i].clone())
+        i += 1
+    }
+    next.push(list.clone())
+    .Ok((next, list))
+}
+
+pub fn task_item_add(
+    lists: [TaskList],
+    list_id: str,
+    title: str,
+    now_ms: u64,
+) -> Result<(Vec<TaskList>, TaskItem), str> {
+    let target = list_id.trim()
+    let clean_title = title.trim()
+    if (clean_title.is_empty()) {
+        return .Err("Task title is required.")
+    }
+    let next_lists: Vec<TaskList> = []
+    let created_opt: Option<TaskItem> = .None
+    let too_many = false
+    let i: u64 = 0
+    while (i < lists.len()) {
+        if (lists[i].id == target) {
+            if (lists[i].items.len() >= AUTOMATION_MAX_ITEMS_PER_LIST) {
+                too_many = true
+                next_lists.push(lists[i].clone())
+            } else {
+                let next_list = lists[i].clone()
+                let item = TaskItem {
+                    id: next_unique_item_id(next_list.items.view_of(), clean_title, now_ms),
+                    title: clean_title.clone(),
+                    done: false,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                }
+                next_list.items.push(item.clone())
+                next_list.updated_at = now_ms
+                created_opt = .Some(item)
+                next_lists.push(next_list)
+            }
+        } else {
+            next_lists.push(lists[i].clone())
+        }
+        i += 1
+    }
+    if (too_many) {
+        return .Err("Maximum number of items (${AUTOMATION_MAX_ITEMS_PER_LIST}) reached for this list.")
+    }
+    match (created_opt) {
+        .Some(item) => .Ok((next_lists, item))
+        .None => .Err("Task list \"${target}\" not found.")
+    }
+}
+
+pub fn task_item_toggle(
+    lists: [TaskList],
+    list_id: str,
+    item_id: str,
+    now_ms: u64,
+) -> Result<(Vec<TaskList>, TaskItem), str> {
+    let target_list = list_id.trim()
+    let target_item = item_id.trim()
+    let next_lists: Vec<TaskList> = []
+    let found_list = false
+    let updated_opt: Option<TaskItem> = .None
+    let i: u64 = 0
+    while (i < lists.len()) {
+        if (lists[i].id == target_list) {
+            found_list = true
+            let next_list = lists[i].clone()
+            let j: u64 = 0
+            while (j < next_list.items.len()) {
+                if (next_list.items[j].id == target_item) {
+                    let next_item = next_list.items[j].clone()
+                    next_item.done = !next_item.done
+                    next_item.updated_at = now_ms
+                    next_list.items[j] = next_item.clone()
+                    next_list.updated_at = now_ms
+                    updated_opt = .Some(next_item)
+                    break
+                }
+                j += 1
+            }
+            next_lists.push(next_list)
+        } else {
+            next_lists.push(lists[i].clone())
+        }
+        i += 1
+    }
+    if (!found_list) {
+        return .Err("Task list \"${target_list}\" not found.")
+    }
+    match (updated_opt) {
+        .Some(item) => .Ok((next_lists, item))
+        .None => .Err("Task item \"${target_item}\" not found.")
+    }
+}
+
+pub fn task_item_delete(
+    lists: [TaskList],
+    list_id: str,
+    item_id: str,
+    now_ms: u64,
+) -> Result<Vec<TaskList>, str> {
+    let target_list = list_id.trim()
+    let target_item = item_id.trim()
+    let next_lists: Vec<TaskList> = []
+    let found_list = false
+    let found_item = false
+    let i: u64 = 0
+    while (i < lists.len()) {
+        if (lists[i].id == target_list) {
+            found_list = true
+            let next_list = lists[i].clone()
+            let next_items: Vec<TaskItem> = []
+            let j: u64 = 0
+            while (j < next_list.items.len()) {
+                if (next_list.items[j].id == target_item) {
+                    found_item = true
+                } else {
+                    next_items.push(next_list.items[j].clone())
+                }
+                j += 1
+            }
+            next_list.items = next_items
+            next_list.updated_at = now_ms
+            next_lists.push(next_list)
+        } else {
+            next_lists.push(lists[i].clone())
+        }
+        i += 1
+    }
+    if (!found_list) {
+        return .Err("Task list \"${target_list}\" not found.")
+    }
+    if (!found_item) {
+        return .Err("Task item \"${target_item}\" not found.")
+    }
+    .Ok(next_lists)
+}
+
+pub fn task_list_delete(lists: [TaskList], list_id: str) -> Result<Vec<TaskList>, str> {
+    let target = list_id.trim()
+    let out: Vec<TaskList> = []
+    let found = false
+    let i: u64 = 0
+    while (i < lists.len()) {
+        if (lists[i].id == target) {
+            found = true
+        } else {
+            out.push(lists[i].clone())
+        }
+        i += 1
+    }
+    if (!found) {
+        return .Err("Task list \"${target}\" not found.")
+    }
+    .Ok(out)
+}
+
+fn find_task_list_index(lists: [TaskList], list_ref: str) -> Option<u64> {
+    let target = list_ref.trim()
+    if (target.is_empty()) {
+        return .None
+    }
+    let lower = auto_ascii_lower(target)
+    let i: u64 = 0
+    while (i < lists.len()) {
+        if (lists[i].id == target || auto_ascii_lower(lists[i].name) == lower) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn format_task_lists_text(lists: [TaskList], filter_ref: str) -> str {
+    if (lists.len() == 0) {
+        return "(no task lists)"
+    }
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while (i < lists.len()) {
+        let l = lists[i]
+        i += 1
+        if (!filter_ref.trim().is_empty()) {
+            let lower = auto_ascii_lower(filter_ref.trim())
+            if (l.id != filter_ref.trim() && auto_ascii_lower(l.name) != lower) {
+                continue
+            }
+        }
+        lines.push("${l.name} (${l.id}):")
+        if (l.items.len() == 0) {
+            lines.push("  (no items)")
+        } else {
+            let j: u64 = 0
+            while (j < l.items.len()) {
+                let it = l.items[j]
+                let mark = if (it.done) { "[x]" } else { "[ ]" }
+                lines.push("  ${mark} ${it.title} (${it.id})")
+                j += 1
+            }
+        }
+    }
+    if (lines.len() == 0) {
+        return "Task list \"${filter_ref.trim()}\" not found."
+    }
+    std.text.join(lines, "\n")
+}
+
+// --- `todo` tool ---
+
+pub fn exec_todo_tool(milo_home: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Fs } {
+    let store_path = task_lists_store_path(milo_home)
+    if (store_path.is_empty()) {
+        return ToolExecutionResult {
+            content: "Task lists store is not configured (missing MILO home).",
+            is_error: true,
+        }
+    }
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cursor = std.json.Cursor.new(args_text)
+    let action_opt = cursor.opt_str("action") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"action\" argument: expected a string.", is_error: true }
+        }
+    }
+    let action = match (action_opt) {
+        .Some(a) if !a.trim().is_empty() => auto_ascii_lower(a.trim())
+        _ => {
+            return ToolExecutionResult { content: "Missing required \"action\" argument. Valid values: list, add, toggle, delete.", is_error: true }
+        }
+    }
+    let list_ref = (cursor.opt_str("list") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"list\" argument: expected a string.", is_error: true }
+        }
+    }) ?? ""
+    let title = (cursor.opt_str("title") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"title\" argument: expected a string.", is_error: true }
+        }
+    }) ?? ""
+    let item_id = (cursor.opt_str("id") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"id\" argument: expected a string.", is_error: true }
+        }
+    }) ?? ""
+
+    let lists = match (task_lists_load(store_path)) {
+        .Ok(l) => l
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+
+    if (action == "list") {
+        return ToolExecutionResult { content: format_task_lists_text(lists.view_of(), list_ref), is_error: false }
+    }
+
+    if (action == "add") {
+        if (title.trim().is_empty()) {
+            return ToolExecutionResult { content: "Missing required \"title\" argument for action \"add\".", is_error: true }
+        }
+        let target_name = if (list_ref.trim().is_empty()) { "Default" } else { list_ref.trim() }
+        let list_id = match (find_task_list_index(lists.view_of(), target_name)) {
+            .Some(idx) => lists[idx].id.clone()
+            .None => {
+                let (next_lists, created) = match (task_list_create(lists.view_of(), target_name, now_ms)) {
+                    .Ok(pair) => pair
+                    .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+                }
+                lists = next_lists
+                created.id
+            }
+        }
+        let (updated_lists, item) = match (task_item_add(lists.view_of(), list_id, title, now_ms)) {
+            .Ok(pair) => pair
+            .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+        }
+        match (task_lists_save(store_path, updated_lists.view_of())) {
+            .Ok(_) => ToolExecutionResult {
+                content: "Added task \"${item.title}\" (${item.id}).",
+                is_error: false,
+            }
+            .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+        }
+    } else if (action == "toggle") {
+        if (item_id.trim().is_empty()) {
+            return ToolExecutionResult { content: "Missing required \"id\" argument for action \"toggle\".", is_error: true }
+        }
+        let found_list_id: Option<str> = if (!list_ref.trim().is_empty()) {
+            match (find_task_list_index(lists.view_of(), list_ref)) {
+                .Some(idx) => .Some(lists[idx].id.clone())
+                .None => {
+                    return ToolExecutionResult { content: "Task list \"${list_ref.trim()}\" not found.", is_error: true }
+                }
+            }
+        } else {
+            let match_id: Option<str> = .None
+            let i: u64 = 0
+            while (i < lists.len()) {
+                let j: u64 = 0
+                while (j < lists[i].items.len()) {
+                    if (lists[i].items[j].id == item_id.trim()) {
+                        match_id = .Some(lists[i].id.clone())
+                        break
+                    }
+                    j += 1
+                }
+                if (match_id is .Some(_)) {
+                    break
+                }
+                i += 1
+            }
+            match_id
+        }
+        let lid = match (found_list_id) {
+            .Some(v) => v
+            .None => { return ToolExecutionResult { content: "Task item \"${item_id.trim()}\" not found.", is_error: true } }
+        }
+        let (updated_lists, item) = match (task_item_toggle(lists.view_of(), lid, item_id, now_ms)) {
+            .Ok(pair) => pair
+            .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+        }
+        match (task_lists_save(store_path, updated_lists.view_of())) {
+            .Ok(_) => {
+                let state_str = if (item.done) { "done" } else { "open" }
+                ToolExecutionResult {
+                    content: "Marked task \"${item.title}\" (${item.id}) as ${state_str}.",
+                    is_error: false,
+                }
+            }
+            .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+        }
+    } else if (action == "delete") {
+        if (item_id.trim().is_empty()) {
+            return ToolExecutionResult { content: "Missing required \"id\" argument for action \"delete\".", is_error: true }
+        }
+        let found_list_id: Option<str> = if (!list_ref.trim().is_empty()) {
+            match (find_task_list_index(lists.view_of(), list_ref)) {
+                .Some(idx) => .Some(lists[idx].id.clone())
+                .None => {
+                    return ToolExecutionResult { content: "Task list \"${list_ref.trim()}\" not found.", is_error: true }
+                }
+            }
+        } else {
+            let match_id: Option<str> = .None
+            let i: u64 = 0
+            while (i < lists.len()) {
+                let j: u64 = 0
+                while (j < lists[i].items.len()) {
+                    if (lists[i].items[j].id == item_id.trim()) {
+                        match_id = .Some(lists[i].id.clone())
+                        break
+                    }
+                    j += 1
+                }
+                if (match_id is .Some(_)) {
+                    break
+                }
+                i += 1
+            }
+            match_id
+        }
+        let lid = match (found_list_id) {
+            .Some(v) => v
+            .None => { return ToolExecutionResult { content: "Task item \"${item_id.trim()}\" not found.", is_error: true } }
+        }
+        let updated_lists = match (task_item_delete(lists.view_of(), lid, item_id, now_ms)) {
+            .Ok(l) => l
+            .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+        }
+        match (task_lists_save(store_path, updated_lists.view_of())) {
+            .Ok(_) => ToolExecutionResult {
+                content: "Deleted task \"${item_id.trim()}\".",
+                is_error: false,
+            }
+            .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+        }
+    } else {
+        ToolExecutionResult {
+            content: "Invalid action \"${action}\". Valid values: list, add, toggle, delete.",
+            is_error: true,
+        }
+    }
+}

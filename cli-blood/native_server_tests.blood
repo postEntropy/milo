@@ -1,0 +1,326 @@
+namespace milo_blood
+
+test "parses valid serve flags and defaults" {
+    let cmd = parse_args(["serve"])
+    match (cmd) {
+        .Serve { options } => {
+            assert options.host == "127.0.0.1"
+            assert options.port == 3847
+            assert !options.yolo
+        }
+        _ => { assert false }
+    }
+
+    let custom = parse_args(["serve", "--host", "localhost", "--port", "0", "--allow-origin", "http://127.0.0.1:5173", "--mode", "auto", "-m", "gpt-5"])
+    match (custom) {
+        .Serve { options } => {
+            assert options.host == "localhost"
+            assert options.port == 0
+            assert options.allow_origin == .Some("http://127.0.0.1:5173")
+            assert options.mode == .Some("auto")
+            assert options.model == .Some("gpt-5")
+        }
+        _ => { assert false }
+    }
+}
+
+test "rejects non-loopback serve hosts and invalid ports" {
+    assert parse_args(["serve", "--host", "0.0.0.0"]) is .Error { .. }
+    assert parse_args(["serve", "--host", "192.168.1.5"]) is .Error { .. }
+    assert parse_args(["serve", "--allow-origin", "https://evil.example"]) is .Error { .. }
+    assert parse_args(["serve", "--port", "70000"]) is .Error { .. }
+    assert parse_args(["serve", "--port", "abc"]) is .Error { .. }
+    assert parse_args(["serve", "extra"]) is .Error { .. }
+}
+
+test "parses valid HTTP request heads and rejects malformed ones" {
+    let ok_get = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847")
+    match (ok_get) {
+        .Ok(req) => {
+            assert req.method == "GET"
+            assert req.path == "/api/health"
+            assert req.version == "HTTP/1.1"
+            assert req.content_length == 0
+        }
+        .Err(_) => { assert false }
+    }
+
+    let ok_post = parse_http_request_head("POST /api/sessions/calm-otter-1/message?x=1 HTTP/1.1\r\nHost: localhost:3847\r\nContent-Length: 18")
+    match (ok_post) {
+        .Ok(req) => {
+            assert req.method == "POST"
+            assert req.path == "/api/sessions/calm-otter-1/message"
+            assert req.content_length == 18
+        }
+        .Err(_) => { assert false }
+    }
+
+    let bad_ver = parse_http_request_head("GET /api/health HTTP/2.0\r\nHost: 127.0.0.1")
+    assert bad_ver is .Err(e) && e.status == 400
+
+    let bad_cl = parse_http_request_head("POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: nope")
+    assert bad_cl is .Err(e) && e.status == 400
+
+    let huge_cl = parse_http_request_head("POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2097152")
+    assert huge_cl is .Err(e) && e.status == 413
+
+    let te = parse_http_request_head("POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked")
+    assert te is .Err(e) && e.status == 501
+
+    let bad_hdr = parse_http_request_head("GET /api/health HTTP/1.1\r\nBrokenHeader")
+    assert bad_hdr is .Err(e) && e.status == 400
+
+    let dup_host = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nHost: localhost:3847")
+    assert dup_host is .Err(e) && e.status == 400
+
+    let dup_origin = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: http://127.0.0.1:3847\r\nOrigin: http://localhost:3847")
+    assert dup_origin is .Err(e) && e.status == 400
+
+    assert find_crlf_header_end(std.bytes.of_str("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").view_of()) is .Some(_)
+    assert find_crlf_header_end(std.bytes.of_str("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\n\n").view_of()) is .None
+}
+
+test "enforces loopback Host and Origin security checks" {
+    let .Ok(good_no_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847") else { assert false }
+    assert validate_request_security_for_mode(good_no_origin, 3847, .None, false) is .Ok(.None)
+
+    let .Ok(same_port_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: localhost:3847\r\nOrigin: http://127.0.0.1:3847") else { assert false }
+    match (validate_request_security_for_mode(same_port_origin, 3847, .None, false)) {
+        .Ok(.Some(o)) => { assert o == "http://127.0.0.1:3847" }
+        _ => { assert false }
+    }
+
+    let .Ok(other_port_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: localhost:3847\r\nOrigin: http://127.0.0.1:5173") else { assert false }
+    assert validate_request_security_for_mode(other_port_origin, 3847, .None, false) is .Err(e) && e.status == 403
+    match (validate_request_security_for_mode(other_port_origin, 3847, .Some("http://127.0.0.1:5173"), false)) {
+        .Ok(.Some(o)) => { assert o == "http://127.0.0.1:5173" }
+        _ => { assert false }
+    }
+
+    let .Ok(good_v6) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: [::1]:3847\r\nOrigin: http://[::1]:3847") else { assert false }
+    assert validate_request_security_for_mode(good_v6, 3847, .None, false) is .Ok(.Some(_))
+
+    let .Ok(bad_host) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: evil.example") else { assert false }
+    assert validate_request_security_for_mode(bad_host, 3847, .None, false) is .Err(e) && e.status == 403
+
+    let .Ok(bad_origin) = parse_http_request_head("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nOrigin: https://evil.example") else { assert false }
+    assert validate_request_security_for_mode(bad_origin, 3847, .None, false) is .Err(e) && e.status == 403
+
+    assert is_json_content_type("application/json")
+    assert is_json_content_type("APPLICATION/JSON; charset=utf-8")
+    assert !is_json_content_type("text/plain")
+    assert !is_json_content_type("application/json2")
+    assert !is_json_content_type("")
+
+    let resp_204 = format_http_response(204, "No Content", "text/plain", "", .None, "")
+    assert !resp_204.contains("Content-Length")
+}
+
+test "routes Web UI and API endpoints and rejects invalid methods and paths" {
+    assert match_server_route("GET", "/") is .WebUi
+    assert match_server_route("GET", "/index.html") is .WebUi
+    assert match_server_route("POST", "/") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/index.html") is .MethodNotAllowed { .. }
+    assert match_server_route("GET", "/api/health") is .Health
+    assert match_server_route("POST", "/api/health") is .MethodNotAllowed { .. }
+    assert match_server_route("GET", "/api/status") is .Status
+    assert match_server_route("GET", "/api/settings") is .GetSettings
+    assert match_server_route("POST", "/api/settings") is .PostSettings
+    assert match_server_route("DELETE", "/api/settings") is .MethodNotAllowed { .. }
+    assert match_server_route("OPTIONS", "/api/settings") is .OptionsPreflight
+    assert match_server_route("GET", "/api/providers") is .GetProviders
+    assert match_server_route("POST", "/api/providers") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/providers/save") is .PostProviderSave
+    assert match_server_route("POST", "/api/providers/select") is .PostProviderSelect
+    assert match_server_route("POST", "/api/providers/remove") is .PostProviderRemove
+    assert match_server_route("POST", "/api/secrets/save") is .PostSecretSave
+    assert match_server_route("POST", "/api/secrets/remove") is .PostSecretRemove
+    assert match_server_route("POST", "/api/memory/add") is .PostMemoryAdd
+    assert match_server_route("POST", "/api/memory/update") is .PostMemoryUpdate
+    assert match_server_route("POST", "/api/memory/forget") is .PostMemoryForget
+    assert match_server_route("POST", "/api/mcp/reload") is .PostMcpReload
+    assert match_server_route("POST", "/api/mcp/toggle") is .PostMcpToggle
+    assert match_server_route("GET", "/api/sessions") is .ListSessions
+    assert match_server_route("POST", "/api/sessions") is .CreateSession
+    assert match_server_route("DELETE", "/api/sessions") is .MethodNotAllowed { .. }
+    assert match_server_route("OPTIONS", "/api/sessions") is .OptionsPreflight
+    match (match_server_route("GET", "/api/sessions/calm-otter-7")) {
+        .GetSession { id } => { assert id == "calm-otter-7" }
+        _ => { assert false }
+    }
+    match (match_server_route("DELETE", "/api/sessions/calm-otter-7")) {
+        .DeleteSession { id } => { assert id == "calm-otter-7" }
+        _ => { assert false }
+    }
+    match (match_server_route("POST", "/api/sessions/calm-otter-7/rename")) {
+        .PostSessionRename { id } => { assert id == "calm-otter-7" }
+        _ => { assert false }
+    }
+    assert match_server_route("GET", "/api/sessions/calm-otter-7/rename") is .MethodNotAllowed { .. }
+    match (match_server_route("POST", "/api/sessions/calm-otter-7/message")) {
+        .PostSessionMessage { id } => { assert id == "calm-otter-7" }
+        _ => { assert false }
+    }
+    assert match_server_route("GET", "/api/sessions/calm-otter-7/message") is .MethodNotAllowed { .. }
+    match (match_server_route("POST", "/api/sessions/calm-otter-7/permission")) {
+        .PostSessionPermission { id } => { assert id == "calm-otter-7" }
+        _ => { assert false }
+    }
+    assert match_server_route("GET", "/api/sessions/calm-otter-7/permission") is .MethodNotAllowed { .. }
+    match (match_server_route("POST", "/api/sessions/calm-otter-7/cancel")) {
+        .PostSessionCancel { id } => { assert id == "calm-otter-7" }
+        _ => { assert false }
+    }
+    assert match_server_route("GET", "/api/sessions/calm-otter-7/cancel") is .MethodNotAllowed { .. }
+    assert match_server_route("GET", "/unknown") is .NotFound
+}
+
+test "formats single-line SSE frames and validates prompt JSON" {
+    let frame = format_sse_event("text-delta", "{\"type\":\"text-delta\",\"delta\":\"hi\"}\n")
+    assert frame == "event: text-delta\ndata: {\"type\":\"text-delta\",\"delta\":\"hi\"}\n\n"
+
+    let paused_frame = format_provider_sse_event(.Paused { message: "limit hit", pause_reason: "max_steps" })
+    assert paused_frame.contains("event: paused\n")
+    assert paused_frame.contains("event: done\n")
+
+    assert parse_message_prompt("{\"prompt\":\"hello\"}") is .Ok("hello")
+    assert parse_message_prompt("{\"prompt\":\"   \"}") is .Err(_)
+    assert parse_message_prompt("{}") is .Err(_)
+    assert parse_message_prompt("not json") is .Err(_)
+}
+
+test "parses permission decision payloads and formats permission-request SSE events" {
+    match (parse_permission_decision_body("{\"requestId\":\"perm_1\",\"decision\":\"allow_once\"}")) {
+        .Ok((rid, choice)) => {
+            assert rid == "perm_1"
+            assert choice is .AllowOnce
+        }
+        .Err(_) => { assert false }
+    }
+    match (parse_permission_decision_body("{\"requestId\":\"perm_2\",\"decision\":\"allow_session\"}")) {
+        .Ok((rid, choice)) => {
+            assert rid == "perm_2"
+            assert choice is .AllowSession
+        }
+        .Err(_) => { assert false }
+    }
+    match (parse_permission_decision_body("{\"requestId\":\"perm_3\",\"decision\":\"deny\"}")) {
+        .Ok((rid, choice)) => {
+            assert rid == "perm_3"
+            assert choice is .Deny
+        }
+        .Err(_) => { assert false }
+    }
+    assert parse_permission_decision_body("{\"requestId\":\"\",\"decision\":\"deny\"}") is .Err(_)
+    assert parse_permission_decision_body("{\"requestId\":\"perm_1\",\"decision\":\"maybe\"}") is .Err(_)
+    assert parse_permission_decision_body("{\"decision\":\"deny\"}") is .Err(_)
+    assert parse_permission_decision_body("not json") is .Err(_)
+
+    let req = PermissionRequest {
+        tool: "write_file",
+        summary: "note.txt\nNew content: hi",
+        approval_scope: .Some("dir:/tmp"),
+        dangerous: false,
+    }
+    let frame = format_permission_request_sse("perm_4", "calm-otter-7", req)
+    assert frame.contains("event: permission-request\n")
+    assert frame.contains("\"type\":\"permission-request\"")
+    assert frame.contains("\"requestId\":\"perm_4\"")
+    assert frame.contains("\"sessionId\":\"calm-otter-7\"")
+    assert frame.contains("\"tool\":\"write_file\"")
+    assert frame.contains("\"rememberable\":true")
+    assert frame.contains("\"dangerous\":false")
+
+    let danger_req = PermissionRequest {
+        tool: "shell_command",
+        summary: "rm -rf /tmp/x",
+        approval_scope: .None,
+        dangerous: true,
+    }
+    let dframe = format_permission_request_sse("perm_5", "calm-otter-7", danger_req)
+    assert dframe.contains("\"rememberable\":false")
+    assert dframe.contains("\"dangerous\":true")
+}
+
+test "renders embedded Web UI HTML following Milo copy and safety rules" {
+    let html = render_web_ui_html()
+    assert html.len() > 1000
+    assert html.contains("<!DOCTYPE html>")
+    assert html.contains("</html>")
+    assert html.contains("Session")
+    let lower = ascii_lower_str(html)
+    assert !lower.contains("conversation")
+    assert !lower.contains("yolo")
+    assert !lower.contains("http://cdn")
+    assert !lower.contains("https://cdn")
+}
+
+test "validates settings updates and never exposes api_key in settings JSON" {
+    provide { std.sys.MemFs } {
+        let tools_no_root = empty_native_tool_config()
+        let cfg_no_root = NativeConfig {
+            provider: .OpenAI,
+            base_url: "http://127.0.0.1:1234/v1",
+            model: "initial-model",
+            api_key: .Some("sk-super-secret-value"),
+            oauth: .None,
+            chatgpt_account_id: .None,
+            is_http: true,
+            tools: tools_no_root,
+            system_prompt: .None,
+            use_sessions: true,
+            sessions_dir: "/tmp/sessions",
+            milo_home: "/tmp/milo",
+            permission_mode: .Ask,
+            from_milo_config: false,
+            max_tokens: .None,
+            max_steps: .None,
+        }
+        let state = init_server_settings_state(cfg_no_root, "127.0.0.1", 3847)
+
+        let settings_json = format_settings_json_full(cfg_no_root, state, [], [], new_memory_store(), "/tmp/milo/memory/native.json", 3)
+        assert !settings_json.contains("sk-super-secret-value")
+        assert settings_json.contains("\"hasApiKey\":true")
+        assert settings_json.contains("\"label\":\"Ask\"")
+        assert settings_json.contains("\"hasRoot\":false")
+        assert settings_json.contains("\"name\":\"read_file\",\"enabled\":false,\"requiresRoot\":true,\"disabled\":true")
+        assert settings_json.contains("\"name\":\"remember\",\"enabled\":false,\"requiresRoot\":false,\"disabled\":false")
+        assert settings_json.contains("\"name\":\"recall\",\"enabled\":false,\"requiresRoot\":false,\"disabled\":false")
+        assert settings_json.contains("\"count\":3")
+
+        // Rejects enabling root-requiring tool when root is empty.
+        assert parse_settings_update(cfg_no_root, "{\"tools\":{\"read_file\":true}}") is .Err(_)
+        // Rejects unknown tool name.
+        assert parse_settings_update(cfg_no_root, "{\"tools\":{\"bogus_tool\":true}}") is .Err(_)
+        // Rejects invalid permissionMode.
+        assert parse_settings_update(cfg_no_root, "{\"permissionMode\":\"invalid\"}") is .Err(_)
+        // Rejects empty model name.
+        assert parse_settings_update(cfg_no_root, "{\"model\":\"   \"}") is .Err(_)
+        // Allows toggling memory without root and updating model + permissionMode.
+        match (parse_settings_update(cfg_no_root, "{\"model\":\"next-model\",\"permissionMode\":\"yolo\",\"tools\":{\"remember\":true}}")) {
+            .Ok(updated) => {
+                assert updated.model == "next-model"
+                assert updated.permission_mode is .Yolo
+                assert updated.tools.allow_memory
+                let updated_json = format_settings_json_full(updated, state, [], [], new_memory_store(), "/tmp/milo/memory/native.json", 3)
+                assert updated_json.contains("\"label\":\"Unrestricted\"")
+                assert !updated_json.contains("sk-super-secret-value")
+            }
+            .Err(_) => { assert false }
+        }
+
+        // Allows enabling root-requiring tool when root is configured.
+        let tools_with_root = empty_native_tool_config()
+        tools_with_root.root = "/tmp/work"
+        let cfg_with_root = cfg_no_root
+        cfg_with_root.tools = tools_with_root
+        match (parse_settings_update(cfg_with_root, "{\"tools\":{\"read_file\":true,\"shell_command\":true},\"permissionMode\":\"auto\"}")) {
+            .Ok(updated) => {
+                assert updated.tools.allow_read_file
+                assert updated.tools.allow_shell_command
+                assert updated.permission_mode is .Auto
+            }
+            .Err(_) => { assert false }
+        }
+    }
+}

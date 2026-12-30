@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { runUpdate, type UpdateDeps } from '../src/bin/update.js'
+import { maybeSwitchToBlood, runUpdate, type UpdateDeps } from '../src/bin/update.js'
 
 describe('milo update', () => {
   const dirs: string[] = []
@@ -430,5 +430,110 @@ describe('milo update', () => {
     expect(update.npm).toEqual([])
     expect(git(root, 'rev-parse', 'HEAD')).toBe(head)
     expect(read(root, 'local.txt')).toBe('local commit')
+  })
+
+  it('builds milo-blood and switches the launcher while preserving milo-node', async () => {
+    const root = temp()
+    const home = temp()
+    const out: string[] = []
+    const err: string[] = []
+    write(root, 'cli-blood/package.blood', 'Package { name: "milo_blood" }\n')
+    const stubBlood = path.join(root, '.tools', 'blood', 'bin', 'blood')
+    write(root, '.tools/blood/bin/blood', '#!/usr/bin/env sh\necho "db=$BLOOD_DB toolchain=$BLOOD_TOOLCHAIN" > "$BLOOD_DB/seen.txt"\ncp "$0" milo-blood\n')
+    chmodSync(stubBlood, 0o755)
+    const nodeLauncher = path.join(home, '.local', 'bin', 'milo')
+    write(home, '.local/bin/milo', '#!/usr/bin/env sh\necho node\n')
+    chmodSync(nodeLauncher, 0o755)
+
+    let seenDb: string | undefined
+    const result = await maybeSwitchToBlood(root, {
+      homeDir: home,
+      pathEnv: '',
+      io: { out: (line) => out.push(line), err: (line) => err.push(line) },
+      run: async (command, args, runOptions) => {
+        expect(command).toBe(stubBlood)
+        expect(args).toEqual(['build', '--release', '-o', 'milo-blood'])
+        expect(runOptions.env.BLOOD_TOOLCHAIN).toBe('local')
+        expect(runOptions.env.BLOOD_DB).toBeTruthy()
+        seenDb = runOptions.env.BLOOD_DB
+        expect(existsSync(seenDb!)).toBe(true)
+        write(runOptions.cwd, 'milo-blood', 'binary')
+        return { code: 0, stdout: '', stderr: '' }
+      },
+    })
+
+    expect(result.switched).toBe(true)
+    expect(err).toEqual([])
+    expect(out).toContain('Switched milo to native Blood runtime (Node backup kept at milo-node).')
+    expect(existsSync(seenDb!)).toBe(false)
+    expect(read(home, '.local/bin/milo-node')).toContain('echo node')
+    expect(lstatSync(nodeLauncher).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(nodeLauncher)).toBe(path.join(root, 'cli-blood', 'milo-blood'))
+  })
+
+  it('does nothing when the blood compiler is absent', async () => {
+    const root = temp()
+    const home = temp()
+    write(root, 'cli-blood/package.blood', 'Package { name: "milo_blood" }\n')
+    write(home, '.local/bin/milo', '#!/usr/bin/env sh\necho node\n')
+    const out: string[] = []
+    const err: string[] = []
+
+    const result = await maybeSwitchToBlood(root, {
+      homeDir: home,
+      pathEnv: '',
+      io: { out: (line) => out.push(line), err: (line) => err.push(line) },
+    })
+
+    expect(result).toEqual({ switched: false, reason: 'blood compiler not installed' })
+    expect(out).toEqual([])
+    expect(err).toEqual([])
+    expect(existsSync(path.join(home, '.local', 'bin', 'milo-node'))).toBe(false)
+    expect(lstatSync(path.join(home, '.local', 'bin', 'milo')).isSymbolicLink()).toBe(false)
+  })
+
+  it('switches an existing linux systemd milo.service to milo-blood.service', async () => {
+    if (process.platform !== 'linux') return
+    const root = temp()
+    const home = temp()
+    const xdg = path.join(home, '.config')
+    write(root, 'cli-blood/package.blood', 'Package { name: "milo_blood" }\n')
+    const stubBlood = path.join(root, '.tools', 'blood', 'bin', 'blood')
+    write(root, '.tools/blood/bin/blood', '#!/usr/bin/env sh\nexit 0\n')
+    chmodSync(stubBlood, 0o755)
+    write(home, '.local/bin/milo', '#!/usr/bin/env sh\necho node\n')
+    write(home, '.config/systemd/user/milo.service', '[Unit]\nDescription=Milo\n')
+    write(home, '.milo/auth.json', JSON.stringify({ gateways: { web: 'secret-tok' } }))
+
+    const calls: string[][] = []
+    const out: string[] = []
+    const err: string[] = []
+    const result = await maybeSwitchToBlood(root, {
+      homeDir: home,
+      xdgConfigHome: xdg,
+      pathEnv: '',
+      io: { out: (line) => out.push(line), err: (line) => err.push(line) },
+      run: async (command, args, runOptions) => {
+        if (command === stubBlood) {
+          write(runOptions.cwd, 'milo-blood', 'binary')
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        calls.push([command, ...args])
+        return { code: 0, stdout: '', stderr: '' }
+      },
+    })
+
+    expect(result.switched).toBe(true)
+    if (result.switched) expect(result.serviceSwitched).toBe(true)
+    expect(err).toEqual([])
+    const unit = read(home, '.config/systemd/user/milo-blood.service')
+    expect(unit).toContain('--allow-lan --port 7717')
+    expect(unit).toContain('Environment=MILO_NATIVE_TOOLS=all')
+    expect(calls).toEqual([
+      ['systemctl', '--user', 'disable', '--now', 'milo.service'],
+      ['systemctl', '--user', 'daemon-reload'],
+      ['systemctl', '--user', 'enable', '--now', 'milo-blood.service'],
+    ])
+    expect(out).toContain('Switched systemd user service from milo.service to milo-blood.service.')
   })
 })

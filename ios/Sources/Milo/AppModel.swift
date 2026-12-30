@@ -208,6 +208,8 @@ final class AppModel {
     private(set) var modelName = ""
     private(set) var providerId = ""
     private(set) var sessionId = ""
+    private(set) var backendRuntime: String?
+    var isBloodBackend: Bool { backendRuntime == "blood" }
     struct SharedPayload: Equatable {
         let id = UUID()
         let text: String
@@ -3034,6 +3036,7 @@ final class AppModel {
         switch frame {
         case .sendResult: break // The client resolves confirmations before dispatch.
         case .ready(let ready):
+            backendRuntime = ready.runtime
             if let chatId = account?.chatId {
                 let temporary = "chat:\(chatId)"
                 deliveries = deliveries.map { item in

@@ -4,6 +4,8 @@
 
 # Milo
 
+**Blood branch** · [Build and run the experimental CLI](cli-blood/README.md) · [Migration log and benchmarks](docs/blood.md)
+
 [![CI](https://github.com/postEntropy/milo/actions/workflows/ci.yml/badge.svg)](https://github.com/postEntropy/milo/actions/workflows/ci.yml)
 
 A multi-surface agent — one transport-agnostic **core** with pluggable **gateways**, pluggable **LLM
