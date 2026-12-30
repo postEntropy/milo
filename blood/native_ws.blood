@@ -997,16 +997,24 @@ pub fn ws_state_frame_json(busy: bool, queued: u64) -> str {
     "{\"type\":\"state\",\"busy\":${if (busy) { "true" } else { "false" }},\"queued\":${queued}}"
 }
 
+fn ws_receive_room(buffered: u64, requested: u64) -> u64 {
+    let limit = WS_MAX_FRAME_BYTES + 14
+    if (buffered >= limit) { return 0 }
+    if (requested > limit - buffered) { limit - buffered } else { requested }
+}
+
 fn ws_poll_siblings_for_stop(mut siblings: Vec<WsClient>) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let si: u64 = 0
     while (si < siblings.len()) {
         let sib = siblings[si].clone()
         if (sib.raw_fd >= 0) {
             let p = std.os.term_poll(sib.raw_fd, std.os.POLLIN, 0)
-            if (p > 0) {
+            // Leave excess bytes in the socket until ordinary frames can be drained.
+            let room = ws_receive_room(sib.rx_buf.len(), 4096)
+            if (p > 0 && room > 0) {
                 let sfd = std.os.from_raw(sib.raw_fd)
                 let chunk = std.bytes.Bytes.new()
-                let n = std.sys.Net.recv_upto(sfd, mut chunk, 4096) catch {
+                let n = std.sys.Net.recv_upto(sfd, mut chunk, room) catch {
                     _ => 0
                 }
                 let _ = std.os.into_raw(move sfd)
@@ -1779,14 +1787,12 @@ fn ws_poll_and_drain_client(mut client: WsClient) -> Result<Vec<WsFrame>, str> n
     if (p > 0) {
         let reads: u64 = 0
         while (reads < 4) {
-            match (ws_raw_recv_upto(client.raw_fd, 16384)) {
+            let room = ws_receive_room(client.rx_buf.len(), 16384)
+            if (room == 0) { break }
+            match (ws_raw_recv_upto(client.raw_fd, room)) {
                 .WouldBlock => { break }
                 .Closed => { return .Err("disconnected") }
                 .Data { bytes, len } => {
-                    if (client.rx_buf.len() + len > WS_MAX_FRAME_BYTES + 14) {
-                        ws_raw_send_close(client.raw_fd, 1009, "Frame too big.")
-                        return .Err("WebSocket frame exceeds maximum size.")
-                    }
                     let bi: u64 = 0
                     while (bi < len) {
                         client.rx_buf.push(bytes.byte(bi))
@@ -2090,7 +2096,7 @@ pub fn ws_service_all_clients(
                         if (!active_sid.is_empty()) {
                             let sj: u64 = 0
                             while (sj < ws_clients.len()) {
-                                if (sj != i) {
+                                if (sj != i && ws_clients[sj].raw_fd >= 0) {
                                     let match_sid = match (ws_clients[sj].active_session) {
                                         .Some(s) => s.id == active_sid
                                         .None => false
@@ -2137,11 +2143,14 @@ pub fn ws_service_all_clients(
                 }
             }
         }
-        if (keep) {
-            kept.push(move client)
-        }
+        if (!keep) { client.raw_fd = -1 }
+        ws_clients[i] = move client
         i += 1
     }
 
+    // A later turn can update an earlier client's buffer. Compact only after all turns.
+    for client in ws_clients {
+        if (client.raw_fd >= 0) { kept.push(client.clone()) }
+    }
     (pool, reg, kept, did_work)
 }
