@@ -42,6 +42,14 @@ pub fn sandbox_mode_label(mode: SandboxMode) -> str {
 }
 
 pub fn build_bwrap_args(root: str, resolved_cwd: str, command: str) -> Vec<str> {
+    let args = workspace_sandbox_args(root, resolved_cwd)
+    args.push("/bin/sh")
+    args.push("-c")
+    args.push(command.clone())
+    args
+}
+
+fn workspace_sandbox_args(root: str, resolved_cwd: str) -> Vec<str> {
     let args: Vec<str> = [
         "--ro-bind", "/usr", "/usr",
         "--ro-bind", "/bin", "/bin",
@@ -56,7 +64,6 @@ pub fn build_bwrap_args(root: str, resolved_cwd: str, command: str) -> Vec<str> 
         "--bind", root.clone(), root.clone(),
         "--chdir", resolved_cwd.clone(),
         "--",
-        "/bin/sh", "-c", command.clone(),
     ]
     args
 }

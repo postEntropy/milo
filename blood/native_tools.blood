@@ -1651,12 +1651,12 @@ pub fn execute_native_tool(
         if (!cfg.allow_format) {
             return ToolExecutionResult { content: "Tool \"format\" is not authorized.", is_error: true }
         }
-        exec_format_tool(cfg.root, raw_args)
+        exec_format_tool(cfg.root, raw_args, cfg.sandbox_mode)
     } else if (name == "git_commit") {
         if (!cfg.allow_git_commit) {
             return ToolExecutionResult { content: "Tool \"git_commit\" is not authorized.", is_error: true }
         }
-        exec_git_commit_tool(cfg.root, raw_args)
+        exec_git_commit_tool(cfg.root, raw_args, cfg.sandbox_mode)
     } else if (name == "routine") {
         if (!cfg.allow_routine) {
             return ToolExecutionResult { content: "Tool \"routine\" is not authorized.", is_error: true }

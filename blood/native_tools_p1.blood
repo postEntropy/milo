@@ -75,8 +75,8 @@ pub fn p1_tool_specs(
         specs.push(NativeToolSpec {
             kind: .Format,
             name: "format",
-            description: "Run an installed code formatter (prettier, biome, gofmt, cargo fmt, or ruff format) on explicit files under root.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative file or directory path under root.\"},\"formatter\":{\"type\":\"string\",\"enum\":[\"auto\",\"prettier\",\"biome\",\"gofmt\",\"cargo\",\"ruff\"]}},\"required\":[\"path\"],\"additionalProperties\":false}",
+            description: "Run an installed code formatter (prettier, biome, gofmt, rustfmt, or ruff format) on explicit files under root.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative file or directory path under root.\"},\"formatter\":{\"type\":\"string\",\"enum\":[\"auto\",\"prettier\",\"biome\",\"gofmt\",\"rustfmt\",\"cargo\",\"ruff\"]}},\"required\":[\"path\"],\"additionalProperties\":false}",
         })
     }
     if (allow_git_commit) {
@@ -444,7 +444,22 @@ pub fn exec_settings_tool(cfg: NativeToolConfig) -> ToolExecutionResult needs { 
 
 // --- format ---
 
-pub fn exec_format_tool(root: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process } {
+fn workspace_tool_command(root: str, sandbox: SandboxMode, program: str, args: [str]) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = if (sandbox is .Workspace) {
+        let wrapped = std.sys.command("bwrap")
+        wrapped.args = workspace_sandbox_args(root, root)
+        wrapped.args.push(program.clone())
+        wrapped
+    } else {
+        std.sys.command(program)
+    }
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = root.clone()
+    cmd.env = .Some(shell_command_safe_env())
+    cmd
+}
+
+pub fn exec_format_tool(root: str, raw_args: str, sandbox: SandboxMode) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if (root.trim().is_empty()) {
         return ToolExecutionResult { content: "format requires a configured workspace root.", is_error: true }
     }
@@ -470,8 +485,8 @@ pub fn exec_format_tool(root: str, raw_args: str) -> ToolExecutionResult needs {
         fmt
     } else if (display.ends_with(".go") && has_command_in_path("gofmt")) {
         "gofmt"
-    } else if (display.ends_with(".rs") && has_command_in_path("cargo")) {
-        "cargo"
+    } else if (display.ends_with(".rs") && has_command_in_path("rustfmt")) {
+        "rustfmt"
     } else if (display.ends_with(".py") && has_command_in_path("ruff")) {
         "ruff"
     } else if (has_command_in_path("biome")) {
@@ -479,31 +494,23 @@ pub fn exec_format_tool(root: str, raw_args: str) -> ToolExecutionResult needs {
     } else if (has_command_in_path("prettier")) {
         "prettier"
     } else {
-        return ToolExecutionResult { content: "No supported formatter (prettier, biome, gofmt, cargo, ruff) found in PATH for \"${display}\".", is_error: true }
+        return ToolExecutionResult { content: "No supported formatter (prettier, biome, gofmt, rustfmt, ruff) found in PATH for \"${display}\".", is_error: true }
     }
-    let cmd = if (chosen == "gofmt") {
-        let c = std.sys.command("gofmt")
-        c.args = ["-w", abs_path.clone()]
-        c
-    } else if (chosen == "cargo") {
-        let c = std.sys.command("cargo")
-        c.args = ["fmt", "--", abs_path.clone()]
-        c
+    let (program, args): (str, Vec<str>) = if (chosen == "gofmt") {
+        ("gofmt", ["-w", abs_path.clone()])
+    } else if (chosen == "cargo" || chosen == "rustfmt") {
+        // Keep rustfmt from following module declarations into other files.
+        ("rustfmt", ["--config", "skip_children=true", abs_path.clone()])
     } else if (chosen == "ruff") {
-        let c = std.sys.command("ruff")
-        c.args = ["format", abs_path.clone()]
-        c
+        ("ruff", ["format", abs_path.clone()])
     } else if (chosen == "biome") {
-        let c = std.sys.command("biome")
-        c.args = ["format", "--write", abs_path.clone()]
-        c
+        ("biome", ["format", "--write", abs_path.clone()])
     } else if (chosen == "prettier") {
-        let c = std.sys.command("prettier")
-        c.args = ["--write", abs_path.clone()]
-        c
+        ("prettier", ["--write", abs_path.clone()])
     } else {
-        return ToolExecutionResult { content: "Unknown formatter \"${chosen}\". Valid values: auto, prettier, biome, gofmt, cargo, ruff.", is_error: true }
+        return ToolExecutionResult { content: "Unknown formatter \"$chosen\". Valid values: auto, prettier, biome, gofmt, rustfmt, cargo, ruff.", is_error: true }
     }
+    let cmd = workspace_tool_command(root, sandbox, program, args.view_of())
     cmd.stdout = .Capture
     cmd.stderr = .Capture
     cmd.timeout_ns = 30000000000
@@ -514,12 +521,12 @@ pub fn exec_format_tool(root: str, raw_args: str) -> ToolExecutionResult needs {
         }
         err => { return ToolExecutionResult { content: "Failed to run ${chosen}: ${format_fs_error(err)}.", is_error: true } }
     }
-    ToolExecutionResult { content: "Formatted \"${display}\" with ${chosen}.", is_error: false }
+    ToolExecutionResult { content: "Formatted \"${display}\" with ${program}.", is_error: false }
 }
 
 // --- git_commit ---
 
-pub fn exec_git_commit_tool(root: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process } {
+pub fn exec_git_commit_tool(root: str, raw_args: str, sandbox: SandboxMode) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if (root.trim().is_empty()) {
         return ToolExecutionResult { content: "git_commit requires a configured workspace root.", is_error: true }
     }
@@ -552,8 +559,7 @@ pub fn exec_git_commit_tool(root: str, raw_args: str) -> ToolExecutionResult nee
     if (files.len() > 0) {
         let add_args: Vec<str> = ["-C", root.clone(), "add", "--"]
         for f in files { add_args.push(f.clone()) }
-        let add_cmd = std.sys.command("git")
-        add_cmd.args = add_args
+        let add_cmd = workspace_tool_command(root, sandbox, "git", add_args.view_of())
         add_cmd.stdout = .Capture
         add_cmd.stderr = .Capture
         add_cmd.timeout_ns = 15000000000
@@ -565,8 +571,7 @@ pub fn exec_git_commit_tool(root: str, raw_args: str) -> ToolExecutionResult nee
             err => { return ToolExecutionResult { content: "Failed to run git add: ${format_fs_error(err)}.", is_error: true } }
         }
     }
-    let commit_cmd = std.sys.command("git")
-    commit_cmd.args = ["-C", root.clone(), "commit", "-m", message.clone()]
+    let commit_cmd = workspace_tool_command(root, sandbox, "git", ["-C", root.clone(), "commit", "-m", message.clone()])
     commit_cmd.stdout = .Capture
     commit_cmd.stderr = .Capture
     commit_cmd.timeout_ns = 15000000000

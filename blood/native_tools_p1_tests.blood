@@ -77,3 +77,17 @@ test "truncates multibyte utf8 strings on character boundaries without trapping"
     let cut = p1_truncate_utf8(s, 207)
     assert cut.ends_with("…")
 }
+
+test "workspace formatters and commits run as sandboxed argument vectors" {
+    provide { std.sys.Host } {
+        let fmt = workspace_tool_command("/work", .Workspace, "rustfmt", ["--config", "skip_children=true", "/work/a file.rs"])
+        let git = workspace_tool_command("/work", .Workspace, "git", ["commit", "-m", "two words"])
+        assert fmt.cwd == "/work"
+        assert git.cwd == "/work"
+        assert std.text.join(fmt.args, " ").contains("--bind /work /work")
+        assert std.text.join(git.args, " ").contains("--unshare-net")
+        assert fmt.args[fmt.args.len() - 1] == "/work/a file.rs"
+        assert git.args[git.args.len() - 1] == "two words"
+        assert !git.args.contains("/bin/sh")
+    }
+}
