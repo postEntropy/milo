@@ -110,22 +110,35 @@ priv fn native_environment(
     }
 }
 
+priv fn launch_tui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.os.Libc } {
+    let has_explicit_backend = match (std.sys.Env.var("MILO_BACKEND")) {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+    let native_disabled = match (std.sys.Env.var("MILO_NATIVE")) {
+        .Some(v) => v.trim() == "0"
+        .None => false
+    }
+    let default_native_tui = !has_explicit_backend && !native_disabled
+    match (native_environment(.None, .None, .None, false, default_native_tui)) {
+        .Enabled { config } => {
+            return run_tui("", .Some(config.clone()))
+        }
+        .Error { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+        .Disabled => {
+            let backend = resolve_backend(std.sys.Env.var("MILO_BACKEND"))
+            return run_tui(backend, .None)
+        }
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.os.Libc } {
     let args = std.os.args()
     if (should_launch_tui(args, std.sys.Stdio.is_tty(0), std.sys.Stdio.is_tty(1))) {
-        match (native_environment(.None, .None, .None, false, false)) {
-            .Enabled { config } => {
-                return run_tui("", .Some(config.clone()))
-            }
-            .Error { message } => {
-                std.sys.Stdio.eprintln(message)
-                return 1
-            }
-            .Disabled => {
-                let backend = resolve_backend(std.sys.Env.var("MILO_BACKEND"))
-                return run_tui(backend, .None)
-            }
-        }
+        return launch_tui()
     }
     match (parse_args(args)) {
         .Help => {
@@ -198,6 +211,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
             }
             0
         }
+        .Web { port } => {
+            let home_dir = match (milo_home_dir()) {
+                .Ok(h) => h
+                .Err(message) => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1
+                }
+            }
+            let url = match (resolve_static_web_token(home_dir)) {
+                .Some(tok) => "http://127.0.0.1:${port}/?t=${tok}"
+                .None => "http://127.0.0.1:${port}/"
+            }
+            std.sys.Stdio.write_out("${url}\n") catch {
+                std.sys.IoError { .. } => { return 1 }
+            }
+            0
+        }
         .ServiceHelp => {
             std.sys.Stdio.write_out("${service_help_text()}\n") catch {
                 std.sys.IoError { .. } => { return 1 }
@@ -220,6 +250,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
             }
             run_service_command(options.action, options.port, cwd, options.no_systemctl)
         }
+        .Chat => launch_tui()
+        .CliSub { name, sub_args } => run_cli_subcommand(name, sub_args.view_of())
         .Gateway { options } => {
             match (native_environment(.None, .None, .None, true, true)) {
                 .Enabled { config } => {

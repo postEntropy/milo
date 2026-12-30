@@ -45,8 +45,11 @@ pub enum Command {
     Gateway { options: GatewayRunOptions }
     Pair
     Devices
+    Web { port: u16 }
     ServiceHelp
     Service { options: ServiceOptions }
+    Chat
+    CliSub { name: str, sub_args: Vec<str> }
     Error { message: str }
 }
 
@@ -78,6 +81,7 @@ pub fn help_text() -> str {
 
     Usage:
       milo-blood                          Open interactive chat (when attached to a TTY)
+      milo-blood chat                     Open interactive chat
       milo-blood run [options] "prompt"   Run one turn via `milo run --json`
       milo-blood run --help               Show options for `run`
       milo-blood serve [options]          Start the native HTTP/SSE API server
@@ -86,8 +90,20 @@ pub fn help_text() -> str {
       milo-blood gateway --help           Show options for `gateway`
       milo-blood pair                     Open a 6-digit device pairing code
       milo-blood devices                  List paired devices
+      milo-blood web [--port <port>]      Print the authenticated Web UI URL
       milo-blood service <action>         Manage the milo-blood.service systemd user unit
       milo-blood service --help           Show options for `service`
+      milo-blood model [new-model]        Show or update the default model
+      milo-blood history [list|show|delete]  Manage saved Sessions
+      milo-blood skills [list|show]       Inspect installed skills
+      milo-blood routines [list|create|toggle|delete]  Manage routines
+      milo-blood mcp [list|enable|disable]  Manage MCP servers
+      milo-blood chatgpt [status|accounts|use]  Manage ChatGPT accounts
+      milo-blood accounts [list|use]      List providers or switch active provider
+      milo-blood google [status]          Show Google account status
+      milo-blood projects [list]          List saved projects
+      milo-blood log [-n|--lines <count>] Show recent lines from milo.log
+      milo-blood completions <bash|zsh|fish>  Print a shell completion script
       milo-blood --help, -h               Show this help
       milo-blood --version, -v            Show the version
 
@@ -474,6 +490,20 @@ fn parse_service_args(args: [str]) -> Command {
     }
 }
 
+fn is_cli_subcommand(name: str) -> bool {
+    name == "model"
+        || name == "history"
+        || name == "skills"
+        || name == "routines"
+        || name == "mcp"
+        || name == "chatgpt"
+        || name == "accounts"
+        || name == "google"
+        || name == "projects"
+        || name == "log"
+        || name == "completions"
+}
+
 pub fn parse_args(args: [str]) -> Command {
     if (args.len() == 0) {
         return .Help
@@ -497,12 +527,57 @@ pub fn parse_args(args: [str]) -> Command {
     if (first == "devices") {
         return .Devices
     }
+    if (first == "web") {
+        let web_port: u16 = 7717
+        let wi: u64 = 1
+        while (wi < args.len()) {
+            let a = args[wi]
+            if (a == "--port" || a == "-p") {
+                match (take_value(args, wi, a)) {
+                    .Ok(v) => {
+                        match (parse_port_u16(v)) {
+                            .Ok(p) => { web_port = p }
+                            .Err(e) => { return .Error { message: e } }
+                        }
+                        wi += 1
+                    }
+                    .Err(e) => { return .Error { message: e } }
+                }
+            } else {
+                return .Error {
+                    message: "Unknown argument \"${a}\" for `web`. Valid flags: --port (-p).",
+                }
+            }
+            wi += 1
+        }
+        return .Web { port: web_port }
+    }
     if (first == "service") {
         return parse_service_args(args)
     }
+    if (first == "chat") {
+        if (args.len() > 1) {
+            if (args[1] == "--help" || args[1] == "-h") {
+                return .Help
+            }
+            return .Error {
+                message: "Unexpected argument \"${args[1]}\" for `chat`.",
+            }
+        }
+        return .Chat
+    }
+    if (is_cli_subcommand(first)) {
+        let sub_args: Vec<str> = []
+        let si: u64 = 1
+        while (si < args.len()) {
+            sub_args.push(args[si].clone())
+            si += 1
+        }
+        return .CliSub { name: first.clone(), sub_args }
+    }
     if (first != "run") {
         return .Error {
-            message: "Unknown command \"${first}\". Valid commands: run, serve, gateway, pair, devices, service, version, --help, --version.",
+            message: "Unknown command \"${first}\". Valid commands: chat, run, serve, web, gateway, pair, devices, service, model, history, skills, routines, mcp, chatgpt, accounts, google, projects, log, completions, version, --help, --version.",
         }
     }
 

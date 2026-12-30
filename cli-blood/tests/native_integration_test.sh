@@ -2473,6 +2473,62 @@ try:
         shutil.rmtree(m25_home, ignore_errors=True)
         shutil.rmtree(m25_xdg, ignore_errors=True)
 
+    # --- M27: CLI Subcommand Parity ---
+    m27_home = tempfile.mkdtemp(prefix="milo-blood-m27-")
+    try:
+        m27_env = {**os.environ, "MILO_HOME": m27_home}
+        def run_m27(*cli_args):
+            return subprocess.run(
+                [BIN, *cli_args],
+                env=m27_env,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+
+        for sh, marker in [("bash", "_milo_blood_completions"), ("zsh", "#compdef milo-blood"), ("fish", "complete -c milo-blood")]:
+            r = run_m27("completions", sh)
+            check(f"M27 completions {sh} succeeds", r.returncode == 0 and marker in r.stdout, (r.returncode, r.stdout, r.stderr))
+
+        r_bad_sh = run_m27("completions", "invalid")
+        check("M27 completions invalid exits non-zero",
+              r_bad_sh.returncode != 0 and "Valid shells: bash, zsh, fish." in r_bad_sh.stderr,
+              (r_bad_sh.returncode, r_bad_sh.stderr))
+
+        with open(os.path.join(m27_home, "config.yml"), "w", encoding="utf-8") as f:
+            f.write('{"provider":"openai","model":"initial-m27"}\n')
+        r_mod_get = run_m27("model")
+        check("M27 model reads active provider and model",
+              r_mod_get.returncode == 0 and "openai" in r_mod_get.stdout and "initial-m27" in r_mod_get.stdout,
+              (r_mod_get.returncode, r_mod_get.stdout, r_mod_get.stderr))
+        r_mod_set = run_m27("model", "updated-m27")
+        check("M27 model sets new model",
+              r_mod_set.returncode == 0 and "updated-m27" in r_mod_set.stdout,
+              (r_mod_set.returncode, r_mod_set.stdout, r_mod_set.stderr))
+        r_mod_check = run_m27("model")
+        check("M27 model persists new model",
+              r_mod_check.returncode == 0 and "updated-m27" in r_mod_check.stdout,
+              (r_mod_check.returncode, r_mod_check.stdout, r_mod_check.stderr))
+
+        for cmd_args, expected in [
+            (("history", "list"), "No saved Sessions."),
+            (("skills", "list"), "No installed skills."),
+            (("routines", "list"), "No routines configured."),
+            (("mcp", "list"), "No MCP servers configured."),
+            (("chatgpt", "status"), "Status: not signed in"),
+            (("accounts", "list"), "* openai"),
+            (("google", "status"), "Status: not connected"),
+            (("projects", "list"), "No saved projects."),
+            (("log",), "No log file found."),
+            (("web", "--port", "7718"), "http://127.0.0.1:7718/"),
+        ]:
+            rc = run_m27(*cmd_args)
+            check(f"M27 {' '.join(cmd_args)}",
+                  rc.returncode == 0 and expected in rc.stdout,
+                  (rc.returncode, rc.stdout, rc.stderr))
+    finally:
+        shutil.rmtree(m27_home, ignore_errors=True)
+
 finally:
     srv.shutdown()
     srv.server_close()

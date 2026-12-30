@@ -800,7 +800,7 @@ pub fn session_latest(sessions_dir: str) -> Result<Option<NativeSessionSummary>,
     }
 }
 
-priv fn session_delete(sessions_dir: str, id: str) -> Result<(), str> needs { std.sys.Fs } {
+pub fn session_delete(sessions_dir: str, id: str) -> Result<(), str> needs { std.sys.Fs } {
     let dir = validate_sessions_dir(sessions_dir)?
     if (!is_valid_session_id(id)) {
         return .Err("Invalid Session id \"${id}\".")
