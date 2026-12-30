@@ -562,7 +562,11 @@ fn ws_frame_attachments_array_json(attachments: [WsFrameAttachment]) -> str {
 pub fn ws_extract_screenshot_filename(output: str) -> Option<str> {
     let i: u64 = 0
     while (i + 9 <= output.len()) {
-        if (output[i..(i + 5)] == "shot-") {
+        if (output.byte(i) == 's'
+            && output.byte(i + 1) == 'h'
+            && output.byte(i + 2) == 'o'
+            && output.byte(i + 3) == 't'
+            && output.byte(i + 4) == '-') {
             let j = i + 5
             while (j < output.len()) {
                 let b = output.byte(j)
@@ -595,7 +599,7 @@ fn ws_screenshot_attachment_for_tool(
     result_text: str,
     is_error: bool,
 ) -> Option<WsFrameAttachment> needs { std.sys.Fs } {
-    if (is_error || tool_name != "computer_screenshot") {
+    if (is_error || (tool_name != "computer_screenshot" && tool_name != "computer_open" && tool_name != "computer_snapshot" && tool_name != "computer_act" && tool_name != "computer_run")) {
         return .None
     }
     let filename = ws_extract_screenshot_filename(result_text)?
@@ -924,6 +928,34 @@ fn ws_agent_event_json(ev: ProviderEvent) -> str {
     }
 }
 
+pub fn ws_drain_buf_for_cancel(mut rx_buf: Vec<u8>) -> (bool, bool, Vec<Vec<u8>>) {
+    let pongs: Vec<Vec<u8>> = []
+    loop {
+        match (ws_decode_client_frame(rx_buf.view_of())) {
+            .Err(_) => { return (true, true, pongs) }
+            .Ok(.None) => { return (false, false, pongs) }
+            .Ok(.Some((frame, consumed))) => {
+                ws_drop_prefix(mut rx_buf, consumed)
+                if (frame.opcode == WS_OP_PING) {
+                    pongs.push(ws_encode_pong(frame.payload.view_of()))
+                    continue
+                }
+                if (frame.opcode == WS_OP_CLOSE) {
+                    return (true, true, pongs)
+                }
+                if (frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY) {
+                    let text = std.text.from_utf8_lossy(frame.payload.view_of())
+                    match (ws_parse_client_frame(text)) {
+                        .Ok(.Cancel) => { return (true, false, pongs) }
+                        .Ok(.Control { action, .. }) if action == "stop" => { return (true, false, pongs) }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn ws_poll_cancel_nonblocking(
     fd: view std.os.Fd,
     mut rx_buf: Vec<u8>,
@@ -932,6 +964,17 @@ fn ws_poll_cancel_nonblocking(
 ) -> (bool, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     if (check_shutdown(sig_watcher, mut shutdown_requested)) {
         return (true, true)
+    }
+    // Check already-buffered frames FIRST so a coalesced/early stop frame is never missed.
+    if (rx_buf.len() > 0) {
+        let (bc, bd, bpongs) = ws_drain_buf_for_cancel(mut rx_buf)
+        for pong in bpongs {
+            let _ = ws_send_bytes(fd, pong.view_of())
+        }
+        if (bc) {
+            if (bd) { ws_send_close(fd, 1000, "") }
+            return (true, bd)
+        }
     }
     let raw_fd = raw_fd_of(fd)
     let p = std.os.term_poll(raw_fd, std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR, 0)
@@ -958,32 +1001,14 @@ fn ws_poll_cancel_nonblocking(
         rx_buf.push(chunk.byte(i))
         i += 1
     }
-    loop {
-        match (ws_decode_client_frame(rx_buf.view_of())) {
-            .Err(_) => { return (true, true) }
-            .Ok(.None) => { return (false, false) }
-            .Ok(.Some((frame, consumed))) => {
-                ws_drop_prefix(mut rx_buf, consumed)
-                if (frame.opcode == WS_OP_PING) {
-                    let pong = ws_encode_pong(frame.payload.view_of())
-                    let _ = ws_send_bytes(fd, pong.view_of())
-                    continue
-                }
-                if (frame.opcode == WS_OP_CLOSE) {
-                    ws_send_close(fd, 1000, "")
-                    return (true, true)
-                }
-                if (frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY) {
-                    let text = std.text.from_utf8_lossy(frame.payload.view_of())
-                    match (ws_parse_client_frame(text)) {
-                        .Ok(.Cancel) => { return (true, false) }
-                        .Ok(.Control { action, .. }) if action == "stop" => { return (true, false) }
-                        _ => {}
-                    }
-                }
-            }
-        }
+    let (c, d, pongs) = ws_drain_buf_for_cancel(mut rx_buf)
+    for pong in pongs {
+        let _ = ws_send_bytes(fd, pong.view_of())
     }
+    if (c && d) {
+        ws_send_close(fd, 1000, "")
+    }
+    (c, d)
 }
 
 fn ws_wait_for_approval(
@@ -1083,6 +1108,7 @@ fn ws_run_agent_turn(
     let budget = loop_budget_for_config(live_config)
     let pool = move http_pool
     let turn_attachments: Vec<WsFrameAttachment> = []
+    let pending_images: Vec<EphemeralImage> = []
     let eff_home = if (!config.milo_home.trim().is_empty()) {
         config.milo_home.clone()
     } else {
@@ -1090,8 +1116,18 @@ fn ws_run_agent_turn(
     }
 
     loop {
+        let (pre_c, pre_d) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
+        if (pre_c) {
+            if (!pre_d) {
+                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
+                let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
+            }
+            return (session, pool, mcp_reg, pre_d)
+        }
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
-        let body = build_request_body_with_tools(live_config, req_messages.view_of(), tool_specs.view_of())
+        let base_body = build_request_body_with_tools(live_config, req_messages.view_of(), tool_specs.view_of())
+        let body = append_ephemeral_images_to_body(live_config, base_body, pending_images.view_of())
+        pending_images = []
         let endpoint = provider_endpoint(live_config)
         let round: RoundOutcome = match (parse_http_url(endpoint)) {
             .Ok(url) if native_http_supports_scheme(url.is_https) => {
@@ -1301,6 +1337,15 @@ fn ws_run_agent_turn(
         let hit_limit = false
         let ci: u64 = 0
         while (ci < calls.len()) {
+            let (tc_c, tc_d) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
+            if (tc_c) {
+                persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci, mut results, if (tc_d) { "client disconnected." } else { "turn cancelled." })
+                if (!tc_d) {
+                    let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
+                    let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
+                }
+                return (session, pool, mcp_reg, tc_d)
+            }
             let call = calls[ci]
             let _ = ws_send_text(fd, ws_event_frame_with_says_json(turn_id, ws_agent_event_json(.ToolStart {
                 id: call.id.clone(),
@@ -1326,6 +1371,7 @@ fn ws_run_agent_turn(
                     }
                     if (ans == "cancel") {
                         persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci, mut results, "turn cancelled.")
+                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
                         let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
                         return (session, pool, mcp_reg, false)
                     }
@@ -1371,7 +1417,49 @@ fn ws_run_agent_turn(
                 }
             }
             let tool_images: Vec<WsFrameAttachment> = []
+            if (call.name == "view_image" && !result_is_error && !config.tools.root.trim().is_empty()) {
+                let raw_path = (parse_json_str_field(call.raw_args, "path") ?? "").trim()
+                if (!raw_path.is_empty()) {
+                    match (resolve_relative_under_root(config.tools.root, raw_path)) {
+                        .Ok((abs_path, display, rel_segs)) => {
+                            if (check_no_symlink_walk(config.tools.root, rel_segs.view_of(), false) is .Ok(_)) {
+                                let img_bytes = std.sys.Fs.read_regular_bounded_nofollow(abs_path, IOS_UPLOAD_MAX_BYTES) catch {
+                                    std.sys.IoError { .. } => std.bytes.Bytes.new()
+                                }
+                                if (img_bytes.len() > 0) {
+                                    if (parse_image_metadata(img_bytes.view_of()) is .Ok(meta)) {
+                                        let mime = if (meta.format == "jpeg" || meta.format == "jpg") { "image/jpeg" }
+                                            else if (meta.format == "webp") { "image/webp" }
+                                            else if (meta.format == "gif") { "image/gif" }
+                                            else { "image/png" }
+                                        pending_images.push(EphemeralImage {
+                                            label: "Image from view_image (${display}):",
+                                            mime_type: mime,
+                                            base64_data: base64_encode(img_bytes.view_of()),
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
             if (ws_screenshot_attachment_for_tool(eff_home, call.name, result_text, result_is_error) is .Some(att)) {
+                if (!eff_home.trim().is_empty()) {
+                    let shot_path = "${ios_screenshots_dir(eff_home)}/${att.id}"
+                    let shot_bytes = std.sys.Fs.read_regular_bounded_nofollow(shot_path, IOS_UPLOAD_MAX_BYTES) catch {
+                        std.sys.IoError { .. } => std.bytes.Bytes.new()
+                    }
+                    if (shot_bytes.len() > 0) {
+                        let b64 = base64_encode(shot_bytes.view_of())
+                        pending_images.push(EphemeralImage {
+                            label: "Screenshot from ${call.name} (${att.name}):",
+                            mime_type: att.mime_type.clone(),
+                            base64_data: b64,
+                        })
+                    }
+                }
                 turn_attachments.push(att.clone())
                 tool_images.push(att)
             }

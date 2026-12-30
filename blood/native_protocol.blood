@@ -691,6 +691,51 @@ pub fn build_request_body_with_tools(
     }
 }
 
+pub struct EphemeralImage {
+    label: str
+    mime_type: str
+    base64_data: str
+}
+
+/// Appends ephemeral vision image(s) (e.g. from Computer Use screenshots) onto the
+/// serialized provider request body right before the closing `]}`.
+/// Leaves session persistence untouched so base64 PNGs never bloat session JSON.
+pub fn append_ephemeral_images_to_body(
+    config: NativeConfig,
+    body: str,
+    images: [EphemeralImage],
+) -> str {
+    if (images.len() == 0 || !body.ends_with("]}")) {
+        return body.clone()
+    }
+    let has_prev = !body.ends_with("[]}")
+    let out = body[0..body.len() - 2].clone()
+    let i: u64 = 0
+    while (i < images.len()) {
+        let img = images[i]
+        let mime = if (img.mime_type.trim().is_empty()) { "image/png" } else { img.mime_type.trim() }
+        let label = if (img.label.trim().is_empty()) { "Screenshot captured by computer tool:" } else { img.label.trim() }
+        let data_url = "data:${mime};base64,${img.base64_data}"
+        if (has_prev || i > 0) {
+            out.push(",")
+        }
+        match (config.provider) {
+            .Responses => {
+                out.push("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${std.json.encode(label)}},{\"type\":\"input_image\",\"image_url\":${std.json.encode(data_url)}}]}")
+            }
+            .Anthropic => {
+                out.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(label)}},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${std.json.encode(mime)},\"data\":${std.json.encode(img.base64_data)}}}]}")
+            }
+            _ => {
+                out.push("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(label)}},{\"type\":\"image_url\",\"image_url\":{\"url\":${std.json.encode(data_url)}}}]}")
+            }
+        }
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
 pub fn curl_argv() -> Vec<str> {
     ["-q", "-sS", "-N", "-i", "--globoff", "--suppress-connect-headers", "--max-redirs", "0", "--config", "-"]
 }

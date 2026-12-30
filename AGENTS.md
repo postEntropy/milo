@@ -122,9 +122,11 @@ State which work each path performs, the test coverage and any regressions. Keep
 
 ## Commits
 
+- Implement changes on a dedicated branch, open a pull request, and merge it into `main`
+  rather than committing straight to `main`.
 - `area: what the change does`, lowercase and plain — for example
   `sessions: sweep an empty session even when a scope is bound to it`.
 - One subject per commit. Unrelated changes never ride along in the same one.
-- Do not commit or push on your own initiative: leave the finished work on disk and
-  wait for an explicit go-ahead. A commit request is not a push request.
+- Do not commit, push, open a PR, or merge on your own initiative: leave the finished work
+  on disk and wait for an explicit go-ahead. A commit request is not a push request.
 - No `Co-authored-by` trailer, ever.

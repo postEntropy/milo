@@ -623,20 +623,26 @@ fn tool_bool_label(available: bool) -> str {
 pub fn exec_computer_status() -> ToolExecutionResult needs { std.sys.Env, std.sys.Process } {
     let display = std.sys.Env.var("DISPLAY").unwrap_or("")
     let wayland = std.sys.Env.var("WAYLAND_DISPLAY").unwrap_or("")
+    let has_hyprctl = has_command_in_path("hyprctl")
     let has_grim = has_command_in_path("grim")
     let has_scrot = has_command_in_path("scrot")
+    let has_wtype = has_command_in_path("wtype")
     let has_xdotool = has_command_in_path("xdotool")
     let has_ydotool = has_command_in_path("ydotool")
 
     let display_line = if (!wayland.is_empty()) {
-        "Wayland (WAYLAND_DISPLAY=${wayland})"
+        if (has_hyprctl) {
+            "Wayland/Hyprland (WAYLAND_DISPLAY=${wayland})"
+        } else {
+            "Wayland (WAYLAND_DISPLAY=${wayland})"
+        }
     } else if (!display.is_empty()) {
         "X11 (DISPLAY=${display})"
     } else {
         "headless (neither DISPLAY nor WAYLAND_DISPLAY is set)"
     }
     let can_shot = (!wayland.is_empty() && has_grim) || (!display.is_empty() && has_scrot)
-    let out = "Desktop: ${display_line}\nScreenshot capture: ${if (can_shot) { "ready" } else { "unavailable" }}\nTools:\n- grim: ${tool_bool_label(has_grim)}\n- scrot: ${tool_bool_label(has_scrot)}\n- xdotool: ${tool_bool_label(has_xdotool)}\n- ydotool: ${tool_bool_label(has_ydotool)}"
+    let out = "Desktop: ${display_line}\nScreenshot capture: ${if (can_shot) { "ready" } else { "unavailable" }}\nTools:\n- hyprctl: ${tool_bool_label(has_hyprctl)}\n- grim: ${tool_bool_label(has_grim)}\n- scrot: ${tool_bool_label(has_scrot)}\n- wtype: ${tool_bool_label(has_wtype)}\n- xdotool: ${tool_bool_label(has_xdotool)}\n- ydotool: ${tool_bool_label(has_ydotool)}"
     ToolExecutionResult { content: out, is_error: false }
 }
 

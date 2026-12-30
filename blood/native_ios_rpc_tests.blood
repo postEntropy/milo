@@ -589,9 +589,8 @@ test "ios crew crud and triggers persist cleanly" {
         assert tc_bad == 400
 
         let .Ok((tf_code, tf_body)) = ios_fire_trigger(home, "trg-1", 1060) else { assert false }
-        assert tf_code == 200
-        assert tf_body.contains("\"ok\":true")
-        assert tf_body.contains("\"runId\":\"run-1060\"")
+        assert tf_code == 501
+        assert tf_body.contains("\"ok\":false")
 
         let .Ok((tr_code, tr_body)) = ios_remove_trigger(home, "trg-1") else { assert false }
         assert tr_code == 200
@@ -680,12 +679,9 @@ test "batch 3 provider accounts, web token, computer status, browsers, profiles,
         let pr = format_ios_profiles_json(home)
         assert pr == "[]"
 
-        // Setup job start / status / missing 404
-        let .Ok(jid) = ios_job_start(home, "browser-install", 5555) else { assert false }
-        assert jid == "job-5555"
-        let .Ok((jsc, jsb)) = ios_job_status_json(home, jid) else { assert false }
-        assert jsc == 200
-        assert jsb.contains("\"status\":\"failed\"")
+        // Setup job start (honestly refused until native automation exists) / missing 404
+        let jres = ios_job_start(home, "browser-install", 5555)
+        assert jres is .Err(_)
         let .Ok((jm, _)) = ios_job_status_json(home, "missing-job") else { assert false }
         assert jm == 404
 

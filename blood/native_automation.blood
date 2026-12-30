@@ -1385,6 +1385,63 @@ pub fn exec_todo_tool(milo_home: str, raw_args: str, now_ms: u64) -> ToolExecuti
         .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
     }
     let cursor = std.json.Cursor.new(args_text)
+    // Support Node-compatible `{ "todos": [{ "content": "...", "status": "pending|in_progress|completed" }] }` calls.
+    let todos_opt = cursor.opt_field("todos") catch { std.json.Bad { .. } => .None }
+    if (todos_opt is .Some(tc_raw)) {
+        let tc = tc_raw
+        let tk = tc.kind() catch { std.json.Bad { .. } => .Null }
+        if (tk is .Array) {
+            let lists = match (task_lists_load(store_path)) {
+                .Ok(l) => l
+                .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+            }
+            let target_idx = match (find_task_list_index(lists.view_of(), "Default")) {
+                .Some(idx) => idx
+                .None => {
+                    let (next_lists, _created) = match (task_list_create(lists.view_of(), "Default", now_ms)) {
+                        .Ok(pair) => pair
+                        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+                    }
+                    lists = next_lists
+                    lists.len() - 1
+                }
+            }
+            let new_items: Vec<TaskItem> = []
+            let seq: u64 = 1
+            loop {
+                let el_opt = tc.next_elem() catch { std.json.Bad { .. } => .None }
+                let el = match (el_opt) {
+                    .Some(e) => e
+                    .None => { break }
+                }
+                let ek = el.kind() catch { std.json.Bad { .. } => .Null }
+                if (!(ek is .Object)) { continue }
+                let content = (el.opt_str("content") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
+                if (content.is_empty()) { continue }
+                let status = auto_ascii_lower((el.opt_str("status") catch { std.json.Bad { .. } => .None }).unwrap_or("pending").trim())
+                let done = status == "completed" || status == "done"
+                new_items.push(TaskItem {
+                    id: "t${seq}",
+                    title: content,
+                    done,
+                    created_at: now_ms,
+                    updated_at: now_ms,
+                })
+                seq += 1
+            }
+            lists[target_idx].items = new_items
+            lists[target_idx].updated_at = now_ms
+            match (task_lists_save(store_path, lists.view_of())) {
+                .Ok(_) => {
+                    return ToolExecutionResult {
+                        content: "Updated todo list (${seq - 1} item(s)).\n${format_task_lists_text(lists.view_of(), "Default")}",
+                        is_error: false,
+                    }
+                }
+                .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+            }
+        }
+    }
     let action_opt = cursor.opt_str("action") catch {
         std.json.Bad { .. } => {
             return ToolExecutionResult { content: "Invalid \"action\" argument: expected a string.", is_error: true }
