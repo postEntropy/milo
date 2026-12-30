@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import blood_agent_fixture as fixture
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = ROOT / 'cli-blood/milo-blood'
+BIN = ROOT / 'blood/milo-blood'
 SECRET = 'OUTSIDE-ROOT-SECRET-9911'
 
 

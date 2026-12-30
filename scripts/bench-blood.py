@@ -23,7 +23,7 @@ import blood_agent_fixture as agent
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE = ROOT / 'dist/bin/cli.js'
-BLOOD = ROOT / 'cli-blood/milo-blood'
+BLOOD = ROOT / 'blood/milo-blood'
 TOKENS = ['Milo', ' benchmark', ' ready.']
 
 

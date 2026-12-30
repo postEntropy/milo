@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE = ROOT / 'dist/bin/cli.js'
-BLOOD = ROOT / 'cli-blood/milo-blood'
+BLOOD = ROOT / 'blood/milo-blood'
 
 
 class MockProvider(BaseHTTPRequestHandler):

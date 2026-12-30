@@ -28,7 +28,7 @@ jobs:
           echo "$PWD/.tools/blood" >> "$GITHUB_PATH"
       - run: npm ci && npm run build
       - name: Check and test the native client
-        working-directory: cli-blood
+        working-directory: blood
         run: |
           blood check
           blood lint

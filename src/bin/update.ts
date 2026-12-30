@@ -782,9 +782,9 @@ export async function maybeSwitchToBlood(
   installRoot: string,
   options: SwitchToBloodOptions = {},
 ): Promise<SwitchToBloodResult> {
-  const cliBloodDir = path.join(installRoot, 'cli-blood')
+  const cliBloodDir = path.join(installRoot, 'blood')
   if (!existsSync(path.join(cliBloodDir, 'package.blood'))) {
-    return { switched: false, reason: 'cli-blood package not found' }
+    return { switched: false, reason: 'blood package not found' }
   }
 
   const pathEnv = options.pathEnv ?? process.env.PATH ?? ''
