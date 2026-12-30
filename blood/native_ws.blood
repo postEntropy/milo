@@ -961,32 +961,78 @@ pub fn ws_state_frame_json(busy: bool, queued: u64) -> str {
     "{\"type\":\"state\",\"busy\":${if (busy) { "true" } else { "false" }},\"queued\":${queued}}"
 }
 
-fn ws_poll_siblings_for_stop(sibling_fds: [i32]) -> bool needs { std.sys.Net, std.os.Libc } {
+fn ws_poll_siblings_for_stop(mut siblings: Vec<WsClient>) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let si: u64 = 0
-    while (si < sibling_fds.len()) {
-        let raw = sibling_fds[si]
-        if (raw >= 0) {
-            let p = std.os.term_poll(raw, std.os.POLLIN, 0)
+    while (si < siblings.len()) {
+        let sib = siblings[si].clone()
+        if (sib.raw_fd >= 0) {
+            let p = std.os.term_poll(sib.raw_fd, std.os.POLLIN, 0)
             if (p > 0) {
-                let sfd = std.os.from_raw(raw)
+                let sfd = std.os.from_raw(sib.raw_fd)
                 let chunk = std.bytes.Bytes.new()
                 let n = std.sys.Net.recv_upto(sfd, mut chunk, 4096) catch {
                     _ => 0
                 }
                 let _ = std.os.into_raw(move sfd)
-                if (n > 0) {
-                    let sbuf: Vec<u8> = []
-                    let k: u64 = 0
-                    while (k < n) {
-                        sbuf.push(chunk.byte(k))
-                        k += 1
-                    }
-                    let (sc, sd, _) = ws_drain_buf_for_cancel(mut sbuf)
-                    if (sc && !sd) {
-                        return true
+                let k: u64 = 0
+                while (k < n) {
+                    sib.rx_buf.push(chunk.byte(k))
+                    k += 1
+                }
+            }
+            // Inspect only complete frames without discarding ordinary messages or partial frames.
+            let scan_pos: u64 = 0
+            while (scan_pos < sib.rx_buf.len()) {
+                match (ws_decode_client_frame(sib.rx_buf[scan_pos..sib.rx_buf.len()])) {
+                    .Err(_) => { break }
+                    .Ok(.None) => { break }
+                    .Ok(.Some((frame, consumed))) => {
+                        if (frame.opcode == WS_OP_PING) {
+                            let pong = ws_encode_pong(frame.payload.view_of())
+                            let pfd = std.os.from_raw(sib.raw_fd)
+                            let _ = ws_send_bytes(pfd, pong.view_of())
+                            let _ = std.os.into_raw(move pfd)
+                            // Remove handled ping frame from buffer.
+                            let next_buf: Vec<u8> = []
+                            let bi: u64 = 0
+                            while (bi < scan_pos) { next_buf.push(sib.rx_buf[bi]); bi += 1 }
+                            bi = scan_pos + consumed
+                            while (bi < sib.rx_buf.len()) { next_buf.push(sib.rx_buf[bi]); bi += 1 }
+                            sib.rx_buf = next_buf
+                            continue
+                        }
+                        if (frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY) {
+                            let text = std.text.from_utf8_lossy(frame.payload.view_of())
+                            match (ws_parse_client_frame(text)) {
+                                .Ok(.Cancel) => {
+                                    let next_buf: Vec<u8> = []
+                                    let bi: u64 = 0
+                                    while (bi < scan_pos) { next_buf.push(sib.rx_buf[bi]); bi += 1 }
+                                    bi = scan_pos + consumed
+                                    while (bi < sib.rx_buf.len()) { next_buf.push(sib.rx_buf[bi]); bi += 1 }
+                                    sib.rx_buf = next_buf
+                                    siblings[si] = sib
+                                    return true
+                                }
+                                .Ok(.Control { action, .. }) if action == "stop" => {
+                                    let next_buf: Vec<u8> = []
+                                    let bi: u64 = 0
+                                    while (bi < scan_pos) { next_buf.push(sib.rx_buf[bi]); bi += 1 }
+                                    bi = scan_pos + consumed
+                                    while (bi < sib.rx_buf.len()) { next_buf.push(sib.rx_buf[bi]); bi += 1 }
+                                    sib.rx_buf = next_buf
+                                    siblings[si] = sib
+                                    return true
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Leave non-cancel frame untouched in sib.rx_buf so it is dispatched later.
+                        scan_pos += consumed
                     }
                 }
             }
+            siblings[si] = sib
         }
         si += 1
     }
@@ -1122,7 +1168,7 @@ fn ws_run_agent_turn(
     mut perm_store: PermissionStore,
     fd: view std.os.Fd,
     mut rx_buf: Vec<u8>,
-    sibling_fds: [i32],
+    mut siblings: Vec<WsClient>,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
 ) -> (NativeSession, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
@@ -1200,7 +1246,7 @@ fn ws_run_agent_turn(
 
                 loop {
                     let (c, d) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
-                    let sib_stop = if (!c && sibling_fds.len() > 0) { ws_poll_siblings_for_stop(sibling_fds) } else { false }
+                    let sib_stop = if (!c && siblings.len() > 0) { ws_poll_siblings_for_stop(mut siblings) } else { false }
                     if (c || sib_stop) {
                         cancelled = true
                         disconnected = d && !sib_stop
@@ -1731,7 +1777,7 @@ fn ws_dispatch_client_text(
     mut session_perms: Map<str, PermissionStore>,
     mut client: WsClient,
     text: str,
-    sibling_fds: [i32],
+    mut siblings: Vec<WsClient>,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
 ) -> (bool, NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
@@ -1879,7 +1925,7 @@ fn ws_dispatch_client_text(
                 mut perm_store,
                 client_fd,
                 mut client.rx_buf,
-                sibling_fds,
+                mut siblings,
                 sig_watcher,
                 mut shutdown_requested,
             )
@@ -1939,13 +1985,27 @@ pub fn ws_service_all_clients(
                     let frame = frames[fi]
                     if (frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY) {
                         let text = std.text.from_utf8_lossy(frame.payload.view_of())
-                        let sibling_fds: Vec<i32> = []
-                        let sj: u64 = 0
-                        while (sj < ws_clients.len()) {
-                            if (sj != i) {
-                                sibling_fds.push(ws_clients[sj].raw_fd)
+                        let active_sid = match (client.active_session) {
+                            .Some(s) => s.id.clone()
+                            .None => ""
+                        }
+                        let sib_indices: Vec<u64> = []
+                        let siblings: Vec<WsClient> = []
+                        if (!active_sid.is_empty()) {
+                            let sj: u64 = 0
+                            while (sj < ws_clients.len()) {
+                                if (sj != i) {
+                                    let match_sid = match (ws_clients[sj].active_session) {
+                                        .Some(s) => s.id == active_sid
+                                        .None => false
+                                    }
+                                    if (match_sid) {
+                                        sib_indices.push(sj)
+                                        siblings.push(ws_clients[sj].clone())
+                                    }
+                                }
+                                sj += 1
                             }
-                            sj += 1
                         }
                         let (ok_open, next_pool, next_reg) = ws_dispatch_client_text(
                             config,
@@ -1956,10 +2016,17 @@ pub fn ws_service_all_clients(
                             mut session_perms,
                             mut client,
                             text,
-                            sibling_fds.view_of(),
+                            mut siblings,
                             sig_watcher,
                             mut shutdown_requested,
                         )
+                        // Write updated sibling receive buffers back so no bytes or frames are ever lost.
+                        let sk: u64 = 0
+                        while (sk < sib_indices.len()) {
+                            let idx = sib_indices[sk]
+                            ws_clients[idx] = siblings[sk].clone()
+                            sk += 1
+                        }
                         pool = next_pool
                         reg = next_reg
                         if (!ok_open) {
