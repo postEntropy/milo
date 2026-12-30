@@ -15,8 +15,12 @@ pub struct ServerSettingsState {
     max_tokens: u64
     max_steps: u64
     compaction: CompactionConfig
+    memory_derive: bool
     host: str
     port: u16
+    allow_lan: bool
+    auth_required: bool
+    has_static_token: bool
 }
 
 pub struct InstalledSkill {
@@ -33,8 +37,12 @@ pub fn init_server_settings_state(config: NativeConfig, host: str, port: u16) ->
         max_tokens: DEFAULT_MAX_TOKENS,
         max_steps: DEFAULT_MAX_STEPS,
         compaction: default_compaction_config(),
+        memory_derive: false,
         host: host.clone(),
         port,
+        allow_lan: false,
+        auth_required: false,
+        has_static_token: false,
     }
 }
 
@@ -47,6 +55,7 @@ pub fn hydrate_server_settings_state(
     if (milo_home.is_empty()) {
         return
     }
+    config.tools.milo_home = milo_home.clone()
     let parsed = match (load_parsed_config_or_empty(milo_home)) {
         .Ok(p) => p
         .Err(_) => { return }
@@ -68,6 +77,9 @@ pub fn hydrate_server_settings_state(
     if (parsed.compaction is .Some(cc)) {
         state.compaction = cc
     }
+    if (parsed.memory_derive is .Some(md)) {
+        state.memory_derive = md
+    }
     if (config.system_prompt is .None) {
         if (parsed.system_prompt is .Some(sp) && !sp.trim().is_empty()) {
             config.system_prompt = .Some(sp)
@@ -78,6 +90,11 @@ pub fn hydrate_server_settings_state(
             if (parse_permission_mode(pm) is .Ok(mode)) {
                 config.permission_mode = mode
             }
+        }
+    }
+    if (parsed.sandbox is .Some(sb)) {
+        if (parse_sandbox_mode(sb) is .Ok(mode)) {
+            config.tools.sandbox_mode = mode
         }
     }
 }
@@ -286,6 +303,11 @@ pub fn encode_milo_config_json(parsed: MiloParsedConfig) -> str {
         out.push("\"permissionMode\":${std.json.encode(pm)}")
         first = false
     }
+    if (parsed.sandbox is .Some(sb)) {
+        if (!first) { out.push(",") }
+        out.push("\"sandbox\":${std.json.encode(sb)}")
+        first = false
+    }
     if (parsed.system_prompt is .Some(sp)) {
         if (!first) { out.push(",") }
         out.push("\"systemPrompt\":${std.json.encode(sp)}")
@@ -304,6 +326,12 @@ pub fn encode_milo_config_json(parsed: MiloParsedConfig) -> str {
     if (parsed.compaction is .Some(cc)) {
         if (!first) { out.push(",") }
         out.push("\"compaction\":{\"contextWindow\":${cc.context_window},\"compactAtPct\":${cc.compact_at_pct},\"keepTurns\":${cc.keep_turns}}")
+        first = false
+    }
+    if (parsed.memory_derive is .Some(md)) {
+        if (!first) { out.push(",") }
+        let md_s = if (md) { "true" } else { "false" }
+        out.push("\"memory\":{\"derive\":${md_s}}")
         first = false
     }
     if (!first) { out.push(",") }
@@ -326,6 +354,11 @@ pub fn encode_milo_config_json(parsed: MiloParsedConfig) -> str {
         if (entry.wire is .Some(w)) {
             if (!efirst) { out.push(",") }
             out.push("\"wire\":${std.json.encode(w)}")
+            efirst = false
+        }
+        if (entry.oauth is .Some(o)) {
+            if (!efirst) { out.push(",") }
+            out.push("\"oauth\":${std.json.encode(o)}")
             efirst = false
         }
         if (entry.api_key is .Some(k)) {
@@ -384,6 +417,7 @@ pub fn persist_settings_to_config(
     parsed.model = .Some(config.model.clone())
     parsed.reasoning_effort = .Some(state.reasoning_effort.clone())
     parsed.permission_mode = .Some(permission_mode_value(config.permission_mode))
+    parsed.sandbox = .Some(sandbox_mode_value(config.tools.sandbox_mode))
     parsed.system_prompt = match (config.system_prompt) {
         .Some(sp) => .Some(sp.clone())
         .None => .None
@@ -391,6 +425,7 @@ pub fn persist_settings_to_config(
     parsed.max_tokens = .Some(state.max_tokens)
     parsed.max_steps = .Some(state.max_steps)
     parsed.compaction = .Some(state.compaction)
+    parsed.memory_derive = .Some(state.memory_derive)
     save_parsed_config(milo_home, parsed)
 }
 
@@ -541,6 +576,10 @@ fn format_providers_array_json(
         .Err(_) => empty_milo_parsed_config()
     }
     let sec_status = list_provider_secret_status(milo_home, parsed)
+    let chatgpt_signed_in = match (load_chatgpt_auth_from_home(milo_home)) {
+        .Ok(cg) => cg.active is .Some(_)
+        .Err(_) => false
+    }
     let active_has_key = match (active_config.api_key) {
         .Some(k) => !k.trim().is_empty()
         .None => false
@@ -583,8 +622,15 @@ fn format_providers_array_json(
                 .Some(e) => e.keyless || preset.keyless
                 .None => preset.keyless
             }
+            let is_chatgpt_oauth = match (entry_opt) {
+                .Some(e) => match (e.oauth) {
+                    .Some("chatgpt") => true
+                    _ => preset.oauth is .Some("chatgpt")
+                }
+                .None => preset.oauth is .Some("chatgpt")
+            }
             let is_active = pid == active_provider_id
-            let has_key = secret_status_has(sec_status, pid) || (is_active && active_has_key)
+            let has_key = (is_chatgpt_oauth && chatgpt_signed_in) || secret_status_has(sec_status, pid) || (is_active && active_has_key)
             push_provider_item_json(mut out, first, ProviderItemView {
                 id: pid.clone(),
                 name,
@@ -617,8 +663,9 @@ fn format_providers_array_json(
             .Some(w) if !w.trim().is_empty() => w.clone()
             _ => "openai"
         }
+        let is_chatgpt_oauth = entry.oauth is .Some("chatgpt")
         let is_active = pid == active_provider_id
-        let has_key = secret_status_has(sec_status, pid) || (is_active && active_has_key)
+        let has_key = (is_chatgpt_oauth && chatgpt_signed_in) || secret_status_has(sec_status, pid) || (is_active && active_has_key)
         push_provider_item_json(mut out, first, ProviderItemView {
             id: pid.clone(),
             name,
@@ -867,17 +914,45 @@ pub fn apply_provider_select(
         }
     }
 
+    let oauth_mode: Option<str> = match (entry_opt) {
+        .Some(e) => match (e.oauth) {
+            .Some(o) if !o.trim().is_empty() => .Some(o.trim())
+            _ => match (preset_opt) {
+                .Some(p) => p.oauth.clone()
+                .None => .None
+            }
+        }
+        .None => match (preset_opt) {
+            .Some(p) => p.oauth.clone()
+            .None => .None
+        }
+    }
     let next_model = match (model_override) {
         .Some(m) => m
         .None => config.model.clone()
     }
-    let secrets = load_secrets_store(milo_home)?
-    let next_api_key: Option<str> = match (entry_opt) {
-        .Some(e) => match (e.api_key) {
-            .Some(k) if !k.trim().is_empty() => .Some(k.trim())
-            _ => sa_map_get_str(secrets, id)
+    let next_api_key: Option<str> = .None
+    let next_chatgpt_account_id: Option<str> = .None
+    if (oauth_mode is .Some("chatgpt")) {
+        let cg_state = load_chatgpt_auth_from_home(milo_home)?
+        match (cg_state.active) {
+            .Some(acct) => {
+                next_api_key = .Some(acct.access_token.clone())
+                next_chatgpt_account_id = .Some(acct.account_id.clone())
+            }
+            .None => {
+                return .Err("ChatGPT is not signed in. Sign in from Providers or run `milo chatgpt login`.")
+            }
         }
-        .None => sa_map_get_str(secrets, id)
+    } else {
+        let secrets = load_secrets_store(milo_home)?
+        next_api_key = match (entry_opt) {
+            .Some(e) => match (e.api_key) {
+                .Some(k) if !k.trim().is_empty() => .Some(k.trim())
+                _ => sa_map_get_str(secrets, id)
+            }
+            .None => sa_map_get_str(secrets, id)
+        }
     }
 
     let next_provider = wire_to_provider_kind(raw_wire, next_model)
@@ -890,6 +965,8 @@ pub fn apply_provider_select(
     config.is_http = is_http
     config.model = next_model
     config.api_key = next_api_key
+    config.oauth = oauth_mode
+    config.chatgpt_account_id = next_chatgpt_account_id
     state.provider_id = id
 
     .Ok(format_providers_response_json(milo_home, state.provider_id, config))
@@ -971,6 +1048,28 @@ pub fn parse_secret_save_body(body: str) -> Result<(str, str), str> {
         return .Err("Field \"apiKey\" must be a non-empty string without control characters.")
     }
     .Ok((provider, api_key))
+}
+
+pub fn parse_chatgpt_switch_body(body: str) -> Result<str, str> {
+    let compacted = compact_json(body)?
+    let cursor = std.json.Cursor.new(compacted)
+    let kind = cursor.kind() catch {
+        std.json.Bad { .. } => { return .Err("Request body must be valid JSON.") }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Err("Request body must be a JSON object.") }
+    }
+    let account_id = match (cursor.opt_str("accountId") catch {
+        std.json.Bad { .. } => { return .Err("Field \"accountId\" must be a string.") }
+    }) {
+        .Some(v) => v.trim()
+        .None => { return .Err("Field \"accountId\" is required.") }
+    }
+    if (account_id.is_empty() || has_control_or_nul(account_id)) {
+        return .Err("Field \"accountId\" must be a non-empty string without control characters.")
+    }
+    .Ok(account_id)
 }
 
 pub fn parse_provider_field_body(body: str) -> Result<str, str> {
@@ -1498,6 +1597,33 @@ pub fn parse_settings_update_full(
         next_state.compaction = cc
     }
 
+    let md_opt = cursor.opt_bool("memoryDerive") catch {
+        std.json.Bad { .. } => { return .Err("Field \"memoryDerive\" must be a boolean.") }
+    }
+    if (md_opt is .Some(md)) {
+        next_state.memory_derive = md
+    }
+
+    let mem_opt = cursor.opt_field("memory") catch {
+        std.json.Bad { .. } => { return .Err("Field \"memory\" must be a JSON object.") }
+    }
+    if (mem_opt is .Some(mem_raw)) {
+        let mem_cur = mem_raw
+        let mkind = mem_cur.kind() catch {
+            std.json.Bad { .. } => { return .Err("Field \"memory\" must be a JSON object.") }
+        }
+        match (mkind) {
+            .Object => {}
+            _ => { return .Err("Field \"memory\" must be a JSON object.") }
+        }
+        let d_opt = mem_cur.opt_bool("derive") catch {
+            std.json.Bad { .. } => { return .Err("Field \"memory.derive\" must be a boolean.") }
+        }
+        if (d_opt is .Some(d)) {
+            next_state.memory_derive = d
+        }
+    }
+
     .Ok((next_cfg, next_state))
 }
 
@@ -1534,17 +1660,48 @@ pub fn format_settings_json_full(
 
     let out = "{\"provider\":{\"wire\":${wire},\"id\":${pid},\"model\":${model},\"baseUrl\":${base_url},\"hasApiKey\":${has_key_s},\"reasoningEffort\":${effort},\"systemPrompt\":${sys_prompt},\"maxTokens\":${state.max_tokens},\"maxSteps\":${state.max_steps}}"
     out.push(",\"providers\":${format_providers_array_json(config.milo_home, state.provider_id, config)}")
+    out.push(",\"chatgpt\":${format_chatgpt_status_json(config.milo_home)}")
+    out.push(",\"gateways\":${format_gateways_settings_json(config.milo_home)}")
+    let crew_count: u64 = match (crew_load(config.milo_home)) {
+        .Ok(cs) => cs.bots.len()
+        .Err(_) => 0
+    }
+    out.push(",\"google\":${format_google_status_json(config.milo_home)}")
+    out.push(",\"crewCount\":${crew_count}")
     out.push(",\"permissions\":{\"mode\":${mode_val},\"label\":${mode_lbl}}")
-    out.push(",\"tools\":{\"root\":${root_s},\"hasRoot\":${has_root_s},\"items\":[")
+    let sandbox_s = std.json.encode(sandbox_mode_value(config.tools.sandbox_mode))
+    out.push(",\"tools\":{\"root\":${root_s},\"hasRoot\":${has_root_s},\"sandbox\":${sandbox_s},\"items\":[")
     push_tool_item_json(mut out, "read_file", config.tools.allow_read_file, true, has_root, true)
     push_tool_item_json(mut out, "list_dir", config.tools.allow_list_dir, true, has_root, false)
     push_tool_item_json(mut out, "glob", config.tools.allow_glob, true, has_root, false)
     push_tool_item_json(mut out, "grep", config.tools.allow_grep, true, has_root, false)
+    push_tool_item_json(mut out, "git", config.tools.allow_git, true, has_root, false)
     push_tool_item_json(mut out, "write_file", config.tools.allow_write_file, true, has_root, false)
     push_tool_item_json(mut out, "edit_file", config.tools.allow_edit_file, true, has_root, false)
+    push_tool_item_json(mut out, "apply_patch", config.tools.allow_apply_patch, true, has_root, false)
     push_tool_item_json(mut out, "shell_command", config.tools.allow_shell_command, true, has_root, false)
     push_tool_item_json(mut out, "remember", config.tools.allow_memory, false, has_root, false)
     push_tool_item_json(mut out, "recall", config.tools.allow_memory, false, has_root, false)
+    push_tool_item_json(mut out, "fetch_url", config.tools.allow_fetch_url, false, has_root, false)
+    push_tool_item_json(mut out, "web_search", config.tools.allow_web_search, false, has_root, false)
+    push_tool_item_json(mut out, "view_image", config.tools.allow_view_image, true, has_root, false)
+    push_tool_item_json(mut out, "read_skill", config.tools.allow_read_skill, false, has_root, false)
+    push_tool_item_json(mut out, "todo", config.tools.allow_todo, false, has_root, false)
+    push_tool_item_json(mut out, "gmail_search", config.tools.allow_gmail_search, false, has_root, false)
+    push_tool_item_json(mut out, "gmail_read", config.tools.allow_gmail_read, false, has_root, false)
+    push_tool_item_json(mut out, "gmail_modify", config.tools.allow_gmail_modify, false, has_root, false)
+    push_tool_item_json(mut out, "gmail_draft", config.tools.allow_gmail_draft, false, has_root, false)
+    push_tool_item_json(mut out, "gmail_send", config.tools.allow_gmail_send, false, has_root, false)
+    push_tool_item_json(mut out, "mail_labels", config.tools.allow_mail_labels, false, has_root, false)
+    push_tool_item_json(mut out, "drive_search", config.tools.allow_drive_search, false, has_root, false)
+    push_tool_item_json(mut out, "drive_read", config.tools.allow_drive_read, false, has_root, false)
+    push_tool_item_json(mut out, "browser_status", config.tools.allow_browser_status, false, has_root, false)
+    push_tool_item_json(mut out, "browser_open", config.tools.allow_browser_open, false, has_root, false)
+    push_tool_item_json(mut out, "browser_snapshot", config.tools.allow_browser_snapshot, false, has_root, false)
+    push_tool_item_json(mut out, "browser_act", config.tools.allow_browser_act, false, has_root, false)
+    push_tool_item_json(mut out, "computer_status", config.tools.allow_computer_status, false, has_root, false)
+    push_tool_item_json(mut out, "computer_screenshot", config.tools.allow_computer_screenshot, false, has_root, false)
+    push_tool_item_json(mut out, "crew", config.tools.allow_crew, false, has_root, false)
     out.push("]}")
 
     out.push(",\"mcp\":${format_mcp_status_json(config.milo_home, mcp_tools, mcp_warnings)}")
@@ -1561,7 +1718,8 @@ pub fn format_settings_json_full(
     out.push("]")
 
     let mem_total = mem_store.entries.len()
-    out.push(",\"memory\":{\"count\":${mem_total},\"path\":${std.json.encode(mem_path)},\"entries\":[")
+    let mem_derive_s = if (state.memory_derive) { "true" } else { "false" }
+    out.push(",\"memory\":{\"count\":${mem_total},\"derive\":${mem_derive_s},\"path\":${std.json.encode(mem_path)},\"entries\":[")
     let emitted: u64 = 0
     let idx = mem_total
     while (idx > 0 && emitted < MAX_SETTINGS_MEMORY_ENTRIES) {
@@ -1576,6 +1734,11 @@ pub fn format_settings_json_full(
     out.push(",\"sessions\":{\"count\":${session_count},\"dir\":${std.json.encode(config.sessions_dir)},\"compaction\":{\"contextWindow\":${cc.context_window},\"compactAtPct\":${cc.compact_at_pct},\"keepTurns\":${cc.keep_turns}}}")
 
     let cfg_path = if (!config.milo_home.is_empty()) { milo_config_path(config.milo_home) } else { "" }
-    out.push(",\"web\":{\"host\":${std.json.encode(state.host)},\"port\":${state.port},\"runtime\":\"blood\",\"version\":${std.json.encode(SERVER_VERSION)},\"configPath\":${std.json.encode(cfg_path)}}}")
+    let devices_count: u64 = if (!config.milo_home.is_empty()) { devices_load(config.milo_home).len() } else { 0 }
+    let allow_lan_s = if (state.allow_lan) { "true" } else { "false" }
+    let auth_req_s = if (state.auth_required) { "true" } else { "false" }
+    let has_static_s = if (state.has_static_token) { "true" } else { "false" }
+    out.push(",\"web\":{\"host\":${std.json.encode(state.host)},\"port\":${state.port},\"runtime\":\"blood\",\"version\":${std.json.encode(SERVER_VERSION)},\"configPath\":${std.json.encode(cfg_path)},\"allowLan\":${allow_lan_s},\"authRequired\":${auth_req_s},\"hasStaticToken\":${has_static_s},\"devicesCount\":${devices_count}}")
+    out.push(",\"transport\":{\"http\":\"native-tcp-keepalive\",\"https\":\"curl-stdin-fallback\",\"tlsNote\":\"Standalone Blood std-store does not bundle pkg/tls yet; https:// uses curl --config - over stdin.\"}}")
     out
 }

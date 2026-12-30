@@ -36,6 +36,19 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *args):
         pass
+    def do_GET(self):
+        if self.path == "/m19-fixture.html":
+            html = b"<!doctype html><html><head><style>.x{color:red}</style></head><body><h1>Fixture Title</h1><script>evil()</script><p>Hello &amp; world</p></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_POST(self):
         length = int(self.headers.get("content-length", "0"))
         raw = self.rfile.read(length).decode("utf-8")
@@ -43,6 +56,8 @@ class Handler(BaseHTTPRequestHandler):
             REQUESTS.append({
                 "path": self.path,
                 "auth": self.headers.get("authorization"),
+                "chatgpt_account_id": self.headers.get("chatgpt-account-id"),
+                "originator": self.headers.get("originator"),
                 "x_api_key": self.headers.get("x-api-key"),
                 "anthropic_version": self.headers.get("anthropic-version"),
                 "body": json.loads(raw),
@@ -112,6 +127,92 @@ class Handler(BaseHTTPRequestHandler):
             send_chunk(f'data: {{"choices":[{{"delta":{{"content":"{reply}"}}}}]}}\n\n'.encode("utf-8"))
             send_chunk(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
             send_chunk(b'data: [DONE]\n\n')
+        elif mode == "openai_m19_tools":
+            body = json.loads(raw)
+            msgs = body.get("messages", [])
+            tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+            if len(tool_msgs) == 0:
+                args_str = json.dumps({"url": f"http://127.0.0.1:{self.server.server_port}/m19-fixture.html", "max_chars": 500})
+                payload = json.dumps({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_fetch_1",
+                                "type": "function",
+                                "function": {"name": "fetch_url", "arguments": args_str},
+                            }]
+                        }
+                    }]
+                })
+                send_chunk(f"data: {payload}\n\n".encode("utf-8"))
+                send_chunk(b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n')
+                send_chunk(b'data: [DONE]\n\n')
+            elif len(tool_msgs) == 1:
+                args_str = json.dumps({"path": "tiny.png"})
+                payload = json.dumps({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_img_1",
+                                "type": "function",
+                                "function": {"name": "view_image", "arguments": args_str},
+                            }]
+                        }
+                    }]
+                })
+                send_chunk(f"data: {payload}\n\n".encode("utf-8"))
+                send_chunk(b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n')
+                send_chunk(b'data: [DONE]\n\n')
+            else:
+                combined = " || ".join(m.get("content", "") for m in tool_msgs)
+                send_chunk(f"data: {json.dumps({'choices':[{'delta':{'content': 'm19 ok :: ' + combined}}]})}\n\n".encode("utf-8"))
+                send_chunk(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
+                send_chunk(b'data: [DONE]\n\n')
+        elif mode == "openai_m18_tools":
+            body = json.loads(raw)
+            msgs = body.get("messages", [])
+            tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+            if len(tool_msgs) == 0:
+                patch = "*** Begin Patch\n*** Update File: note.txt\n@@\n line1\n-old\n+patched\n*** Add File: created.txt\n+from patch\n*** End Patch"
+                args_str = json.dumps({"patch": patch})
+                payload = json.dumps({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_patch_1",
+                                "type": "function",
+                                "function": {"name": "apply_patch", "arguments": args_str},
+                            }]
+                        }
+                    }]
+                })
+                send_chunk(f"data: {payload}\n\n".encode("utf-8"))
+                send_chunk(b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n')
+                send_chunk(b'data: [DONE]\n\n')
+            elif len(tool_msgs) == 1:
+                args_str = json.dumps({"action": "diff"})
+                payload = json.dumps({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_git_1",
+                                "type": "function",
+                                "function": {"name": "git", "arguments": args_str},
+                            }]
+                        }
+                    }]
+                })
+                send_chunk(f"data: {payload}\n\n".encode("utf-8"))
+                send_chunk(b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n')
+                send_chunk(b'data: [DONE]\n\n')
+            else:
+                send_chunk(b'data: {"choices":[{"delta":{"content":"m18 done"}}]}\n\n')
+                send_chunk(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
+                send_chunk(b'data: [DONE]\n\n')
         elif mode == "openai_tools":
             body = json.loads(raw)
             msgs = body.get("messages", [])
@@ -196,6 +297,21 @@ class Handler(BaseHTTPRequestHandler):
                 send_chunk(b'data: [DONE]\n\n')
             else:
                 send_chunk(b'data: {"choices":[{"delta":{"content":"perm done"}}]}\n\n')
+                send_chunk(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
+                send_chunk(b'data: [DONE]\n\n')
+        elif mode == "openai_write_once":
+            body = json.loads(raw)
+            msgs = body.get("messages", [])
+            last_role = msgs[-1].get("role") if msgs else ""
+            target = SCENARIO.get("target_file", "approved.txt")
+            if last_role == "user":
+                calls = [
+                    {"index": 0, "id": f"w_{target}", "function": {"name": "write_file", "arguments": json.dumps({"path": target, "content": f"hello-{target}"})}},
+                ]
+                send_chunk(f'data: {json.dumps({"choices": [{"delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]})}\n\n'.encode("utf-8"))
+                send_chunk(b'data: [DONE]\n\n')
+            else:
+                send_chunk(b'data: {"choices":[{"delta":{"content":"write done"}}]}\n\n')
                 send_chunk(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
                 send_chunk(b'data: [DONE]\n\n')
         elif mode == "openai_memory_remember":
@@ -1092,6 +1208,1270 @@ try:
                 srv_proc.wait(timeout=5)
     finally:
         shutil.rmtree(serve_root, ignore_errors=True)
+
+    # ChatGPT Codex OAuth & multi-account switching via serve + loopback Responses fixture
+    cg_root = tempfile.mkdtemp(prefix="milo-blood-chatgpt-")
+    try:
+        cg_cfg_path = os.path.join(cg_root, "config.yml")
+        cg_auth_path = os.path.join(cg_root, "auth.json")
+        with open(cg_cfg_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"provider: chatgpt\n"
+                f"model: gpt-5-codex\n"
+                f"systemPrompt: Be direct.\n"
+                f"providers:\n"
+                f"  chatgpt:\n"
+                f"    name: ChatGPT (Codex)\n"
+                f"    baseURL: http://127.0.0.1:{port}/backend-api/codex\n"
+                f"    wire: responses\n"
+                f"    oauth: chatgpt\n"
+            )
+        cg_auth = {
+            "providers": {"anthropic": "sk-preserve-ant"},
+            "gateways": {"telegram": {"enabled": True}},
+            "search": {"provider": "tavily"},
+            "chatgptAccounts": [
+                {
+                    "accessToken": "at-acct-one",
+                    "refreshToken": "rt-acct-one",
+                    "idToken": "id-acct-one",
+                    "accountId": "ws-one",
+                    "userId": "u-one",
+                    "email": "one@example.com",
+                    "planType": "plus",
+                    "expiresAt": 1999999999000,
+                },
+                {
+                    "accessToken": "at-acct-two",
+                    "refreshToken": "rt-acct-two",
+                    "idToken": "id-acct-two",
+                    "accountId": "ws-two",
+                    "userId": "u-two",
+                    "email": "two@example.com",
+                    "planType": "pro",
+                    "expiresAt": 1999999999000,
+                },
+            ],
+            "chatgptActiveAccountId": "ws-one:u-one",
+        }
+        with open(cg_auth_path, "w", encoding="utf-8") as fh:
+            json.dump(cg_auth, fh)
+
+        cg_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": cg_root,
+            "MILO_HOME": cg_root,
+            "TMPDIR": cg_root,
+        }
+        cg_proc = subprocess.Popen(
+            [BIN, "serve", "--host", "127.0.0.1", "--port", "0"],
+            env=cg_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            startup_line = cg_proc.stdout.readline().strip()
+            url_part = startup_line.split("http://", 1)[1] if "http://" in startup_line else ""
+            cg_host, cg_port_str = url_part.rsplit(":", 1) if ":" in url_part else ("", "0")
+            cg_port = int(cg_port_str)
+            check("serve chatgpt starts cleanly", cg_port > 0, (startup_line, cg_proc.poll()))
+
+            import http.client
+            def cg_req(method, path, payload=None):
+                conn = http.client.HTTPConnection(cg_host, cg_port, timeout=10)
+                headers = {}
+                body = None
+                if payload is not None:
+                    headers["Content-Type"] = "application/json"
+                    body = json.dumps(payload)
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read().decode("utf-8")
+                conn.close()
+                return resp.status, data
+
+            st_code, st_body = cg_req("GET", "/api/chatgpt/status")
+            st_json = json.loads(st_body) if st_code == 200 else {}
+            check(
+                "GET /api/chatgpt/status returns safe account summaries",
+                st_code == 200
+                and st_json.get("signedIn") is True
+                and st_json.get("activeAccountId") == "ws-one:u-one"
+                and st_json.get("planName") == "Plus"
+                and len(st_json.get("accounts", [])) == 2
+                and "at-acct-one" not in st_body
+                and "rt-acct-one" not in st_body
+                and "id-acct-one" not in st_body,
+                (st_code, st_body[:300]),
+            )
+
+            set_code, set_body = cg_req("GET", "/api/settings")
+            set_json = json.loads(set_body) if set_code == 200 else {}
+            check(
+                "GET /api/settings includes safe chatgpt section",
+                set_code == 200
+                and set_json.get("chatgpt", {}).get("signedIn") is True
+                and "at-acct-one" not in set_body
+                and "rt-acct-one" not in set_body
+                and "id-acct-one" not in set_body,
+                (set_code, set_body[:300]),
+            )
+
+            with LOCK:
+                REQUESTS.clear()
+                SCENARIO["mode"] = "responses_ok"
+
+            cr_code, cr_body = cg_req("POST", "/api/sessions", {})
+            sess_id = json.loads(cr_body).get("session", {}).get("id", "") if cr_code in (200, 201) else ""
+            check("chatgpt serve creates session", bool(sess_id), (cr_code, cr_body[:200]))
+
+            msg_code, msg_body = cg_req("POST", f"/api/sessions/{sess_id}/message", {"prompt": "hi chatgpt"})
+            with LOCK:
+                first_req = REQUESTS[-1] if REQUESTS else {}
+            check(
+                "chatgpt serve sends bearer token, ChatGPT-Account-Id, originator, store:false, and instructions",
+                msg_code == 200
+                and first_req.get("path") == "/backend-api/codex/responses"
+                and first_req.get("auth") == "Bearer at-acct-one"
+                and first_req.get("chatgpt_account_id") == "ws-one"
+                and first_req.get("originator") == "codex_cli_rs"
+                and first_req.get("body", {}).get("store") is False
+                and "Be direct." in str(first_req.get("body", {}).get("instructions", "")),
+                (msg_code, first_req),
+            )
+
+            sw_code, sw_body = cg_req("POST", "/api/chatgpt/switch", {"accountId": "ws-two:u-two"})
+            sw_json = json.loads(sw_body) if sw_code == 200 else {}
+            with open(cg_auth_path, "r", encoding="utf-8") as fh:
+                updated_auth = json.load(fh)
+            check(
+                "POST /api/chatgpt/switch updates active account and preserves unrelated auth.json keys",
+                sw_code == 200
+                and sw_json.get("activeAccountId") == "ws-two:u-two"
+                and sw_json.get("planName") == "Pro"
+                and "at-acct-two" not in sw_body
+                and updated_auth.get("chatgptActiveAccountId") == "ws-two:u-two"
+                and updated_auth.get("providers", {}).get("anthropic") == "sk-preserve-ant"
+                and updated_auth.get("gateways", {}).get("telegram", {}).get("enabled") is True
+                and updated_auth.get("search", {}).get("provider") == "tavily",
+                (sw_code, sw_body[:300], updated_auth.keys()),
+            )
+
+            with LOCK:
+                REQUESTS.clear()
+                SCENARIO["mode"] = "responses_ok"
+
+            msg2_code, msg2_body = cg_req("POST", f"/api/sessions/{sess_id}/message", {"prompt": "hi second account"})
+            with LOCK:
+                second_req = REQUESTS[-1] if REQUESTS else {}
+            check(
+                "chatgpt serve uses switched account token and account id live without restart",
+                msg2_code == 200
+                and second_req.get("auth") == "Bearer at-acct-two"
+                and second_req.get("chatgpt_account_id") == "ws-two",
+                (msg2_code, second_req),
+            )
+        finally:
+            cg_proc.terminate()
+            try:
+                cg_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                cg_proc.kill()
+                cg_proc.wait(timeout=5)
+    finally:
+        shutil.rmtree(cg_root, ignore_errors=True)
+
+    # Interactive Web tool approvals, non-blocking health probe, and server-side cancel
+    m17_root = tempfile.mkdtemp(prefix="milo-blood-m17-")
+    try:
+        m17_home = os.path.join(m17_root, "home")
+        m17_ws = os.path.join(m17_root, "ws")
+        m17_sessions = os.path.join(m17_root, "sessions")
+        os.makedirs(m17_home, exist_ok=True)
+        os.makedirs(m17_ws, exist_ok=True)
+        os.makedirs(m17_sessions, exist_ok=True)
+        with open(os.path.join(m17_home, "config.yml"), "w", encoding="utf-8") as fh:
+            fh.write(
+                f"provider: local\n"
+                f"model: gpt-test\n"
+                f"providers:\n"
+                f"  local:\n"
+                f"    baseURL: {base_url}\n"
+                f"    wire: openai\n"
+                f"    keyless: true\n"
+            )
+
+        m17_env = {
+            **os.environ,
+            "MILO_HOME": m17_home,
+            "BLOOD_SESSIONS_DIR": m17_sessions,
+            "MILO_NATIVE_TOOLS": "write_file",
+            "OPENAI_BASE_URL": base_url,
+            "OPENAI_API_KEY": "sk-m17-test",
+            "OPENAI_MODEL": "gpt-test",
+            "TMPDIR": m17_root,
+        }
+        m17_proc = subprocess.Popen(
+            [BIN, "serve", "--host", "127.0.0.1", "--port", "0", "--cwd", m17_ws, "--mode", "ask"],
+            env=m17_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            startup_line = m17_proc.stdout.readline().strip()
+            url_part = startup_line.split("http://", 1)[1] if "http://" in startup_line else ""
+            m17_host, m17_port_str = url_part.rsplit(":", 1) if ":" in url_part else ("", "0")
+            m17_port = int(m17_port_str)
+            check("m17 serve starts cleanly", m17_port > 0, (startup_line, m17_proc.poll()))
+
+            import http.client
+            def m17_req(method, path, payload=None):
+                conn = http.client.HTTPConnection(m17_host, m17_port, timeout=10)
+                headers = {}
+                body = None
+                if payload is not None:
+                    headers["Content-Type"] = "application/json"
+                    body = json.dumps(payload)
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read().decode("utf-8")
+                conn.close()
+                return resp.status, data
+
+            def m17_stream_events(sid, prompt, on_event=None):
+                conn = http.client.HTTPConnection(m17_host, m17_port, timeout=15)
+                conn.request("POST", f"/api/sessions/{sid}/message", body=json.dumps({"prompt": prompt}), headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                events = []
+                ev_name = ""
+                data_lines = []
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    text = line.decode("utf-8").rstrip("\r\n")
+                    if text == "":
+                        if ev_name or data_lines:
+                            raw_data = "\n".join(data_lines)
+                            parsed = json.loads(raw_data) if raw_data else {}
+                            ev = (ev_name, parsed)
+                            events.append(ev)
+                            if on_event:
+                                on_event(ev_name, parsed)
+                        ev_name = ""
+                        data_lines = []
+                    elif text.startswith("event:"):
+                        ev_name = text[6:].strip()
+                    elif text.startswith("data:"):
+                        data_lines.append(text[5:].strip())
+                conn.close()
+                return resp.status, events
+
+            # Validation on idle routes (415, 400, 404, 200 cancelled:false)
+            bad_ct_code, _ = m17_req("POST", "/api/sessions/calm-otter-1/cancel")
+            check("POST /cancel requires application/json", bad_ct_code == 415, bad_ct_code)
+            idle_cancel_code, idle_cancel_body = m17_req("POST", "/api/sessions/calm-otter-1/cancel", {})
+            idle_cancel_json = json.loads(idle_cancel_body) if idle_cancel_code == 200 else {}
+            check("POST /cancel when idle returns cancelled:false", idle_cancel_code == 200 and idle_cancel_json.get("cancelled") is False, (idle_cancel_code, idle_cancel_body))
+            bad_perm_code, _ = m17_req("POST", "/api/sessions/calm-otter-1/permission", {"requestId": "perm_1", "decision": "bogus"})
+            check("POST /permission rejects invalid decision", bad_perm_code == 400, bad_perm_code)
+            miss_perm_code, _ = m17_req("POST", "/api/sessions/calm-otter-1/permission", {"requestId": "perm_99", "decision": "deny"})
+            check("POST /permission returns 404 when no pending request", miss_perm_code == 404, miss_perm_code)
+
+            cr_code, cr_body = m17_req("POST", "/api/sessions", {})
+            m17_sid = json.loads(cr_body).get("session", {}).get("id", "") if cr_code in (200, 201) else ""
+            check("m17 creates session", bool(m17_sid), (cr_code, cr_body[:200]))
+
+            # 1. allow_once + non-blocking GET /api/health while waiting for approval
+            with LOCK:
+                SCENARIO["mode"] = "openai_write_once"
+                SCENARIO["target_file"] = "once.txt"
+            health_during_wait = {}
+            perm_reply = {}
+            def on_allow_once(ev_name, data):
+                if ev_name == "permission-request":
+                    hc, hb = m17_req("GET", "/api/health")
+                    health_during_wait["code"] = hc
+                    health_during_wait["body"] = hb
+                    pc, pb = m17_req("POST", f"/api/sessions/{m17_sid}/permission", {
+                        "requestId": data.get("requestId", ""),
+                        "decision": "allow_once",
+                    })
+                    perm_reply["code"] = pc
+                    perm_reply["body"] = pb
+
+            st_once, evs_once = m17_stream_events(m17_sid, "write once", on_allow_once)
+            once_tool_end = [d for (e, d) in evs_once if e == "tool-end"]
+            once_done = [d for (e, d) in evs_once if e == "done"]
+            once_path = os.path.join(m17_ws, "once.txt")
+            check(
+                "allow_once answers health during wait, writes file, emits tool-end and done",
+                st_once == 200
+                and health_during_wait.get("code") == 200
+                and perm_reply.get("code") == 200
+                and len(once_tool_end) == 1
+                and once_tool_end[0].get("isError") is False
+                and len(once_done) == 1
+                and os.path.exists(once_path),
+                (st_once, health_during_wait, perm_reply, once_tool_end, once_done),
+            )
+
+            # 2. deny blocks execution
+            with LOCK:
+                SCENARIO["mode"] = "openai_write_once"
+                SCENARIO["target_file"] = "denied.txt"
+            def on_deny(ev_name, data):
+                if ev_name == "permission-request":
+                    m17_req("POST", f"/api/sessions/{m17_sid}/permission", {
+                        "requestId": data.get("requestId", ""),
+                        "decision": "deny",
+                    })
+            st_deny, evs_deny = m17_stream_events(m17_sid, "write denied", on_deny)
+            deny_tool_end = [d for (e, d) in evs_deny if e == "tool-end"]
+            check(
+                "deny blocks write_file and emits isError:true",
+                st_deny == 200
+                and len(deny_tool_end) == 1
+                and deny_tool_end[0].get("isError") is True
+                and not os.path.exists(os.path.join(m17_ws, "denied.txt")),
+                (st_deny, deny_tool_end),
+            )
+
+            # 3. allow_session remembers approval across turns in same Session
+            with LOCK:
+                SCENARIO["mode"] = "openai_write_once"
+                SCENARIO["target_file"] = "sess1.txt"
+            def on_allow_session(ev_name, data):
+                if ev_name == "permission-request":
+                    m17_req("POST", f"/api/sessions/{m17_sid}/permission", {
+                        "requestId": data.get("requestId", ""),
+                        "decision": "allow_session",
+                    })
+            st_s1, evs_s1 = m17_stream_events(m17_sid, "write sess1", on_allow_session)
+            check(
+                "allow_session approves first write_file",
+                st_s1 == 200 and os.path.exists(os.path.join(m17_ws, "sess1.txt")),
+                (st_s1, evs_s1),
+            )
+
+            with LOCK:
+                SCENARIO["mode"] = "openai_write_once"
+                SCENARIO["target_file"] = "sess2.txt"
+            st_s2, evs_s2 = m17_stream_events(m17_sid, "write sess2")
+            s2_perms = [d for (e, d) in evs_s2 if e == "permission-request"]
+            s2_tool_end = [d for (e, d) in evs_s2 if e == "tool-end"]
+            check(
+                "allow_session allows second write_file without prompting again",
+                st_s2 == 200
+                and len(s2_perms) == 0
+                and len(s2_tool_end) == 1
+                and s2_tool_end[0].get("isError") is False
+                and os.path.exists(os.path.join(m17_ws, "sess2.txt")),
+                (st_s2, s2_perms, s2_tool_end),
+            )
+
+            # 4. POST /api/sessions/:id/cancel aborts a stalled turn cleanly
+            with LOCK:
+                SCENARIO["mode"] = "slow_stream"
+            cancel_reply = {}
+            def on_cancel_trigger(ev_name, data):
+                if ev_name == "text-delta" and "waiting" in str(data.get("delta", "")):
+                    cc, cb = m17_req("POST", f"/api/sessions/{m17_sid}/cancel", {})
+                    cancel_reply["code"] = cc
+                    cancel_reply["body"] = cb
+            t_start = time.time()
+            st_can, evs_can = m17_stream_events(m17_sid, "stall now", on_cancel_trigger)
+            elapsed = time.time() - t_start
+            can_done = [d for (e, d) in evs_can if e == "done"]
+            check(
+                "POST /cancel aborts stalled turn cleanly with finishReason:cancelled",
+                st_can == 200
+                and cancel_reply.get("code") == 200
+                and '"cancelled":true' in cancel_reply.get("body", "")
+                and len(can_done) == 1
+                and can_done[0].get("finishReason") == "cancelled"
+                and elapsed < 4.0,
+                (st_can, cancel_reply, can_done, elapsed),
+            )
+        finally:
+            m17_proc.terminate()
+            try:
+                m17_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                m17_proc.kill()
+                m17_proc.wait(timeout=5)
+    finally:
+        shutil.rmtree(m17_root, ignore_errors=True)
+
+    # --- Milestone 18: git + apply_patch tools & Workspace Inspector API ---
+    m18_root = tempfile.mkdtemp(prefix="milo-blood-m18-")
+    try:
+        m18_ws = os.path.join(m18_root, "ws")
+        m18_sessions = os.path.join(m18_root, "sessions")
+        m18_home = os.path.join(m18_root, "home")
+        os.makedirs(m18_ws, exist_ok=True)
+        os.makedirs(os.path.join(m18_ws, "sub"), exist_ok=True)
+        os.makedirs(m18_sessions, exist_ok=True)
+        os.makedirs(m18_home, exist_ok=True)
+
+        with open(os.path.join(m18_ws, "AGENTS.md"), "w", encoding="utf-8") as f:
+            f.write("# Workspace Rules\nBe concise.\n")
+        with open(os.path.join(m18_ws, "note.txt"), "w", encoding="utf-8") as f:
+            f.write("line1\nold\n")
+        with open(os.path.join(m18_ws, "sub", "hello.txt"), "w", encoding="utf-8") as f:
+            f.write("hello inspector\n")
+
+        subprocess.run(["git", "init", "-b", "main"], cwd=m18_ws, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=m18_ws, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=m18_ws, check=True)
+        subprocess.run(["git", "add", "AGENTS.md", "note.txt", "sub/hello.txt"], cwd=m18_ws, check=True)
+        subprocess.run(["git", "commit", "-m", "initial commit"], cwd=m18_ws, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
+            _s.bind(("127.0.0.1", 0))
+            m18_port = _s.getsockname()[1]
+        m18_env = os.environ.copy()
+        m18_env.update({
+            "MILO_HOME": m18_home,
+            "MILO_NATIVE_PROVIDER": "openai",
+            "MILO_NATIVE_BASE_URL": base_url,
+            "MILO_NATIVE_MODEL": "mock-model",
+            "MILO_NATIVE_API_KEY": "sk-test",
+            "MILO_NATIVE_TOOLS": "all",
+            "MILO_NATIVE_ROOT": m18_ws,
+            "MILO_NATIVE_SESSIONS_DIR": m18_sessions,
+        })
+        m18_proc = subprocess.Popen(
+            [BIN, "serve", "--port", str(m18_port), "--yolo"],
+            env=m18_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            import urllib.request, urllib.error
+            m18_base = f"http://127.0.0.1:{m18_port}"
+            def m18_req(method, path, payload=None):
+                data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                headers = {"Content-Type": "application/json"} if payload is not None else {}
+                req = urllib.request.Request(m18_base + path, data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        return r.status, r.read().decode("utf-8")
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read().decode("utf-8")
+
+            m18_ready = m18_proc.stdout.readline()
+            check("M18 serve startup line", "listening on" in m18_ready, m18_ready)
+
+            # /api/status exposes hasRoot & root
+            st, body = m18_req("GET", "/api/status")
+            st_data = json.loads(body)
+            check("M18 /api/status includes hasRoot=true and git/apply_patch", st == 200 and st_data.get("hasRoot") is True and "git" in st_data.get("tools", []) and "apply_patch" in st_data.get("tools", []), body)
+
+            # /api/workspace/tree
+            st, body = m18_req("GET", "/api/workspace/tree")
+            tree_data = json.loads(body)
+            names = [e.get("name") for e in tree_data.get("entries", [])]
+            check("M18 GET /api/workspace/tree lists root entries", st == 200 and "AGENTS.md" in names and "sub" in names, body)
+
+            # /api/workspace/tree traversal rejected with 400
+            st, body = m18_req("GET", "/api/workspace/tree?path=..")
+            check("M18 GET /api/workspace/tree rejects .. with 400", st == 400, (st, body))
+
+            # /api/workspace/file
+            st, body = m18_req("GET", "/api/workspace/file?path=sub%2Fhello.txt")
+            file_data = json.loads(body)
+            check("M18 GET /api/workspace/file returns file content", st == 200 and "hello inspector" in file_data.get("content", ""), body)
+
+            # /api/workspace/file traversal rejected with 400
+            st, body = m18_req("GET", "/api/workspace/file?path=..%2Fetc%2Fpasswd")
+            check("M18 GET /api/workspace/file rejects traversal with 400", st == 400, (st, body))
+
+            # /api/workspace/rules
+            st, body = m18_req("GET", "/api/workspace/rules")
+            rules_data = json.loads(body)
+            check("M18 GET /api/workspace/rules returns AGENTS.md", st == 200 and rules_data.get("found") is True and rules_data.get("file") == "AGENTS.md" and "Be concise." in rules_data.get("content", ""), body)
+
+            # Live apply_patch + git tool execution in a Session turn
+            st, body = m18_req("POST", "/api/sessions", {"title": "M18"})
+            m18_sid = json.loads(body)["session"]["id"]
+            with LOCK:
+                SCENARIO["mode"] = "openai_m18_tools"
+            st, body = m18_req("POST", f"/api/sessions/{m18_sid}/message", {"prompt": "patch and diff"})
+            check("M18 apply_patch + git turn succeeds", st == 200 and "m18 done" in body, (st, body[:300]))
+            with open(os.path.join(m18_ws, "note.txt"), "r", encoding="utf-8") as f:
+                patched_note = f.read()
+            check("M18 apply_patch updated note.txt", "patched" in patched_note and "old" not in patched_note, patched_note)
+            check("M18 apply_patch created created.txt", os.path.exists(os.path.join(m18_ws, "created.txt")), "missing created.txt")
+
+            # /api/workspace/diff now reflects the patched change
+            st, body = m18_req("GET", "/api/workspace/diff")
+            diff_data = json.loads(body)
+            check("M18 GET /api/workspace/diff returns repo, branch, status, diff", st == 200 and diff_data.get("isRepo") is True and diff_data.get("branch") == "main" and "+patched" in diff_data.get("diff", ""), body)
+
+            # M19: write a tiny 2x3 PNG fixture and test fetch_url, view_image, and sandbox settings
+            tiny_png = bytes([
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+                0x00, 0x00, 0x00, 0x0D,
+                0x49, 0x48, 0x44, 0x52,
+                0x00, 0x00, 0x00, 0x02,
+                0x00, 0x00, 0x00, 0x03,
+            ])
+            with open(os.path.join(m18_ws, "tiny.png"), "wb") as f:
+                f.write(tiny_png)
+
+            st, body = m18_req("GET", "/api/settings")
+            set_data = json.loads(body)
+            tool_names = [t.get("name") for t in set_data.get("tools", {}).get("items", [])]
+            check("M19 GET /api/settings includes web tools and sandbox", st == 200 and "fetch_url" in tool_names and "web_search" in tool_names and "view_image" in tool_names and set_data.get("tools", {}).get("sandbox") == "off", body[:400])
+
+            st, body = m18_req("POST", "/api/settings", {"sandbox": "workspace"})
+            sb_data = json.loads(body)
+            check("M19 POST /api/settings enables workspace sandbox", st == 200 and sb_data.get("tools", {}).get("sandbox") == "workspace", body[:400])
+
+            st, body = m18_req("POST", "/api/settings", {"sandbox": "bogus"})
+            check("M19 POST /api/settings rejects unknown sandbox mode", st == 400, (st, body[:200]))
+
+            st, body = m18_req("POST", "/api/settings", {"sandbox": "off"})
+            sb_off = json.loads(body)
+            check("M19 POST /api/settings disables sandbox back to off", st == 200 and sb_off.get("tools", {}).get("sandbox") == "off", body[:400])
+
+            st, body = m18_req("POST", "/api/sessions", {"title": "M19"})
+            m19_sid = json.loads(body)["session"]["id"]
+            with LOCK:
+                SCENARIO["mode"] = "openai_m19_tools"
+            st, body = m18_req("POST", f"/api/sessions/{m19_sid}/message", {"prompt": "fetch and view image"})
+            check("M19 fetch_url + view_image turn succeeds", st == 200 and "Fixture Title" in body and "Hello & world" in body and "evil()" not in body and "Format: PNG" in body and "Dimensions: 2x3" in body, (st, body[:600]))
+
+            # M20: Routines CRUD + run against loopback mock provider
+            st, body = m18_req("POST", "/api/routines", {"name": "Daily digest", "schedule": "every 1h", "prompt": "Say hello from routine."})
+            rtn_data = json.loads(body) if st in (200, 201) else {}
+            rtn_id = rtn_data.get("routine", {}).get("id", "")
+            check("M20 POST /api/routines creates routine", st == 201 and bool(rtn_id) and rtn_data["routine"]["enabled"] is True, (st, body[:400]))
+
+            st, body = m18_req("GET", "/api/routines")
+            rtn_list = json.loads(body).get("routines", []) if st == 200 else []
+            check("M20 GET /api/routines lists created routine", st == 200 and any(r.get("id") == rtn_id for r in rtn_list), (st, body[:400]))
+
+            st, body = m18_req("POST", f"/api/routines/{rtn_id}/toggle")
+            toggled_rtn = json.loads(body).get("routine", {}) if st == 200 else {}
+            check("M20 POST /api/routines/:id/toggle disables routine", st == 200 and toggled_rtn.get("enabled") is False, (st, body[:400]))
+
+            with LOCK:
+                SCENARIO["mode"] = "openai_ok"
+            st, body = m18_req("POST", f"/api/routines/{rtn_id}/run")
+            run_data = json.loads(body) if st == 200 else {}
+            check("M20 POST /api/routines/:id/run executes and records status", st == 200 and run_data.get("ok") is True and run_data.get("routine", {}).get("lastStatus") == "ok" and bool(run_data.get("routine", {}).get("lastRunAt")), (st, body[:400]))
+
+            st, body = m18_req("DELETE", f"/api/routines/{rtn_id}")
+            check("M20 DELETE /api/routines/:id deletes routine", st == 200, (st, body[:200]))
+
+            # M20: Task Lists CRUD
+            st, body = m18_req("POST", "/api/task-lists", {"name": "Work"})
+            lst_data = json.loads(body) if st in (200, 201) else {}
+            lst_id = lst_data.get("list", {}).get("id", "")
+            check("M20 POST /api/task-lists creates list", st == 201 and bool(lst_id), (st, body[:400]))
+
+            st, body = m18_req("POST", f"/api/task-lists/{lst_id}/items", {"title": "Verify M20"})
+            itm_data = json.loads(body) if st in (200, 201) else {}
+            itm_id = itm_data.get("item", {}).get("id", "")
+            check("M20 POST /api/task-lists/:id/items adds item", st == 201 and bool(itm_id) and itm_data["item"]["done"] is False, (st, body[:400]))
+
+            st, body = m18_req("POST", f"/api/task-lists/{lst_id}/items/{itm_id}/toggle")
+            toggled_itm = json.loads(body).get("item", {}) if st == 200 else {}
+            check("M20 POST /api/task-lists/:id/items/:itemId/toggle toggles done", st == 200 and toggled_itm.get("done") is True, (st, body[:400]))
+
+            st, body = m18_req("DELETE", f"/api/task-lists/{lst_id}/items/{itm_id}")
+            check("M20 DELETE /api/task-lists/:id/items/:itemId deletes item", st == 200, (st, body[:200]))
+
+            st, body = m18_req("DELETE", f"/api/task-lists/{lst_id}")
+            check("M20 DELETE /api/task-lists/:id deletes list", st == 200, (st, body[:200]))
+
+            # M20: Content-Type enforcement
+            ct_req = urllib.request.Request(
+                f"http://127.0.0.1:{m18_port}/api/routines",
+                data=b"raw",
+                method="POST",
+                headers={"Content-Type": "text/plain"},
+            )
+            try:
+                with urllib.request.urlopen(ct_req, timeout=10) as resp:
+                    st, body = resp.status, resp.read().decode("utf-8", "replace")
+            except urllib.error.HTTPError as e:
+                st, body = e.code, e.read().decode("utf-8", "replace")
+            check("M20 POST /api/routines rejects non-JSON Content-Type with 415", st == 415, (st, body[:200]))
+
+            # M21: Analytics traces recorded automatically from POST /api/sessions/:id/message + DELETE clear
+            st, body = m18_req("GET", "/api/analytics")
+            an_data = json.loads(body) if st == 200 else {}
+            check("M21 GET /api/analytics reports recorded turns", st == 200 and an_data.get("totalTurns", 0) >= 1 and len(an_data.get("byModel", [])) >= 1 and len(an_data.get("recent", [])) >= 1, (st, body[:400]))
+
+            st, body = m18_req("POST", "/api/analytics", {})
+            check("M21 POST /api/analytics returns 405 Method Not Allowed", st == 405, (st, body[:200]))
+
+            st, body = m18_req("OPTIONS", "/api/analytics")
+            check("M21 OPTIONS /api/analytics returns 204", st == 204, (st, body[:200]))
+
+            st, body = m18_req("DELETE", "/api/analytics")
+            check("M21 DELETE /api/analytics clears traces", st == 200 and json.loads(body).get("ok") is True, (st, body[:200]))
+
+            st, body = m18_req("GET", "/api/analytics")
+            an_cleared = json.loads(body) if st == 200 else {}
+            check("M21 GET /api/analytics reports zero turns after clear", st == 200 and an_cleared.get("totalTurns") == 0 and len(an_cleared.get("recent", [])) == 0, (st, body[:400]))
+
+            # M22: Gateways API token save/remove + non-leakage + CLI --help
+            st, body = m18_req("POST", "/api/gateways/token", {"gateway": "telegram", "token": "tg-live-secret-999"})
+            check("M22 POST /api/gateways/token saves telegram token", st == 200 and json.loads(body).get("configured") is True and "tg-live-secret-999" not in body, (st, body[:200]))
+
+            st, body = m18_req("GET", "/api/settings")
+            gw_set = json.loads(body).get("gateways", {}) if st == 200 else {}
+            check("M22 GET /api/settings reports telegram configured without leaking token", st == 200 and gw_set.get("telegram", {}).get("configured") is True and gw_set.get("discord", {}).get("configured") is False and "tg-live-secret-999" not in body, (st, body[:400]))
+
+            st, body = m18_req("POST", "/api/gateways/remove", {"gateway": "telegram"})
+            check("M22 POST /api/gateways/remove removes telegram token", st == 200 and json.loads(body).get("configured") is False and json.loads(body).get("removed") is True, (st, body[:200]))
+
+            st, body = m18_req("GET", "/api/settings")
+            gw_set_after = json.loads(body).get("gateways", {}) if st == 200 else {}
+            check("M22 GET /api/settings reports telegram not configured after remove", st == 200 and gw_set_after.get("telegram", {}).get("configured") is False, (st, body[:400]))
+
+            gw_help = subprocess.run([BIN, "gateway", "--help"], capture_output=True, text=True, timeout=10)
+            check("M22 milo-blood gateway --help exits 0", gw_help.returncode == 0 and "telegram|discord" in gw_help.stdout, (gw_help.returncode, gw_help.stdout[:200]))
+
+            # M23: Native Google Gmail/Drive API + local labels + non-leakage
+            import base64 as _b64
+            google_hits = []
+            class MockGoogleHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    return
+                def _send_json(self, code, obj):
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                def do_GET(self):
+                    google_hits.append(("GET", self.path))
+                    if self.path.startswith("/gmail/v1/users/me/messages?"):
+                        self._send_json(200, {"messages": [{"id": "gm1", "threadId": "gt1"}]})
+                    elif self.path.startswith("/gmail/v1/users/me/messages/gm1"):
+                        body_b64 = _b64.urlsafe_b64encode(b"Hello from mock Gmail").decode("ascii").rstrip("=")
+                        self._send_json(200, {
+                            "id": "gm1",
+                            "threadId": "gt1",
+                            "snippet": "Hello from mock",
+                            "labelIds": ["INBOX", "UNREAD"],
+                            "payload": {
+                                "headers": [
+                                    {"name": "From", "value": "Ana <ana@example.com>"},
+                                    {"name": "Subject", "value": "Mock Subject"},
+                                    {"name": "Date", "value": "Mon, 1 Jan 2026"},
+                                ],
+                                "mimeType": "text/plain",
+                                "body": {"data": body_b64},
+                            },
+                        })
+                    else:
+                        self._send_json(404, {"error": {"message": "not found"}})
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    _ = self.rfile.read(length)
+                    google_hits.append(("POST", self.path))
+                    if self.path == "/gmail/v1/users/me/messages/gm1/trash":
+                        self._send_json(200, {"id": "gm1", "labelIds": ["TRASH"]})
+                    elif self.path == "/gmail/v1/users/me/drafts":
+                        self._send_json(200, {"id": "dr1", "message": {"id": "dm1"}})
+                    else:
+                        self._send_json(404, {"error": {"message": "not found"}})
+
+            g_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockGoogleHandler)
+            g_port = g_srv.server_address[1]
+            g_thread = threading.Thread(target=g_srv.serve_forever, daemon=True)
+            g_thread.start()
+            m23_home = tempfile.mkdtemp(prefix="milo-blood-m23-")
+            try:
+                m23_auth = os.path.join(m23_home, "auth.json")
+                with open(m23_auth, "w", encoding="utf-8") as af:
+                    json.dump({
+                        "google": {
+                            "email": "m23@example.com",
+                            "access": "none",
+                            "accessToken": "M23_SECRET_ACCESS",
+                            "refreshToken": "M23_SECRET_REFRESH",
+                            "clientSecret": "M23_SECRET_CLIENT",
+                            "expiresAt": 9999999999999,
+                        }
+                    }, af)
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _ms:
+                    _ms.bind(("127.0.0.1", 0))
+                    m23_port = _ms.getsockname()[1]
+                m23_sessions = os.path.join(m23_home, "sessions")
+                os.makedirs(m23_sessions, exist_ok=True)
+                m23_env = os.environ.copy()
+                m23_env.update({
+                    "MILO_HOME": m23_home,
+                    "MILO_GOOGLE_API_BASE": f"http://127.0.0.1:{g_port}",
+                    "MILO_NATIVE_PROVIDER": "openai",
+                    "MILO_NATIVE_MODEL": "gpt-test",
+                    "MILO_NATIVE_BASE_URL": f"http://127.0.0.1:{port}",
+                    "MILO_NATIVE_API_KEY": "test-key",
+                    "MILO_NATIVE_SESSIONS_DIR": m23_sessions,
+                })
+                m23_proc = subprocess.Popen(
+                    [BIN, "serve", "--port", str(m23_port), "--yolo"],
+                    env=m23_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    m23_base = f"http://127.0.0.1:{m23_port}"
+                    for _ in range(50):
+                        try:
+                            with urllib.request.urlopen(f"{m23_base}/api/email/status", timeout=2) as _r:
+                                if _r.status == 200:
+                                    break
+                        except Exception:
+                            time.sleep(0.1)
+                    def m23_req(method, path, payload=None):
+                        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                        headers = {"Content-Type": "application/json"} if payload is not None else {}
+                        req = urllib.request.Request(f"{m23_base}{path}", data=data, headers=headers, method=method)
+                        try:
+                            with urllib.request.urlopen(req, timeout=10) as resp:
+                                return resp.status, resp.read().decode("utf-8")
+                        except urllib.error.HTTPError as e:
+                            return e.code, e.read().decode("utf-8")
+
+                    st, body = m23_req("GET", "/api/email/status")
+                    est = json.loads(body) if st == 200 else {}
+                    check("M23 GET /api/email/status connected without leaking tokens",
+                          st == 200 and est.get("connected") is True and est.get("email") == "m23@example.com"
+                          and est.get("access") == "none" and est.get("canModify") is False
+                          and "M23_SECRET_ACCESS" not in body and "M23_SECRET_REFRESH" not in body and "M23_SECRET_CLIENT" not in body,
+                          (st, body[:300]))
+
+                    st, body = m23_req("GET", "/api/settings")
+                    check("M23 GET /api/settings includes redacted google status",
+                          st == 200 and json.loads(body).get("google", {}).get("connected") is True
+                          and "M23_SECRET_ACCESS" not in body and "M23_SECRET_REFRESH" not in body,
+                          (st, body[:300]))
+
+                    st, body = m23_req("GET", "/api/email/messages?q=is:unread&limit=5")
+                    em_list = json.loads(body) if st == 200 else {}
+                    check("M23 GET /api/email/messages returns mock messages",
+                          st == 200 and len(em_list.get("messages", [])) == 1 and em_list["messages"][0].get("id") == "gm1",
+                          (st, body[:300]))
+
+                    st, body = m23_req("GET", "/api/email/messages/gm1")
+                    em_one = json.loads(body) if st == 200 else {}
+                    check("M23 GET /api/email/messages/:id returns decoded body",
+                          st == 200 and em_one.get("body") == "Hello from mock Gmail" and em_one.get("subject") == "Mock Subject",
+                          (st, body[:300]))
+
+                    st, body = m23_req("POST", "/api/email/modify", {"id": "gm1", "op": "trash"})
+                    check("M23 POST /api/email/modify denied when access=none",
+                          st == 403 and "Tidy up" in body,
+                          (st, body[:300]))
+
+                    # Upgrade grant to compose and test trash + draft
+                    with open(m23_auth, "w", encoding="utf-8") as af:
+                        json.dump({
+                            "google": {
+                                "email": "m23@example.com",
+                                "access": "compose",
+                                "accessToken": "M23_SECRET_ACCESS",
+                                "refreshToken": "M23_SECRET_REFRESH",
+                                "clientSecret": "M23_SECRET_CLIENT",
+                                "expiresAt": 9999999999999,
+                            }
+                        }, af)
+
+                    st, body = m23_req("POST", "/api/email/modify", {"id": "gm1", "op": "trash"})
+                    check("M23 POST /api/email/modify trash succeeds with compose grant",
+                          st == 200 and json.loads(body).get("ok") is True and ("POST", "/gmail/v1/users/me/messages/gm1/trash") in google_hits,
+                          (st, body[:300], google_hits))
+
+                    st, body = m23_req("POST", "/api/email/draft", {"to": "ana@example.com", "subject": "Draft Hi", "body": "Draft body"})
+                    check("M23 POST /api/email/draft succeeds with compose grant",
+                          st == 200 and json.loads(body).get("ok") is True and ("POST", "/gmail/v1/users/me/drafts") in google_hits,
+                          (st, body[:300], google_hits))
+
+                    # Local mail labels CRUD
+                    st, body = m23_req("POST", "/api/email/labels", {"name": "Receipts", "color": "sage"})
+                    check("M23 POST /api/email/labels creates local label",
+                          st == 201 and len(json.loads(body).get("labels", [])) == 1,
+                          (st, body[:300]))
+
+                    st, body = m23_req("GET", "/api/email/labels")
+                    check("M23 GET /api/email/labels lists created label",
+                          st == 200 and len(json.loads(body).get("labels", [])) == 1,
+                          (st, body[:300]))
+
+                    lbl_id = json.loads(body)["labels"][0]["id"]
+                    st, body = m23_req("DELETE", f"/api/email/labels/{lbl_id}")
+                    check("M23 DELETE /api/email/labels/:id deletes label",
+                          st == 200 and len(json.loads(body).get("labels", [])) == 0,
+                          (st, body[:300]))
+                finally:
+                    m23_proc.terminate()
+                    try:
+                        m23_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        m23_proc.kill()
+                        m23_proc.wait(timeout=5)
+            finally:
+                g_srv.shutdown()
+                g_srv.server_close()
+                shutil.rmtree(m23_home, ignore_errors=True)
+
+            # M24: Native Browser CDP, Crew CRUD, Settings, and GenUI Web UI
+            m24_home = tempfile.mkdtemp(prefix="milo-m24-home-")
+            cdp_hits = []
+
+            class MockCdpHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    pass
+
+                def do_GET(self):
+                    cdp_hits.append(self.path)
+                    if self.path == "/json/version":
+                        payload = json.dumps({
+                            "Browser": "MockChrome/125.0",
+                            "Protocol-Version": "1.3",
+                        }).encode("utf-8")
+                    elif self.path == "/json/list":
+                        payload = json.dumps([
+                            {"id": "tab-1", "type": "page", "title": "Milo Test Page", "url": "https://example.com"}
+                        ]).encode("utf-8")
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            cdp_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockCdpHandler)
+            cdp_port = cdp_srv.server_address[1]
+            cdp_thread = threading.Thread(target=cdp_srv.serve_forever, daemon=True)
+            cdp_thread.start()
+            try:
+                with socket.socket() as _ms24:
+                    _ms24.bind(("127.0.0.1", 0))
+                    m24_port = _ms24.getsockname()[1]
+                m24_sessions = os.path.join(m24_home, "sessions")
+                os.makedirs(m24_sessions, exist_ok=True)
+                m24_env = os.environ.copy()
+                m24_env.update({
+                    "MILO_HOME": m24_home,
+                    "MILO_BROWSER_CDP_URL": f"http://127.0.0.1:{cdp_port}",
+                    "MILO_NATIVE_TOOLS": "browser,computer,crew",
+                    "MILO_NATIVE_PROVIDER": "openai",
+                    "MILO_NATIVE_MODEL": "gpt-test",
+                    "MILO_NATIVE_BASE_URL": f"http://127.0.0.1:{port}",
+                    "MILO_NATIVE_API_KEY": "test-key",
+                    "MILO_NATIVE_SESSIONS_DIR": m24_sessions,
+                })
+                m24_proc = subprocess.Popen(
+                    [BIN, "serve", "--port", str(m24_port), "--yolo"],
+                    env=m24_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    m24_base = f"http://127.0.0.1:{m24_port}"
+                    for _ in range(50):
+                        try:
+                            with urllib.request.urlopen(f"{m24_base}/api/browser/status", timeout=2) as _r:
+                                if _r.status == 200:
+                                    break
+                        except Exception:
+                            time.sleep(0.1)
+
+                    def m24_req(method, path, payload=None):
+                        hdrs = {}
+                        data = None
+                        if payload is not None:
+                            hdrs["Content-Type"] = "application/json"
+                            data = json.dumps(payload).encode("utf-8")
+                        req = urllib.request.Request(f"{m24_base}{path}", data=data, headers=hdrs, method=method)
+                        try:
+                            with urllib.request.urlopen(req, timeout=5) as resp:
+                                return resp.status, resp.read().decode("utf-8")
+                        except urllib.error.HTTPError as e:
+                            return e.code, e.read().decode("utf-8")
+
+                    st, body = m24_req("GET", "/api/browser/status")
+                    b_data = json.loads(body) if st == 200 else {}
+                    check("M24 GET /api/browser/status connects to mock CDP",
+                          st == 200 and b_data.get("connected") is True and "MockChrome/125.0" in b_data.get("summary", ""),
+                          (st, body[:300], cdp_hits))
+
+                    st, body = m24_req("GET", "/api/crew")
+                    check("M24 GET /api/crew starts empty",
+                          st == 200 and json.loads(body).get("bots") == [],
+                          (st, body[:300]))
+
+                    st, body = m24_req("POST", "/api/crew", {
+                        "name": "Reviewer",
+                        "handle": "reviewer",
+                        "role": "Checks patches",
+                        "model": "gpt-test",
+                        "instructions": "Be thorough.",
+                    })
+                    c_data = json.loads(body) if st == 201 else {}
+                    bot_id = c_data.get("bot", {}).get("id", "")
+                    check("M24 POST /api/crew creates bot",
+                          st == 201 and c_data.get("ok") is True and c_data.get("bot", {}).get("handle") == "reviewer" and bool(bot_id),
+                          (st, body[:300]))
+
+                    st, body = m24_req("GET", "/api/settings")
+                    s_data = json.loads(body) if st == 200 else {}
+                    tool_names = [it.get("name") for it in s_data.get("tools", {}).get("items", [])]
+                    check("M24 GET /api/settings includes crewCount and new tools",
+                          st == 200 and s_data.get("crewCount") == 1 and "browser_status" in tool_names and "computer_status" in tool_names and "crew" in tool_names,
+                          (st, s_data.get("crewCount"), tool_names))
+
+                    st, body = m24_req("DELETE", f"/api/crew/{bot_id}")
+                    check("M24 DELETE /api/crew/:id deletes bot",
+                          st == 200 and json.loads(body).get("ok") is True and json.loads(body).get("deleted") == bot_id,
+                          (st, body[:300]))
+
+                    st, body = m24_req("GET", "/api/crew")
+                    check("M24 GET /api/crew empty after delete",
+                          st == 200 and json.loads(body).get("bots") == [],
+                          (st, body[:300]))
+
+                    st, html = m24_req("GET", "/")
+                    check("M24 Web UI serves #crewView and safe genui renderer",
+                          st == 200 and 'id="crewView"' in html and 'id="crewNavBtn"' in html and "renderGenuiBlock" in html,
+                          (st, len(html)))
+                finally:
+                    m24_proc.terminate()
+                    try:
+                        m24_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        m24_proc.kill()
+                        m24_proc.wait(timeout=5)
+            finally:
+                cdp_srv.shutdown()
+                cdp_srv.server_close()
+                shutil.rmtree(m24_home, ignore_errors=True)
+        finally:
+            m18_proc.terminate()
+            try:
+                m18_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                m18_proc.kill()
+                m18_proc.wait(timeout=5)
+    finally:
+        shutil.rmtree(m18_root, ignore_errors=True)
+
+    # --- M25: Device Pairing, Authenticated LAN Bind, TLS Transport Status & Service Installer ---
+    m25_home = tempfile.mkdtemp(prefix="milo-m25-home-")
+    m25_xdg = tempfile.mkdtemp(prefix="milo-m25-xdg-")
+    try:
+        # 1. serve --allow-lan without token/devices must refuse to start
+        m25_refuse = subprocess.run(
+            [BIN, "serve", "--allow-lan", "--port", "0"],
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "HOME": m25_home,
+                "MILO_HOME": m25_home,
+                "MILO_NATIVE_PROVIDER": "openai",
+                "MILO_NATIVE_BASE_URL": base_url,
+                "MILO_NATIVE_MODEL": "gpt-test",
+                "MILO_NATIVE_API_KEY": "sk-test-m25",
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        check("M25 serve --allow-lan without auth exits non-zero",
+              m25_refuse.returncode != 0 and "MILO_WEB_TOKEN" in (m25_refuse.stderr + m25_refuse.stdout),
+              (m25_refuse.returncode, m25_refuse.stderr[:200], m25_refuse.stdout[:200]))
+
+        # 2. service install / status / uninstall with isolated XDG_CONFIG_HOME
+        m25_svc_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": m25_home,
+            "XDG_CONFIG_HOME": m25_xdg,
+            "MILO_HOME": m25_home,
+        }
+        m25_inst = subprocess.run(
+            [BIN, "service", "install", "--port", "3847", "--cwd", os.path.dirname(BIN), "--no-systemctl"],
+            env=m25_svc_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        unit_file = os.path.join(m25_xdg, "systemd", "user", "milo-blood.service")
+        unit_text = open(unit_file, "r", encoding="utf-8").read() if os.path.exists(unit_file) else ""
+        check("M25 service install writes milo-blood.service",
+              m25_inst.returncode == 0 and os.path.exists(unit_file) and "ExecStart=" in unit_text and "--port 3847" in unit_text,
+              (m25_inst.returncode, m25_inst.stderr, unit_text[:200]))
+
+        m25_uninst = subprocess.run(
+            [BIN, "service", "uninstall", "--no-systemctl"],
+            env=m25_svc_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        check("M25 service uninstall removes milo-blood.service",
+              m25_uninst.returncode == 0 and not os.path.exists(unit_file),
+              (m25_uninst.returncode, m25_uninst.stderr))
+
+        # 3. Live server pairing flow + MILO_WEB_TOKEN auth gate
+        m25_token = "m25-static-bearer-secret"
+        m25_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": m25_home,
+            "MILO_HOME": m25_home,
+            "MILO_WEB_TOKEN": m25_token,
+            "MILO_NATIVE_PROVIDER": "openai",
+            "MILO_NATIVE_BASE_URL": base_url,
+            "MILO_NATIVE_MODEL": "gpt-test",
+            "MILO_NATIVE_API_KEY": "sk-test-m25",
+        }
+        m25_proc = subprocess.Popen(
+            [BIN, "serve", "--port", "0"],
+            env=m25_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            m25_line = m25_proc.stdout.readline().strip()
+            assert "http://127.0.0.1:" in m25_line, f"M25 server did not announce port: {m25_line!r}"
+            m25_port = int(m25_line.rsplit(":", 1)[1].strip())
+
+            def m25_req(method, path, payload=None, bearer=None):
+                headers = {}
+                data = None
+                if payload is not None:
+                    data = json.dumps(payload).encode("utf-8")
+                    headers["Content-Type"] = "application/json"
+                if bearer:
+                    headers["Authorization"] = f"Bearer {bearer}"
+                req = urllib.request.Request(f"http://127.0.0.1:{m25_port}{path}", data=data, method=method, headers=headers)
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        return resp.status, resp.read().decode("utf-8", errors="replace")
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read().decode("utf-8", errors="replace")
+
+            st, body = m25_req("GET", "/api/health")
+            check("M25 GET /api/health remains public with MILO_WEB_TOKEN set",
+                  st == 200 and json.loads(body).get("ok") is True,
+                  (st, body[:200]))
+
+            st, body = m25_req("GET", "/api/settings")
+            check("M25 unauthenticated GET /api/settings returns 401",
+                  st == 401,
+                  (st, body[:200]))
+
+            st, body = m25_req("GET", "/api/settings", bearer=m25_token)
+            s25 = json.loads(body) if st == 200 else {}
+            check("M25 authenticated GET /api/settings returns web and transport status",
+                  st == 200 and s25.get("web", {}).get("authRequired") is True and s25.get("transport", {}).get("https") == "curl-stdin-fallback",
+                  (st, s25.get("web"), s25.get("transport")))
+
+            st, body = m25_req("POST", "/api/pair/start", bearer=m25_token)
+            p_start = json.loads(body) if st == 200 else {}
+            pair_code = p_start.get("code", "")
+            check("M25 POST /api/pair/start returns 6-digit code",
+                  st == 200 and p_start.get("ok") is True and len(pair_code) == 6 and pair_code.isdigit(),
+                  (st, body[:200]))
+
+            wrong_code = "000000" if pair_code != "000000" else "111111"
+            st, body = m25_req("POST", "/api/pair/claim", {"code": wrong_code, "name": "Bad", "platform": "test"})
+            check("M25 POST /api/pair/claim rejects wrong code with 401",
+                  st == 401,
+                  (st, body[:200]))
+
+            st, body = m25_req("POST", "/api/pair/claim", {"code": pair_code, "name": "Pixel", "platform": "android"})
+            p_claim = json.loads(body) if st == 200 else {}
+            dev_id = p_claim.get("device", {}).get("id", "")
+            dev_tok = p_claim.get("token", "")
+            check("M25 POST /api/pair/claim redeems valid code and returns device token",
+                  st == 200 and p_claim.get("ok") is True and bool(dev_id) and bool(dev_tok),
+                  (st, body[:200]))
+
+            st, body = m25_req("GET", "/api/devices", bearer=dev_tok)
+            devs = json.loads(body).get("devices", []) if st == 200 else []
+            check("M25 GET /api/devices lists device without tokenHash using paired token",
+                  st == 200 and len(devs) == 1 and devs[0].get("id") == dev_id and "tokenHash" not in body and dev_tok not in body,
+                  (st, body[:200]))
+
+            st, body = m25_req("DELETE", f"/api/devices/{dev_id}", bearer=m25_token)
+            check("M25 DELETE /api/devices/:id revokes device",
+                  st == 200 and json.loads(body).get("ok") is True and json.loads(body).get("revoked") == dev_id,
+                  (st, body[:200]))
+
+            st, body = m25_req("GET", "/api/devices", bearer=dev_tok)
+            check("M25 revoked device token returns 401",
+                  st == 401,
+                  (st, body[:200]))
+
+            # M26: iOS-compatible /pair/claim + native RFC 6455 WebSocket /ws + Protocol v21
+            import base64
+            import hashlib
+            import socket
+            import struct
+
+            st, body = m25_req("POST", "/api/pair/start", bearer=m25_token)
+            p26_start = json.loads(body) if st == 200 else {}
+            p26_code = p26_start.get("code", "")
+            check("M26 POST /api/pair/start returns code for iOS claim",
+                  st == 200 and len(p26_code) == 6,
+                  (st, body[:200]))
+
+            st, body = m25_req("POST", "/pair/claim", {"code": p26_code, "name": "iPhone", "platform": "ios"})
+            p26 = json.loads(body) if st == 200 else {}
+            ios_tok = p26.get("token", "")
+            check("M26 POST /pair/claim returns iOS PairedDevice fields and protocolVersion 21",
+                  st == 200
+                  and p26.get("ok") is True
+                  and bool(p26.get("deviceId"))
+                  and bool(ios_tok)
+                  and p26.get("name") == "iPhone"
+                  and p26.get("protocolVersion") == 21
+                  and p26.get("device", {}).get("id") == p26.get("deviceId"),
+                  (st, body[:240]))
+
+            def ws_encode_masked(text):
+                payload = text.encode("utf-8")
+                mask = b"\x37\xfa\x21\x3d"
+                header = bytearray([0x81])
+                n = len(payload)
+                if n < 126:
+                    header.append(0x80 | n)
+                else:
+                    header.append(0x80 | 126)
+                    header.extend(struct.pack("!H", n))
+                header.extend(mask)
+                masked = bytes(payload[i] ^ mask[i % 4] for i in range(n))
+                return bytes(header) + masked
+
+            def ws_read_exact(sock, n):
+                buf = bytearray()
+                while len(buf) < n:
+                    chunk = sock.recv(n - len(buf))
+                    if not chunk:
+                        raise EOFError("socket closed")
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            def ws_read_frame(sock):
+                b0, b1 = ws_read_exact(sock, 2)
+                opcode = b0 & 0x0F
+                length = b1 & 0x7F
+                if length == 126:
+                    length = struct.unpack("!H", ws_read_exact(sock, 2))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", ws_read_exact(sock, 8))[0]
+                payload = ws_read_exact(sock, length) if length else b""
+                return opcode, payload
+
+            def ws_open(token, ws_key="dGhlIHNhbXBsZSBub25jZQ=="):
+                sock = socket.create_connection(("127.0.0.1", m25_port), timeout=5)
+                req = (
+                    f"GET /ws?t={token} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{m25_port}\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {ws_key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                )
+                sock.sendall(req.encode("ascii"))
+                resp = bytearray()
+                while b"\r\n\r\n" not in resp:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    resp.extend(chunk)
+                head, _, _ = bytes(resp).partition(b"\r\n\r\n")
+                return sock, head.decode("utf-8", errors="replace")
+
+            # Bad token rejected with 401
+            bad_sock, bad_head = ws_open("wrong-token")
+            bad_sock.close()
+            check("M26 GET /ws rejects invalid token with 401",
+                  "401 Unauthorized" in bad_head,
+                  bad_head[:160])
+
+            # Valid upgrade + hello v10 refusal
+            skew_sock, skew_head = ws_open(ios_tok)
+            expected_accept = base64.b64encode(
+                hashlib.sha1(("dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+            ).decode("ascii")
+            check("M26 GET /ws upgrades with 101 and exact RFC 6455 Sec-WebSocket-Accept",
+                  "101 Switching Protocols" in skew_head and f"Sec-WebSocket-Accept: {expected_accept}" in skew_head,
+                  skew_head[:240])
+            skew_sock.sendall(ws_encode_masked(json.dumps({"type": "hello", "version": 10, "chatId": "skew-chat"})))
+            op, payload = ws_read_frame(skew_sock)
+            skew_msg = json.loads(payload.decode("utf-8")) if op == 1 else {}
+            skew_sock.close()
+            check("M26 /ws rejects protocol version skew with error frame",
+                  op == 1 and skew_msg.get("type") == "error" and "speaks protocol 10" in skew_msg.get("message", "") and "speaks 21" in skew_msg.get("message", ""),
+                  (op, payload[:200]))
+
+            # Valid hello v21 -> ready -> send -> send-result + turn-start + text-delta + turn-end
+            with LOCK:
+                SCENARIO["mode"] = "openai_ok"
+            ws_sock, ws_head = ws_open(ios_tok)
+            ws_sock.sendall(ws_encode_masked(json.dumps({"type": "hello", "version": 21, "chatId": "m26-ios-chat"})))
+            op, payload = ws_read_frame(ws_sock)
+            ready = json.loads(payload.decode("utf-8")) if op == 1 else {}
+            check("M26 /ws hello v21 returns ready frame with required Wire.swift fields",
+                  op == 1
+                  and ready.get("type") == "ready"
+                  and ready.get("version") == 21
+                  and isinstance(ready.get("sessionId"), str)
+                  and bool(ready.get("sessionId"))
+                  and isinstance(ready.get("messages"), list)
+                  and isinstance(ready.get("thinking"), str)
+                  and isinstance(ready.get("provider"), str)
+                  and isinstance(ready.get("providerName"), str)
+                  and isinstance(ready.get("model"), str),
+                  (op, payload[:240]))
+
+            ws_sock.sendall(ws_encode_masked(json.dumps({"type": "send", "text": "hello ws", "requestId": "req-m26"})))
+            got_frames = []
+            for _ in range(12):
+                op, payload = ws_read_frame(ws_sock)
+                if op == 1:
+                    fobj = json.loads(payload.decode("utf-8"))
+                    got_frames.append(fobj)
+                    if fobj.get("type") == "turn-end":
+                        break
+            ws_sock.close()
+            ftypes = [f.get("type") for f in got_frames]
+            sr_ok = any(f.get("type") == "send-result" and f.get("requestId") == "req-m26" and f.get("ok") is True for f in got_frames)
+            has_ts = "turn-start" in ftypes
+            has_delta = any(f.get("type") == "event" and f.get("event", {}).get("type") == "text-delta" for f in got_frames)
+            has_te = any(f.get("type") == "turn-end" and f.get("status") == "done" for f in got_frames)
+            check("M26 /ws send streams send-result, turn-start, text-delta, and turn-end",
+                  sr_ok and has_ts and has_delta and has_te,
+                  got_frames)
+        finally:
+            m25_proc.terminate()
+            try:
+                m25_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                m25_proc.kill()
+                m25_proc.wait(timeout=5)
+    finally:
+        shutil.rmtree(m25_home, ignore_errors=True)
+        shutil.rmtree(m25_xdg, ignore_errors=True)
 
 finally:
     srv.shutdown()

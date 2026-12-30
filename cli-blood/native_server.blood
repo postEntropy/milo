@@ -5,8 +5,39 @@ const SERVER_MAX_BODY_BYTES: u64 = 1048576
 const SERVER_READ_TIMEOUT_MS: u64 = 10000
 const SERVER_WRITE_TIMEOUT_MS: u64 = 10000
 const SERVER_RECV_POLL_SLICE_MS: u64 = 100
+const SERVER_APPROVAL_TIMEOUT_MS: u64 = 120000
+const SERVER_CONTROL_SLICE_MS: u64 = 20
 const SERVER_NS_PER_MS: u64 = 1000000
 const SERVER_VERSION: str = "0.1.0"
+
+pub struct PendingApproval {
+    request_id: str
+    session_id: str
+    decision: Option<ApprovalChoice>
+}
+
+pub struct TurnControlState {
+    active_session_id: str
+    turn_cancelled: bool
+    next_perm_seq: u64
+    pending_approval: Option<PendingApproval>
+}
+
+fn new_turn_control_state(session_id: str) -> TurnControlState {
+    TurnControlState {
+        active_session_id: session_id.clone(),
+        turn_cancelled: false,
+        next_perm_seq: 1,
+        pending_approval: .None,
+    }
+}
+
+enum ApprovalOutcome {
+    AllowOnce
+    AllowSession
+    Denied { reason: str }
+    Cancelled
+}
 
 pub struct HttpRequest {
     method: str
@@ -37,17 +68,58 @@ pub enum ServerRoute {
     PostProviderRemove
     PostSecretSave
     PostSecretRemove
+    GetChatGptStatus
+    PostChatGptSwitch
+    PostGatewayToken
+    PostGatewayRemove
+    GetEmailStatus
+    GetEmailMessages
+    GetEmailMessage { message_id: str }
+    PostEmailModify
+    PostEmailDraft
+    PostEmailSend
+    GetEmailLabels
+    PostEmailLabelCreate
+    DeleteEmailLabel { label_id: str }
     PostMemoryAdd
     PostMemoryUpdate
     PostMemoryForget
     PostMcpReload
     PostMcpToggle
+    GetWorkspaceTree
+    GetWorkspaceFile
+    GetWorkspaceDiff
+    GetWorkspaceRules
     ListSessions
     CreateSession
     GetSession { id: str }
     DeleteSession { id: str }
     PostSessionRename { id: str }
     PostSessionMessage { id: str }
+    PostSessionPermission { id: str }
+    PostSessionCancel { id: str }
+    ListRoutines
+    CreateRoutine
+    PostRoutineToggle { id: str }
+    PostRoutineRun { id: str }
+    DeleteRoutine { id: str }
+    ListTaskLists
+    CreateTaskList
+    PostTaskItemAdd { list_id: str }
+    PostTaskItemToggle { list_id: str, item_id: str }
+    DeleteTaskItem { list_id: str, item_id: str }
+    DeleteTaskList { list_id: str }
+    GetAnalytics
+    DeleteAnalytics
+    ListCrew
+    CreateCrewBot
+    DeleteCrewBot { id: str }
+    GetBrowserStatus
+    PostPairStart
+    PostPairClaim
+    ListDevices
+    DeleteDevice { id: str }
+    WebSocket
     MethodNotAllowed { allowed: str }
     NotFound
 }
@@ -306,23 +378,38 @@ pub fn is_json_content_type(raw: str) -> bool {
     media_type == "application/json"
 }
 
-pub fn validate_request_security(req: HttpRequest, bound_port: u16, extra_allow_origin: Option<str>) -> Result<Option<str>, HttpParseError> {
+pub fn validate_request_security_for_mode(
+    req: HttpRequest,
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
+    allow_lan: bool,
+) -> Result<Option<str>, HttpParseError> {
     let host = req.headers.get_str("host") catch {
         std.NotFound { .. } => {
             return .Err(http_err(403, "Forbidden", "Missing Host header."))
         }
     }
-    if (!is_loopback_authority(host)) {
-        return .Err(http_err(403, "Forbidden", "Invalid Host header. Only loopback hosts are allowed."))
+    if (allow_lan) {
+        if (!is_lan_host_header_valid(host)) {
+            return .Err(http_err(403, "Forbidden", "Invalid Host header."))
+        }
+    } else {
+        if (!is_loopback_authority(host)) {
+            return .Err(http_err(403, "Forbidden", "Invalid Host header. Only loopback hosts are allowed."))
+        }
     }
 
     let origin = req.headers.get_str("origin") catch {
         std.NotFound { .. } => { return .Ok(.None) }
     }
-    if (!is_allowed_origin(origin, bound_port, extra_allow_origin)) {
+    if (!allow_lan && !is_allowed_origin(origin, bound_port, extra_allow_origin)) {
         return .Err(http_err(403, "Forbidden", "Origin rejected. Expected the server origin or --allow-origin."))
     }
     .Ok(.Some(origin.clone()))
+}
+
+pub fn validate_request_security(req: HttpRequest, bound_port: u16, extra_allow_origin: Option<str>) -> Result<Option<str>, HttpParseError> {
+    validate_request_security_for_mode(req, bound_port, extra_allow_origin, false)
 }
 
 pub fn match_server_route(method: str, path: str) -> ServerRoute {
@@ -392,6 +479,87 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
+    if (path == "/api/chatgpt/status") {
+        if (method == "GET") {
+            return .GetChatGptStatus
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path == "/api/chatgpt/switch") {
+        if (method == "POST") {
+            return .PostChatGptSwitch
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/gateways/token") {
+        if (method == "POST") {
+            return .PostGatewayToken
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/gateways/remove") {
+        if (method == "POST") {
+            return .PostGatewayRemove
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email/status") {
+        if (method == "GET") {
+            return .GetEmailStatus
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path == "/api/email/messages") {
+        if (method == "GET") {
+            return .GetEmailMessages
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path.starts_with("/api/email/messages/")) {
+        let mid = path[20..path.len()].clone()
+        if (!mid.is_empty() && !mid.contains("/")) {
+            if (method == "GET") {
+                return .GetEmailMessage { message_id: mid }
+            }
+            return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+        }
+    }
+    if (path == "/api/email/modify") {
+        if (method == "POST") {
+            return .PostEmailModify
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email/draft") {
+        if (method == "POST") {
+            return .PostEmailDraft
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email/send") {
+        if (method == "POST") {
+            return .PostEmailSend
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email/labels") {
+        if (method == "GET") {
+            return .GetEmailLabels
+        }
+        if (method == "POST") {
+            return .PostEmailLabelCreate
+        }
+        return .MethodNotAllowed { allowed: "GET, POST, OPTIONS" }
+    }
+    if (path.starts_with("/api/email/labels/")) {
+        let lid = path[18..path.len()].clone()
+        if (!lid.is_empty() && !lid.contains("/")) {
+            if (method == "DELETE") {
+                return .DeleteEmailLabel { label_id: lid }
+            }
+            return .MethodNotAllowed { allowed: "DELETE, OPTIONS" }
+        }
+    }
     if (path == "/api/memory/add") {
         if (method == "POST") {
             return .PostMemoryAdd
@@ -422,6 +590,30 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
+    if (path == "/api/workspace/tree") {
+        if (method == "GET") {
+            return .GetWorkspaceTree
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path == "/api/workspace/file") {
+        if (method == "GET") {
+            return .GetWorkspaceFile
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path == "/api/workspace/diff") {
+        if (method == "GET") {
+            return .GetWorkspaceDiff
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path == "/api/workspace/rules") {
+        if (method == "GET") {
+            return .GetWorkspaceRules
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
     if (path == "/api/sessions") {
         if (method == "GET") {
             return .ListSessions
@@ -444,6 +636,22 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
             }
             return .MethodNotAllowed { allowed: "POST, OPTIONS" }
         }
+        if (rest.ends_with("/permission")) {
+            let id_len = rest.len() - 11
+            let id = rest[0..id_len].clone()
+            if (method == "POST") {
+                return .PostSessionPermission { id }
+            }
+            return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+        }
+        if (rest.ends_with("/cancel")) {
+            let id_len = rest.len() - 7
+            let id = rest[0..id_len].clone()
+            if (method == "POST") {
+                return .PostSessionCancel { id }
+            }
+            return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+        }
         if (rest.ends_with("/rename")) {
             let id_len = rest.len() - 7
             let id = rest[0..id_len].clone()
@@ -459,6 +667,148 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
             return .DeleteSession { id: rest.clone() }
         }
         return .MethodNotAllowed { allowed: "GET, DELETE, OPTIONS" }
+    }
+    if (path == "/api/routines") {
+        if (method == "GET") {
+            return .ListRoutines
+        }
+        if (method == "POST") {
+            return .CreateRoutine
+        }
+        return .MethodNotAllowed { allowed: "GET, POST, OPTIONS" }
+    }
+    if (path.starts_with("/api/routines/")) {
+        let rest = path[14..path.len()]
+        if (rest.is_empty()) {
+            return .NotFound
+        }
+        if (rest.ends_with("/toggle")) {
+            let id_len = rest.len() - 7
+            let id = rest[0..id_len].clone()
+            if (method == "POST") {
+                return .PostRoutineToggle { id }
+            }
+            return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+        }
+        if (rest.ends_with("/run")) {
+            let id_len = rest.len() - 4
+            let id = rest[0..id_len].clone()
+            if (method == "POST") {
+                return .PostRoutineRun { id }
+            }
+            return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+        }
+        if (method == "DELETE") {
+            return .DeleteRoutine { id: rest.clone() }
+        }
+        return .MethodNotAllowed { allowed: "DELETE, OPTIONS" }
+    }
+    if (path == "/api/task-lists") {
+        if (method == "GET") {
+            return .ListTaskLists
+        }
+        if (method == "POST") {
+            return .CreateTaskList
+        }
+        return .MethodNotAllowed { allowed: "GET, POST, OPTIONS" }
+    }
+    if (path == "/api/analytics") {
+        if (method == "GET") {
+            return .GetAnalytics
+        }
+        if (method == "DELETE") {
+            return .DeleteAnalytics
+        }
+        return .MethodNotAllowed { allowed: "GET, DELETE, OPTIONS" }
+    }
+    if (path == "/api/crew") {
+        if (method == "GET") {
+            return .ListCrew
+        }
+        if (method == "POST") {
+            return .CreateCrewBot
+        }
+        return .MethodNotAllowed { allowed: "GET, POST, OPTIONS" }
+    }
+    if (path.starts_with("/api/crew/")) {
+        let cid = path[10..path.len()].clone()
+        if (!cid.is_empty() && !cid.contains("/")) {
+            if (method == "DELETE") {
+                return .DeleteCrewBot { id: cid }
+            }
+            return .MethodNotAllowed { allowed: "DELETE, OPTIONS" }
+        }
+    }
+    if (path == "/api/browser/status") {
+        if (method == "GET") {
+            return .GetBrowserStatus
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path == "/api/pair/start") {
+        if (method == "POST") {
+            return .PostPairStart
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/ws") {
+        if (method == "GET") {
+            return .WebSocket
+        }
+        return .MethodNotAllowed { allowed: "GET" }
+    }
+    if (path == "/pair/claim" || path == "/api/pair/claim") {
+        if (method == "POST") {
+            return .PostPairClaim
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/devices") {
+        if (method == "GET") {
+            return .ListDevices
+        }
+        return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path.starts_with("/api/devices/")) {
+        let did = path[13..path.len()].clone()
+        if (!did.is_empty() && !did.contains("/")) {
+            if (method == "DELETE") {
+                return .DeleteDevice { id: did }
+            }
+            return .MethodNotAllowed { allowed: "DELETE, OPTIONS" }
+        }
+    }
+    if (path.starts_with("/api/task-lists/")) {
+        let rest = path[16..path.len()].clone()
+        if (rest.is_empty()) {
+            return .NotFound
+        }
+        let parts = rest.split("/")
+        if (parts.len() == 1) {
+            if (method == "DELETE") {
+                return .DeleteTaskList { list_id: parts[0].clone() }
+            }
+            return .MethodNotAllowed { allowed: "DELETE, OPTIONS" }
+        }
+        if (parts.len() == 2 && parts[1] == "items") {
+            if (method == "POST") {
+                return .PostTaskItemAdd { list_id: parts[0].clone() }
+            }
+            return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+        }
+        if (parts.len() == 3 && parts[1] == "items") {
+            if (method == "DELETE") {
+                return .DeleteTaskItem { list_id: parts[0].clone(), item_id: parts[2].clone() }
+            }
+            return .MethodNotAllowed { allowed: "DELETE, OPTIONS" }
+        }
+        if (parts.len() == 4 && parts[1] == "items" && parts[3] == "toggle") {
+            if (method == "POST") {
+                return .PostTaskItemToggle { list_id: parts[0].clone(), item_id: parts[2].clone() }
+            }
+            return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+        }
+        return .NotFound
     }
     .NotFound
 }
@@ -524,6 +874,56 @@ pub fn format_provider_sse_event(ev: ProviderEvent) -> str {
         }
         .Error { .. } => format_sse_event("error", format_agent_event_json(ev))
     }
+}
+
+pub fn format_permission_request_sse(request_id: str, session_id: str, request: PermissionRequest) -> str {
+    let rememberable = request.approval_scope is .Some(_)
+    let rem_s = if (rememberable) { "true" } else { "false" }
+    let danger_s = if (request.dangerous) { "true" } else { "false" }
+    let json = "{\"type\":\"permission-request\",\"requestId\":${std.json.encode(request_id)},\"sessionId\":${std.json.encode(session_id)},\"tool\":${std.json.encode(request.tool)},\"summary\":${std.json.encode(request.summary)},\"rememberable\":${rem_s},\"dangerous\":${danger_s}}"
+    format_sse_event("permission-request", json)
+}
+
+pub fn parse_permission_decision_body(body: str) -> Result<(str, ApprovalChoice), str> {
+    let compacted = compact_json(body)?
+    let cursor = std.json.Cursor.new(compacted)
+    let kind = cursor.kind() catch {
+        std.json.Bad { .. } => { return .Err("Request body must be valid JSON.") }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Err("Request body must be a JSON object.") }
+    }
+    let req_id_opt = cursor.opt_str("requestId") catch {
+        std.json.Bad { .. } => { return .Err("Field \"requestId\" must be a string.") }
+    }
+    let req_id = match (req_id_opt) {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if (trimmed.is_empty()) {
+                return .Err("Field \"requestId\" must be a non-empty string.")
+            }
+            trimmed
+        }
+        .None => { return .Err("Field \"requestId\" is required.") }
+    }
+    let dec_opt = cursor.opt_str("decision") catch {
+        std.json.Bad { .. } => { return .Err("Field \"decision\" must be a string.") }
+    }
+    let raw_dec = match (dec_opt) {
+        .Some(d) => d.trim()
+        .None => { return .Err("Field \"decision\" is required.") }
+    }
+    let choice: ApprovalChoice = if (raw_dec == "allow_once") {
+        .AllowOnce
+    } else if (raw_dec == "allow_session") {
+        .AllowSession
+    } else if (raw_dec == "deny") {
+        .Deny
+    } else {
+        return .Err("Invalid decision \"${raw_dec}\". Valid values: allow_once, allow_session, deny.")
+    }
+    .Ok((req_id, choice))
 }
 
 pub fn parse_message_prompt(body: str) -> Result<str, str> {
@@ -664,9 +1064,12 @@ fn is_root_required_tool(name: str) -> bool {
         || name == "list_dir"
         || name == "glob"
         || name == "grep"
+        || name == "git"
         || name == "write_file"
         || name == "edit_file"
+        || name == "apply_patch"
         || name == "shell_command"
+        || name == "view_image"
 }
 
 fn apply_tool_flag(tools: NativeToolConfig, name: str, enabled: bool) -> Result<NativeToolConfig, str> {
@@ -683,16 +1086,60 @@ fn apply_tool_flag(tools: NativeToolConfig, name: str, enabled: bool) -> Result<
         next.allow_glob = enabled
     } else if (name == "grep") {
         next.allow_grep = enabled
+    } else if (name == "git") {
+        next.allow_git = enabled
     } else if (name == "write_file") {
         next.allow_write_file = enabled
     } else if (name == "edit_file") {
         next.allow_edit_file = enabled
+    } else if (name == "apply_patch") {
+        next.allow_apply_patch = enabled
     } else if (name == "shell_command") {
         next.allow_shell_command = enabled
     } else if (name == "remember" || name == "recall") {
         next.allow_memory = enabled
+    } else if (name == "fetch_url") {
+        next.allow_fetch_url = enabled
+    } else if (name == "web_search") {
+        next.allow_web_search = enabled
+    } else if (name == "view_image") {
+        next.allow_view_image = enabled
+    } else if (name == "read_skill") {
+        next.allow_read_skill = enabled
+    } else if (name == "todo") {
+        next.allow_todo = enabled
+    } else if (name == "gmail_search") {
+        next.allow_gmail_search = enabled
+    } else if (name == "gmail_read") {
+        next.allow_gmail_read = enabled
+    } else if (name == "gmail_modify") {
+        next.allow_gmail_modify = enabled
+    } else if (name == "gmail_draft") {
+        next.allow_gmail_draft = enabled
+    } else if (name == "gmail_send") {
+        next.allow_gmail_send = enabled
+    } else if (name == "mail_labels") {
+        next.allow_mail_labels = enabled
+    } else if (name == "drive_search") {
+        next.allow_drive_search = enabled
+    } else if (name == "drive_read") {
+        next.allow_drive_read = enabled
+    } else if (name == "browser_status") {
+        next.allow_browser_status = enabled
+    } else if (name == "browser_open") {
+        next.allow_browser_open = enabled
+    } else if (name == "browser_snapshot") {
+        next.allow_browser_snapshot = enabled
+    } else if (name == "browser_act") {
+        next.allow_browser_act = enabled
+    } else if (name == "computer_status") {
+        next.allow_computer_status = enabled
+    } else if (name == "computer_screenshot") {
+        next.allow_computer_screenshot = enabled
+    } else if (name == "crew") {
+        next.allow_crew = enabled
     } else {
-        return .Err("Unknown tool \"${name}\". Valid tools: read_file, list_dir, glob, grep, write_file, edit_file, shell_command, remember, recall.")
+        return .Err("Unknown tool \"${name}\". Valid tools: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, browser_status, browser_open, browser_snapshot, browser_act, computer_status, computer_screenshot, crew.")
     }
     .Ok(next)
 }
@@ -729,6 +1176,13 @@ pub fn parse_settings_update(config: NativeConfig, body: str) -> Result<NativeCo
         } else {
             next.permission_mode = parse_permission_mode(raw_mode)?
         }
+    }
+
+    let sandbox_opt = cursor.opt_str("sandbox") catch {
+        std.json.Bad { .. } => { return .Err("Field \"sandbox\" must be a string.") }
+    }
+    if (sandbox_opt is .Some(raw_sandbox)) {
+        next.tools.sandbox_mode = parse_sandbox_mode(raw_sandbox)?
     }
 
     let tools_opt = cursor.opt_field("tools") catch {
@@ -782,7 +1236,9 @@ fn format_status_json(config: NativeConfig, mcp_tools: [McpToolEntry]) -> str {
     let model = std.json.encode(config.model)
     let mode_label = std.json.encode(permission_mode_label(config.permission_mode))
     let sessions_dir = std.json.encode(config.sessions_dir)
-    "{\"provider\":${prov},\"model\":${model},\"permissionMode\":${mode_label},\"tools\":${tools_json},\"sessionsDir\":${sessions_dir}}"
+    let has_root_s = if (!config.tools.root.is_empty()) { "true" } else { "false" }
+    let root_s = std.json.encode(config.tools.root)
+    "{\"provider\":${prov},\"model\":${model},\"permissionMode\":${mode_label},\"tools\":${tools_json},\"sessionsDir\":${sessions_dir},\"hasRoot\":${has_root_s},\"root\":${root_s}}"
 }
 
 pub fn format_sessions_list_json(summaries: [NativeSessionSummary]) -> str {
@@ -1014,6 +1470,8 @@ fn apply_server_provider_events(
     mut tool_calls: Vec<ToolCall>,
     client_fd: view std.os.Fd,
     mut wrote_any_text: bool,
+    mut turn_input_tokens: u64,
+    mut turn_output_tokens: u64,
 ) -> Result<(), bool> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     for ev in events {
         match (ev) {
@@ -1028,6 +1486,8 @@ fn apply_server_provider_events(
                 tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
             }
             .Usage { input_tokens, output_tokens } => {
+                turn_input_tokens += input_tokens
+                turn_output_tokens += output_tokens
                 if (!server_send_all(client_fd, format_provider_sse_event(.Usage { input_tokens, output_tokens }))) {
                     return .Err(true)
                 }
@@ -1043,16 +1503,241 @@ fn apply_server_provider_events(
     .Ok(())
 }
 
+fn get_session_perm_store(session_perms: Map<str, PermissionStore>, session_id: str) -> PermissionStore {
+    let existing = session_perms.get(session_id) catch {
+        std.NotFound { .. } => { return new_permission_store() }
+    }
+    existing.clone()
+}
+
+fn dispatch_control_connection(
+    config: NativeConfig,
+    mcp_tools: [McpToolEntry],
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
+    ctrl_fd: view std.os.Fd,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+    mut ctrl_state: TurnControlState,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let req = match (read_http_request(ctrl_fd, sig_watcher, mut shutdown_requested)) {
+        .Ok(r) => r
+        .Err(err) => {
+            let _ = server_send_all(ctrl_fd, format_json_error(err.status, err.reason, err.message, .None))
+            return
+        }
+    }
+    let allow_origin = match (validate_request_security(req, bound_port, extra_allow_origin)) {
+        .Ok(o) => o
+        .Err(err) => {
+            let _ = server_send_all(ctrl_fd, format_json_error(err.status, err.reason, err.message, .None))
+            return
+        }
+    }
+
+    match (match_server_route(req.method, req.path)) {
+        .OptionsPreflight => {
+            let extra = "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 600\r\n"
+            let _ = server_send_all(ctrl_fd, format_http_response(204, "No Content", "text/plain", "", allow_origin, extra))
+        }
+        .Health => {
+            let body = "{\"ok\":true,\"runtime\":\"blood\",\"version\":${std.json.encode(SERVER_VERSION)}}"
+            let _ = server_send_all(ctrl_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+        }
+        .Status => {
+            let body = format_status_json(config, mcp_tools)
+            let _ = server_send_all(ctrl_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+        }
+        .PostSessionPermission { id } => {
+            if (!require_json_content_type(req, allow_origin, ctrl_fd)) {
+                return
+            }
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(ctrl_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return
+            }
+            let (request_id, choice) = match (parse_permission_decision_body(req.body)) {
+                .Ok(pair) => pair
+                .Err(msg) => {
+                    let _ = server_send_all(ctrl_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return
+                }
+            }
+            match (ctrl_state.pending_approval) {
+                .Some(pending) if pending.session_id == id && pending.request_id == request_id => {
+                    ctrl_state.pending_approval = .Some(PendingApproval {
+                        request_id: pending.request_id.clone(),
+                        session_id: pending.session_id.clone(),
+                        decision: .Some(choice),
+                    })
+                    let _ = server_send_all(ctrl_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+                }
+                _ => {
+                    let _ = server_send_all(ctrl_fd, format_json_error(404, "Not Found", "No matching pending permission request found.", allow_origin))
+                }
+            }
+        }
+        .PostSessionCancel { id } => {
+            if (!require_json_content_type(req, allow_origin, ctrl_fd)) {
+                return
+            }
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(ctrl_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return
+            }
+            if (id == ctrl_state.active_session_id) {
+                ctrl_state.turn_cancelled = true
+                let _ = server_send_all(ctrl_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"cancelled\":true}", allow_origin, ""))
+            } else {
+                let _ = server_send_all(ctrl_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"cancelled\":false}", allow_origin, ""))
+            }
+        }
+        _ => {
+            let _ = server_send_all(ctrl_fd, format_json_error(409, "Conflict", "Another turn is currently in progress.", allow_origin))
+        }
+    }
+}
+
+fn poll_control_requests(
+    listener: view std.os.Fd,
+    config: NativeConfig,
+    mcp_tools: [McpToolEntry],
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+    mut ctrl_state: TurnControlState,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    loop {
+        let ctrl_fd = std.sys.Net.accept_nonblocking(listener) catch {
+            err => {
+                if (err.kind is .WouldBlock) {
+                    return
+                }
+                return
+            }
+        }
+        std.sys.Net.set_nonblocking(ctrl_fd, true) catch {
+            err => {
+                std.sys.Stdio.eprintln("Failed to set control socket non-blocking: ${format_fs_error(err)}")
+                std.sys.Net.close_quiet(move ctrl_fd)
+                continue
+            }
+        }
+        dispatch_control_connection(
+            config,
+            mcp_tools,
+            bound_port,
+            extra_allow_origin,
+            ctrl_fd,
+            sig_watcher,
+            mut shutdown_requested,
+            mut ctrl_state,
+        )
+        std.sys.Net.shutdown_write(ctrl_fd) catch {
+            err => {
+                if (!(err.kind is .BrokenPipe)) {
+                    std.sys.Stdio.eprintln("Control socket shutdown warning: ${format_fs_error(err)}")
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move ctrl_fd)
+    }
+}
+
+fn wait_for_interactive_approval(
+    session_id: str,
+    request: PermissionRequest,
+    config: NativeConfig,
+    mcp_tools: [McpToolEntry],
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
+    listener: view std.os.Fd,
+    client_fd: view std.os.Fd,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+    mut ctrl_state: TurnControlState,
+) -> ApprovalOutcome needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    let request_id = "perm_${ctrl_state.next_perm_seq}"
+    ctrl_state.next_perm_seq += 1
+    ctrl_state.pending_approval = .Some(PendingApproval {
+        request_id: request_id.clone(),
+        session_id: session_id.clone(),
+        decision: .None,
+    })
+
+    if (!server_send_all(client_fd, format_permission_request_sse(request_id, session_id, request))) {
+        ctrl_state.pending_approval = .None
+        return .Cancelled
+    }
+
+    let listener_raw_fd = raw_fd_of(listener)
+    let deadline_ns = std.sys.Clock.now() + SERVER_APPROVAL_TIMEOUT_MS * SERVER_NS_PER_MS
+    loop {
+        if (check_shutdown(sig_watcher, mut shutdown_requested) || is_client_disconnected(client_fd) || ctrl_state.turn_cancelled) {
+            ctrl_state.pending_approval = .None
+            return .Cancelled
+        }
+        poll_control_requests(
+            listener,
+            config,
+            mcp_tools,
+            bound_port,
+            extra_allow_origin,
+            sig_watcher,
+            mut shutdown_requested,
+            mut ctrl_state,
+        )
+        if (ctrl_state.turn_cancelled) {
+            ctrl_state.pending_approval = .None
+            return .Cancelled
+        }
+        match (ctrl_state.pending_approval) {
+            .Some(pending) => {
+                match (pending.decision) {
+                    .Some(choice) => {
+                        ctrl_state.pending_approval = .None
+                        return match (choice) {
+                            .AllowOnce => .AllowOnce
+                            .AllowSession => .AllowSession
+                            .Deny => .Denied { reason: "Permission denied by user." }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {
+                return .Cancelled
+            }
+        }
+        let cur = std.sys.Clock.now()
+        if (cur >= deadline_ns) {
+            ctrl_state.pending_approval = .None
+            return .Denied { reason: "Permission request timed out." }
+        }
+        let rem_ms = remaining_ms_ceil(cur, deadline_ns)
+        let slice_ms = if (rem_ms > SERVER_CONTROL_SLICE_MS) { SERVER_CONTROL_SLICE_MS } else { rem_ms }
+        let _p = std.os.term_poll(listener_raw_fd, std.os.POLLIN, slice_ms.to_i32())
+    }
+}
+
 priv fn run_server_round_native_http(
     config: NativeConfig,
+    mcp_tools: [McpToolEntry],
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
     url: ParsedHttpUrl,
     body: str,
     move pool: NativeHttpPool,
+    listener: view std.os.Fd,
     client_fd: view std.os.Fd,
     mut wrote_any_text: bool,
+    mut turn_input_tokens: u64,
+    mut turn_output_tokens: u64,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    mut ctrl_state: TurnControlState,
+) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let stream = match (native_http_open_stream(
         move pool,
         url,
@@ -1075,7 +1760,17 @@ priv fn run_server_round_native_http(
     let tool_calls: Vec<ToolCall> = []
 
     loop {
-        if (check_shutdown(sig_watcher, mut shutdown_requested) || is_client_disconnected(client_fd)) {
+        poll_control_requests(
+            listener,
+            config,
+            mcp_tools,
+            bound_port,
+            extra_allow_origin,
+            sig_watcher,
+            mut shutdown_requested,
+            mut ctrl_state,
+        )
+        if (ctrl_state.turn_cancelled || check_shutdown(sig_watcher, mut shutdown_requested) || is_client_disconnected(client_fd)) {
             let next_pool = native_http_stream_abort(move stream)
             return (cancelled_round_outcome(), next_pool)
         }
@@ -1103,7 +1798,7 @@ priv fn run_server_round_native_http(
                 }
                 for sm in tail_msgs {
                     let events = decode_provider_sse(config.provider, sm, mut pstate)
-                    if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text) is .Err(_)) {
+                    if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text, mut turn_input_tokens, mut turn_output_tokens) is .Err(_)) {
                         return (cancelled_round_outcome(), next_pool)
                     }
                     if (pstate.failed) {
@@ -1128,7 +1823,7 @@ priv fn run_server_round_native_http(
                 }
                 for sm in sse_msgs {
                     let events = decode_provider_sse(config.provider, sm, mut pstate)
-                    if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text) is .Err(_)) {
+                    if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text, mut turn_input_tokens, mut turn_output_tokens) is .Err(_)) {
                         let next_pool = native_http_stream_abort(move stream)
                         return (cancelled_round_outcome(), next_pool)
                     }
@@ -1144,19 +1839,42 @@ priv fn run_server_round_native_http(
 
 priv fn run_server_round(
     config: NativeConfig,
+    mcp_tools: [McpToolEntry],
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
     messages: [ChatMessage],
     tool_specs: [NativeToolSpec],
     move pool: NativeHttpPool,
+    listener: view std.os.Fd,
     client_fd: view std.os.Fd,
     mut wrote_any_text: bool,
+    mut turn_input_tokens: u64,
+    mut turn_output_tokens: u64,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    mut ctrl_state: TurnControlState,
+) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let body = build_request_body_with_tools(config, messages, tool_specs)
     let endpoint = provider_endpoint(config)
     match (parse_http_url(endpoint)) {
         .Ok(url) if native_http_supports_scheme(url.is_https) => {
-            return run_server_round_native_http(config, url, body, move pool, client_fd, mut wrote_any_text, sig_watcher, mut shutdown_requested)
+            return run_server_round_native_http(
+                config,
+                mcp_tools,
+                bound_port,
+                extra_allow_origin,
+                url,
+                body,
+                move pool,
+                listener,
+                client_fd,
+                mut wrote_any_text,
+                mut turn_input_tokens,
+                mut turn_output_tokens,
+                sig_watcher,
+                mut shutdown_requested,
+                mut ctrl_state,
+            )
         }
         _ => {}
     }
@@ -1179,7 +1897,17 @@ priv fn run_server_round(
     let io_error = ""
 
     loop {
-        if (check_shutdown(sig_watcher, mut shutdown_requested) || is_client_disconnected(client_fd)) {
+        poll_control_requests(
+            listener,
+            config,
+            mcp_tools,
+            bound_port,
+            extra_allow_origin,
+            sig_watcher,
+            mut shutdown_requested,
+            mut ctrl_state,
+        )
+        if (ctrl_state.turn_cancelled || check_shutdown(sig_watcher, mut shutdown_requested) || is_client_disconnected(client_fd)) {
             client_gone = true
             break
         }
@@ -1217,7 +1945,7 @@ priv fn run_server_round(
         }
         for sm in sse_msgs {
             let events = decode_provider_sse(config.provider, sm, mut pstate)
-            if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text) is .Err(_)) {
+            if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text, mut turn_input_tokens, mut turn_output_tokens) is .Err(_)) {
                 client_gone = true
                 break
             }
@@ -1263,7 +1991,7 @@ priv fn run_server_round(
     }
     for sm in tail_msgs {
         let events = decode_provider_sse(config.provider, sm, mut pstate)
-        if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text) is .Err(_)) {
+        if (apply_server_provider_events(events.view_of(), mut reply_buf, mut tool_calls, client_fd, mut wrote_any_text, mut turn_input_tokens, mut turn_output_tokens) is .Err(_)) {
             return (cancelled_round_outcome(), pool)
         }
         if (pstate.failed) {
@@ -1281,6 +2009,7 @@ fn persist_interrupted_batch(
     calls: [ToolCall],
     from_idx: u64,
     mut results: Vec<ToolResult>,
+    reason: str,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let j = from_idx
     while (j < calls.len()) {
@@ -1288,7 +2017,7 @@ fn persist_interrupted_batch(
         results.push(ToolResult {
             id: rem.id.clone(),
             name: rem.name.clone(),
-            content: "Interrupted before execution: client disconnected.",
+            content: "Interrupted before execution: ${reason}",
             is_error: true,
         })
         j += 1
@@ -1329,9 +2058,51 @@ fn require_json_content_type(
     true
 }
 
-fn handle_post_session_message(
+fn record_server_turn_trace(
+    config: NativeConfig,
+    session_id: str,
+    started_at: u64,
+    start_ns: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    tool_calls: u64,
+    status: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if (config.milo_home.trim().is_empty()) {
+        return
+    }
+    let end_ns = std.sys.Clock.now()
+    let duration_ms: u64 = if (end_ns >= start_ns) {
+        (end_ns - start_ns) / SERVER_NS_PER_MS
+    } else {
+        0
+    }
+    let trace = TurnTrace {
+        id: "tr-${started_at}-${session_id}",
+        session_id: session_id.clone(),
+        provider: provider_name(config.provider),
+        model: config.model.clone(),
+        started_at,
+        duration_ms,
+        input_tokens,
+        output_tokens,
+        tool_calls,
+        status: status.clone(),
+    }
+    match (analytics_record_turn(config.milo_home, trace)) {
+        .Ok(_) => {}
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("Failed to record turn trace: ${msg}")
+        }
+    }
+}
+
+priv fn handle_post_session_message(
     config: NativeConfig,
     compaction_cfg: CompactionConfig,
+    memory_derive: bool,
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
     session_id: str,
     body: str,
     allow_origin: Option<str>,
@@ -1339,6 +2110,8 @@ fn handle_post_session_message(
     mut mem_store: MemoryStore,
     mem_path: str,
     mut mcp_reg: McpRegistry,
+    mut session_perms: Map<str, PermissionStore>,
+    listener: view std.os.Fd,
     client_fd: view std.os.Fd,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
@@ -1375,21 +2148,50 @@ fn handle_post_session_message(
     let tool_specs = active_native_tool_specs(config.tools)
     append_mcp_tool_specs(mut tool_specs, mcp_reg.tools.view_of())
     let budget = default_loop_budget()
-    let perm_store = new_permission_store()
+    let perm_store = get_session_perm_store(session_perms, session_id)
+    let ctrl_state = new_turn_control_state(session_id)
     let wrote_any_text = false
+    let turn_started_at = wall_now_ms()
+    let turn_start_ns = std.sys.Clock.now()
+    let turn_input_tokens: u64 = 0
+    let turn_output_tokens: u64 = 0
+    let turn_tool_calls: u64 = 0
     let pool = move http_pool
 
     loop {
         maybe_compact_history_with_config(mut history, turn_system_prompt, compaction_cfg)
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
-        let (round, next_pool) = run_server_round(config, req_messages.view_of(), tool_specs.view_of(), move pool, client_fd, mut wrote_any_text, sig_watcher, mut shutdown_requested)
+        let (round, next_pool) = run_server_round(
+            config,
+            mcp_reg.tools.view_of(),
+            bound_port,
+            extra_allow_origin,
+            req_messages.view_of(),
+            tool_specs.view_of(),
+            move pool,
+            listener,
+            client_fd,
+            mut wrote_any_text,
+            mut turn_input_tokens,
+            mut turn_output_tokens,
+            sig_watcher,
+            mut shutdown_requested,
+            mut ctrl_state,
+        )
         pool = next_pool
         wrote_any_text = round.wrote_text
 
+        if (ctrl_state.turn_cancelled) {
+            record_server_turn_trace(config, session_id, turn_started_at, turn_start_ns, turn_input_tokens, turn_output_tokens, turn_tool_calls, "cancelled")
+            let _ = server_send_all(client_fd, format_provider_sse_event(.Done { finish_reason: "cancelled" }))
+            return pool
+        }
         if (round.status is .Cancelled) {
+            record_server_turn_trace(config, session_id, turn_started_at, turn_start_ns, turn_input_tokens, turn_output_tokens, turn_tool_calls, "cancelled")
             return pool
         }
         if (round.status is .Failed) {
+            record_server_turn_trace(config, session_id, turn_started_at, turn_start_ns, turn_input_tokens, turn_output_tokens, turn_tool_calls, "error")
             if (!round.error_message.is_empty()) {
                 let _ = server_send_all(client_fd, format_provider_sse_event(.Error { message: round.error_message }))
             }
@@ -1403,10 +2205,32 @@ fn handle_post_session_message(
             match (save_active_session(config.sessions_dir, active_session, history.view_of())) {
                 .Ok(saved) => { active_session = saved }
                 .Err(msg) => {
+                    record_server_turn_trace(config, session_id, turn_started_at, turn_start_ns, turn_input_tokens, turn_output_tokens, turn_tool_calls, "error")
                     let _ = server_send_all(client_fd, format_provider_sse_event(.Error { message: msg }))
                     return pool
                 }
             }
+            if (memory_derive) {
+                let cands = derive_memory_candidates(prompt)
+                let derived_dirty = false
+                let ci: u64 = 0
+                while (ci < cands.len()) {
+                    let (ctext, ccat) = cands[ci]
+                    if (memory_remember(mut mem_store, ctext, ccat, ["derived"], wall_now_ms()) is .Ok((_, _))) {
+                        derived_dirty = true
+                    }
+                    ci += 1
+                }
+                if (derived_dirty) {
+                    match (memory_save(mem_path, mem_store)) {
+                        .Ok(_) => {}
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("Failed to persist derived memory: ${msg}")
+                        }
+                    }
+                }
+            }
+            record_server_turn_trace(config, session_id, turn_started_at, turn_start_ns, turn_input_tokens, turn_output_tokens, turn_tool_calls, "ok")
             let _ = server_send_all(client_fd, format_provider_sse_event(.Done { finish_reason: round.finish_reason }))
             return pool
         }
@@ -1419,17 +2243,35 @@ fn handle_post_session_message(
         let hit_limit = false
         let i: u64 = 0
         while (i < calls.len()) {
+            poll_control_requests(
+                listener,
+                config,
+                mcp_reg.tools.view_of(),
+                bound_port,
+                extra_allow_origin,
+                sig_watcher,
+                mut shutdown_requested,
+                mut ctrl_state,
+            )
+            if (ctrl_state.turn_cancelled) {
+                persist_interrupted_batch(config, active_session, mut history, results_idx, calls.view_of(), i, mut results, "turn cancelled.")
+                record_server_turn_trace(config, session_id, turn_started_at, turn_start_ns, turn_input_tokens, turn_output_tokens, turn_tool_calls, "cancelled")
+                let _ = server_send_all(client_fd, format_provider_sse_event(.Done { finish_reason: "cancelled" }))
+                return pool
+            }
             let call = calls[i]
+            turn_tool_calls += 1
             let did_side_effect = false
             if (!server_send_all(client_fd, format_provider_sse_event(.ToolStart {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 raw_args: call.raw_args.clone(),
             }))) {
-                persist_interrupted_batch(config, active_session, mut history, results_idx, calls.view_of(), i, mut results)
+                persist_interrupted_batch(config, active_session, mut history, results_idx, calls.view_of(), i, mut results, "client disconnected.")
                 return pool
             }
 
+            let turn_aborted = false
             let (res, limited): (ToolExecutionResult, bool) = if (is_memory_tool_name(call.name)) {
                 match (check_native_tool_enabled(config.tools, call.name)) {
                     .Some(err_msg) => (ToolExecutionResult { content: err_msg, is_error: true }, false)
@@ -1461,15 +2303,47 @@ fn handle_post_session_message(
                                 .Deny { reason } => {
                                     (ToolExecutionResult { content: "Permission denied: ${reason}", is_error: true }, false)
                                 }
-                                .Ask { .. } => {
-                                    let mode_label = permission_mode_label(config.permission_mode)
-                                    (
-                                        ToolExecutionResult {
-                                            content: "MCP tool \"${call.name}\" requires interactive approval in ${mode_label} mode. Restart the server with --yolo to allow it.",
-                                            is_error: true,
-                                        },
-                                        false,
+                                .Ask { request } => {
+                                    let outcome = wait_for_interactive_approval(
+                                        session_id,
+                                        request,
+                                        config,
+                                        mcp_reg.tools.view_of(),
+                                        bound_port,
+                                        extra_allow_origin,
+                                        listener,
+                                        client_fd,
+                                        sig_watcher,
+                                        mut shutdown_requested,
+                                        mut ctrl_state,
                                     )
+                                    match (outcome) {
+                                        .AllowOnce => {
+                                            let (tool_res, lim) = execute_mcp_tool_call(mut mcp_reg, mcp_entry, call.raw_args, mut budget)
+                                            if (!tool_res.is_error && !mcp_entry.remote_tool.is_read_only) {
+                                                did_side_effect = true
+                                            }
+                                            (tool_res, lim)
+                                        }
+                                        .AllowSession => {
+                                            if (request.approval_scope is .Some(scope)) {
+                                                remember_approval(mut perm_store, scope)
+                                                session_perms.insert(session_id.clone(), perm_store.clone())
+                                            }
+                                            let (tool_res, lim) = execute_mcp_tool_call(mut mcp_reg, mcp_entry, call.raw_args, mut budget)
+                                            if (!tool_res.is_error && !mcp_entry.remote_tool.is_read_only) {
+                                                did_side_effect = true
+                                            }
+                                            (tool_res, lim)
+                                        }
+                                        .Denied { reason } => {
+                                            (ToolExecutionResult { content: reason, is_error: true }, false)
+                                        }
+                                        .Cancelled => {
+                                            turn_aborted = true
+                                            (ToolExecutionResult { content: "Interrupted before execution: cancelled.", is_error: true }, false)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1491,21 +2365,62 @@ fn handle_post_session_message(
                                     .Deny { reason } => {
                                         (ToolExecutionResult { content: "Permission denied: ${reason}", is_error: true }, false)
                                     }
-                                    .Ask { .. } => {
-                                        let mode_label = permission_mode_label(config.permission_mode)
-                                        (
-                                            ToolExecutionResult {
-                                                content: "Tool \"${call.name}\" requires interactive approval in ${mode_label} mode. Restart the server with --mode auto or --yolo to allow it.",
-                                                is_error: true,
-                                            },
-                                            false,
+                                    .Ask { request } => {
+                                        let outcome = wait_for_interactive_approval(
+                                            session_id,
+                                            request,
+                                            config,
+                                            mcp_reg.tools.view_of(),
+                                            bound_port,
+                                            extra_allow_origin,
+                                            listener,
+                                            client_fd,
+                                            sig_watcher,
+                                            mut shutdown_requested,
+                                            mut ctrl_state,
                                         )
+                                        match (outcome) {
+                                            .AllowOnce => {
+                                                let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                                if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
+                                                    did_side_effect = true
+                                                }
+                                                (tool_res, lim)
+                                            }
+                                            .AllowSession => {
+                                                if (request.approval_scope is .Some(scope)) {
+                                                    remember_approval(mut perm_store, scope)
+                                                    session_perms.insert(session_id.clone(), perm_store.clone())
+                                                }
+                                                let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                                if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
+                                                    did_side_effect = true
+                                                }
+                                                (tool_res, lim)
+                                            }
+                                            .Denied { reason } => {
+                                                (ToolExecutionResult { content: reason, is_error: true }, false)
+                                            }
+                                            .Cancelled => {
+                                                turn_aborted = true
+                                                (ToolExecutionResult { content: "Interrupted before execution: cancelled.", is_error: true }, false)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+            }
+            if (turn_aborted) {
+                let reason = if (ctrl_state.turn_cancelled) { "turn cancelled." } else { "client disconnected." }
+                persist_interrupted_batch(config, active_session, mut history, results_idx, calls.view_of(), i, mut results, reason)
+                record_server_turn_trace(config, session_id, turn_started_at, turn_start_ns, turn_input_tokens, turn_output_tokens, turn_tool_calls, "cancelled")
+                if (ctrl_state.turn_cancelled) {
+                    let _ = server_send_all(client_fd, format_provider_sse_event(.Done { finish_reason: "cancelled" }))
+                }
+                return pool
             }
             if (limited) {
                 hit_limit = true
@@ -1533,7 +2448,7 @@ fn handle_post_session_message(
                 result: res.content,
                 is_error: res.is_error,
             }))) {
-                persist_interrupted_batch(config, active_session, mut history, results_idx, calls.view_of(), i + 1, mut results)
+                persist_interrupted_batch(config, active_session, mut history, results_idx, calls.view_of(), i + 1, mut results, "client disconnected.")
                 return pool
             }
             i += 1
@@ -1544,10 +2459,12 @@ fn handle_post_session_message(
                 match (save_active_session(config.sessions_dir, active_session, history.view_of())) {
                     .Ok(saved) => { active_session = saved }
                     .Err(msg) => {
+                        record_server_turn_trace(config, session_id, turn_started_at, turn_start_ns, turn_input_tokens, turn_output_tokens, turn_tool_calls, "error")
                         let _ = server_send_all(client_fd, format_provider_sse_event(.Error { message: msg }))
                         return pool
                     }
                 }
+                record_server_turn_trace(config, session_id, turn_started_at, turn_start_ns, turn_input_tokens, turn_output_tokens, turn_tool_calls, "paused")
                 let _ = server_send_all(client_fd, format_provider_sse_event(.Paused { message, pause_reason: reason }))
                 return pool
             }
@@ -1568,6 +2485,9 @@ fn handle_client_connection(
     mut mem_store: MemoryStore,
     mem_path: str,
     move mcp_reg: McpRegistry,
+    mut session_perms: Map<str, PermissionStore>,
+    mut claim_limiter: ClaimLimiter,
+    listener: view std.os.Fd,
     client_fd: view std.os.Fd,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
@@ -1579,7 +2499,7 @@ fn handle_client_connection(
             return (http_pool, mcp_reg)
         }
     }
-    let allow_origin = match (validate_request_security(req, bound_port, extra_allow_origin)) {
+    let allow_origin = match (validate_request_security_for_mode(req, bound_port, extra_allow_origin, state.allow_lan)) {
         .Ok(o) => o
         .Err(err) => {
             let _ = server_send_all(client_fd, format_json_error(err.status, err.reason, err.message, .None))
@@ -1587,7 +2507,51 @@ fn handle_client_connection(
         }
     }
 
-    match (match_server_route(req.method, req.path)) {
+    let route = match_server_route(req.method, req.path)
+    if (route is .WebSocket) {
+        let auth_hdr: Option<str> = try {
+            .Some(req.headers.get_str("authorization")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let query_tok: Option<str> = match (extract_query_param(req.target, "t")) {
+            .Ok(qt) => qt
+            .Err(_) => .None
+        }
+        let has_supplied_tok = (auth_hdr is .Some(_)) || (query_tok is .Some(_))
+        if (state.auth_required || has_supplied_tok) {
+            let static_tok = resolve_static_web_token(config.milo_home)
+            if (!is_web_request_authorized(auth_hdr, query_tok, static_tok, config.milo_home)) {
+                let body = "{\"error\":\"Authentication required. Provide a valid token query parameter or Authorization: Bearer <token>.\"}"
+                let extra = "WWW-Authenticate: Bearer\r\n"
+                let _ = server_send_all(client_fd, format_http_response(401, "Unauthorized", "application/json; charset=utf-8", body, allow_origin, extra))
+                return (http_pool, mcp_reg)
+            }
+        }
+    }
+    if (state.auth_required && req.path.starts_with("/api/")) {
+        let is_public = (route is .Health) || (route is .PostPairClaim) || (route is .OptionsPreflight)
+        if (!is_public) {
+            let auth_hdr: Option<str> = try {
+                .Some(req.headers.get_str("authorization")?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            let query_tok: Option<str> = match (extract_query_param(req.target, "t")) {
+                .Ok(qt) => qt
+                .Err(_) => .None
+            }
+            let static_tok = resolve_static_web_token(config.milo_home)
+            if (!is_web_request_authorized(auth_hdr, query_tok, static_tok, config.milo_home)) {
+                let body = "{\"error\":\"Authentication required. Provide Authorization: Bearer <token> or pair a device.\"}"
+                let extra = "WWW-Authenticate: Bearer\r\n"
+                let _ = server_send_all(client_fd, format_http_response(401, "Unauthorized", "application/json; charset=utf-8", body, allow_origin, extra))
+                return (http_pool, mcp_reg)
+            }
+        }
+    }
+
+    match (route) {
         .WebUi => {
             let extra = "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'\r\n"
             let body = render_web_ui_html()
@@ -1595,7 +2559,7 @@ fn handle_client_connection(
             (http_pool, mcp_reg)
         }
         .OptionsPreflight => {
-            let extra = "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 600\r\n"
+            let extra = "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Max-Age: 600\r\n"
             let _ = server_send_all(client_fd, format_http_response(204, "No Content", "text/plain", "", allow_origin, extra))
             (http_pool, mcp_reg)
         }
@@ -1607,6 +2571,74 @@ fn handle_client_connection(
         .Status => {
             let body = format_status_json(config, mcp_reg.tools.view_of())
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .GetWorkspaceTree => {
+            let rel_path = match (extract_query_param(req.target, "path")) {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (workspace_tree_json(config.tools.root, rel_path)) {
+                .Ok((status, body)) => {
+                    let reason = if (status == 200) { "OK" } else if (status == 400) { "Bad Request" } else if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetWorkspaceFile => {
+            let rel_path = match (extract_query_param(req.target, "path")) {
+                .Ok(.Some(v)) => v
+                .Ok(.None) => ""
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (workspace_file_json(config.tools.root, rel_path)) {
+                .Ok((status, body)) => {
+                    let reason = if (status == 200) { "OK" } else if (status == 400) { "Bad Request" } else if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetWorkspaceDiff => {
+            if (config.tools.root.trim().is_empty()) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "No workspace root is configured.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            match (workspace_git_status_and_diff(config.tools.root)) {
+                .Ok(info) => {
+                    let body = format_workspace_diff_json(info)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetWorkspaceRules => {
+            match (workspace_rules_json(config.tools.root)) {
+                .Ok((status, body)) => {
+                    let reason = if (status == 200) { "OK" } else if (status == 400) { "Bad Request" } else if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
             (http_pool, mcp_reg)
         }
         .GetSettings => {
@@ -1761,6 +2793,296 @@ fn handle_client_connection(
                 }
                 .Err(msg) => {
                     let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetChatGptStatus => {
+            let body = format_chatgpt_status_json(config.milo_home)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostGatewayToken => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (parse_gateway_token_save_body(req.body)) {
+                .Ok((gw, tok)) => {
+                    match (save_gateway_token(config.milo_home, gw, tok)) {
+                        .Ok(_) => {
+                            let body = "{\"ok\":true,\"gateway\":${std.json.encode(gw)},\"configured\":true}"
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostGatewayRemove => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (parse_gateway_name_body(req.body)) {
+                .Ok(gw) => {
+                    match (remove_gateway_token(config.milo_home, gw)) {
+                        .Ok(removed) => {
+                            let rm_s = if (removed) { "true" } else { "false" }
+                            let body = "{\"ok\":true,\"gateway\":${std.json.encode(gw)},\"removed\":${rm_s},\"configured\":false}"
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostChatGptSwitch => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (parse_chatgpt_switch_body(req.body)) {
+                .Ok(account_id) => {
+                    match (switch_chatgpt_account(config.milo_home, account_id)) {
+                        .Ok(acct) => {
+                            if (state.provider_id == "chatgpt" || config.oauth is .Some("chatgpt")) {
+                                config.api_key = .Some(acct.access_token.clone())
+                                config.chatgpt_account_id = .Some(acct.account_id.clone())
+                            }
+                            let body = format_chatgpt_status_json(config.milo_home)
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetEmailStatus => {
+            let body = format_google_status_json(config.milo_home)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .GetEmailMessages => {
+            let q = match (extract_query_param(req.target, "q")) {
+                .Ok(.Some(v)) => v
+                _ => ""
+            }
+            let limit_raw = match (extract_query_param(req.target, "limit")) {
+                .Ok(.Some(v)) => v
+                _ => "10"
+            }
+            let parsed_limit = gateway_parse_u64_str(limit_raw)
+            let limit_val: u64 = if (parsed_limit == 0) { 10 } else { parsed_limit }
+            match (google_resolve_client(config.milo_home, .None)) {
+                .Ok(c) => {
+                    let client = c
+                    match (google_gmail_search(mut client, q, limit_val, wall_now_ms().to_i64())) {
+                        .Ok(found) => {
+                            let body = format_gmail_search_json(found)
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetEmailMessage { message_id } => {
+            let off_raw = match (extract_query_param(req.target, "offset")) {
+                .Ok(.Some(v)) => v
+                _ => "0"
+            }
+            let off_val: u64 = gateway_parse_u64_str(off_raw)
+            match (google_resolve_client(config.milo_home, .None)) {
+                .Ok(c) => {
+                    let client = c
+                    match (google_gmail_read(mut client, message_id, off_val, wall_now_ms().to_i64())) {
+                        .Ok(msg) => {
+                            let body = format_gmail_message_json(msg)
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(err) => {
+                            let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", err, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostEmailModify => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (compact_json(req.body)) {
+                .Ok(compacted) => {
+                    let cur = std.json.Cursor.new(compacted)
+                    let id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let op = (cur.opt_str("op") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    match (google_resolve_client(config.milo_home, .None)) {
+                        .Ok(c) => {
+                            let client = c
+                            match (google_gmail_modify(mut client, client.access, id, op, wall_now_ms().to_i64())) {
+                                .Ok(message) => {
+                                    let body = "{\"ok\":true,\"message\":${std.json.encode(message)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(err) => {
+                                    let status = if (err.contains("grant is")) { 403 } else { 400 }
+                                    let reason = if (status == 403) { "Forbidden" } else { "Bad Request" }
+                                    let _ = server_send_all(client_fd, format_json_error(status, reason, err, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostEmailDraft => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (compact_json(req.body)) {
+                .Ok(compacted) => {
+                    let cur = std.json.Cursor.new(compacted)
+                    let to = (cur.opt_str("to") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let subject = (cur.opt_str("subject") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let msg_body = (cur.opt_str("body") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let thread_id = (cur.opt_str("threadId") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    match (google_resolve_client(config.milo_home, .None)) {
+                        .Ok(c) => {
+                            let client = c
+                            let outgoing = GoogleMailOutgoing { to, subject, body: msg_body, thread_id }
+                            match (google_gmail_draft(mut client, client.access, outgoing, wall_now_ms().to_i64())) {
+                                .Ok(message) => {
+                                    let body = "{\"ok\":true,\"message\":${std.json.encode(message)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(err) => {
+                                    let status = if (err.contains("grant is")) { 403 } else { 400 }
+                                    let reason = if (status == 403) { "Forbidden" } else { "Bad Request" }
+                                    let _ = server_send_all(client_fd, format_json_error(status, reason, err, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostEmailSend => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (compact_json(req.body)) {
+                .Ok(compacted) => {
+                    let cur = std.json.Cursor.new(compacted)
+                    let to = (cur.opt_str("to") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let subject = (cur.opt_str("subject") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let msg_body = (cur.opt_str("body") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let thread_id = (cur.opt_str("threadId") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    match (google_resolve_client(config.milo_home, .None)) {
+                        .Ok(c) => {
+                            let client = c
+                            let outgoing = GoogleMailOutgoing { to, subject, body: msg_body, thread_id }
+                            match (google_gmail_send(mut client, client.access, outgoing, wall_now_ms().to_i64())) {
+                                .Ok(message) => {
+                                    let body = "{\"ok\":true,\"message\":${std.json.encode(message)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(err) => {
+                                    let status = if (err.contains("grant is")) { 403 } else { 400 }
+                                    let reason = if (status == 403) { "Forbidden" } else { "Bad Request" }
+                                    let _ = server_send_all(client_fd, format_json_error(status, reason, err, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetEmailLabels => {
+            let store = mail_labels_load(config.milo_home)
+            let body = format_mail_labels_api_json(store)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostEmailLabelCreate => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (compact_json(req.body)) {
+                .Ok(compacted) => {
+                    let cur = std.json.Cursor.new(compacted)
+                    let name = (cur.opt_str("name") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let color = (cur.opt_str("color") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    match (mail_label_create(config.milo_home, name, color)) {
+                        .Ok(store) => {
+                            let body = format_mail_labels_api_json(store)
+                            let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(err) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", err, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .DeleteEmailLabel { label_id } => {
+            match (mail_label_delete(config.milo_home, label_id)) {
+                .Ok(store) => {
+                    let body = format_mail_labels_api_json(store)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(err) => {
+                    let _ = server_send_all(client_fd, format_json_error(404, "Not Found", err, allow_origin))
                 }
             }
             (http_pool, mcp_reg)
@@ -1992,6 +3314,7 @@ fn handle_client_connection(
             }
             match (session_delete(config.sessions_dir, id)) {
                 .Ok(_) => {
+                    let _ = session_perms.remove(id)
                     let body = "{\"ok\":true,\"id\":${std.json.encode(id)}}"
                     let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                 }
@@ -2007,8 +3330,623 @@ fn handle_client_connection(
             if (!require_json_content_type(req, allow_origin, client_fd)) {
                 return (http_pool, mcp_reg)
             }
-            let next_pool = handle_post_session_message(config, state.compaction, id, req.body, allow_origin, move http_pool, mut mem_store, mem_path, mut mcp_reg, client_fd, sig_watcher, mut shutdown_requested)
+            let next_pool = handle_post_session_message(
+                config,
+                state.compaction,
+                state.memory_derive,
+                bound_port,
+                extra_allow_origin,
+                id,
+                req.body,
+                allow_origin,
+                move http_pool,
+                mut mem_store,
+                mem_path,
+                mut mcp_reg,
+                mut session_perms,
+                listener,
+                client_fd,
+                sig_watcher,
+                mut shutdown_requested,
+            )
             (next_pool, mcp_reg)
+        }
+        .PostSessionPermission { id } => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            match (parse_permission_decision_body(req.body)) {
+                .Ok(_) => {
+                    let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "No matching pending permission request found.", allow_origin))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostSessionCancel { id } => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"cancelled\":false}", allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .ListRoutines => {
+            let store_path = routines_store_path(config.milo_home)
+            match (routines_load(store_path)) {
+                .Ok(routines) => {
+                    let body = format_routines_json(routines.view_of())
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .CreateRoutine => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let store_path = routines_store_path(config.milo_home)
+            if (store_path.is_empty()) {
+                let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", "Routines store path is not configured.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let (name, schedule, prompt, allow_tools) = match (parse_create_routine_body(req.body)) {
+                .Ok(parsed) => parsed
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (routines_load(store_path)) {
+                .Ok(routines) => {
+                    match (routine_create(routines, name, schedule, prompt, allow_tools, wall_now_ms())) {
+                        .Ok((next_routines, created)) => {
+                            match (routines_save(store_path, next_routines.view_of())) {
+                                .Ok(_) => {
+                                    let body = "{\"routine\":${format_routine_json(created)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostRoutineToggle { id } => {
+            if (!is_valid_automation_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid routine id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let store_path = routines_store_path(config.milo_home)
+            match (routines_load(store_path)) {
+                .Ok(routines) => {
+                    match (routine_toggle(routines, id, wall_now_ms())) {
+                        .Ok((next_routines, updated)) => {
+                            match (routines_save(store_path, next_routines.view_of())) {
+                                .Ok(_) => {
+                                    let body = "{\"routine\":${format_routine_json(updated)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostRoutineRun { id } => {
+            if (!is_valid_automation_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid routine id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let store_path = routines_store_path(config.milo_home)
+            let routines = match (routines_load(store_path)) {
+                .Ok(r) => r
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let routine = match (find_routine(routines.view_of(), id)) {
+                .Some(r) => r
+                .None => {
+                    let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Routine \"${id}\" not found.", allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let (ok, summary, next_pool) = run_routine_headless(config, routine, move http_pool)
+            let status_label = if (ok) { "ok" } else { "error" }
+            let now_ms = wall_now_ms()
+            match (routine_record_run(routines, id, status_label, summary, now_ms)) {
+                .Ok((next_routines, updated)) => {
+                    match (routines_save(store_path, next_routines.view_of())) {
+                        .Ok(_) => {
+                            let body = "{\"ok\":${if (ok) { "true" } else { "false" }},\"routine\":${format_routine_json(updated)}}"
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (next_pool, mcp_reg)
+        }
+        .DeleteRoutine { id } => {
+            if (!is_valid_automation_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid routine id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let store_path = routines_store_path(config.milo_home)
+            match (routines_load(store_path)) {
+                .Ok(routines) => {
+                    match (routine_delete(routines, id)) {
+                        .Ok(next_routines) => {
+                            match (routines_save(store_path, next_routines.view_of())) {
+                                .Ok(_) => {
+                                    let body = "{\"ok\":true,\"id\":${std.json.encode(id)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .ListTaskLists => {
+            let store_path = task_lists_store_path(config.milo_home)
+            match (task_lists_load(store_path)) {
+                .Ok(lists) => {
+                    let body = format_task_lists_json(lists.view_of())
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .CreateTaskList => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let store_path = task_lists_store_path(config.milo_home)
+            if (store_path.is_empty()) {
+                let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", "Task lists store path is not configured.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let name = match (parse_name_body(req.body, "name", "Task list name")) {
+                .Ok(n) => n
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (task_lists_load(store_path)) {
+                .Ok(lists) => {
+                    match (task_list_create(lists, name, wall_now_ms())) {
+                        .Ok((next_lists, created)) => {
+                            match (task_lists_save(store_path, next_lists.view_of())) {
+                                .Ok(_) => {
+                                    let body = "{\"list\":${format_task_list_json(created)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostTaskItemAdd { list_id } => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            if (!is_valid_automation_id(list_id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid task list id \"${list_id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let title = match (parse_name_body(req.body, "title", "Task title")) {
+                .Ok(t) => t
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let store_path = task_lists_store_path(config.milo_home)
+            match (task_lists_load(store_path)) {
+                .Ok(lists) => {
+                    match (task_item_add(lists, list_id, title, wall_now_ms())) {
+                        .Ok((next_lists, created)) => {
+                            match (task_lists_save(store_path, next_lists.view_of())) {
+                                .Ok(_) => {
+                                    let body = "{\"item\":${format_task_item_json(created)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostTaskItemToggle { list_id, item_id } => {
+            if (!is_valid_automation_id(list_id) || !is_valid_automation_id(item_id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid task list or item id.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let store_path = task_lists_store_path(config.milo_home)
+            match (task_lists_load(store_path)) {
+                .Ok(lists) => {
+                    match (task_item_toggle(lists, list_id, item_id, wall_now_ms())) {
+                        .Ok((next_lists, updated)) => {
+                            match (task_lists_save(store_path, next_lists.view_of())) {
+                                .Ok(_) => {
+                                    let body = "{\"item\":${format_task_item_json(updated)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .DeleteTaskItem { list_id, item_id } => {
+            if (!is_valid_automation_id(list_id) || !is_valid_automation_id(item_id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid task list or item id.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let store_path = task_lists_store_path(config.milo_home)
+            match (task_lists_load(store_path)) {
+                .Ok(lists) => {
+                    match (task_item_delete(lists, list_id, item_id, wall_now_ms())) {
+                        .Ok(next_lists) => {
+                            match (task_lists_save(store_path, next_lists.view_of())) {
+                                .Ok(_) => {
+                                    let body = "{\"ok\":true,\"id\":${std.json.encode(item_id)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .DeleteTaskList { list_id } => {
+            if (!is_valid_automation_id(list_id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid task list id \"${list_id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let store_path = task_lists_store_path(config.milo_home)
+            match (task_lists_load(store_path)) {
+                .Ok(lists) => {
+                    match (task_list_delete(lists, list_id)) {
+                        .Ok(next_lists) => {
+                            match (task_lists_save(store_path, next_lists.view_of())) {
+                                .Ok(_) => {
+                                    let body = "{\"ok\":true,\"id\":${std.json.encode(list_id)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetAnalytics => {
+            match (analytics_load(config.milo_home)) {
+                .Ok(traces) => {
+                    let summary = analytics_summary(traces.view_of())
+                    let body = format_analytics_summary_json(summary)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .DeleteAnalytics => {
+            match (analytics_clear(config.milo_home)) {
+                .Ok(_) => {
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .ListCrew => {
+            match (crew_load(config.milo_home)) {
+                .Ok(store) => {
+                    let body = format_crew_list_json(store)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .CreateCrewBot => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (compact_json(req.body)) {
+                .Ok(compacted) => {
+                    let cur = std.json.Cursor.new(compacted)
+                    let name = (cur.opt_str("name") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let handle = (cur.opt_str("handle") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let role = (cur.opt_str("role") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let instructions = (cur.opt_str("instructions") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let model = (cur.opt_str("model") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    let palette = (cur.opt_str("palette") catch { std.json.Bad { .. } => .None }).unwrap_or("sand")
+                    match (crew_load(config.milo_home)) {
+                        .Ok(store) => {
+                            let st = store
+                            match (crew_create(mut st, CrewBotInput { name, handle, role, instructions, model, palette }, wall_now_ms())) {
+                                .Ok(bot) => {
+                                    match (crew_save(config.milo_home, st)) {
+                                        .Ok(_) => {
+                                            let body = "{\"ok\":true,\"bot\":${format_crew_bot_json(bot)}}"
+                                            let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
+                                        }
+                                        .Err(err) => {
+                                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", err, allow_origin))
+                                        }
+                                    }
+                                }
+                                .Err(err) => {
+                                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", err, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(err) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", err, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .DeleteCrewBot { id } => {
+            match (crew_load(config.milo_home)) {
+                .Ok(store) => {
+                    let st = store
+                    match (crew_delete(mut st, id)) {
+                        .Ok(removed) => {
+                            match (crew_save(config.milo_home, st)) {
+                                .Ok(_) => {
+                                    let body = "{\"ok\":true,\"deleted\":${std.json.encode(removed.id)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(err) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", err, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(err) => {
+                            let _ = server_send_all(client_fd, format_json_error(404, "Not Found", err, allow_origin))
+                        }
+                    }
+                }
+                .Err(err) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", err, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetBrowserStatus => {
+            let body = match (resolve_browser_cdp_url()) {
+                .Ok(base) => browser_status_json(base)
+                .Err(err) => "{\"connected\":false,\"cdpUrl\":\"\",\"summary\":${std.json.encode(err)}}"
+            }
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostPairStart => {
+            match (pairing_open(config.milo_home, wall_now_ms())) {
+                .Ok(open) => {
+                    let body = "{\"ok\":true,\"code\":${std.json.encode(open.code)},\"expiresAt\":${open.expires_at}}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostPairClaim => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let now_ms = wall_now_ms()
+            if (!claim_limiter_allow(mut claim_limiter, "global", now_ms)) {
+                let _ = server_send_all(client_fd, format_json_error(429, "Too Many Requests", "Too many pairing attempts. Try again in a minute.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let (code, name, platform) = match (parse_pair_claim_body(req.body)) {
+                .Ok(parsed) => parsed
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (pairing_redeem(config.milo_home, code, now_ms)) {
+                .Ok(true) => {
+                    match (devices_add(config.milo_home, name, platform, now_ms)) {
+                        .Ok((device, token)) => {
+                            let body = "{\"ok\":true,\"deviceId\":${std.json.encode(device.id)},\"token\":${std.json.encode(token)},\"name\":${std.json.encode(device.name)},\"protocolVersion\":${WS_PROTOCOL_VERSION},\"device\":${format_device_public_json(device)}}"
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        }
+                    }
+                }
+                .Ok(false) => {
+                    let _ = server_send_all(client_fd, format_json_error(401, "Unauthorized", "Invalid or expired pairing code.", allow_origin))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .ListDevices => {
+            let devices = devices_load(config.milo_home)
+            let body = format_devices_list_json(devices.view_of())
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .DeleteDevice { id } => {
+            match (devices_revoke(config.milo_home, id)) {
+                .Ok(true) => {
+                    let body = "{\"ok\":true,\"revoked\":${std.json.encode(id)}}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Ok(false) => {
+                    let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Device \"${id}\" not found.", allow_origin))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .WebSocket => {
+            let upgrade_opt: Option<str> = try { .Some(req.headers.get_str("upgrade")?) } catch { std.NotFound { .. } => .None }
+            let conn_opt: Option<str> = try { .Some(req.headers.get_str("connection")?) } catch { std.NotFound { .. } => .None }
+            let ws_ver_opt: Option<str> = try { .Some(req.headers.get_str("sec-websocket-version")?) } catch { std.NotFound { .. } => .None }
+            let ws_key_opt: Option<str> = try { .Some(req.headers.get_str("sec-websocket-key")?) } catch { std.NotFound { .. } => .None }
+            let upgrade_hdr = match (upgrade_opt) { .Some(v) => ascii_lower_str(v.trim()), .None => "" }
+            let conn_hdr = match (conn_opt) { .Some(v) => ascii_lower_str(v.trim()), .None => "" }
+            let ws_ver = match (ws_ver_opt) { .Some(v) => v.trim(), .None => "" }
+            let ws_key = match (ws_key_opt) { .Some(v) => v.trim(), .None => "" }
+            if (upgrade_hdr != "websocket" || !conn_hdr.contains("upgrade") || ws_ver != "13" || ws_key.is_empty()) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid WebSocket upgrade headers.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            handle_ws_connection(
+                config,
+                move http_pool,
+                mut mem_store,
+                mem_path,
+                move mcp_reg,
+                mut session_perms,
+                client_fd,
+                ws_key,
+                sig_watcher,
+                mut shutdown_requested,
+            )
         }
         .MethodNotAllowed { allowed } => {
             let extra = "Allow: ${allowed}\r\n"
@@ -2023,20 +3961,281 @@ fn handle_client_connection(
     }
 }
 
+fn parse_create_routine_body(body: str) -> Result<(str, str, str, Vec<str>), str> {
+    let compacted = compact_json(body)?
+    let cur = std.json.Cursor.new(compacted)
+    let name = parse_required_str(cur, "name", "Field \"name\" is required.")?
+    let schedule = parse_required_str(cur, "schedule", "Field \"schedule\" is required.")?
+    let prompt = parse_required_str(cur, "prompt", "Field \"prompt\" is required.")?
+    let allow_tools: Vec<str> = []
+    let tools_opt = cur.opt_field("allowTools") catch {
+        std.json.Bad { .. } => { return .Err("Field \"allowTools\" must be an array of strings.") }
+    }
+    if (tools_opt is .Some(tcur_val)) {
+        let tcur = tcur_val
+        loop {
+            let elem = tcur.next_elem() catch {
+                std.json.Bad { .. } => { return .Err("Field \"allowTools\" must be an array of strings.") }
+            }
+            match (elem) {
+                .None => { break }
+                .Some(item_cur) => {
+                    let item = item_cur.as_str() catch {
+                        std.json.Bad { .. } => { return .Err("Field \"allowTools\" items must be strings.") }
+                    }
+                    if (!item.trim().is_empty()) {
+                        allow_tools.push(item.trim().clone())
+                    }
+                }
+            }
+        }
+    }
+    .Ok((name, schedule, prompt, allow_tools))
+}
+
+fn parse_name_body(body: str, field: str, label: str) -> Result<str, str> {
+    let compacted = compact_json(body)?
+    let cur = std.json.Cursor.new(compacted)
+    let val = parse_required_str(cur, field, "${label} is required.")?
+    let trimmed = val.trim()
+    if (trimmed.is_empty()) {
+        return .Err("${label} is required.")
+    }
+    .Ok(trimmed.clone())
+}
+
+fn apply_headless_provider_events(
+    events: [ProviderEvent],
+    mut reply_buf: str,
+    mut tool_calls: Vec<ToolCall>,
+) {
+    let i: u64 = 0
+    while (i < events.len()) {
+        match (events[i]) {
+            .TextDelta { delta } => {
+                reply_buf.push(delta)
+            }
+            .ToolCall { id, name, raw_args } => {
+                tool_calls.push(ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    raw_args: raw_args.clone(),
+                })
+            }
+            _ => {}
+        }
+        i += 1
+    }
+}
+
+fn run_routine_round_native_http(
+    config: NativeConfig,
+    url: ParsedHttpUrl,
+    body: str,
+    move pool: NativeHttpPool,
+) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let stream = match (native_http_open_stream(
+        move pool,
+        url,
+        config,
+        body,
+        HTTP_DEFAULT_CONNECT_TIMEOUT_MS,
+        HTTP_DEFAULT_IDLE_TIMEOUT_MS,
+        HTTP_DEFAULT_TOTAL_TIMEOUT_MS,
+        true,
+    )) {
+        .Opened { stream } => stream
+        .Failed { pool: next_pool, message } => {
+            return (failed_round_outcome(message, false), next_pool)
+        }
+    }
+
+    let decoder = new_body_http_sse_decoder()
+    let pstate = new_provider_stream_state()
+    let reply_buf = ""
+    let tool_calls: Vec<ToolCall> = []
+
+    loop {
+        match (native_http_stream_poll_body(mut stream, 50)) {
+            .Err(msg) => {
+                let next_pool = native_http_stream_abort(move stream)
+                return (failed_round_outcome(msg, false), next_pool)
+            }
+            .Ok(.Timeout) => {
+                continue
+            }
+            .Ok(.Eof) => {
+                let status_code = stream.decoder.status_code
+                let next_pool = native_http_stream_finish(move stream)
+                if (status_code < 200 || status_code >= 300) {
+                    let body_text = std.text.from_utf8_lossy(decoder.error_body.view_of())
+                    return (
+                        failed_round_outcome(extract_http_error_message(status_code, body_text), false),
+                        next_pool,
+                    )
+                }
+                let tail_msgs = finish_http_sse(mut decoder)
+                if (decoder.failed) {
+                    return (failed_round_outcome(decoder.error_message, false), next_pool)
+                }
+                for sm in tail_msgs {
+                    let events = decode_provider_sse(config.provider, sm, mut pstate)
+                    apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
+                    if (pstate.failed) {
+                        return (failed_round_outcome("Provider stream failed.", false), next_pool)
+                    }
+                }
+                let outcome = finalize_native_http_outcome(status_code, decoder, mut pstate, reply_buf, mut tool_calls, false)
+                return (outcome, next_pool)
+            }
+            .Ok(.Data { bytes }) => {
+                let status_code = stream.decoder.status_code
+                if (status_code < 200 || status_code >= 300) {
+                    if (decoder.error_body.len() < 16384) {
+                        decoder.error_body.push_bytes(bytes.view_of())
+                    }
+                    continue
+                }
+                let sse_msgs = feed_http_sse(mut decoder, bytes.view_of())
+                if (decoder.failed) {
+                    let next_pool = native_http_stream_abort(move stream)
+                    return (failed_round_outcome(decoder.error_message, false), next_pool)
+                }
+                for sm in sse_msgs {
+                    let events = decode_provider_sse(config.provider, sm, mut pstate)
+                    apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
+                    if (pstate.failed) {
+                        let next_pool = native_http_stream_abort(move stream)
+                        return (failed_round_outcome("Provider stream failed.", false), next_pool)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_routine_headless(
+    base_config: NativeConfig,
+    routine: RoutineRecord,
+    move http_pool: NativeHttpPool,
+) -> (bool, str, NativeHttpPool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.os.Libc } {
+    let routine_cfg = base_config.clone()
+    routine_cfg.tools = routine_tool_config(base_config.tools, routine.allow_tools.view_of())
+    let tool_specs = active_native_tool_specs(routine_cfg.tools)
+    let history: Vec<ChatMessage> = [user_message(routine.prompt)]
+    let pool = move http_pool
+    let step: u64 = 0
+    while (step < AUTOMATION_MAX_ROUTINE_STEPS) {
+        step += 1
+        let req_messages = with_system_prompt(routine_cfg.system_prompt, history.view_of())
+        let body = build_request_body_with_tools(routine_cfg, req_messages.view_of(), tool_specs.view_of())
+        let endpoint = provider_endpoint(routine_cfg)
+        let url = match (parse_http_url(endpoint)) {
+            .Ok(u) if native_http_supports_scheme(u.is_https) => u
+            _ => {
+                return (false, "Routine runner only supports HTTP/HTTPS endpoints supported by native HTTP.", pool)
+            }
+        }
+        let (round, next_pool) = run_routine_round_native_http(routine_cfg, url, body, move pool)
+        pool = next_pool
+        if (round.status is .Failed) {
+            let err = if (round.error_message.is_empty()) { "Routine failed." } else { round.error_message }
+            return (false, err, pool)
+        }
+        if (round.status is .Cancelled) {
+            return (false, "Routine cancelled.", pool)
+        }
+        if (round.status is .Incomplete || round.tool_calls.len() == 0) {
+            let summary = if (round.reply_text.trim().is_empty()) { "Completed." } else { round.reply_text.trim().clone() }
+            return (true, summary, pool)
+        }
+        let calls = normalize_tool_calls(round.tool_calls.view_of())
+        history.push(assistant_message(round.reply_text, calls.clone()))
+        let results: Vec<ToolResult> = []
+        let ci: u64 = 0
+        while (ci < calls.len()) {
+            let call = calls[ci]
+            let exec_res = match (check_native_tool_enabled(routine_cfg.tools, call.name)) {
+                .Some(err_msg) => ToolExecutionResult { content: err_msg, is_error: true }
+                .None => execute_native_tool(routine_cfg.tools, call.name, call.raw_args)
+            }
+            results.push(ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                content: exec_res.content,
+                is_error: exec_res.is_error,
+            })
+            ci += 1
+        }
+        history.push(tool_message(results))
+    }
+    (false, "Routine exceeded maximum step limit (${AUTOMATION_MAX_ROUTINE_STEPS}).", pool)
+}
+
+fn check_and_run_due_routine(
+    config: NativeConfig,
+    now_ms: u64,
+    move http_pool: NativeHttpPool,
+) -> NativeHttpPool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    let store_path = routines_store_path(config.milo_home)
+    if (store_path.is_empty()) {
+        return http_pool
+    }
+    let routines = match (routines_load(store_path)) {
+        .Ok(r) => r
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("Routine scheduler failed to load routines: ${msg}")
+            return http_pool
+        }
+    }
+    let due_ids = due_routine_ids(routines.view_of(), now_ms)
+    if (due_ids.len() == 0) {
+        return http_pool
+    }
+    let first_id = due_ids[0]
+    let routine = match (find_routine(routines.view_of(), first_id)) {
+        .Some(r) => r
+        .None => { return http_pool }
+    }
+    let (ok, summary, next_pool) = run_routine_headless(config, routine, move http_pool)
+    let status_label = if (ok) { "ok" } else { "error" }
+    match (routine_record_run(routines, first_id, status_label, summary, wall_now_ms())) {
+        .Ok((next_routines, _)) => {
+            match (routines_save(store_path, next_routines.view_of())) {
+                .Ok(_) => {}
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("Routine scheduler failed to save run status: ${msg}")
+                }
+            }
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("Routine scheduler failed to record run: ${msg}")
+        }
+    }
+    next_pool
+}
+
 fn bind_addr_for_serve(host: str, port: u16) -> Result<std.sys.SocketAddr, str> {
     let lower = ascii_lower_str(host)
     if (lower == "127.0.0.1" || lower == "localhost") {
         .Ok(std.sys.SocketAddr.localhost(port))
     } else if (lower == "::1") {
         .Ok(std.sys.SocketAddr.localhost_v6(port))
+    } else if (lower == "0.0.0.0" || lower == "::") {
+        let parsed = std.sys.SocketAddr.parse_ip(lower, port) catch {
+            _ => { return .Err("Failed to parse bind address \"${host}\".") }
+        }
+        .Ok(parsed)
     } else {
-        .Err("Refusing non-loopback --host \"${host}\". Only loopback hosts are allowed: 127.0.0.1, localhost, ::1.")
+        .Err("Refusing non-loopback --host \"${host}\". Use --allow-lan to bind to 0.0.0.0 or ::, or choose 127.0.0.1, localhost, ::1.")
     }
 }
 
 fn display_host_for_url(host: str) -> str {
     if (host == "::1") {
         "[::1]"
+    } else if (host == "::") {
+        "[::]"
     } else {
         host.clone()
     }
@@ -2124,6 +4323,8 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
 
     let http_pool = new_native_http_pool()
     defer native_http_pool_close(move http_pool)
+    let session_perms = Map.new<str, PermissionStore>()
+    let claim_limiter = new_claim_limiter()
 
     let display_host = display_host_for_url(opts.host)
     std.sys.Stdio.write_out("Milo Blood API listening on http://${display_host}:${actual_port}\n") catch {
@@ -2133,9 +4334,17 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
     let listener_raw_fd = raw_fd_of(listener)
     let live_config = config.clone()
     let live_state = init_server_settings_state(live_config, opts.host, actual_port)
+    let has_static_token = resolve_static_web_token(live_config.milo_home) is .Some(_)
+    let non_loopback = is_non_loopback_host(opts.host)
+    live_state.allow_lan = opts.allow_lan || non_loopback
+    live_state.has_static_token = has_static_token
+    live_state.auth_required = non_loopback || has_static_token
     let explicit_mode = opts.yolo || (opts.mode is .Some(_))
     hydrate_server_settings_state(live_config.milo_home, mut live_config, mut live_state, explicit_mode)
+    let mode_hint = permission_mode_label(live_config.permission_mode)
+    std.sys.Stdio.eprintln("🩸 Milo Blood ready · Web: http://${display_host}:${actual_port}/ · WS: ws://${display_host}:${actual_port}/ws · ${live_config.model} · ${mode_hint}")
     let shutdown_requested = false
+    let last_routine_check_ms = wall_now_ms()
     loop {
         if (check_shutdown(sig_watcher, mut shutdown_requested)) {
             break
@@ -2144,6 +4353,11 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
         let client_fd = std.sys.Net.accept_nonblocking(listener) catch {
             err => {
                 if (err.kind is .WouldBlock) {
+                    let now_ms = wall_now_ms()
+                    if (now_ms >= last_routine_check_ms && (now_ms - last_routine_check_ms) >= 10000) {
+                        last_routine_check_ms = now_ms
+                        http_pool = check_and_run_due_routine(live_config, now_ms, move http_pool)
+                    }
                     let _p = std.os.term_poll(listener_raw_fd, std.os.POLLIN, 100)
                     continue
                 }
@@ -2166,6 +4380,9 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             mut mem_store,
             mem_path,
             move mcp_reg,
+            mut session_perms,
+            mut claim_limiter,
+            listener,
             client_fd,
             sig_watcher,
             mut shutdown_requested,

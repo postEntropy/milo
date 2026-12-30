@@ -162,6 +162,16 @@ test "routes Web UI and API endpoints and rejects invalid methods and paths" {
         _ => { assert false }
     }
     assert match_server_route("GET", "/api/sessions/calm-otter-7/message") is .MethodNotAllowed { .. }
+    match (match_server_route("POST", "/api/sessions/calm-otter-7/permission")) {
+        .PostSessionPermission { id } => { assert id == "calm-otter-7" }
+        _ => { assert false }
+    }
+    assert match_server_route("GET", "/api/sessions/calm-otter-7/permission") is .MethodNotAllowed { .. }
+    match (match_server_route("POST", "/api/sessions/calm-otter-7/cancel")) {
+        .PostSessionCancel { id } => { assert id == "calm-otter-7" }
+        _ => { assert false }
+    }
+    assert match_server_route("GET", "/api/sessions/calm-otter-7/cancel") is .MethodNotAllowed { .. }
     assert match_server_route("GET", "/unknown") is .NotFound
 }
 
@@ -177,6 +187,59 @@ test "formats single-line SSE frames and validates prompt JSON" {
     assert parse_message_prompt("{\"prompt\":\"   \"}") is .Err(_)
     assert parse_message_prompt("{}") is .Err(_)
     assert parse_message_prompt("not json") is .Err(_)
+}
+
+test "parses permission decision payloads and formats permission-request SSE events" {
+    match (parse_permission_decision_body("{\"requestId\":\"perm_1\",\"decision\":\"allow_once\"}")) {
+        .Ok((rid, choice)) => {
+            assert rid == "perm_1"
+            assert choice is .AllowOnce
+        }
+        .Err(_) => { assert false }
+    }
+    match (parse_permission_decision_body("{\"requestId\":\"perm_2\",\"decision\":\"allow_session\"}")) {
+        .Ok((rid, choice)) => {
+            assert rid == "perm_2"
+            assert choice is .AllowSession
+        }
+        .Err(_) => { assert false }
+    }
+    match (parse_permission_decision_body("{\"requestId\":\"perm_3\",\"decision\":\"deny\"}")) {
+        .Ok((rid, choice)) => {
+            assert rid == "perm_3"
+            assert choice is .Deny
+        }
+        .Err(_) => { assert false }
+    }
+    assert parse_permission_decision_body("{\"requestId\":\"\",\"decision\":\"deny\"}") is .Err(_)
+    assert parse_permission_decision_body("{\"requestId\":\"perm_1\",\"decision\":\"maybe\"}") is .Err(_)
+    assert parse_permission_decision_body("{\"decision\":\"deny\"}") is .Err(_)
+    assert parse_permission_decision_body("not json") is .Err(_)
+
+    let req = PermissionRequest {
+        tool: "write_file",
+        summary: "note.txt\nNew content: hi",
+        approval_scope: .Some("dir:/tmp"),
+        dangerous: false,
+    }
+    let frame = format_permission_request_sse("perm_4", "calm-otter-7", req)
+    assert frame.contains("event: permission-request\n")
+    assert frame.contains("\"type\":\"permission-request\"")
+    assert frame.contains("\"requestId\":\"perm_4\"")
+    assert frame.contains("\"sessionId\":\"calm-otter-7\"")
+    assert frame.contains("\"tool\":\"write_file\"")
+    assert frame.contains("\"rememberable\":true")
+    assert frame.contains("\"dangerous\":false")
+
+    let danger_req = PermissionRequest {
+        tool: "shell_command",
+        summary: "rm -rf /tmp/x",
+        approval_scope: .None,
+        dangerous: true,
+    }
+    let dframe = format_permission_request_sse("perm_5", "calm-otter-7", danger_req)
+    assert dframe.contains("\"rememberable\":false")
+    assert dframe.contains("\"dangerous\":true")
 }
 
 test "renders embedded Web UI HTML following Milo copy and safety rules" {
@@ -200,6 +263,8 @@ test "validates settings updates and never exposes api_key in settings JSON" {
             base_url: "http://127.0.0.1:1234/v1",
             model: "initial-model",
             api_key: .Some("sk-super-secret-value"),
+            oauth: .None,
+            chatgpt_account_id: .None,
             is_http: true,
             tools: tools_no_root,
             system_prompt: .None,

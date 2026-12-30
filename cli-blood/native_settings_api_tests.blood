@@ -6,6 +6,8 @@ fn make_settings_test_config(milo_home: str, sessions_dir: str) -> NativeConfig 
         base_url: "http://127.0.0.1:1234/v1",
         model: "initial-model",
         api_key: .None,
+        oauth: .None,
+        chatgpt_account_id: .None,
         is_http: true,
         tools: empty_native_tool_config(),
         system_prompt: .None,
