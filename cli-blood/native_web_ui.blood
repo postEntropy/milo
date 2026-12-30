@@ -6458,120 +6458,7 @@ pub fn render_web_ui_html() -> str {
 
   function setStreaming(active) {
     state.streaming = active;
-    function showCrewNotice(msg) {
-    var el = document.getElementById("crewNotice");
-    if (!el) return;
-    if (!msg) {
-      el.hidden = true;
-      el.textContent = "";
-    } else {
-      el.hidden = false;
-      el.textContent = msg;
-    }
-  }
-
-  function loadCrew() {
-    showCrewNotice("");
-    fetchJson("/api/crew").then(function (data) {
-      var list = document.getElementById("crewList");
-      if (!list) return;
-      var bots = Array.isArray(data && data.bots) ? data.bots : [];
-      list.innerHTML = "";
-      if (bots.length === 0) {
-        var empty = document.createElement("p");
-        empty.className = "list-empty";
-        empty.textContent = "No crew members yet.";
-        list.appendChild(empty);
-        return;
-      }
-      bots.forEach(function (bot) {
-        var card = document.createElement("div");
-        card.style.cssText = "background:var(--surface-warm);border-radius:var(--radius-md);padding:14px 16px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;";
-        var info = document.createElement("div");
-        info.style.minWidth = "0";
-        var title = document.createElement("div");
-        title.style.fontWeight = "600";
-        title.textContent = bot.name + " (@" + bot.handle + ")";
-        info.appendChild(title);
-        var metaParts = [];
-        if (bot.role) metaParts.push(bot.role);
-        if (bot.model) metaParts.push(bot.model);
-        if (metaParts.length > 0) {
-          var meta = document.createElement("div");
-          meta.style.cssText = "font-size:var(--text-xs);color:var(--ink-soft);margin-top:2px;";
-          meta.textContent = metaParts.join(" · ");
-          info.appendChild(meta);
-        }
-        if (bot.instructions) {
-          var instr = document.createElement("div");
-          instr.style.cssText = "font-size:var(--text-sm);margin-top:6px;white-space:pre-wrap;";
-          instr.textContent = bot.instructions;
-          info.appendChild(instr);
-        }
-        var delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "settings-btn";
-        delBtn.style.border = "0";
-        delBtn.textContent = "Delete";
-        delBtn.addEventListener("click", function () {
-          fetchJson("/api/crew/" + encodeURIComponent(bot.id), { method: "DELETE" })
-            .then(function () { loadCrew(); })
-            .catch(function (err) { showCrewNotice(err.message || "Could not delete crew member."); });
-        });
-        card.appendChild(info);
-        card.appendChild(delBtn);
-        list.appendChild(card);
-      });
-    }).catch(function (err) {
-      showCrewNotice(err.message || "Could not load crew members.");
-    });
-  }
-
-  if (els.crewNavBtn) {
-    els.crewNavBtn.addEventListener("click", function () {
-      setDrawerOpen(false);
-      setView(state.view === "crew" ? "chat" : "crew");
-    });
-  }
-
-  var crewRefreshBtn = document.getElementById("crewRefreshBtn");
-  if (crewRefreshBtn) crewRefreshBtn.addEventListener("click", loadCrew);
-
-  var crewCreateForm = document.getElementById("crewCreateForm");
-  if (crewCreateForm) {
-    crewCreateForm.addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      var nameEl = document.getElementById("crewNameInput");
-      var handleEl = document.getElementById("crewHandleInput");
-      var roleEl = document.getElementById("crewRoleInput");
-      var modelEl = document.getElementById("crewModelInput");
-      var instrEl = document.getElementById("crewInstructionsInput");
-      var payload = {
-        name: nameEl ? nameEl.value.trim() : "",
-        handle: handleEl ? handleEl.value.trim() : "",
-        role: roleEl ? roleEl.value.trim() : "",
-        model: modelEl ? modelEl.value.trim() : "",
-        instructions: instrEl ? instrEl.value.trim() : ""
-      };
-      showCrewNotice("");
-      fetchJson("/api/crew", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      }).then(function () {
-        if (nameEl) nameEl.value = "";
-        if (handleEl) handleEl.value = "";
-        if (roleEl) roleEl.value = "";
-        if (modelEl) modelEl.value = "";
-        if (instrEl) instrEl.value = "";
-        loadCrew();
-      }).catch(function (err) {
-        showCrewNotice(err.message || "Could not create crew member.");
-      });
-    });
-  }
-
-  syncSendButton();
+    syncSendButton();
   }
 
   function updateHeader(session, hasMessages) {
@@ -7217,120 +7104,7 @@ pub fn render_web_ui_html() -> str {
     var ta = els.promptInput;
     ta.style.height = "auto";
     ta.style.height = Math.min(ta.scrollHeight, 240) + "px";
-    function showCrewNotice(msg) {
-    var el = document.getElementById("crewNotice");
-    if (!el) return;
-    if (!msg) {
-      el.hidden = true;
-      el.textContent = "";
-    } else {
-      el.hidden = false;
-      el.textContent = msg;
-    }
-  }
-
-  function loadCrew() {
-    showCrewNotice("");
-    fetchJson("/api/crew").then(function (data) {
-      var list = document.getElementById("crewList");
-      if (!list) return;
-      var bots = Array.isArray(data && data.bots) ? data.bots : [];
-      list.innerHTML = "";
-      if (bots.length === 0) {
-        var empty = document.createElement("p");
-        empty.className = "list-empty";
-        empty.textContent = "No crew members yet.";
-        list.appendChild(empty);
-        return;
-      }
-      bots.forEach(function (bot) {
-        var card = document.createElement("div");
-        card.style.cssText = "background:var(--surface-warm);border-radius:var(--radius-md);padding:14px 16px;display:flex;justify-content:space-between;align-items:flex-start;gap:12px;";
-        var info = document.createElement("div");
-        info.style.minWidth = "0";
-        var title = document.createElement("div");
-        title.style.fontWeight = "600";
-        title.textContent = bot.name + " (@" + bot.handle + ")";
-        info.appendChild(title);
-        var metaParts = [];
-        if (bot.role) metaParts.push(bot.role);
-        if (bot.model) metaParts.push(bot.model);
-        if (metaParts.length > 0) {
-          var meta = document.createElement("div");
-          meta.style.cssText = "font-size:var(--text-xs);color:var(--ink-soft);margin-top:2px;";
-          meta.textContent = metaParts.join(" · ");
-          info.appendChild(meta);
-        }
-        if (bot.instructions) {
-          var instr = document.createElement("div");
-          instr.style.cssText = "font-size:var(--text-sm);margin-top:6px;white-space:pre-wrap;";
-          instr.textContent = bot.instructions;
-          info.appendChild(instr);
-        }
-        var delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "settings-btn";
-        delBtn.style.border = "0";
-        delBtn.textContent = "Delete";
-        delBtn.addEventListener("click", function () {
-          fetchJson("/api/crew/" + encodeURIComponent(bot.id), { method: "DELETE" })
-            .then(function () { loadCrew(); })
-            .catch(function (err) { showCrewNotice(err.message || "Could not delete crew member."); });
-        });
-        card.appendChild(info);
-        card.appendChild(delBtn);
-        list.appendChild(card);
-      });
-    }).catch(function (err) {
-      showCrewNotice(err.message || "Could not load crew members.");
-    });
-  }
-
-  if (els.crewNavBtn) {
-    els.crewNavBtn.addEventListener("click", function () {
-      setDrawerOpen(false);
-      setView(state.view === "crew" ? "chat" : "crew");
-    });
-  }
-
-  var crewRefreshBtn = document.getElementById("crewRefreshBtn");
-  if (crewRefreshBtn) crewRefreshBtn.addEventListener("click", loadCrew);
-
-  var crewCreateForm = document.getElementById("crewCreateForm");
-  if (crewCreateForm) {
-    crewCreateForm.addEventListener("submit", function (ev) {
-      ev.preventDefault();
-      var nameEl = document.getElementById("crewNameInput");
-      var handleEl = document.getElementById("crewHandleInput");
-      var roleEl = document.getElementById("crewRoleInput");
-      var modelEl = document.getElementById("crewModelInput");
-      var instrEl = document.getElementById("crewInstructionsInput");
-      var payload = {
-        name: nameEl ? nameEl.value.trim() : "",
-        handle: handleEl ? handleEl.value.trim() : "",
-        role: roleEl ? roleEl.value.trim() : "",
-        model: modelEl ? modelEl.value.trim() : "",
-        instructions: instrEl ? instrEl.value.trim() : ""
-      };
-      showCrewNotice("");
-      fetchJson("/api/crew", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      }).then(function () {
-        if (nameEl) nameEl.value = "";
-        if (handleEl) handleEl.value = "";
-        if (roleEl) roleEl.value = "";
-        if (modelEl) modelEl.value = "";
-        if (instrEl) instrEl.value = "";
-        loadCrew();
-      }).catch(function (err) {
-        showCrewNotice(err.message || "Could not create crew member.");
-      });
-    });
-  }
-
-  syncSendButton();
+    syncSendButton();
   }
 
   async function sendPrompt() {
@@ -8130,7 +7904,7 @@ pub fn render_web_ui_html() -> str {
 
   function loadCrew() {
     showCrewNotice("");
-    fetchJson("/api/crew").then(function (data) {
+    apiJson("/api/crew").then(function (data) {
       var list = document.getElementById("crewList");
       if (!list) return;
       var bots = Array.isArray(data && data.bots) ? data.bots : [];
@@ -8172,7 +7946,7 @@ pub fn render_web_ui_html() -> str {
         delBtn.style.border = "0";
         delBtn.textContent = "Delete";
         delBtn.addEventListener("click", function () {
-          fetchJson("/api/crew/" + encodeURIComponent(bot.id), { method: "DELETE" })
+          apiJson("/api/crew/" + encodeURIComponent(bot.id), { method: "DELETE" })
             .then(function () { loadCrew(); })
             .catch(function (err) { showCrewNotice(err.message || "Could not delete crew member."); });
         });
@@ -8212,7 +7986,7 @@ pub fn render_web_ui_html() -> str {
         instructions: instrEl ? instrEl.value.trim() : ""
       };
       showCrewNotice("");
-      fetchJson("/api/crew", {
+      apiJson("/api/crew", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
