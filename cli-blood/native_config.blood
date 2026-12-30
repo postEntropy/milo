@@ -22,6 +22,8 @@ pub struct NativeConfig {
     milo_home: str
     permission_mode: PermissionMode
     from_milo_config: bool
+    max_tokens: Option<u64>
+    max_steps: Option<u64>
 }
 
 pub enum NativeConfigResult {
@@ -345,6 +347,8 @@ pub fn resolve_native_config(
             milo_home: "",
             permission_mode: .Ask,
             from_milo_config: false,
+            max_tokens: .None,
+            max_steps: .None,
         },
     }
 }

@@ -70,9 +70,11 @@ pub fn hydrate_server_settings_state(
     }
     if (parsed.max_tokens is .Some(mt) && mt > 0) {
         state.max_tokens = mt
+        config.max_tokens = .Some(mt)
     }
     if (parsed.max_steps is .Some(ms) && ms > 0) {
         state.max_steps = ms
+        config.max_steps = .Some(ms)
     }
     if (parsed.compaction is .Some(cc)) {
         state.compaction = cc
@@ -390,7 +392,92 @@ pub fn encode_milo_config_json(parsed: MiloParsedConfig) -> str {
         }
         out.push("}")
     }
-    out.push("}}\n")
+    out.push("}")
+    let ei: u64 = 0
+    while (ei < parsed.extra_json_fields.len()) {
+        let (ek, ev) = parsed.extra_json_fields[ei]
+        out.push(",${std.json.encode(ek)}:${ev}")
+        ei += 1
+    }
+    out.push("}\n")
+    out
+}
+
+fn encode_milo_config_yaml(parsed: MiloParsedConfig) -> str {
+    let out = ""
+    if (parsed.provider is .Some(p)) {
+        out.push("provider: ${std.json.encode(p)}\n")
+    }
+    if (parsed.model is .Some(m)) {
+        out.push("model: ${std.json.encode(m)}\n")
+    }
+    if (parsed.reasoning_effort is .Some(eff)) {
+        out.push("reasoningEffort: ${std.json.encode(eff)}\n")
+    }
+    if (parsed.permission_mode is .Some(pm)) {
+        out.push("permissionMode: ${std.json.encode(pm)}\n")
+    }
+    if (parsed.sandbox is .Some(sb)) {
+        out.push("sandbox: ${std.json.encode(sb)}\n")
+    }
+    if (parsed.system_prompt is .Some(sp)) {
+        out.push("systemPrompt: ${std.json.encode(sp)}\n")
+    }
+    if (parsed.max_tokens is .Some(mt)) {
+        out.push("maxTokens: ${mt}\n")
+    }
+    if (parsed.max_steps is .Some(ms)) {
+        out.push("maxSteps: ${ms}\n")
+    }
+    if (parsed.compaction is .Some(cc)) {
+        out.push("compaction:\n")
+        out.push("  contextWindow: ${cc.context_window}\n")
+        out.push("  compactAtPct: ${cc.compact_at_pct}\n")
+        out.push("  keepTurns: ${cc.keep_turns}\n")
+    }
+    if (parsed.memory_derive is .Some(md)) {
+        let md_s = if (md) { "true" } else { "false" }
+        out.push("memory:\n")
+        out.push("  derive: ${md_s}\n")
+    }
+    if (parsed.providers.len() > 0) {
+        out.push("providers:\n")
+        for (pid, entry) in parsed.providers.entries() {
+            out.push("  ${pid}:\n")
+            if (entry.name is .Some(n)) {
+                out.push("    name: ${std.json.encode(n)}\n")
+            }
+            if (entry.base_url is .Some(u)) {
+                out.push("    baseURL: ${std.json.encode(u)}\n")
+            }
+            if (entry.wire is .Some(w)) {
+                out.push("    wire: ${std.json.encode(w)}\n")
+            }
+            if (entry.oauth is .Some(o)) {
+                out.push("    oauth: ${std.json.encode(o)}\n")
+            }
+            if (entry.api_key is .Some(k)) {
+                out.push("    apiKey: ${std.json.encode(k)}\n")
+            }
+            if (entry.api_key_env is .Some(ke)) {
+                out.push("    apiKeyEnv: ${std.json.encode(ke)}\n")
+            }
+            if (entry.headers.len() > 0) {
+                out.push("    headers:\n")
+                for (hk, hv) in entry.headers.entries() {
+                    out.push("      ${hk}: ${std.json.encode(hv)}\n")
+                }
+            }
+            if (entry.keyless) {
+                out.push("    keyless: true\n")
+            }
+        }
+    }
+    let bi: u64 = 0
+    while (bi < parsed.extra_yaml_blocks.len()) {
+        out.push("${parsed.extra_yaml_blocks[bi]}\n")
+        bi += 1
+    }
     out
 }
 
@@ -399,9 +486,13 @@ pub fn save_parsed_config(milo_home: str, parsed: MiloParsedConfig) -> Result<()
         return .Ok(())
     }
     let path = milo_config_path(milo_home)
-    let json = encode_milo_config_json(parsed)
-    check_max_config_bytes(json, path)?
-    write_text_atomic(path, json)
+    let serialized = if (parsed.was_yaml && parsed.extra_yaml_blocks.len() > 0) {
+        encode_milo_config_yaml(parsed)
+    } else {
+        encode_milo_config_json(parsed)
+    }
+    check_max_config_bytes(serialized, path)?
+    write_text_atomic(path, serialized)
 }
 
 pub fn persist_settings_to_config(
@@ -1542,6 +1633,7 @@ pub fn parse_settings_update_full(
             return .Err("Field \"maxTokens\" must be between 1 and 1000000.")
         }
         next_state.max_tokens = mt
+        next_cfg.max_tokens = .Some(mt)
     }
 
     let ms_opt = cursor.opt_u64("maxSteps") catch {
@@ -1552,6 +1644,7 @@ pub fn parse_settings_update_full(
             return .Err("Field \"maxSteps\" must be between 1 and 500.")
         }
         next_state.max_steps = ms
+        next_cfg.max_steps = .Some(ms)
     }
 
     let cc_opt = cursor.opt_field("compaction") catch {

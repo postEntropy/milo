@@ -27,6 +27,9 @@ pub struct MiloParsedConfig {
     compaction: Option<CompactionConfig>
     memory_derive: Option<bool>
     providers: Map<str, MiloProviderEntry>
+    extra_json_fields: Vec<(str, str)>
+    extra_yaml_blocks: Vec<str>
+    was_yaml: bool
 }
 
 pub struct MiloProviderPreset {
@@ -77,6 +80,9 @@ pub fn empty_milo_parsed_config() -> MiloParsedConfig {
         compaction: .None,
         memory_derive: .None,
         providers: Map.new<str, MiloProviderEntry>(),
+        extra_json_fields: [],
+        extra_yaml_blocks: [],
+        was_yaml: false,
     }
 }
 
@@ -1029,10 +1035,14 @@ fn mc_parse_config_json(src: str) -> Result<MiloParsedConfig, str> {
                 .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
             }
         } else {
+            mc_json_skip_ws(mut r)
+            let val_start = r.pos
             match (mc_json_skip_value(mut r, 1)) {
                 .Ok(_) => {}
                 .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
             }
+            let raw_val = r.src[val_start..r.pos].clone()
+            cfg.extra_json_fields.push((key, raw_val))
         }
         match (mc_json_peek(mut r)) {
             .Some(',') => { r.pos += 1 }
@@ -1368,6 +1378,7 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
     let normalized = src.replace("\r\n", "\n")
     let lines = normalized.split("\n")
     let cfg = empty_milo_parsed_config()
+    cfg.was_yaml = true
 
     // Section state: 0 = top, 1 = providers, 2 = provider entry, 3 = headers, 4 = compaction, 5 = memory, 9 = skipping unknown block
     let section: u64 = 0
@@ -1378,6 +1389,7 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
     let headers_indent: u64 = 0
     let skip_indent: u64 = 0
     let current_provider_id = ""
+    let current_extra_block = ""
 
     let idx: u64 = 0
     while (idx < lines.len()) {
@@ -1398,8 +1410,13 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
 
         if (section == 9) {
             if (indent > skip_indent) {
+                current_extra_block.push("\n${raw_line}")
                 idx += 1
                 continue
+            }
+            if (!current_extra_block.is_empty()) {
+                cfg.extra_yaml_blocks.push(current_extra_block.clone())
+                current_extra_block = ""
             }
             section = 0
         }
@@ -1656,10 +1673,17 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
             providers_indent = indent
             section = 1
         } else if (val_raw.is_empty()) {
+            current_extra_block = raw_line.clone()
             skip_indent = indent
             section = 9
+        } else {
+            cfg.extra_yaml_blocks.push(raw_line.clone())
         }
         idx += 1
+    }
+
+    if (section == 9 && !current_extra_block.is_empty()) {
+        cfg.extra_yaml_blocks.push(current_extra_block)
     }
 
     .Ok(cfg)
@@ -1926,6 +1950,13 @@ pub fn resolve_milo_config_from_parsed(
         }
     }
 
+    let tools = empty_native_tool_config()
+    if (parsed.sandbox is .Some(sb)) {
+        if (parse_sandbox_mode(sb) is .Ok(mode)) {
+            tools.sandbox_mode = mode
+        }
+    }
+
     .Ok {
         config: NativeConfig {
             provider: provider_kind,
@@ -1935,13 +1966,15 @@ pub fn resolve_milo_config_from_parsed(
             oauth: oauth_mode,
             chatgpt_account_id: .None,
             is_http,
-            tools: empty_native_tool_config(),
+            tools,
             system_prompt: .None,
             use_sessions: true,
             sessions_dir: "",
             milo_home: "",
             permission_mode: .Ask,
             from_milo_config: true,
+            max_tokens: parsed.max_tokens,
+            max_steps: parsed.max_steps,
         },
         system_prompt: parsed.system_prompt.clone(),
         max_tokens: parsed.max_tokens,
@@ -2195,6 +2228,26 @@ pub fn read_workspace_rules(workspace_root: str) -> Result<Option<str>, str> nee
     }
 }
 
+pub fn read_home_rules(milo_home: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let home = mc_strip_trailing_slashes(milo_home.trim())
+    if (home.is_empty()) {
+        return .Ok(.None)
+    }
+    let agents_path = if (home == "/") { "/AGENTS.md" } else { "${home}/AGENTS.md" }
+    match (mc_read_optional_file(agents_path, MILO_MAX_INSTRUCTIONS_BYTES)) {
+        .Ok(.Some(text)) => {
+            let trimmed = text.trim()
+            if (trimmed.is_empty()) {
+                .Ok(.None)
+            } else {
+                .Ok(.Some(trimmed))
+            }
+        }
+        .Ok(.None) => .Ok(.None),
+        .Err(msg) => .Err(msg),
+    }
+}
+
 pub fn build_milo_system_prompt(custom_system_prompt: Option<str>, workspace_rules: Option<str>) -> str {
     let base = match (custom_system_prompt) {
         .Some(s) if !s.trim().is_empty() => s.trim()
@@ -2208,11 +2261,23 @@ pub fn build_milo_system_prompt(custom_system_prompt: Option<str>, workspace_rul
 
 pub fn load_milo_system_prompt(
     custom_system_prompt: Option<str>,
+    milo_home: Option<str>,
     workspace_root: Option<str>,
 ) -> Result<str, str> needs { std.sys.Fs } {
-    let rules: Option<str> = match (workspace_root) {
+    let home_rules: Option<str> = match (milo_home) {
+        .Some(home) if !home.trim().is_empty() => read_home_rules(home)?
+        _ => .None
+    }
+    let ws_rules: Option<str> = match (workspace_root) {
         .Some(root) if !root.trim().is_empty() => read_workspace_rules(root)?
         _ => .None
     }
-    .Ok(build_milo_system_prompt(custom_system_prompt, rules))
+    let combined: Option<str> = match (home_rules) {
+        .Some(hr) => match (ws_rules) {
+            .Some(wr) => .Some("${hr}\n\n${wr}")
+            .None => .Some(hr)
+        }
+        .None => ws_rules
+    }
+    .Ok(build_milo_system_prompt(custom_system_prompt, combined))
 }

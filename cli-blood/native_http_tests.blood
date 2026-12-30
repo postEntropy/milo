@@ -16,6 +16,8 @@ fn test_openai_config(base_url: str, api_key: Option<str>) -> NativeConfig {
         milo_home: "",
         permission_mode: .Ask,
         from_milo_config: false,
+        max_tokens: .None,
+        max_steps: .None,
     }
 }
 
@@ -35,6 +37,8 @@ fn test_anthropic_config(base_url: str, api_key: Option<str>) -> NativeConfig {
         milo_home: "",
         permission_mode: .Ask,
         from_milo_config: false,
+        max_tokens: .None,
+        max_steps: .None,
     }
 }
 

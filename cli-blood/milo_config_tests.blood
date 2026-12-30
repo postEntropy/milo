@@ -194,8 +194,15 @@ test "builds system prompt and loads workspace AGENTS.md or CLAUDE.md rules" {
 
         std.sys.Fs.create_dir("/ws-claude") catch { std.sys.IoError { .. } => { assert false } }
         std.sys.write_text("/ws-claude/CLAUDE.md", "Fallback rules.") catch { std.sys.IoError { .. } => { assert false } }
-        let .Ok(prompt_claude) = load_milo_system_prompt(.None, .Some("/ws-claude")) else { assert false }
+        let .Ok(prompt_claude) = load_milo_system_prompt(.None, .None, .Some("/ws-claude")) else { assert false }
         assert prompt_claude.contains("Fallback rules.")
+
+        std.sys.Fs.create_dir("/milo-home-rules") catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.write_text("/milo-home-rules/AGENTS.md", "Install-level rule.") catch { std.sys.IoError { .. } => { assert false } }
+        let .Ok(prompt_both) = load_milo_system_prompt(.None, .Some("/milo-home-rules"), .Some("/ws-agents")) else { assert false }
+        let home_pos: u64 = prompt_both.find("Install-level rule.") catch { std.NotFound => { assert false; 0 } }
+        let ws_pos: u64 = prompt_both.find("Rules from AGENTS.") catch { std.NotFound => { assert false; 0 } }
+        assert home_pos < ws_pos
 
         std.sys.Fs.create_dir("/ws-bin") catch { std.sys.IoError { .. } => { assert false } }
         let bin: Vec<u8> = [65, 0, 66]

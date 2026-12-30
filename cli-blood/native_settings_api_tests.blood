@@ -16,6 +16,8 @@ fn make_settings_test_config(milo_home: str, sessions_dir: str) -> NativeConfig 
         milo_home: milo_home.clone(),
         permission_mode: .Ask,
         from_milo_config: false,
+        max_tokens: .None,
+        max_steps: .None,
     }
 }
 
@@ -28,6 +30,10 @@ test "persists config round-trip including reasoningEffort permissionMode and co
         let .Ok((updated_cfg, updated_state)) = parse_settings_update_full(cfg, state, update_json) else {
             assert false
         }
+        assert updated_cfg.max_tokens == .Some(8192)
+        assert updated_cfg.max_steps == .Some(40)
+        assert updated_state.max_tokens == 8192
+        assert updated_state.max_steps == 40
         assert persist_settings_to_config(dir, updated_cfg, updated_state) is .Ok(())
 
         let .Ok(parsed) = load_parsed_config_or_empty(dir) else { assert false }
@@ -379,4 +385,70 @@ test "skips symlinked skill directories when scanning installed skills" {
         assert skills.len() == 1
         assert skills[0].name == "Real Skill"
     }
+}
+
+test "preserves unmodeled gateways web and google sections when saving config.yml" {
+    provide { std.sys.MemFs } {
+        // JSON config.yml
+        let jdir = "/milo-test-preserve-extra-json"
+        std.sys.Fs.make_dir_all(jdir) catch { _ => { assert false } }
+        let initial_json = "{\"provider\":\"openai\",\"model\":\"gpt-4o\",\"gateways\":{\"telegram\":{\"enabled\":true,\"allowedChatIds\":[\"123\"]}},\"web\":{\"port\":3847,\"allowLan\":false},\"google\":{\"email\":\"user@example.com\"}}\n"
+        std.sys.Fs.write_atomic("${jdir}/config.yml", std.bytes.of_str(initial_json).view_of()) catch { _ => { assert false } }
+
+        let .Ok(jparsed) = load_parsed_config_or_empty(jdir) else { assert false }
+        jparsed.model = .Some("gpt-5")
+        assert save_parsed_config(jdir, jparsed) is .Ok(())
+        let .Ok(.Some(jafter)) = read_optional_regular_text("${jdir}/config.yml", MILO_MAX_CONFIG_BYTES) else { assert false }
+        assert jafter.contains("\"model\":\"gpt-5\"")
+        assert jafter.contains("\"gateways\"")
+        assert jafter.contains("\"allowedChatIds\"")
+        assert jafter.contains("\"web\"")
+        assert jafter.contains("\"google\"")
+
+        // YAML config.yml
+        let ydir = "/milo-test-preserve-extra-yaml"
+        std.sys.Fs.make_dir_all(ydir) catch { _ => { assert false } }
+        let initial_yaml = "provider: openai\nmodel: gpt-4o\ngateways:\n  telegram:\n    enabled: true\n    allowedChatIds:\n      - \"999\"\nweb:\n  port: 3847\ngoogle:\n  email: user@example.com\n"
+        std.sys.Fs.write_atomic("${ydir}/config.yml", std.bytes.of_str(initial_yaml).view_of()) catch { _ => { assert false } }
+
+        let .Ok(yparsed) = load_parsed_config_or_empty(ydir) else { assert false }
+        yparsed.model = .Some("gpt-5")
+        assert save_parsed_config(ydir, yparsed) is .Ok(())
+        let .Ok(.Some(yafter)) = read_optional_regular_text("${ydir}/config.yml", MILO_MAX_CONFIG_BYTES) else { assert false }
+        assert yafter.contains("gpt-5")
+        assert yafter.contains("gateways:")
+        assert yafter.contains("999")
+        assert yafter.contains("web:")
+        assert yafter.contains("google:")
+    }
+}
+
+test "applies configured max_tokens to request bodies and max_steps to loop budget" {
+    let cfg = make_settings_test_config("/milo-limits", "/milo-limits/sessions")
+    cfg.max_tokens = .Some(1234)
+    cfg.max_steps = .Some(7)
+
+    let budget = loop_budget_for_config(cfg)
+    assert budget.max_rounds == 7
+
+    let default_cfg = make_settings_test_config("/milo-limits", "/milo-limits/sessions")
+    assert loop_budget_for_config(default_cfg).max_rounds == NATIVE_MAX_ROUNDS
+
+    let msgs: Vec<ChatMessage> = [user_message("hello")]
+
+    cfg.provider = .OpenAI
+    let openai_body = build_request_body_with_tools(cfg, msgs.view_of(), [])
+    assert openai_body.contains("\"max_tokens\":1234")
+
+    cfg.provider = .Responses
+    let resp_body = build_request_body_with_tools(cfg, msgs.view_of(), [])
+    assert resp_body.contains("\"max_output_tokens\":1234")
+
+    cfg.provider = .Anthropic
+    let anth_body = build_request_body_with_tools(cfg, msgs.view_of(), [])
+    assert anth_body.contains("\"max_tokens\":1234")
+
+    default_cfg.provider = .Anthropic
+    let anth_default_body = build_request_body_with_tools(default_cfg, msgs.view_of(), [])
+    assert anth_default_body.contains("\"max_tokens\":4096")
 }

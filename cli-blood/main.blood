@@ -75,10 +75,12 @@ priv fn native_environment(
             tools.allow_memory = true
             tools.allow_read_skill = true
             tools.allow_todo = true
+            tools.sandbox_mode = config.tools.sandbox_mode
             let home_dir = match (milo_home_dir()) {
                 .Ok(h) => h
                 .Err(message) => { return .Error { message } }
             }
+            tools.milo_home = home_dir.clone()
             let workspace_root: Option<str> = if (!tools.root.is_empty()) {
                 .Some(tools.root.clone())
             } else {
@@ -90,7 +92,7 @@ priv fn native_environment(
                     }
                 }
             }
-            let resolved_prompt = match (load_milo_system_prompt(system_prompt, workspace_root)) {
+            let resolved_prompt = match (load_milo_system_prompt(system_prompt, .Some(home_dir.clone()), workspace_root)) {
                 .Ok(p) => p
                 .Err(message) => { return .Error { message } }
             }
