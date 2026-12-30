@@ -201,3 +201,38 @@ test "persists and reloads bound computer state" {
         }
     }
 }
+
+test "computer.enabled false in config.yml clears all allow_computer flags on load" {
+    let yaml_off = "provider: openai\nmodel: gpt-5\ncomputer:\n  enabled: false\n"
+    let .Ok(parsed_off) = parse_milo_config(yaml_off) else { assert false }
+    assert parsed_computer_enabled(parsed_off) is .Some(false)
+
+    let yaml_on = "provider: openai\nmodel: gpt-5\ncomputer:\n  enabled: true\n"
+    let .Ok(parsed_on) = parse_milo_config(yaml_on) else { assert false }
+    assert parsed_computer_enabled(parsed_on) is .Some(true)
+
+    let json_off = "{\"provider\":\"openai\",\"model\":\"gpt-5\",\"computer\":{\"enabled\":false}}"
+    let .Ok(parsed_json_off) = parse_milo_config(json_off) else { assert false }
+    assert parsed_computer_enabled(parsed_json_off) is .Some(false)
+
+    let yaml_absent = "provider: openai\nmodel: gpt-5\n"
+    let .Ok(parsed_absent) = parse_milo_config(yaml_absent) else { assert false }
+    assert parsed_computer_enabled(parsed_absent) is .None
+
+    provide { std.sys.MemFs } {
+        let .Ok(enabled_tools) = resolve_native_tool_config(.Some("computer"), .None) else { assert false }
+        let kept = apply_computer_enabled_override(enabled_tools, .Some(true))
+        assert kept.allow_computer_status
+        assert kept.allow_computer_open
+        assert kept.allow_computer_run
+
+        let cleared = apply_computer_enabled_override(enabled_tools, parsed_computer_enabled(parsed_off))
+        assert !cleared.allow_computer_status
+        assert !cleared.allow_computer_screenshot
+        assert !cleared.allow_computer_list
+        assert !cleared.allow_computer_open
+        assert !cleared.allow_computer_snapshot
+        assert !cleared.allow_computer_act
+        assert !cleared.allow_computer_run
+    }
+}

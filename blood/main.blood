@@ -90,6 +90,12 @@ priv fn native_environment(
                 .Err(message) => { return .Error { message } }
             }
             tools.milo_home = home_dir.clone()
+            match (load_parsed_config_or_empty(home_dir)) {
+                .Ok(parsed) => {
+                    tools = apply_computer_enabled_override(tools, parsed_computer_enabled(parsed))
+                }
+                .Err(message) => { return .Error { message } }
+            }
             let workspace_root: Option<str> = if (!tools.root.is_empty()) {
                 .Some(tools.root.clone())
             } else {

@@ -1002,6 +1002,22 @@ pub fn routine_tool_config(base: NativeToolConfig, allow_tools: [str]) -> Native
             cfg.allow_apply_patch = true
         } else if (t == "shell_command" && base.allow_shell_command) {
             cfg.allow_shell_command = true
+        } else if (t == "gmail_search" && base.allow_gmail_search) {
+            cfg.allow_gmail_search = true
+        } else if (t == "gmail_read" && base.allow_gmail_read) {
+            cfg.allow_gmail_read = true
+        } else if (t == "gmail_modify" && base.allow_gmail_modify) {
+            cfg.allow_gmail_modify = true
+        } else if (t == "gmail_draft" && base.allow_gmail_draft) {
+            cfg.allow_gmail_draft = true
+        } else if (t == "gmail_send" && base.allow_gmail_send) {
+            cfg.allow_gmail_send = true
+        } else if (t == "mail_labels" && base.allow_mail_labels) {
+            cfg.allow_mail_labels = true
+        } else if (t == "drive_search" && base.allow_drive_search) {
+            cfg.allow_drive_search = true
+        } else if (t == "drive_read" && base.allow_drive_read) {
+            cfg.allow_drive_read = true
         }
         i += 1
     }

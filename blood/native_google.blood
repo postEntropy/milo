@@ -201,7 +201,7 @@ priv fn google_tool_specs(
             kind: .GmailSearch,
             name: "gmail_search",
             description: "Search the connected Gmail account and list matching messages. Read-only. ${MAIL_IS_DATA}",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Gmail search syntax, e.g. from:ana is:unread newer_than:7d.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":25,\"description\":\"Maximum messages to list (default 10).\"}},\"required\":[\"query\"],\"additionalProperties\":false}",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Gmail search syntax, e.g. from:ana is:unread newer_than:7d.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":25,\"description\":\"Maximum messages to list (default 10).\"},\"account\":{\"type\":\"string\",\"description\":\"Optional connected Google account name (defaults to default).\"}},\"required\":[\"query\"],\"additionalProperties\":false}",
         })
     }
     if (allow_gmail_read) {
@@ -209,7 +209,7 @@ priv fn google_tool_specs(
             kind: .GmailRead,
             name: "gmail_read",
             description: "Read one Gmail message by id, or continue from an offset when cut. Read-only. ${MAIL_IS_DATA}",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Message id from gmail_search.\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Character offset to continue reading from.\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Message id from gmail_search.\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Character offset to continue reading from.\"},\"account\":{\"type\":\"string\",\"description\":\"Optional connected Google account name (defaults to default).\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
         })
     }
     if (allow_gmail_modify) {
@@ -217,7 +217,7 @@ priv fn google_tool_specs(
             kind: .GmailModify,
             name: "gmail_modify",
             description: "Act on one Gmail message: archive, read, unread, or trash (recoverable bin, never permanent delete). Needs the modify grant and asks before acting.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Message id from gmail_search or mail_labels.\"},\"op\":{\"type\":\"string\",\"enum\":[\"archive\",\"read\",\"unread\",\"trash\"],\"description\":\"Operation to apply: archive, read, unread, or trash.\"}},\"required\":[\"id\",\"op\"],\"additionalProperties\":false}",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Message id from gmail_search or mail_labels.\"},\"op\":{\"type\":\"string\",\"enum\":[\"archive\",\"read\",\"unread\",\"trash\"],\"description\":\"Operation to apply: archive, read, unread, or trash.\"},\"account\":{\"type\":\"string\",\"description\":\"Optional connected Google account name (defaults to default).\"}},\"required\":[\"id\",\"op\"],\"additionalProperties\":false}",
         })
     }
     if (allow_gmail_draft) {
@@ -225,7 +225,7 @@ priv fn google_tool_specs(
             kind: .GmailDraft,
             name: "gmail_draft",
             description: "Create a Gmail draft and leave it in Drafts without sending. Needs the compose grant and asks before writing.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"description\":\"Recipient email address(es).\"},\"subject\":{\"type\":\"string\",\"description\":\"Subject line.\"},\"body\":{\"type\":\"string\",\"description\":\"Plain-text body.\"},\"threadId\":{\"type\":\"string\",\"description\":\"Optional thread id to reply in.\"}},\"required\":[\"to\",\"subject\",\"body\"],\"additionalProperties\":false}",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"description\":\"Recipient email address(es).\"},\"subject\":{\"type\":\"string\",\"description\":\"Subject line.\"},\"body\":{\"type\":\"string\",\"description\":\"Plain-text body.\"},\"threadId\":{\"type\":\"string\",\"description\":\"Optional thread id to reply in.\"},\"account\":{\"type\":\"string\",\"description\":\"Optional connected Google account name (defaults to default).\"}},\"required\":[\"to\",\"subject\",\"body\"],\"additionalProperties\":false}",
         })
     }
     if (allow_gmail_send) {
@@ -233,7 +233,7 @@ priv fn google_tool_specs(
             kind: .GmailSend,
             name: "gmail_send",
             description: "Send an email from the connected Gmail account. Leaves the account and cannot be recalled. Needs the send grant and always asks before sending.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"description\":\"Recipient email address(es).\"},\"subject\":{\"type\":\"string\",\"description\":\"Subject line.\"},\"body\":{\"type\":\"string\",\"description\":\"Plain-text body.\"},\"threadId\":{\"type\":\"string\",\"description\":\"Optional thread id to reply in.\"}},\"required\":[\"to\",\"subject\",\"body\"],\"additionalProperties\":false}",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"description\":\"Recipient email address(es).\"},\"subject\":{\"type\":\"string\",\"description\":\"Subject line.\"},\"body\":{\"type\":\"string\",\"description\":\"Plain-text body.\"},\"threadId\":{\"type\":\"string\",\"description\":\"Optional thread id to reply in.\"},\"account\":{\"type\":\"string\",\"description\":\"Optional connected Google account name (defaults to default).\"}},\"required\":[\"to\",\"subject\",\"body\"],\"additionalProperties\":false}",
         })
     }
     if (allow_mail_labels) {
@@ -241,7 +241,7 @@ priv fn google_tool_specs(
             kind: .MailLabels,
             name: "mail_labels",
             description: "Manage Milo's local mail labels stored in ~/.milo/labels.json (never written back to Gmail). Actions: list, create, delete, assign.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"create\",\"delete\",\"assign\"]},\"name\":{\"type\":\"string\",\"description\":\"Label name (for create).\"},\"color\":{\"type\":\"string\",\"description\":\"Label color (for create): terracotta, amber, moss, sage, teal, sky, plum, rose.\"},\"id\":{\"type\":\"string\",\"description\":\"Label id or name (for delete) or message id (for assign).\"},\"label\":{\"type\":\"string\",\"description\":\"Label id or name (for assign).\"},\"on\":{\"type\":\"boolean\",\"description\":\"True to attach, false to detach (for assign).\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"create\",\"delete\",\"assign\"]},\"name\":{\"type\":\"string\",\"description\":\"Label name (for create).\"},\"color\":{\"type\":\"string\",\"description\":\"Label color (for create): terracotta, amber, moss, sage, teal, sky, plum, rose.\"},\"id\":{\"type\":\"string\",\"description\":\"Label id or name (for delete) or message id (for assign).\"},\"label\":{\"type\":\"string\",\"description\":\"Label id or name (for assign).\"},\"on\":{\"type\":\"boolean\",\"description\":\"True to attach, false to detach (for assign).\"},\"account\":{\"type\":\"string\",\"description\":\"Optional connected Google account name (defaults to default).\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
         })
     }
     if (allow_drive_search) {
@@ -249,7 +249,7 @@ priv fn google_tool_specs(
             kind: .DriveSearch,
             name: "drive_search",
             description: "Search the connected Google Drive and list matching files. Read-only.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Drive search syntax, e.g. name contains 'report'.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":25,\"description\":\"Maximum files to list (default 10).\"}},\"required\":[\"query\"],\"additionalProperties\":false}",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Drive search syntax, e.g. name contains 'report'.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":25,\"description\":\"Maximum files to list (default 10).\"},\"account\":{\"type\":\"string\",\"description\":\"Optional connected Google account name (defaults to default).\"}},\"required\":[\"query\"],\"additionalProperties\":false}",
         })
     }
     if (allow_drive_read) {
@@ -257,7 +257,7 @@ priv fn google_tool_specs(
             kind: .DriveRead,
             name: "drive_read",
             description: "Read one Google Drive file as text. Docs, Sheets, and Slides are exported as text. Read-only.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"File id from drive_search.\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"File id from drive_search.\"},\"account\":{\"type\":\"string\",\"description\":\"Optional connected Google account name (defaults to default).\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
         })
     }
     specs
@@ -1726,6 +1726,31 @@ fn format_drive_file_text(f: DriveFileInfo) -> str {
     "${f.id} · ${f.name}\n    ${f.mime_type}${when}${size}"
 }
 
+pub fn google_arg_account_name(raw_args: str) -> str {
+    let cursor = std.json.Cursor.new(raw_args)
+    match (cursor.opt_str("account") catch { std.json.Bad { .. } => .None }) {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if (trimmed.is_empty()) { "default" } else { trimmed }
+        }
+        .None => "default"
+    }
+}
+
+fn google_arg_account(cursor: std.json.Cursor) -> Option<str> {
+    match (cursor.opt_str("account") catch { std.json.Bad { .. } => .None }) {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if (trimmed.is_empty() || trimmed == "default") {
+                .None
+            } else {
+                .Some(trimmed)
+            }
+        }
+        .None => .None
+    }
+}
+
 pub fn exec_gmail_search(milo_home: str, raw_args: str, now_ms: i64) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     match (check_tool_object_args(raw_args)) {
         .Ok(_) => {}
@@ -1734,7 +1759,8 @@ pub fn exec_gmail_search(milo_home: str, raw_args: str, now_ms: i64) -> ToolExec
     let cursor = std.json.Cursor.new(raw_args)
     let query = (cursor.opt_str("query") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     let limit = (cursor.opt_u64("limit") catch { std.json.Bad { .. } => .None }).unwrap_or(10)
-    let client = match (google_resolve_client(milo_home, .None)) {
+    let account = google_arg_account(cursor)
+    let client = match (google_resolve_client(milo_home, account)) {
         .Ok(c) => c
         .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
     }
@@ -1764,7 +1790,8 @@ pub fn exec_gmail_read(milo_home: str, raw_args: str, now_ms: i64) -> ToolExecut
     let cursor = std.json.Cursor.new(raw_args)
     let id = (cursor.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     let offset = (cursor.opt_u64("offset") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
-    let client = match (google_resolve_client(milo_home, .None)) {
+    let account = google_arg_account(cursor)
+    let client = match (google_resolve_client(milo_home, account)) {
         .Ok(c) => c
         .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
     }
@@ -1793,7 +1820,8 @@ pub fn exec_gmail_modify(milo_home: str, raw_args: str, now_ms: i64) -> ToolExec
     let cursor = std.json.Cursor.new(raw_args)
     let id = (cursor.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     let op = (cursor.opt_str("op") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-    let client = match (google_resolve_client(milo_home, .None)) {
+    let account = google_arg_account(cursor)
+    let client = match (google_resolve_client(milo_home, account)) {
         .Ok(c) => c
         .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
     }
@@ -1813,7 +1841,8 @@ pub fn exec_gmail_draft(milo_home: str, raw_args: str, now_ms: i64) -> ToolExecu
     let subject = (cursor.opt_str("subject") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     let body = (cursor.opt_str("body") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     let thread_id = (cursor.opt_str("threadId") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-    let client = match (google_resolve_client(milo_home, .None)) {
+    let account = google_arg_account(cursor)
+    let client = match (google_resolve_client(milo_home, account)) {
         .Ok(c) => c
         .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
     }
@@ -1834,7 +1863,8 @@ pub fn exec_gmail_send(milo_home: str, raw_args: str, now_ms: i64) -> ToolExecut
     let subject = (cursor.opt_str("subject") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     let body = (cursor.opt_str("body") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     let thread_id = (cursor.opt_str("threadId") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-    let client = match (google_resolve_client(milo_home, .None)) {
+    let account = google_arg_account(cursor)
+    let client = match (google_resolve_client(milo_home, account)) {
         .Ok(c) => c
         .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
     }
@@ -1852,6 +1882,7 @@ pub fn exec_mail_labels(milo_home: str, raw_args: str) -> ToolExecutionResult ne
     }
     let cursor = std.json.Cursor.new(raw_args)
     let action = (cursor.opt_str("action") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+    let account = google_arg_account(cursor)
     if (action == "list") {
         let store = mail_labels_load(milo_home)
         if (store.labels.len() == 0) {
@@ -1866,7 +1897,7 @@ pub fn exec_mail_labels(milo_home: str, raw_args: str) -> ToolExecutionResult ne
         }
         ToolExecutionResult { content: std.text.join(lines, "\n"), is_error: false }
     } else if (action == "create") {
-        let acct = match (load_google_account(milo_home, .None)) {
+        let acct = match (load_google_account(milo_home, account)) {
             .Ok(.Some(a)) => a
             .Ok(.None) => {
                 return ToolExecutionResult {
@@ -1886,7 +1917,7 @@ pub fn exec_mail_labels(milo_home: str, raw_args: str) -> ToolExecutionResult ne
             .Err(err) => ToolExecutionResult { content: err, is_error: true }
         }
     } else if (action == "delete") {
-        let acct = match (load_google_account(milo_home, .None)) {
+        let acct = match (load_google_account(milo_home, account)) {
             .Ok(.Some(a)) => a
             .Ok(.None) => {
                 return ToolExecutionResult {
@@ -1905,7 +1936,7 @@ pub fn exec_mail_labels(milo_home: str, raw_args: str) -> ToolExecutionResult ne
             .Err(err) => ToolExecutionResult { content: err, is_error: true }
         }
     } else if (action == "assign") {
-        let acct = match (load_google_account(milo_home, .None)) {
+        let acct = match (load_google_account(milo_home, account)) {
             .Ok(.Some(a)) => a
             .Ok(.None) => {
                 return ToolExecutionResult {
@@ -1938,7 +1969,8 @@ pub fn exec_drive_search(milo_home: str, raw_args: str, now_ms: i64) -> ToolExec
     let cursor = std.json.Cursor.new(raw_args)
     let query = (cursor.opt_str("query") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     let limit = (cursor.opt_u64("limit") catch { std.json.Bad { .. } => .None }).unwrap_or(10)
-    let client = match (google_resolve_client(milo_home, .None)) {
+    let account = google_arg_account(cursor)
+    let client = match (google_resolve_client(milo_home, account)) {
         .Ok(c) => c
         .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
     }
@@ -1971,7 +2003,8 @@ pub fn exec_drive_read(milo_home: str, raw_args: str, now_ms: i64) -> ToolExecut
     }
     let cursor = std.json.Cursor.new(raw_args)
     let id = (cursor.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-    let client = match (google_resolve_client(milo_home, .None)) {
+    let account = google_arg_account(cursor)
+    let client = match (google_resolve_client(milo_home, account)) {
         .Ok(c) => c
         .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
     }
