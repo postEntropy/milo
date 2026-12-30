@@ -6,13 +6,16 @@ test "resolves p2 tools and classifies risks correctly" {
         let .Ok(all_cfg) = resolve_native_tool_config(.Some("all"), .Some("/work")) else { assert false }
         assert all_cfg.allow_bot_trigger
         assert all_cfg.allow_read_attachment
+        assert all_cfg.allow_read_x_post
 
         let .Ok(ro_cfg) = resolve_native_tool_config(.Some("readonly"), .Some("/work")) else { assert false }
         assert ro_cfg.allow_read_attachment
+        assert ro_cfg.allow_read_x_post
         assert !ro_cfg.allow_bot_trigger
     }
 
     assert classify_tool_risk("read_attachment") is .ReadOnly
+    assert classify_tool_risk("read_x_post") is .ReadOnly
     assert classify_tool_risk("bot_trigger") is .Write
 }
 
@@ -49,4 +52,40 @@ test "bot_trigger and read_attachment list gracefully when empty" {
         assert !ra.is_error
         assert ra.content.contains("No uploaded attachments")
     }
+}
+
+test "parse_x_post_url accepts valid X and Twitter post URLs and rejects invalid or SSRF URLs" {
+    let .Ok((u1, id1)) = parse_x_post_url("https://x.com/alice/status/1234567890") else { assert false; return }
+    assert u1 == "alice"
+    assert id1 == "1234567890"
+
+    let .Ok((u2, id2)) = parse_x_post_url("https://mobile.twitter.com/bob_dev/status/42?s=20#top") else { assert false; return }
+    assert u2 == "bob_dev"
+    assert id2 == "42"
+
+    let .Ok((u3, id3)) = parse_x_post_url("https://www.x.com/carol/status/999/") else { assert false; return }
+    assert u3 == "carol"
+    assert id3 == "999"
+
+    assert parse_x_post_url("http://x.com/alice/status/123") is .Err(_)
+    assert parse_x_post_url("https://evil.com/alice/status/123") is .Err(_)
+    assert parse_x_post_url("https://127.0.0.1/alice/status/123") is .Err(_)
+    assert parse_x_post_url("https://x.com/alice/status/abc") is .Err(_)
+    assert parse_x_post_url("https://x.com/alice/status/123\n") is .Err(_)
+    assert parse_x_post_url("https://x.com/alice/status/123 extra") is .Err(_)
+    assert parse_x_post_url("https://x.com/alice/likes") is .Err(_)
+    assert parse_x_post_url("https://x.com/alice/status/123/photo/1") is .Err(_)
+    assert parse_x_post_url("") is .Err(_)
+}
+
+test "format_fxtwitter_post_json extracts author, timestamp, text, and engagement counts" {
+    let body = "{\"code\":200,\"tweet\":{\"text\":\"Hello Blood world\",\"created_at\":\"Mon Jan 01 12:00:00 +0000 2026\",\"likes\":42,\"retweets\":7,\"replies\":3,\"author\":{\"name\":\"Alice\",\"screen_name\":\"alice\"}}}"
+    let .Ok(out) = format_fxtwitter_post_json(body) else { assert false; return }
+    assert out.contains("Alice (@alice)")
+    assert out.contains("Posted: Mon Jan 01 12:00:00 +0000 2026")
+    assert out.contains("Hello Blood world")
+    assert out.contains("Likes: 42 | Retweets: 7 | Replies: 3")
+
+    assert format_fxtwitter_post_json("{\"code\":404}") is .Err(_)
+    assert format_fxtwitter_post_json("{\"tweet\":\"nope\"}") is .Err(_)
 }

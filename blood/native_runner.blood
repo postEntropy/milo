@@ -1834,6 +1834,7 @@ pub fn run_native_turn(
                     .Err(msg) => { push_item(mut state, .Error, msg) }
                 }
             }
+            let _ = maybe_record_explicit_memory(mut mem_store, mem_path, prompt, wall_now_ms())
             tui_finish_turn(mut state)
             write_raw_all(1, render_frame(state))
             return

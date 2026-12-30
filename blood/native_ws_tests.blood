@@ -202,6 +202,23 @@ test "formats Milo Protocol v21 refusal, ready, send-result, and event frames" {
 
     let .Ok(ctrl_f) = ws_parse_client_frame("{\"type\":\"control\",\"action\":\"allow\",\"id\":\"p1\"}") else { assert false; return }
     assert ctrl_f is .Control { action: "allow", .. }
+
+    let .Ok(send_up) = ws_parse_client_frame("{\"type\":\"send\",\"text\":\"check these\",\"requestId\":\"r2\",\"uploadIds\":[\"up-1.png\",\"notes.txt\"],\"intent\":\"ask\"}") else { assert false; return }
+    match (send_up) {
+        .Send { text, request_id, upload_ids, intent } => {
+            assert text == "check these"
+            assert request_id is .Some("r2")
+            assert upload_ids.len() == 2
+            assert upload_ids[0] == "up-1.png"
+            assert upload_ids[1] == "notes.txt"
+            assert intent is .Some("ask")
+        }
+        _ => { assert false }
+    }
+
+    assert ws_parse_client_frame("{\"type\":\"send\",\"text\":\"bad\",\"uploadIds\":\"not-an-array\"}") is .Err(_)
+    assert ws_parse_client_frame("{\"type\":\"send\",\"text\":\"bad\",\"uploadIds\":[123]}") is .Err(_)
+    assert ws_parse_client_frame("{\"type\":\"send\",\"text\":\"bad\",\"intent\":42}") is .Err(_)
 }
 
 test "chunks oversized ready transcripts into continues ready and history frames" {

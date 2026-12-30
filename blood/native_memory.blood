@@ -572,6 +572,110 @@ pub fn memory_prune(mut store: MemoryStore) -> u64 {
     removed
 }
 
+fn strip_folded_prefix(text: str, ascii_lower_prefix: str) -> Option<str> {
+    let i: u64 = 0
+    let j: u64 = 0
+    let tlen = text.len()
+    let plen = ascii_lower_prefix.len()
+    while (j < plen) {
+        if (i >= tlen) {
+            return .None
+        }
+        let b = text.byte(i)
+        let folded: u8 = 0
+        if (b < 128) {
+            folded = if (is_ascii_upper_mem(b)) { b + 32 } else { b }
+            i += 1
+        } else if (b == 0xC3 && i + 1 < tlen) {
+            folded = fold_utf8_c3_byte(text.byte(i + 1))
+            if (folded == 0) {
+                return .None
+            }
+            i += 2
+        } else {
+            return .None
+        }
+        if (folded != ascii_lower_prefix.byte(j)) {
+            return .None
+        }
+        j += 1
+    }
+    .Some(text[i..tlen].clone())
+}
+
+fn count_utf8_chars(s: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        if ((s.byte(i) & 0xC0) != 0x80) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+pub fn derive_explicit_memory(user_text: str) -> Option<str> {
+    let trimmed = user_text.trim()
+    if (trimmed.is_empty()) {
+        return .None
+    }
+    let prefixes: Vec<str> = [
+        "remember that ",
+        "remember: ",
+        "lembre que ",
+        "lembra que ",
+        "nao esqueca que ",
+    ]
+    let matched: Option<str> = .None
+    for p in prefixes {
+        if (strip_folded_prefix(trimmed, p) is .Some(rest)) {
+            matched = .Some(rest)
+            break
+        }
+    }
+    let body = match (matched) {
+        .Some(r) => r.trim()
+        .None => { return .None }
+    }
+    let end = body.len()
+    while (end > 0) {
+        let ch = body.byte(end - 1)
+        if (ch == '.' || ch == '!' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let cleaned = body[0..end].trim()
+    if (count_utf8_chars(cleaned) < 3) {
+        return .None
+    }
+    .Some(cleaned.clone())
+}
+
+pub fn maybe_record_explicit_memory(
+    mut store: MemoryStore,
+    mem_path: str,
+    user_text: str,
+    now_ms: u64,
+) -> bool needs { std.sys.Fs } {
+    let fact = match (derive_explicit_memory(user_text)) {
+        .Some(f) => f
+        .None => { return false }
+    }
+    match (memory_remember(mut store, fact, "semantic", [], now_ms)) {
+        .Ok((_entry, created)) => {
+            let _ = memory_prune(mut store)
+            if (created && !mem_path.trim().is_empty()) {
+                let _ = memory_save(mem_path, store)
+            }
+            created
+        }
+        .Err(_) => false
+    }
+}
+
 pub fn entry_comes_before_scored(
     score_a: u64,
     time_a: u64,
