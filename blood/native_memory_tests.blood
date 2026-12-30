@@ -301,3 +301,51 @@ test "prunes empty and case-insensitive duplicate memories while keeping distinc
     assert memory_prune(mut store) == 0
     assert store.entries.len() == 2
 }
+
+test "derive_explicit_memory extracts English and Portuguese directives safely" {
+    let .Some(m1) = derive_explicit_memory("Remember that I prefer tabs over spaces.") else { assert false; return }
+    assert m1 == "I prefer tabs over spaces"
+
+    let .Some(m2) = derive_explicit_memory("remember: deploy target is staging!!") else { assert false; return }
+    assert m2 == "deploy target is staging"
+
+    let .Some(m3) = derive_explicit_memory("Lembre que a produção usa Postgres.") else { assert false; return }
+    assert m3 == "a produção usa Postgres"
+
+    let .Some(m4) = derive_explicit_memory("Lembra que o prazo é sexta!") else { assert false; return }
+    assert m4 == "o prazo é sexta"
+
+    let .Some(m5) = derive_explicit_memory("Não esqueça que café é sem açúcar.") else { assert false; return }
+    assert m5 == "café é sem açúcar"
+
+    let .Some(m6) = derive_explicit_memory("nao esqueca que usamos cargo nextest") else { assert false; return }
+    assert m6 == "usamos cargo nextest"
+
+    assert derive_explicit_memory("Remember that hi.") is .None
+    assert derive_explicit_memory("Remember that   ") is .None
+    assert derive_explicit_memory("What is the deploy target?") is .None
+    assert derive_explicit_memory("") is .None
+}
+
+test "maybe_record_explicit_memory deduplicates and persists on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mem-derive") catch { _ => { assert false } }
+        let path = "/mem-derive/memory.json"
+        let store = new_memory_store()
+
+        assert !maybe_record_explicit_memory(mut store, path, "just chatting here", 1000)
+        assert store.entries.len() == 0
+
+        assert maybe_record_explicit_memory(mut store, path, "Remember that the CI uses nightly.", 2000)
+        assert store.entries.len() == 1
+        assert store.entries[0].text == "the CI uses nightly"
+
+        // Second identical directive deduplicates without creating a new entry.
+        assert !maybe_record_explicit_memory(mut store, path, "remember that the CI uses nightly!", 3000)
+        assert store.entries.len() == 1
+
+        let .Ok(reloaded) = memory_load(path) else { assert false; return }
+        assert reloaded.entries.len() == 1
+        assert reloaded.entries[0].text == "the CI uses nightly"
+    }
+}
