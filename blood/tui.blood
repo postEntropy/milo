@@ -736,6 +736,7 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
             .None => false
         }
         state.use_color = !no_color
+        let live_native = native.clone()
         let history: Vec<ChatMessage> = []
         let perm_store = new_permission_store()
         let active_session: Option<NativeSession> = .None
@@ -887,15 +888,36 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
                             dirty = true
                         }
                         .SelectModel { provider, model } => {
-                            if (!provider.trim().is_empty()) {
-                                state.provider = provider.trim().clone()
+                            let target_p = provider.trim()
+                            let target_m = model.trim()
+                            if (!target_p.is_empty() && target_p != state.provider && live_native is .Some(base_cfg)) {
+                                let m_opt: Option<str> = if (target_m.is_empty()) { .None } else { .Some(target_m.clone()) }
+                                match (load_milo_config_with_oauth_refresh(.Some(target_p.clone()), m_opt, wall_now_ms())) {
+                                    .Ok { config: loaded_cfg, .. } => {
+                                        let next_cfg = loaded_cfg
+                                        next_cfg.tools = base_cfg.tools.clone()
+                                        next_cfg.system_prompt = base_cfg.system_prompt.clone()
+                                        next_cfg.use_sessions = base_cfg.use_sessions
+                                        next_cfg.sessions_dir = base_cfg.sessions_dir.clone()
+                                        next_cfg.milo_home = base_cfg.milo_home.clone()
+                                        next_cfg.from_milo_config = base_cfg.from_milo_config
+                                        state.provider = target_p.clone()
+                                        state.model = next_cfg.model.clone()
+                                        live_native = .Some(next_cfg)
+                                        push_item(mut state, .Info, "Model set to ${state.model} (${state.provider}).")
+                                    }
+                                    .Err { message } => {
+                                        push_item(mut state, .Error, "Could not switch provider to ${target_p}: ${message}")
+                                    }
+                                }
+                            } else {
+                                if (!target_m.is_empty()) {
+                                    state.model = target_m.clone()
+                                }
+                                let p_text = if (state.provider.is_empty()) { "(native)" } else { state.provider.clone() }
+                                let m_text = if (state.model.is_empty()) { "(unset)" } else { state.model.clone() }
+                                push_item(mut state, .Info, "Model set to ${m_text} (${p_text}).")
                             }
-                            if (!model.trim().is_empty()) {
-                                state.model = model.trim().clone()
-                            }
-                            let p_text = if (state.provider.is_empty()) { "(native)" } else { state.provider.clone() }
-                            let m_text = if (state.model.is_empty()) { "(unset)" } else { state.model.clone() }
-                            push_item(mut state, .Info, "Model set to ${m_text} (${p_text}).")
                             dirty = true
                         }
                         .OpenFolderPicker => {
@@ -909,11 +931,14 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
                         }
                         .SelectFolder { path } => {
                             let resolved = tui_expand_home_dir(path)
-                            if (tui_dir_exists(resolved)) {
-                                state.cwd = resolved.clone()
-                                push_item(mut state, .Info, "Folder set to ${resolved}.")
-                            } else {
-                                push_item(mut state, .Error, "Folder not found or not a directory: ${resolved}")
+                            match (resolve_native_tool_config(.Some("read_file"), .Some(resolved.clone()))) {
+                                .Ok(validated) => {
+                                    state.cwd = validated.root.clone()
+                                    push_item(mut state, .Info, "Folder set to ${validated.root}.")
+                                }
+                                .Err(msg) => {
+                                    push_item(mut state, .Error, "Invalid folder \"${resolved}\": ${msg}")
+                                }
                             }
                             dirty = true
                         }
@@ -971,7 +996,7 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
                             dirty = true
                         }
                         .SendPrompt { prompt } => {
-                            if (native is .Some(config)) {
+                            if (live_native is .Some(config)) {
                                 let turn_cfg = config.clone()
                                 if (!state.model.is_empty()) {
                                     turn_cfg.model = state.model.clone()
@@ -985,7 +1010,9 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
                                 if (!state.cwd.is_empty()) {
                                     turn_cfg.tools.root = state.cwd.clone()
                                 }
-                                set_computer_use_flags(mut turn_cfg.tools, state.computer_use_enabled)
+                                if (!state.computer_use_enabled) {
+                                    turn_cfg.tools = apply_computer_enabled_override(turn_cfg.tools, .Some(false))
+                                }
                                 run_native_turn(turn_cfg, prompt, mut history, mut state, mut input_pending, mut perm_store, mut active_session, mut mem_store, mem_path, mut mcp_reg)
                             } else {
                                 core_child = run_persistent_turn(
