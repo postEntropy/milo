@@ -4104,6 +4104,41 @@ pub fn render_web_ui_html() -> str {
 (function () {
   "use strict";
 
+  var authToken = "";
+  try {
+    var urlParams = new URLSearchParams(window.location.search);
+    var urlToken = urlParams.get("t");
+    if (urlToken && urlToken.trim()) {
+      authToken = urlToken.trim();
+      localStorage.setItem("milo-web-token", authToken);
+      urlParams.delete("t");
+      var cleanSearch = urlParams.toString();
+      var cleanUrl = window.location.pathname + (cleanSearch ? "?" + cleanSearch : "") + window.location.hash;
+      window.history.replaceState({}, "", cleanUrl);
+    } else {
+      authToken = localStorage.getItem("milo-web-token") || "";
+    }
+  } catch (e) {}
+
+  if (typeof window.fetch === "function") {
+    var rawFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      if (authToken) {
+        var reqUrl = typeof input === "string" ? input : (input && input.url ? input.url : "");
+        if (reqUrl.indexOf("/api/") === 0 || reqUrl.indexOf("/pair/") === 0) {
+          var nextInit = init ? Object.assign({}, init) : {};
+          var hdrs = new Headers(nextInit.headers || {});
+          if (!hdrs.has("Authorization")) {
+            hdrs.set("Authorization", "Bearer " + authToken);
+          }
+          nextInit.headers = hdrs;
+          return rawFetch(input, nextInit);
+        }
+      }
+      return rawFetch(input, init);
+    };
+  }
+
   var PALETTES = [
     { id: "terracotta", label: "Terracotta", logo: ["#A83F1F", "#D66A3A"], light: { accent: "#A83F1F", on: "#FFFFFF", hover: "#8F3418", wash: "#F6E8E2" }, dark: { accent: "#CC5A32", on: "#FFFFFF", hover: "#D86840", wash: "#36231C" } },
     { id: "tangerine",  label: "Tangerine",  logo: ["#E94B0C", "#FF9A28"], light: { accent: "#C8430C", on: "#FFFFFF", hover: "#AC3808", wash: "#F9EAE2" }, dark: { accent: "#DF5B20", on: "#FFFFFF", hover: "#EA6B32", wash: "#3A241A" } },
