@@ -10,6 +10,15 @@ pub struct NativeSession {
     updated_at: u64
     version: u64
     messages: Vec<ChatMessage>
+    extra_json_fields: Map<str, str>
+}
+
+pub fn clone_extra_json_fields(src: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for (k, v) in src.entries() {
+        out.insert(k.clone(), v.clone())
+    }
+    out
 }
 
 pub struct NativeSessionSummary {
@@ -299,7 +308,14 @@ pub fn encode_session_json(session: NativeSession) -> str {
     if (session.title is .Some(t)) {
         out.push(",\"title\":${std.json.encode(t)}")
     }
-    out.push(",\"createdAt\":${session.created_at},\"updatedAt\":${session.updated_at},\"version\":${session.version},\"messages\":[")
+    out.push(",\"createdAt\":${session.created_at},\"updatedAt\":${session.updated_at},\"version\":${session.version}")
+    for (k, v) in session.extra_json_fields.entries() {
+        if (k == "id" || k == "title" || k == "createdAt" || k == "updatedAt" || k == "version" || k == "messages") {
+            continue
+        }
+        out.push(",${std.json.encode(k)}:${v}")
+    }
+    out.push(",\"messages\":[")
     let i: u64 = 0
     while (i < session.messages.len()) {
         if (i > 0) {
@@ -377,16 +393,36 @@ fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
             return .Err("Message content is not valid JSON.")
         }
     }
-    match (content_kind) {
-        .Array => {}
-        _ => {
-            return .Err("Message content must be a JSON array.")
-        }
-    }
 
     let text = ""
     let tool_calls: Vec<ToolCall> = []
     let tool_results: Vec<ToolResult> = []
+
+    match (content_kind) {
+        .Str => {
+            let s = content_cursor.as_str() catch {
+                std.json.Bad { .. } => {
+                    return .Err("Message content string is invalid.")
+                }
+            }
+            text.push(s)
+            return .Ok(ChatMessage {
+                role,
+                content: text,
+                tool_calls,
+                tool_results,
+            })
+        }
+        .Array => {}
+        _ => {
+            return .Ok(ChatMessage {
+                role,
+                content: text,
+                tool_calls,
+                tool_results,
+            })
+        }
+    }
 
     loop {
         let next = content_cursor.next_elem() catch {
@@ -482,6 +518,153 @@ fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
     })
 }
 
+fn parse_fixed_digits(s: str, start: u64, count: u64) -> Option<u64> {
+    if (start + count > s.len()) {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < count) {
+        let b = s.byte(start + i)
+        if (!is_ascii_digit(b)) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+fn is_leap_year(year: u64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: u64, month: u64) -> u64 {
+    match (month) {
+        1 => 31
+        2 => if (is_leap_year(year)) { 29 } else { 28 }
+        3 => 31
+        4 => 30
+        5 => 31
+        6 => 30
+        7 => 31
+        8 => 31
+        9 => 30
+        10 => 31
+        11 => 30
+        12 => 31
+        _ => 0
+    }
+}
+
+pub fn parse_iso8601_to_epoch_ms(raw: str) -> u64 {
+    let s = raw.trim()
+    if (s.len() < 19) {
+        return 0
+    }
+    if (s.byte(4) != '-' || s.byte(7) != '-' || (s.byte(10) != 'T' && s.byte(10) != 't' && s.byte(10) != ' ') || s.byte(13) != ':' || s.byte(16) != ':') {
+        return 0
+    }
+    let year = match (parse_fixed_digits(s, 0, 4)) { .Some(v) => v, .None => { return 0 } }
+    let month = match (parse_fixed_digits(s, 5, 2)) { .Some(v) => v, .None => { return 0 } }
+    let day = match (parse_fixed_digits(s, 8, 2)) { .Some(v) => v, .None => { return 0 } }
+    let hour = match (parse_fixed_digits(s, 11, 2)) { .Some(v) => v, .None => { return 0 } }
+    let minute = match (parse_fixed_digits(s, 14, 2)) { .Some(v) => v, .None => { return 0 } }
+    let second = match (parse_fixed_digits(s, 17, 2)) { .Some(v) => v, .None => { return 0 } }
+
+    if (year < 1970 || month < 1 || month > 12 || hour > 23 || minute > 59 || second > 60) {
+        return 0
+    }
+    let dim = days_in_month(year, month)
+    if (day < 1 || day > dim) {
+        return 0
+    }
+
+    let ms: u64 = 0
+    let idx: u64 = 19
+    if (idx < s.len() && s.byte(idx) == '.') {
+        idx += 1
+        let scale: u64 = 100
+        while (idx < s.len() && is_ascii_digit(s.byte(idx))) {
+            if (scale > 0) {
+                ms += (s.byte(idx) - '0').to_u64() * scale
+                scale = scale / 10
+            }
+            idx += 1
+        }
+    }
+
+    let days: u64 = 0
+    let y: u64 = 1970
+    while (y < year) {
+        days += if (is_leap_year(y)) { 366 } else { 365 }
+        y += 1
+    }
+    let m: u64 = 1
+    while (m < month) {
+        days += days_in_month(year, m)
+        m += 1
+    }
+    days += day - 1
+
+    let total_secs = days * 86400 + hour * 3600 + minute * 60 + second
+    let total_ms = total_secs * 1000 + ms
+
+    // Handle optional ±HH:MM timezone offset
+    if (idx < s.len() && (s.byte(idx) == '+' || s.byte(idx) == '-')) {
+        let sign = s.byte(idx)
+        idx += 1
+        if (parse_fixed_digits(s, idx, 2) is .Some(tz_h)) {
+            let tz_m: u64 = 0
+            let min_pos = idx + 2
+            if (min_pos < s.len() && s.byte(min_pos) == ':') {
+                min_pos += 1
+            }
+            if (parse_fixed_digits(s, min_pos, 2) is .Some(parsed_m)) {
+                tz_m = parsed_m
+            }
+            let offset_ms = (tz_h * 3600 + tz_m * 60) * 1000
+            if (sign == '+') {
+                if (total_ms >= offset_ms) {
+                    return total_ms - offset_ms
+                }
+                return 0
+            } else {
+                return total_ms + offset_ms
+            }
+        }
+    }
+    total_ms
+}
+
+fn decode_timestamp_ms(cursor: std.json.Cursor, field: str) -> Option<u64> {
+    let f = cursor.opt_field(field) catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    let fc = match (f) {
+        .Some(c) => c
+        .None => { return .None }
+    }
+    let kind = fc.kind() catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    match (kind) {
+        .Number => {
+            let v = fc.as_u64() catch {
+                std.json.Bad { .. } => { return .Some(0) }
+            }
+            .Some(v)
+        }
+        .Str => {
+            let s = fc.as_str() catch {
+                std.json.Bad { .. } => { return .Some(0) }
+            }
+            .Some(parse_iso8601_to_epoch_ms(s))
+        }
+        _ => .Some(0)
+    }
+}
+
 pub fn decode_session_json(raw: str) -> Result<NativeSession, str> {
     let trimmed = raw.trim()
     if (trimmed.is_empty()) {
@@ -522,17 +705,8 @@ pub fn decode_session_json(raw: str) -> Result<NativeSession, str> {
         _ => .None
     }
 
-    let created_at = (cursor.opt_u64("createdAt") catch {
-        std.json.Bad { .. } => {
-            return .Err("Session createdAt must be a non-negative integer.")
-        }
-    }) ?? 0
-
-    let updated_at = (cursor.opt_u64("updatedAt") catch {
-        std.json.Bad { .. } => {
-            return .Err("Session updatedAt must be a non-negative integer.")
-        }
-    }) ?? created_at
+    let created_at = decode_timestamp_ms(cursor, "createdAt") ?? 0
+    let updated_at = decode_timestamp_ms(cursor, "updatedAt") ?? created_at
 
     let version = (cursor.opt_u64("version") catch {
         std.json.Bad { .. } => {
@@ -578,6 +752,18 @@ pub fn decode_session_json(raw: str) -> Result<NativeSession, str> {
         messages.push(msg)
     }
 
+    let extra_json_fields = Map.new<str, str>()
+    if (cg_extract_top_level_fields(trimmed) is .Ok(top_fields)) {
+        let fi: u64 = 0
+        while (fi < top_fields.len()) {
+            let (k, raw_v) = top_fields[fi]
+            if (k != "id" && k != "title" && k != "createdAt" && k != "updatedAt" && k != "version" && k != "messages") {
+                extra_json_fields.insert(k.clone(), raw_v.clone())
+            }
+            fi += 1
+        }
+    }
+
     .Ok(NativeSession {
         id,
         title,
@@ -585,6 +771,7 @@ pub fn decode_session_json(raw: str) -> Result<NativeSession, str> {
         updated_at,
         version,
         messages,
+        extra_json_fields,
     })
 }
 
@@ -633,6 +820,27 @@ pub fn session_save(sessions_dir: str, session: NativeSession) -> Result<NativeS
         return .Err("Invalid Session id \"${session.id}\".")
     }
     ensure_private_dir(dir)?
+    let path = session_file_path(dir, session.id)
+    let file_exists = std.sys.Fs.exists(path) catch {
+        err => {
+            return .Err("Could not check Session \"${session.id}\": ${format_fs_error(err)}.")
+        }
+    }
+    if (file_exists) {
+        let disk_raw = std.sys.Fs.read_text(path) catch {
+            std.Malformed { .. } => {
+                return .Err("Session \"${session.id}\" on disk contains invalid UTF-8.")
+            }
+            err => {
+                return .Err("Could not read existing Session \"${session.id}\": ${format_fs_error(err)}.")
+            }
+        }
+        if (decode_session_json(disk_raw) is .Ok(disk_session)) {
+            if (disk_session.version > session.version) {
+                return .Err("Session revision conflict: reload the Session and try again.")
+            }
+        }
+    }
     let next_session = NativeSession {
         id: session.id.clone(),
         title: match (session.title) {
@@ -643,10 +851,10 @@ pub fn session_save(sessions_dir: str, session: NativeSession) -> Result<NativeS
         updated_at: session.updated_at,
         version: session.version + 1,
         messages: clone_messages(session.messages.view_of()),
+        extra_json_fields: clone_extra_json_fields(session.extra_json_fields),
     }
     let payload = encode_session_json(next_session)
     let payload_bytes = std.bytes.of_str(payload)
-    let path = session_file_path(dir, next_session.id)
     std.sys.Fs.write_atomic(path, payload_bytes.view_of()) catch {
         err => {
             return .Err("Could not save Session \"${next_session.id}\": ${format_fs_error(err)}.")
@@ -683,6 +891,7 @@ pub fn session_create(sessions_dir: str, id: Option<str>, now_ms: u64) -> Result
         updated_at: now_ms,
         version: 0,
         messages: [],
+        extra_json_fields: Map.new<str, str>(),
     }
     session_save(dir, fresh)
 }
@@ -777,6 +986,17 @@ pub fn session_list(sessions_dir: str) -> Result<NativeSessionListResult, str> n
         let id = entry.name[0..stem_len].clone()
         if (!is_valid_session_id(id)) {
             continue
+        }
+        let full_path = session_file_path(dir, id)
+        let st = std.sys.Fs.lstat(full_path) catch {
+            err => {
+                warnings.push("Skipped unreadable Session \"${id}\": ${format_fs_error(err)}.")
+                continue
+            }
+        }
+        match (st.kind) {
+            .File => {}
+            _ => { continue }
         }
         match (session_load(dir, id)) {
             .Ok(session) => {

@@ -3,8 +3,10 @@ namespace milo_blood
 fn make_settings_test_config(milo_home: str, sessions_dir: str) -> NativeConfig {
     NativeConfig {
         provider: .OpenAI,
+        provider_id: "openai",
         base_url: "http://127.0.0.1:1234/v1",
         model: "initial-model",
+        reasoning_effort: .None,
         api_key: .None,
         oauth: .None,
         chatgpt_account_id: .None,
@@ -116,7 +118,7 @@ test "saves and removes provider secrets without exposing values" {
 }
 
 test "manages custom providers save select and remove with validation" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
         let dir = "/milo-test-providers"
         let cfg = make_settings_test_config(dir, "${dir}/sessions")
         let state = init_server_settings_state(cfg, "127.0.0.1", 3847)

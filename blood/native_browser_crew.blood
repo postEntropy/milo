@@ -679,7 +679,8 @@ pub fn exec_computer_screenshot(milo_home: str, now_ms: u64) -> ToolExecutionRes
             }
         }
     }
-    let out_path = "${dir}/shot-${now_ms}.png"
+    let filename = "shot-${now_ms}.png"
+    let out_path = "${dir}/${filename}"
     let cmd = if (use_grim) {
         let c = std.sys.command("grim")
         c.args = [out_path.clone()]
@@ -713,7 +714,7 @@ pub fn exec_computer_screenshot(milo_home: str, now_ms: u64) -> ToolExecutionRes
         }
     }
     ToolExecutionResult {
-        content: "Captured screenshot to ${out_path}",
+        content: "Screenshot captured (${filename}) and attached automatically to your reply. Do not write a local file path image link in Markdown.",
         is_error: false,
     }
 }

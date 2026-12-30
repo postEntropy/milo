@@ -1,0 +1,704 @@
+namespace milo_blood
+
+test "detects Milo iOS User-Agent headers" {
+    let ios_milo = Map.new<str, str>()
+    ios_milo.insert("user-agent", "Milo/1 CFNetwork/1496 Darwin/23.5.0")
+    assert is_ios_user_agent(ios_milo)
+
+    let ios_cf = Map.new<str, str>()
+    ios_cf.insert("user-agent", "CFNetwork/1494.0.7")
+    assert is_ios_user_agent(ios_cf)
+
+    let ios_darwin = Map.new<str, str>()
+    ios_darwin.insert("user-agent", "MiloApp Darwin/24.0")
+    assert is_ios_user_agent(ios_darwin)
+
+    let web = Map.new<str, str>()
+    web.insert("user-agent", "Mozilla/5.0 (X11; Linux x86_64) Firefox/130.0")
+    assert !is_ios_user_agent(web)
+
+    let empty = Map.new<str, str>()
+    assert !is_ios_user_agent(empty)
+}
+
+test "distinguishes iOS crew list body from bot creation" {
+    assert is_ios_crew_list_body("")
+    assert is_ios_crew_list_body("{}")
+    assert is_ios_crew_list_body("{\"includeArchived\":true}")
+    assert is_ios_crew_list_body("{\"name\":\"\"}")
+    assert !is_ios_crew_list_body("{\"name\":\"Atlas\",\"role\":\"coder\"}")
+}
+
+test "formats iOS session summaries array with required fields" {
+    let items: Vec<NativeSessionSummary> = [
+        NativeSessionSummary {
+            id: "calm-otter-1",
+            title: .Some("Morning Check"),
+            created_at: 1000,
+            updated_at: 2000,
+            message_count: 3,
+            preview: "Hello Milo",
+        },
+        NativeSessionSummary {
+            id: "warm-fox-2",
+            title: .None,
+            created_at: 3000,
+            updated_at: 4000,
+            message_count: 0,
+            preview: "",
+        },
+    ]
+    let json = format_ios_sessions_array_json(items.view_of())
+    assert json.starts_with("[")
+    assert json.ends_with("]")
+    assert json.contains("\"id\":\"calm-otter-1\"")
+    assert json.contains("\"label\":\"Morning Check\"")
+    assert json.contains("\"work\":false")
+    assert json.contains("\"workInline\":false")
+    assert json.contains("\"searchText\":\"morning check hello milo calm-otter-1\"")
+    assert json.contains("\"id\":\"warm-fox-2\"")
+    assert json.contains("\"title\":null")
+    assert json.contains("\"label\":\"New Session\"")
+}
+
+test "formats iOS crew, peek, models, skills, memory, palette, and update JSON" {
+    let store = CrewStore {
+        version: 1,
+        next_seq: 2,
+        bots: [
+            CrewBot {
+                id: "bot-1",
+                name: "Scout",
+                handle: "scout",
+                role: "researcher",
+                instructions: "Be concise.",
+                model: "gpt-5",
+                palette: "peach",
+                created_at: 1,
+                updated_at: 2,
+            },
+        ],
+    }
+    let crew_json = provide { std.sys.MemFs } { ios_format_crew_list_full_json("", store) }
+    assert crew_json.contains("\"id\":\"bot-1\"")
+    assert crew_json.contains("\"handle\":\"scout\"")
+    assert crew_json.contains("\"palette\":\"peach\"")
+    assert crew_json.contains("\"assignments\":[]")
+
+    let sess = NativeSession {
+        id: "calm-otter-1",
+        title: .Some("Test"),
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [
+            system_message("hidden system"),
+            user_message("hi"),
+            assistant_message("hello back", []),
+        ],
+        extra_json_fields: Map.new<str, str>(),
+    }
+    let peek_json = format_ios_session_peek_json(sess)
+    assert peek_json == "[{\"who\":\"you\",\"text\":\"hi\"},{\"who\":\"milo\",\"text\":\"hello back\"}]"
+
+    let models_json = format_ios_models_array_json("custom-model", "openai")
+    assert models_json.contains("\"id\":\"gpt-5.4\"")
+    assert models_json.contains("\"id\":\"custom-model\"")
+
+    let skills: Vec<InstalledSkill> = [
+        InstalledSkill {
+            name: "demo",
+            description: "Demo skill",
+            path: "/tmp/demo",
+            source: "global",
+        },
+    ]
+    let skills_json = format_ios_skills_array_json(skills.view_of())
+    assert skills_json.contains("\"name\":\"demo\"")
+    assert skills_json.contains("\"origin\":\"global\"")
+
+    let mem = MemoryStore {
+        version: 1,
+        next_seq: 2,
+        entries: [
+            MemoryEntry {
+                id: "m-1",
+                text: "Likes coffee",
+                category: "preference",
+                tags: [],
+                embedding: [],
+                created_at: 1234,
+                updated_at: 1234,
+            },
+        ],
+    }
+    let mem_json = format_ios_memory_page_json(mem)
+    assert mem_json.contains("\"notes\":[")
+    assert mem_json.contains("\"text\":\"Likes coffee\"")
+    assert mem_json.contains("\"hasMore\":false")
+
+    assert format_ios_palette_json("", false) == "{\"palette\":\"peach\",\"sync\":false}"
+    let upd_json = format_ios_update_status_json("0.1.0")
+    assert upd_json.contains("\"active\":false")
+    assert upd_json.contains("\"incoming\":0")
+}
+
+test "parses iOS RPC body fields" {
+    assert parse_ios_required_str_field("{\"model\":\"gpt-5\"}", "model") is .Ok("gpt-5")
+    assert parse_ios_required_str_field("{}", "model") is .Err(_)
+    assert parse_ios_required_str_field("{\"model\":\"  \"}", "model") is .Err(_)
+    assert parse_ios_opt_str_field("{}", "title") is .Ok(.None)
+    assert parse_ios_opt_str_field("{\"title\":\"Hi\"}", "title") is .Ok(.Some("Hi"))
+}
+
+test "masks secrets safely and round-trips auth.json groups without leaking raw keys" {
+    assert mask_secret_value("sk-1234567890abcdef") == "sk-1...cdef"
+    assert mask_secret_value("123456") == "...3456"
+    assert mask_secret_value("abc") == "****"
+    assert mask_secret_value("") == ""
+
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-ios-auth-test"
+        std.sys.Fs.make_dir_all(home) catch { _ => { assert false } }
+        std.sys.write_text("${home}/auth.json", "{\"providers\":{\"openrouter\":\"sk-or-secret-value-1234\"},\"search\":{\"exa\":\"exa-secret-9999\"}}") catch { _ => { assert false } }
+
+        let .Ok(_) = ios_save_secret(home, IosSecretWrite { group: "search", id: "tavily", value: "tvly-abcdef123456" }) else { assert false }
+        let .Ok(_) = ios_save_secret(home, IosSecretWrite { group: "gateways", id: "telegram", value: "123456:ABCDEF-token" }) else { assert false }
+
+        let empty_cfg = empty_milo_parsed_config()
+        let (p1, a1, s1, g1) = ios_collect_auth_groups_from_home(home, empty_cfg)
+        let auth_json = ios_encode_auth_overview(p1, a1, s1, g1)
+        assert auth_json.contains("\"openrouter\":{\"set\":true,\"masked\":\"sk-o...1234\"}")
+        assert auth_json.contains("\"tavily\":{\"set\":true,\"masked\":\"tvly...3456\"}")
+        assert auth_json.contains("\"exa\":{\"set\":true,\"masked\":\"exa-...9999\"}")
+        assert auth_json.contains("\"telegram\":{\"set\":true,\"masked\":\"1234...oken\"}")
+        assert !auth_json.contains("sk-or-secret-value-1234")
+        assert !auth_json.contains("tvly-abcdef123456")
+        assert !auth_json.contains("123456:ABCDEF-token")
+
+        let .Ok(removed) = ios_remove_secret(home, "search", "tavily") else { assert false }
+        assert removed
+        let (p2, a2, s2, g2) = ios_collect_auth_groups_from_home(home, empty_cfg)
+        let auth_after = ios_encode_auth_overview(p2, a2, s2, g2)
+        assert auth_after.contains("\"tavily\":{\"set\":false,\"masked\":null}")
+
+        let sessions_dir = "${home}/sessions"
+        std.sys.Fs.make_dir_all(sessions_dir) catch { _ => { assert false } }
+        let .Ok(_) = ios_bind_session(sessions_dir, "web-chat-42", "amber-owl-42") else { assert false }
+        let .Some(bound) = ios_resolve_bound_session_id(sessions_dir, "web-chat-42") else { assert false }
+        assert bound == "amber-owl-42"
+
+        let cg_models = format_ios_models_array_json("", "chatgpt")
+        assert cg_models.contains("\"id\":\"gpt-5.4\"")
+        assert cg_models.contains("\"id\":\"o4-mini\"")
+    }
+}
+
+test "preserves structured sibling entries when saving and removing auth secrets" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-ios-auth-preserve"
+        std.sys.Fs.make_dir_all(home) catch { _ => { assert false } }
+        let initial = "{\"providers\":{\"openai\":{\"apiKey\":\"sk-keep-me\",\"org\":\"org-123\"},\"anthropic\":\"sk-ant-old\"},\"custom\":{\"nested\":true}}\n"
+        std.sys.Fs.write_atomic("${home}/auth.json", std.bytes.of_str(initial).view_of()) catch { _ => { assert false } }
+
+        let .Ok(()) = ios_save_secret(home, IosSecretWrite {
+            group: "providers",
+            id: "anthropic",
+            value: "sk-ant-new",
+        }) else { assert false }
+        let after_save = std.sys.Fs.read_text("${home}/auth.json") catch { _ => { assert false; return } }
+        assert after_save.contains("\"openai\":{\"apiKey\":\"sk-keep-me\",\"org\":\"org-123\"}")
+        assert after_save.contains("\"anthropic\":\"sk-ant-new\"")
+        assert after_save.contains("\"custom\":{\"nested\":true}")
+
+        let .Ok(removed) = ios_remove_secret(home, "providers", "anthropic") else { assert false }
+        assert removed
+        let after_rm = std.sys.Fs.read_text("${home}/auth.json") catch { _ => { assert false; return } }
+        assert after_rm.contains("\"openai\":{\"apiKey\":\"sk-keep-me\",\"org\":\"org-123\"}")
+        assert !after_rm.contains("sk-ant-new")
+        assert after_rm.contains("\"custom\":{\"nested\":true}")
+    }
+}
+
+test "formats iOS update overview routines and task lists matching Swift decoders" {
+    let ov = format_ios_update_overview_json("1.2.3", "/opt/milo")
+    assert ov.contains("\"installed\":{\"version\":\"1.2.3\",\"installRoot\":\"/opt/milo\"")
+    assert ov.contains("\"service\":{\"kind\":\"manual\",\"installed\":false,\"running\":true,\"system\":false}")
+    assert ov.contains("\"canUpdate\":false")
+
+    assert is_ios_empty_routine_list_body("{}")
+    assert is_ios_empty_routine_list_body("")
+    assert !is_ios_empty_routine_list_body("{\"name\":\"Daily\"}")
+    assert !is_ios_empty_routine_list_body("{\"prompt\":\"hi\"}")
+
+    assert is_ios_empty_task_list_body("{}")
+    assert !is_ios_empty_task_list_body("{\"title\":\"Groceries\"}")
+    assert !is_ios_empty_task_list_body("{\"name\":\"Work\"}")
+
+    let routines: Vec<RoutineRecord> = [
+        RoutineRecord {
+            id: "rtn-1",
+            name: "Morning",
+            schedule: "every 1h",
+            prompt: "Summarize",
+            enabled: true,
+            allow_tools: ["read_file"],
+            last_run_at: .Some(1000),
+            last_status: "ok",
+            last_summary: "All good",
+            created_at: 500,
+            updated_at: 1000,
+        },
+    ]
+    let rtn_json = format_ios_routines_array_json(routines.view_of())
+    assert rtn_json.starts_with("[{\"id\":\"rtn-1\"")
+    assert rtn_json.contains("\"whenLabel\":\"every 1h\"")
+    assert rtn_json.contains("\"allow\":[\"read_file\"]")
+    assert rtn_json.contains("\"lastResult\":\"All good\"")
+
+    let lists: Vec<TaskList> = [
+        TaskList {
+            id: "list-1",
+            name: "Work",
+            items: [
+                TaskItem {
+                    id: "item-1",
+                    title: "Ship fix",
+                    done: true,
+                    created_at: 10,
+                    updated_at: 20,
+                },
+            ],
+            created_at: 1,
+            updated_at: 20,
+        },
+    ]
+    let lists_json = format_ios_task_lists_array_json(lists.view_of())
+    assert lists_json.starts_with("[{\"id\":\"list-1\"")
+    assert lists_json.contains("\"content\":\"Ship fix\"")
+    assert lists_json.contains("\"completed\":true")
+}
+
+test "truncates session messages to turn count and formats markdown export" {
+    let msgs: Vec<ChatMessage> = [
+        system_message("sys"),
+        user_message("first"),
+        assistant_message("reply one", []),
+        user_message("second"),
+        assistant_message("reply two", []),
+    ]
+    let cut0 = ios_truncate_messages_to_turn(msgs.view_of(), 0)
+    assert cut0.len() == 1
+    assert cut0[0].role == "system"
+
+    let cut1 = ios_truncate_messages_to_turn(msgs.view_of(), 1)
+    assert cut1.len() == 3
+    assert cut1[1].content == "first"
+    assert cut1[2].content == "reply one"
+
+    let cut2 = ios_truncate_messages_to_turn(msgs.view_of(), 2)
+    assert cut2.len() == 5
+
+    let sess = NativeSession {
+        id: "calm-otter-1",
+        title: .Some("Morning Chat"),
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: cut1,
+        extra_json_fields: Map.new<str, str>(),
+    }
+    let md = ios_format_session_markdown(sess)
+    assert md.starts_with("# Morning Chat\n")
+    assert md.contains("**You:**\n\nfirst")
+    assert md.contains("**Milo:**\n\nreply one")
+    assert !md.contains("sys")
+}
+
+test "validates upload ids, decodes filenames, and round-trips uploads and panels" {
+    assert is_valid_upload_id("upl-1234-56.png")
+    assert !is_valid_upload_id("")
+    assert !is_valid_upload_id("..")
+    assert !is_valid_upload_id("../secret")
+    assert !is_valid_upload_id("a/b")
+    assert ios_percent_decode("hello%20world%21") == "hello world!"
+    assert ios_sanitize_upload_filename("../../dir/my%20photo.png") == "my photo.png"
+    assert ios_sanitize_upload_filename("..") == "upload.bin"
+
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-ios-upload-test"
+        std.sys.Fs.make_dir_all(home) catch { _ => { assert false } }
+        let payload = std.bytes.of_str("PNGDATA")
+        let .Ok(()) = ios_save_upload(home, IosUploadMeta { id: "upl-test-1", file_name: "cat%20pic.png", content_type: "image/png" }, payload.view_of()) else { assert false }
+        let .Ok(.Some((ct, loaded))) = ios_load_upload(home, "upl-test-1") else { assert false }
+        assert ct == "image/png"
+        assert std.text.from_utf8_lossy(loaded.view_of()) == "PNGDATA"
+
+        let .Ok(.None) = ios_load_upload(home, "../etc/passwd") else { assert false }
+        let .Ok(.None) = ios_load_tool_preview(home, "missing") else { assert false }
+
+        let shots_dir = ios_screenshots_dir(home)
+        std.sys.Fs.make_dir_all(shots_dir) catch { _ => { assert false } }
+        let shot_payload = std.bytes.of_str("SHOTPNG")
+        std.sys.Fs.write_atomic("${shots_dir}/shot-test.png", shot_payload.view_of()) catch { _ => { assert false } }
+        let .Ok(.Some((shot_ct, shot_loaded))) = ios_load_upload(home, "shot-test.png") else { assert false }
+        assert shot_ct == "image/png"
+        assert std.text.from_utf8_lossy(shot_loaded.view_of()) == "SHOTPNG"
+        let .Ok(.Some((prev_ct, prev_loaded))) = ios_load_tool_preview(home, "shot-test.png") else { assert false }
+        assert prev_ct == "image/png"
+        assert std.text.from_utf8_lossy(prev_loaded.view_of()) == "SHOTPNG"
+
+        let panels_dir = ios_panels_dir(home)
+        std.sys.Fs.make_dir_all(panels_dir) catch { _ => { assert false } }
+        std.sys.write_text("${panels_dir}/demo.html", "<h1>Hi</h1>") catch { _ => { assert false } }
+        let .Ok(.Some(html)) = ios_load_panel_html(home, "demo") else { assert false }
+        assert html == "<h1>Hi</h1>"
+        let .Ok(.None) = ios_load_panel_html(home, "missing") else { assert false }
+    }
+}
+
+test "formats iOS analytics reports, turns, details, and session traces" {
+    assert ios_format_iso8601_utc(0) == "1970-01-01T00:00:00.000Z"
+    assert ios_format_iso8601_utc(1700000000123) == "2023-11-14T22:13:20.123Z"
+
+    let traces: Vec<TurnTrace> = [
+        TurnTrace {
+            id: "tr-1",
+            session_id: "sess-a",
+            provider: "openai",
+            model: "gpt-5",
+            started_at: 1700000000000,
+            duration_ms: 250,
+            input_tokens: 100,
+            output_tokens: 50,
+            tool_calls: 1,
+            status: "ok",
+        },
+        TurnTrace {
+            id: "tr-2",
+            session_id: "sess-b",
+            provider: "openai",
+            model: "gpt-5",
+            started_at: 1700000001000,
+            duration_ms: 500,
+            input_tokens: 200,
+            output_tokens: 75,
+            tool_calls: 0,
+            status: "error",
+        },
+    ]
+    let report = format_ios_analytics_report_json(traces.view_of(), "", 0, 0, 1700000002000)
+    assert report.contains("\"total\":2")
+    assert report.contains("\"requests\":2")
+    assert report.contains("\"failures\":1")
+    assert report.contains("\"inputTokens\":300")
+    assert report.contains("\"outputTokens\":125")
+    assert report.contains("\"averageMs\":375")
+
+    let turns = format_ios_analytics_turns_json(traces.view_of(), "", 0, 0, 1700000002000)
+    assert turns.contains("\"turns\":[")
+    assert turns.contains("\"totalEvents\":2")
+
+    let .Some(detail) = format_ios_analytics_detail_json(traces.view_of(), "tr-1") else { assert false }
+    assert detail.contains("\"event\":{\"id\":\"tr-1\"")
+    assert format_ios_analytics_detail_json(traces.view_of(), "missing") is .None
+
+    let st = format_ios_session_traces_json(traces.view_of(), "sess-a")
+    assert st.contains("\"session\":\"sess-a\"")
+    assert st.contains("\"turnsCount\":1")
+    assert st.contains("\"totalMs\":250")
+}
+
+test "handles iOS routine updates, feed, and task-list-action flows" {
+    let routines: Vec<RoutineRecord> = [
+        RoutineRecord {
+            id: "rtn-1",
+            name: "Daily",
+            schedule: "every 1h",
+            prompt: "Old prompt",
+            enabled: true,
+            allow_tools: ["read_file"],
+            last_run_at: .Some(1000),
+            last_status: "ok",
+            last_summary: "Done",
+            created_at: 500,
+            updated_at: 1000,
+        },
+    ]
+    let .Ok(disabled) = ios_routine_set_enabled(routines.view_of(), "rtn-1", .Some(false), 2000) else { assert false }
+    assert !disabled[0].enabled
+    let .Ok(updated) = ios_routine_update(disabled.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"name\":\"Morning\",\"prompt\":\"New\",\"enabled\":true}", 3000) else { assert false }
+    assert updated[0].name == "Morning"
+    assert updated[0].prompt == "New"
+    assert updated[0].enabled
+
+    let runs = format_ios_routine_runs_json(updated.view_of(), "rtn-1")
+    assert runs.contains("\"total\":1")
+    let feed = format_ios_routine_feed_json(updated.view_of())
+    assert feed.contains("\"routine\":\"Morning\"")
+    assert feed.contains("\"answer\":\"Done\"")
+
+    let .Ok((lists1, msg1)) = ios_apply_task_list_action([], "{\"action\":\"create\",\"name\":\"Errands\"}", 10) else { assert false }
+    assert msg1.contains("Errands")
+    assert lists1.len() == 1
+
+    let .Ok((lists2, _)) = ios_apply_task_list_action(lists1.view_of(), "{\"action\":\"add\",\"name\":\"Errands\",\"item\":\"Buy milk\"}", 20) else { assert false }
+    let item_id = lists2[0].items[0].id.clone()
+    assert !lists2[0].items[0].done
+
+    let .Ok((lists3, _)) = ios_apply_task_list_action(lists2.view_of(), "{\"action\":\"complete\",\"name\":\"Errands\",\"itemId\":\"${item_id}\"}", 30) else { assert false }
+    assert lists3[0].items[0].done
+
+    let .Ok((lists4, _)) = ios_apply_task_list_action(lists3.view_of(), "{\"action\":\"reopen\",\"name\":\"Errands\",\"itemId\":\"${item_id}\"}", 40) else { assert false }
+    assert !lists4[0].items[0].done
+
+    let .Ok((lists5, _)) = ios_apply_task_list_action(lists4.view_of(), "{\"action\":\"remove\",\"name\":\"Errands\",\"itemId\":\"${item_id}\"}", 50) else { assert false }
+    assert lists5[0].items.len() == 0
+
+    let .Ok((lists6, _)) = ios_apply_task_list_action(lists5.view_of(), "{\"action\":\"delete\",\"name\":\"Errands\"}", 60) else { assert false }
+    assert lists6.len() == 0
+
+    assert ios_apply_task_list_action([], "{\"action\":\"bogus\"}", 70) is .Err(_)
+}
+
+test "ios project action browse tree file rules round trip" {
+    provide { std.sys.MemFs } {
+        let base = "/tmp/milo-ios-b2-proj"
+        let home = "${base}/home"
+        let repo = "${base}/repo"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(repo)?
+        let .Ok(_) = write_text_atomic("${repo}/README.md", "line1\nline2\nline3\n") else { assert false }
+        let .Ok(_) = write_text_atomic("${repo}/AGENTS.md", "# Rules\nUse English.\n") else { assert false }
+
+        let .Ok((code_add, add_body)) = ios_project_action(home, "{\"action\":\"add\",\"path\":${std.json.encode(repo)},\"name\":\"Demo\",\"icon\":\"folder\"}") else { assert false }
+        assert code_add == 200
+        assert add_body.contains("Added Demo")
+        assert add_body.contains("\"id\":\"demo\"")
+
+        let .Ok((code_bad, bad_body)) = ios_project_action(home, "{\"action\":\"nope\"}") else { assert false }
+        assert code_bad == 400
+        assert bad_body.contains("add, update, remove, or pin")
+
+        let .Ok((code_browse, browse_body)) = provide { std.sys.SystemEnv } { ios_browse_folders(base) } else { assert false }
+        assert code_browse == 200
+        assert browse_body.contains("\"name\":\"repo\"")
+
+        let .Ok((code_mk, mk_body)) = provide { std.sys.SystemEnv } { ios_folder_create(base, "sub") } else { assert false }
+        assert code_mk == 200
+        assert mk_body.contains("\"name\":\"sub\"")
+
+        let .Ok((code_bad_mk, _)) = provide { std.sys.SystemEnv } { ios_folder_create(base, "../escape") } else { assert false }
+        assert code_bad_mk == 400
+
+        let .Ok((code_tree, tree_body)) = ios_project_tree_json(home, "demo") else { assert false }
+        assert code_tree == 200
+        assert tree_body.contains("README.md")
+
+        let .Ok((code_pf, pf_body)) = ios_project_folder_create(home, IosProjectFolderCreate { id: "demo", parent_rel: "", name: "src" }) else { assert false }
+        assert code_pf == 200
+        assert pf_body.contains("\"rel\":\"src\"")
+
+        let .Ok((code_file, file_body)) = ios_project_file_json(home, "demo", "README.md", 1, 2) else { assert false }
+        assert code_file == 200
+        assert file_body.contains("\"from\":1")
+        assert file_body.contains("\"next\":3")
+        assert file_body.contains("line1")
+
+        let .Ok((code_rules, rules_body)) = ios_project_rules_json(home, "demo") else { assert false }
+        assert code_rules == 200
+        assert rules_body.contains("\"kind\":\"present\"")
+        assert rules_body.contains("\"file\":\"AGENTS.md\"")
+
+        let .Ok((code_rm, rm_body)) = ios_project_action(home, "{\"action\":\"remove\",\"id\":\"demo\"}") else { assert false }
+        assert code_rm == 200
+        assert rm_body.contains("Removed demo")
+    }
+}
+
+test "ios crew crud and triggers persist cleanly" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-ios-b2-crew"
+        std.sys.Fs.make_dir_all(home)?
+
+        let opts = ios_format_crew_options_json(home, "openai")
+        assert opts.contains("\"reasoningEfforts\"")
+        assert opts.contains("\"memoryModes\"")
+
+        let .Ok((c_code, c_body)) = ios_crew_create_bot(home, "{\"name\":\"Nova\",\"handle\":\"nova\",\"instructions\":\"Help out.\",\"avatar\":{\"shape\":\"gem\",\"eyes\":\"spark\",\"accessory\":\"crown\",\"palette\":\"sky\"}}", 1000) else { assert false }
+        assert c_code == 200
+        assert c_body.contains("\"name\":\"Nova\"")
+        assert c_body.contains("\"shape\":\"gem\"")
+        assert c_body.contains("\"assignments\":[]")
+
+        let .Ok((u_code, u_body)) = ios_crew_update_bot(home, "{\"id\":\"nova\",\"instructions\":\"Updated help.\"}", 1010) else { assert false }
+        assert u_code == 200
+        assert u_body.contains("Updated help.")
+
+        let .Ok((r_code, r_body)) = ios_crew_rename_bot(home, "nova", "Astra", 1020) else { assert false }
+        assert r_code == 200
+        assert r_body.contains("\"name\":\"Astra\"")
+
+        let .Ok((a_code, a_body)) = ios_crew_avatar_bot(home, "{\"id\":\"nova\",\"shape\":\"star\",\"palette\":\"mint\"}", 1030) else { assert false }
+        assert a_code == 200
+        assert a_body.contains("\"shape\":\"star\"")
+        assert a_body.contains("\"palette\":\"mint\"")
+
+        let .Ok((g_code, g_body)) = ios_crew_guide_bot(home, "nova", "Focus on tests.", 1040) else { assert false }
+        assert g_code == 200
+        assert g_body.contains("\"queued\":true")
+
+        let .Ok((k_code, k_body)) = ios_crew_keep_bot(home, "nova", 1050) else { assert false }
+        assert k_code == 200
+        assert k_body.contains("\"ephemeral\":false")
+
+        let .Ok(bots_store) = crew_load(home) else { assert false }
+        let bot_id = bots_store.bots[0].id.clone()
+        let trigs: Vec<IosBotTrigger> = [
+            IosBotTrigger {
+                id: "trg-1",
+                bot_id: bot_id,
+                name: "Watch files",
+                enabled: true,
+                source_kind: "webhook",
+                source_path: "/hook",
+                source_account: "",
+                prompt: "Run checks",
+                mode: "ask",
+                silent: false,
+                created_at: 1000,
+                last_fired_at: 0,
+                has_last_fired: false,
+                consecutive_errors: 0,
+                last_error: "",
+                auto_paused_reason: "",
+                runs: [],
+            },
+        ]
+        let .Ok(_) = ios_save_triggers(home, trigs.view_of()) else { assert false }
+        let .Ok(list_json) = ios_list_triggers_json(home, "") else { assert false }
+        assert list_json.contains("\"id\":\"trg-1\"")
+        assert list_json.contains("\"status\":\"active\"")
+
+        let .Ok((tc_code, tc_body)) = ios_control_trigger(home, "trg-1", "pause") else { assert false }
+        assert tc_code == 200
+        assert tc_body.contains("\"enabled\":false")
+        assert tc_body.contains("\"status\":\"paused\"")
+
+        let .Ok((tc_bad, _)) = ios_control_trigger(home, "trg-1", "bogus") else { assert false }
+        assert tc_bad == 400
+
+        let .Ok((tf_code, tf_body)) = ios_fire_trigger(home, "trg-1", 1060) else { assert false }
+        assert tf_code == 200
+        assert tf_body.contains("\"ok\":true")
+        assert tf_body.contains("\"runId\":\"run-1060\"")
+
+        let .Ok((tr_code, tr_body)) = ios_remove_trigger(home, "trg-1") else { assert false }
+        assert tr_code == 200
+        assert tr_body.contains("\"ok\":true")
+
+        let .Ok((rm_code, rm_body)) = ios_crew_remove_bot(home, "nova") else { assert false }
+        assert rm_code == 200
+        assert rm_body.contains("\"removed\":true")
+    }
+}
+
+test "batch 3 mcp report, skills detail/install/remove, and traversal rejection" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-ios-b3-skills"
+        let src_skill = "/tmp/milo-ios-b3-skill-src"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(src_skill)?
+
+        // MCP report when mcp.json is absent returns valid empty schema
+        let empty_tools: Vec<McpToolEntry> = []
+        let empty_warns: Vec<str> = []
+        let mcp_empty = format_ios_mcp_report_json(home, empty_tools.view_of(), empty_warns.view_of())
+        assert mcp_empty.contains("\"servers\":[]")
+        assert mcp_empty.contains("\"error\":null")
+
+        // popular-skills returns JSON array
+        assert format_ios_popular_skills_json() == "[]"
+
+        // Install a local skill, read detail, reject traversal, remove
+        let md = "---\nname: demo-skill\ndescription: Demo helper skill\n---\n# Demo\nUse this carefully.\n"
+        std.sys.Fs.write_atomic("${src_skill}/SKILL.md", std.bytes.of_str(md).view_of())?
+        let .Ok((ic, ib)) = ios_install_skill_json(home, src_skill, .Some("demo-skill")) else { assert false }
+        assert ic == 200
+        assert ib.contains("\"installed\":\"demo-skill\"")
+
+        let .Ok((dc, db)) = ios_skill_detail_json(home, "", "demo-skill") else { assert false }
+        assert dc == 200
+        assert db.contains("\"description\":\"Demo helper skill\"")
+        assert db.contains("Use this carefully.")
+        assert !db.contains("---")
+
+        // Traversal rejected on detail and remove
+        assert ios_skill_detail_json(home, "", "../escape") is .Err(_)
+        assert ios_remove_skill(home, "../escape") is .Err(_)
+
+        // Remote URL rejected cleanly with guidance
+        let .Ok((rc_remote, rb_remote)) = ios_install_skill_json(home, "https://example.com/skill.git", .None) else { assert false }
+        assert rc_remote == 400
+        assert rb_remote.contains("Remote skill installation")
+
+        // Missing skill returns 404
+        let .Ok((mc, _)) = ios_skill_detail_json(home, "", "missing-skill") else { assert false }
+        assert mc == 404
+
+        // Remove succeeds
+        let .Ok((rmc, rmb)) = ios_remove_skill(home, "demo-skill") else { assert false }
+        assert rmc == 200
+        assert rmb == "{}"
+    }
+}
+
+test "batch 3 provider accounts, web token, computer status, browsers, profiles, jobs, and updates" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let home = "/tmp/milo-ios-b3-settings"
+        std.sys.Fs.make_dir_all(home)?
+
+        // Provider account add / switch / remove
+        let .Ok(_) = ios_provider_account_add(home, IosProviderAccountAdd { provider_id: "openai", label: "Work", api_key: "sk-work-123456" }) else { assert false }
+        let .Ok(_) = ios_provider_account_add(home, IosProviderAccountAdd { provider_id: "openai", label: "Personal", api_key: "sk-pers-654321" }) else { assert false }
+        let .Ok(_) = ios_provider_account_switch(home, "openai", "work-1") else { assert false }
+        let .Ok(_) = ios_provider_account_remove(home, "openai", .Some("work-1")) else { assert false }
+
+        // ChatGPT login fails honestly when not signed in
+        let .Ok((cg_code, cg_body)) = ios_chatgpt_login_json(home, false) else { assert false }
+        assert cg_code == 400
+        assert cg_body.contains("chatgpt login")
+
+        // Web token, computer status, browsers, profiles
+        let wt = format_ios_web_token_json(home)
+        assert wt.contains("\"source\":")
+        let cs = format_ios_computer_status_json()
+        assert cs.contains("\"available\":")
+        assert cs.contains("\"limitations\":[")
+        let br = format_ios_browsers_json()
+        assert br.starts_with("[")
+        let pr = format_ios_profiles_json(home)
+        assert pr == "[]"
+
+        // Setup job start / status / missing 404
+        let .Ok(jid) = ios_job_start(home, "browser-install", 5555) else { assert false }
+        assert jid == "job-5555"
+        let .Ok((jsc, jsb)) = ios_job_status_json(home, jid) else { assert false }
+        assert jsc == 200
+        assert jsb.contains("\"status\":\"failed\"")
+        let .Ok((jm, _)) = ios_job_status_json(home, "missing-job") else { assert false }
+        assert jm == 404
+
+        // Update check (non-git dir), preferences, start, rollback
+        let uc = format_ios_update_check_json(home, 6000)
+        assert uc.contains("\"upToDate\":true")
+        let .Ok(_) = ios_save_update_check_interval(home, 30) else { assert false }
+        assert ios_load_update_check_interval(home) == 30
+        let up = format_ios_update_preferences_json("0.1.0", home, 30)
+        assert up.contains("\"checkIntervalMinutes\":30")
+        let us = format_ios_update_launch_json("update", 7000, "Run update in terminal.")
+        assert us.contains("\"phase\":\"error\"")
+        let ur = format_ios_update_launch_json("rollback", 8000, "No rollback snapshot.")
+        assert ur.contains("\"mode\":\"rollback\"")
+    }
+}

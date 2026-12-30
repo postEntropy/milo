@@ -20,6 +20,9 @@ pub struct MiloParsedConfig {
     model: Option<str>
     reasoning_effort: Option<str>
     permission_mode: Option<str>
+    had_permissions_block: bool
+    permissions_extra_json_fields: Vec<(str, str)>
+    permissions_extra_yaml_lines: Vec<str>
     sandbox: Option<str>
     system_prompt: Option<str>
     max_tokens: Option<u64>
@@ -73,6 +76,9 @@ pub fn empty_milo_parsed_config() -> MiloParsedConfig {
         model: .None,
         reasoning_effort: .None,
         permission_mode: .None,
+        had_permissions_block: false,
+        permissions_extra_json_fields: [],
+        permissions_extra_yaml_lines: [],
         sandbox: .None,
         system_prompt: .None,
         max_tokens: .None,
@@ -873,6 +879,51 @@ fn mc_json_parse_memory(mut r: McJsonReader) -> Result<Option<bool>, str> {
     }
 }
 
+fn mc_json_parse_permissions(mut r: McJsonReader) -> Result<(Option<str>, Vec<(str, str)>), str> {
+    match (mc_json_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("\"permissions\" must be a JSON object") }
+    }
+    let mode: Option<str> = .None
+    let extra: Vec<(str, str)> = []
+    if (mc_json_peek(mut r) is .Some('}')) {
+        r.pos += 1
+        return .Ok((mode, extra))
+    }
+    loop {
+        let key = mc_json_parse_string(mut r)?
+        match (mc_json_peek(mut r)) {
+            .Some(':') => { r.pos += 1 }
+            _ => { return .Err("expected ':' in \"permissions\"") }
+        }
+        if (key == "mode") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                mc_json_expect_literal(mut r, "null")?
+            } else {
+                let raw_mode = mc_json_parse_string(mut r)?
+                let valid = match (parse_permission_mode(raw_mode)) {
+                    .Ok(m) => permission_mode_value(m)
+                    .Err(e) => { return .Err(e) }
+                }
+                mode = .Some(valid)
+            }
+        } else {
+            mc_json_skip_ws(mut r)
+            let val_start = r.pos
+            mc_json_skip_value(mut r, 1)?
+            extra.push((key, r.src[val_start..r.pos].clone()))
+        }
+        match (mc_json_peek(mut r)) {
+            .Some(',') => { r.pos += 1 }
+            .Some('}') => {
+                r.pos += 1
+                return .Ok((mode, extra))
+            }
+            _ => { return .Err("expected ',' or '}' in \"permissions\"") }
+        }
+    }
+}
+
 fn mc_parse_config_json(src: str) -> Result<MiloParsedConfig, str> {
     let r = McJsonReader { src: src.clone(), pos: 0 }
     match (mc_json_peek(mut r)) {
@@ -880,6 +931,7 @@ fn mc_parse_config_json(src: str) -> Result<MiloParsedConfig, str> {
         _ => { return .Err("Malformed JSON in config.yml: expected top-level object.") }
     }
     let cfg = empty_milo_parsed_config()
+    let nested_permission_mode: Option<str> = .None
     if (mc_json_peek(mut r) is .Some('}')) {
         r.pos += 1
         if (mc_json_peek(mut r) is .Some(_)) {
@@ -976,6 +1028,27 @@ fn mc_parse_config_json(src: str) -> Result<MiloParsedConfig, str> {
                     .Err(e) => { return .Err("Malformed JSON in config.yml: \"reasoningEffort\" ${e}.") }
                 })
             }
+        } else if (key == "permissions") {
+            if (mc_json_peek(mut r) is .Some('n')) {
+                match (mc_json_expect_literal(mut r, "null")) {
+                    .Ok(_) => {}
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}.") }
+                }
+            } else {
+                let (pm, pextra) = match (mc_json_parse_permissions(mut r)) {
+                    .Ok(v) => v
+                    .Err(e) => { return .Err("Malformed JSON in config.yml: ${e}") }
+                }
+                cfg.had_permissions_block = true
+                if (pm is .Some(m)) {
+                    nested_permission_mode = .Some(m)
+                }
+                let pi: u64 = 0
+                while (pi < pextra.len()) {
+                    cfg.permissions_extra_json_fields.push(pextra[pi].clone())
+                    pi += 1
+                }
+            }
         } else if (key == "permissionMode") {
             if (mc_json_peek(mut r) is .Some('n')) {
                 match (mc_json_expect_literal(mut r, "null")) {
@@ -1055,6 +1128,9 @@ fn mc_parse_config_json(src: str) -> Result<MiloParsedConfig, str> {
     }
     if (mc_json_peek(mut r) is .Some(_)) {
         return .Err("Malformed JSON in config.yml: trailing content after object.")
+    }
+    if (nested_permission_mode is .Some(m)) {
+        cfg.permission_mode = .Some(m)
     }
     .Ok(cfg)
 }
@@ -1380,11 +1456,14 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
     let cfg = empty_milo_parsed_config()
     cfg.was_yaml = true
 
-    // Section state: 0 = top, 1 = providers, 2 = provider entry, 3 = headers, 4 = compaction, 5 = memory, 9 = skipping unknown block
+    // Section state: 0 = top, 1 = providers, 2 = provider entry, 3 = headers, 4 = compaction, 5 = memory, 6 = permissions, 9 = skipping unknown block
     let section: u64 = 0
     let providers_indent: u64 = 0
     let compaction_indent: u64 = 0
     let memory_indent: u64 = 0
+    let permissions_indent: u64 = 0
+    let permissions_child_indent: u64 = 0
+    let nested_permission_mode: Option<str> = .None
     let entry_indent: u64 = 0
     let headers_indent: u64 = 0
     let skip_indent: u64 = 0
@@ -1417,6 +1496,38 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
             if (!current_extra_block.is_empty()) {
                 cfg.extra_yaml_blocks.push(current_extra_block.clone())
                 current_extra_block = ""
+            }
+            section = 0
+        }
+
+        if (section == 6) {
+            if (indent > permissions_indent) {
+                if (permissions_child_indent == 0) {
+                    permissions_child_indent = indent
+                }
+                if (indent == permissions_child_indent && !content.starts_with("-")) {
+                    let (pk, pv_raw) = mc_yaml_split_kv(content, line_no)?
+                    if (pk == "mode") {
+                        match (mc_yaml_parse_scalar(pv_raw, line_no)?) {
+                            .Some(s) => {
+                                let valid_pm = match (parse_permission_mode(s)) {
+                                    .Ok(m) => permission_mode_value(m)
+                                    .Err(e) => { return .Err("Malformed YAML in config.yml (line ${line_no}): ${e}") }
+                                }
+                                nested_permission_mode = .Some(valid_pm)
+                            }
+                            .None => {
+                                nested_permission_mode = .None
+                            }
+                        }
+                    } else {
+                        cfg.permissions_extra_yaml_lines.push(raw_line.clone())
+                    }
+                } else {
+                    cfg.permissions_extra_yaml_lines.push(raw_line.clone())
+                }
+                idx += 1
+                continue
             }
             section = 0
         }
@@ -1638,6 +1749,14 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
             }
         } else if (key == "reasoningEffort") {
             cfg.reasoning_effort = mc_yaml_parse_scalar(val_raw, line_no)?
+        } else if (key == "permissions") {
+            if (!val_raw.is_empty()) {
+                return .Err("Malformed YAML in config.yml (line ${line_no}): \"permissions\" must be a mapping.")
+            }
+            cfg.had_permissions_block = true
+            permissions_indent = indent
+            permissions_child_indent = 0
+            section = 6
         } else if (key == "permissionMode") {
             cfg.permission_mode = mc_yaml_parse_scalar(val_raw, line_no)?
         } else if (key == "sandbox") {
@@ -1684,6 +1803,9 @@ fn mc_parse_config_yaml(src: str) -> Result<MiloParsedConfig, str> {
 
     if (section == 9 && !current_extra_block.is_empty()) {
         cfg.extra_yaml_blocks.push(current_extra_block)
+    }
+    if (nested_permission_mode is .Some(m)) {
+        cfg.permission_mode = .Some(m)
     }
 
     .Ok(cfg)
@@ -1956,12 +2078,21 @@ pub fn resolve_milo_config_from_parsed(
             tools.sandbox_mode = mode
         }
     }
+    let resolved_permission_mode: PermissionMode = match (parsed.permission_mode) {
+        .Some(pm) => match (parse_permission_mode(pm)) {
+            .Ok(mode) => mode
+            .Err(msg) => { return .Err { message: msg } }
+        }
+        .None => .Ask
+    }
 
     .Ok {
         config: NativeConfig {
             provider: provider_kind,
+            provider_id: provider_id.clone(),
             base_url,
             model,
+            reasoning_effort: .None,
             api_key,
             oauth: oauth_mode,
             chatgpt_account_id: .None,
@@ -1971,7 +2102,7 @@ pub fn resolve_milo_config_from_parsed(
             use_sessions: true,
             sessions_dir: "",
             milo_home: "",
-            permission_mode: .Ask,
+            permission_mode: resolved_permission_mode,
             from_milo_config: true,
             max_tokens: parsed.max_tokens,
             max_steps: parsed.max_steps,

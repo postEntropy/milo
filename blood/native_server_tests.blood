@@ -129,7 +129,13 @@ test "routes Web UI and API endpoints and rejects invalid methods and paths" {
     assert match_server_route("DELETE", "/api/settings") is .MethodNotAllowed { .. }
     assert match_server_route("OPTIONS", "/api/settings") is .OptionsPreflight
     assert match_server_route("GET", "/api/providers") is .GetProviders
-    assert match_server_route("POST", "/api/providers") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/providers") is .PostIosProviders
+    assert match_server_route("POST", "/api/overview") is .PostIosOverview
+    assert match_server_route("POST", "/api/chatgpt-status") is .PostIosChatGptStatus
+    assert match_server_route("POST", "/api/save-secret") is .PostIosSaveSecret
+    assert match_server_route("POST", "/api/remove-secret") is .PostIosRemoveSecret
+    assert match_server_route("POST", "/api/save-config") is .PostIosSaveConfig
+    assert match_server_route("DELETE", "/api/providers") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/providers/save") is .PostProviderSave
     assert match_server_route("POST", "/api/providers/select") is .PostProviderSelect
     assert match_server_route("POST", "/api/providers/remove") is .PostProviderRemove
@@ -260,8 +266,10 @@ test "validates settings updates and never exposes api_key in settings JSON" {
         let tools_no_root = empty_native_tool_config()
         let cfg_no_root = NativeConfig {
             provider: .OpenAI,
+            provider_id: "openai",
             base_url: "http://127.0.0.1:1234/v1",
             model: "initial-model",
+            reasoning_effort: .None,
             api_key: .Some("sk-super-secret-value"),
             oauth: .None,
             chatgpt_account_id: .None,

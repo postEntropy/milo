@@ -154,10 +154,45 @@ test "formats Milo Protocol v21 refusal, ready, send-result, and event frames" {
     let te = ws_turn_end_json("turn-1", "done")
     assert te == "{\"type\":\"turn-end\",\"id\":\"turn-1\",\"status\":\"done\"}"
 
-    let perm = ws_permission_frame_json("p1", "bash", "Run ls", 9999)
+    let shot_att = WsFrameAttachment {
+        id: "shot-123.png",
+        name: "shot-123.png",
+        mime_type: "image/png",
+        size: 4096,
+        image: true,
+    }
+    assert ws_frame_attachment_json(shot_att) == "{\"id\":\"shot-123.png\",\"name\":\"shot-123.png\",\"mimeType\":\"image/png\",\"size\":4096,\"image\":true}"
+    let te_att = ws_turn_end_with_attachments_json("turn-1", "done", [shot_att.clone()])
+    assert te_att == "{\"type\":\"turn-end\",\"id\":\"turn-1\",\"status\":\"done\",\"attachments\":[{\"id\":\"shot-123.png\",\"name\":\"shot-123.png\",\"mimeType\":\"image/png\",\"size\":4096,\"image\":true}]}"
+    let cmd_att = ws_attachment_delivery_json("sess-1", [shot_att.clone()])
+    assert cmd_att == "{\"type\":\"command-result\",\"reply\":\"\",\"markdown\":\"\",\"sessionId\":\"sess-1\",\"attachments\":[{\"id\":\"shot-123.png\",\"name\":\"shot-123.png\",\"mimeType\":\"image/png\",\"size\":4096,\"image\":true}]}"
+    let te_empty = ws_turn_end_with_attachments_json("turn-1", "done", [])
+    assert te_empty == te
+    let tool_end_img = ws_tool_end_event_json("c1", "computer_screenshot", "Screenshot captured (shot-123.png).", false, [shot_att])
+    assert tool_end_img.contains("\"images\":[{\"id\":\"shot-123.png\",\"name\":\"shot-123.png\",\"mimeType\":\"image/png\",\"size\":4096,\"image\":true}]")
+    let .Some(found_shot) = ws_extract_screenshot_filename("Screenshot captured (shot-123456.png) and attached automatically.") else { assert false; return }
+    assert found_shot == "shot-123456.png"
+    let .Some(found_legacy) = ws_extract_screenshot_filename("Captured screenshot to /tmp/screenshots/shot-999.png") else { assert false; return }
+    assert found_legacy == "shot-999.png"
+    assert ws_extract_screenshot_filename("shot-../evil.png") is .None
+
+    let perm = ws_permission_frame_json("p1", "bash", "Run ls", 9999, .Some("shell:/work:ls"))
     assert perm.contains("\"type\":\"permission\"")
     assert perm.contains("\"tool\":\"bash\"")
     assert perm.contains("\"expiresAt\":9999")
+    assert perm.contains("\"approvalScope\":\"For this session: repeating this command (/work:ls).\"")
+
+    let perm_once = ws_permission_frame_json("p2", "bash", "Run rm", 9999, .None)
+    assert !perm_once.contains("approvalScope")
+
+    let ts_ev = ws_event_frame_with_says_json("turn-1", ws_agent_event_json(.ToolStart {
+        id: "t1",
+        name: "computer_screenshot",
+        raw_args: "{}",
+    }), tool_start_says("computer_screenshot"))
+    assert ts_ev.contains("\"says\":\"Capturing screen…\"")
+    assert ts_ev.contains("\"text\":\"Capture the desktop screen\"")
+    assert !ts_ev.contains("computer_screenshot: {}")
 
     let .Ok(hello) = ws_parse_client_frame("{\"type\":\"hello\",\"version\":21,\"chatId\":\"abc-123\"}") else { assert false; return }
     assert hello is .Hello { version: 21, .. }
@@ -167,4 +202,51 @@ test "formats Milo Protocol v21 refusal, ready, send-result, and event frames" {
 
     let .Ok(ctrl_f) = ws_parse_client_frame("{\"type\":\"control\",\"action\":\"allow\",\"id\":\"p1\"}") else { assert false; return }
     assert ctrl_f is .Control { action: "allow", .. }
+}
+
+test "chunks oversized ready transcripts into continues ready and history frames" {
+    let cfg = test_openai_config("http://127.0.0.1:1234/v1", .None)
+    cfg.provider_id = "openrouter"
+    cfg.reasoning_effort = .Some("high")
+    let small = NativeSession {
+        id: "calm-otter-1",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [user_message("hello")],
+        extra_json_fields: Map.new<str, str>(),
+    }
+    let small_chunks = ws_ready_chunks(small, cfg, 4096)
+    assert small_chunks.len() == 1
+    assert small_chunks[0].contains("\"type\":\"ready\"")
+    assert !small_chunks[0].contains("\"continues\":true")
+    assert small_chunks[0].contains("\"provider\":\"openrouter\"")
+    assert small_chunks[0].contains("\"providerName\":\"OpenRouter\"")
+    assert small_chunks[0].contains("\"effort\":\"high\"")
+
+    let long_msgs: Vec<ChatMessage> = [
+        user_message("first message with enough payload to split across frames 0123456789abcdef"),
+        assistant_message("second message with enough payload to split across frames 0123456789abcdef", []),
+        user_message("third message with enough payload to split across frames 0123456789abcdef"),
+        assistant_message("fourth message with enough payload to split across frames 0123456789abcdef", []),
+    ]
+    let big = NativeSession {
+        id: "calm-otter-2",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: long_msgs,
+        extra_json_fields: Map.new<str, str>(),
+    }
+    let chunks = ws_ready_chunks(big, cfg, 320)
+    assert chunks.len() > 1
+    assert chunks[0].contains("\"type\":\"ready\"")
+    assert chunks[0].contains("\"continues\":true")
+    let ci: u64 = 1
+    while (ci < chunks.len()) {
+        assert chunks[ci].starts_with("{\"type\":\"history\",\"messages\":[")
+        ci += 1
+    }
 }

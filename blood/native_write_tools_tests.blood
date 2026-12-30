@@ -248,6 +248,23 @@ test "native_permissions decodes approval keys and formats prompts" {
     assert prompt.contains("Permission required: shell_command")
     assert prompt.contains("npm test")
     assert prompt.contains("[a] Allow for session (shell:npm test)")
+
+    assert summarize_permission_request("computer_screenshot", "{}") == "Capture the desktop screen"
+    assert summarize_permission_request("computer_status", "{}") == "Check desktop capture capabilities"
+    assert summarize_permission_request("shell_command", "{\"command\":\"ls -la\"}") == "Run ls -la"
+    assert summarize_permission_request("write_file", "{\"path\":\"a.txt\"}").starts_with("Write a.txt")
+    assert summarize_permission_request("edit_file", "{\"path\":\"a.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}").starts_with("Edit a.txt")
+    assert summarize_permission_request("apply_patch", "{}") == "Apply patch"
+    assert summarize_permission_request("browser_open", "{\"url\":\"https://example.com\"}") == "Open https://example.com"
+    assert summarize_permission_request("browser_act", "{\"action\":\"click\"}") == "Browser action: click"
+    assert summarize_permission_request("gmail_modify", "{\"id\":\"m1\",\"op\":\"archive\"}") == "Archive email m1"
+    assert summarize_permission_request("gmail_draft", "{\"to\":\"a@b.com\"}") == "Draft email to a@b.com"
+    assert summarize_permission_request("gmail_send", "{\"to\":\"a@b.com\",\"subject\":\"Hi\"}") == "Send email to a@b.com: Hi"
+    assert !summarize_permission_request("custom_tool", "{}").contains("{}")
+    assert tool_start_says("computer_screenshot") == "Capturing screen…"
+    assert tool_start_says("shell_command") == "Running command…"
+    assert tool_start_says("read_file") == "Reading file…"
+    assert tool_start_says("grep") == "Searching files…"
 }
 
 test "shell_command scrubs provider secrets from child environment" {

@@ -9,8 +9,10 @@ pub enum NativeProviderKind {
 
 pub struct NativeConfig {
     provider: NativeProviderKind
+    provider_id: str
     base_url: str
     model: str
+    reasoning_effort: Option<str>
     api_key: Option<str>
     oauth: Option<str>
     chatgpt_account_id: Option<str>
@@ -334,8 +336,10 @@ pub fn resolve_native_config(
     .Enabled {
         config: NativeConfig {
             provider,
+            provider_id: "",
             base_url,
             model,
+            reasoning_effort: .None,
             api_key,
             oauth: .None,
             chatgpt_account_id: .None,
@@ -364,12 +368,18 @@ pub fn resolve_native_permission_mode(opts: RunOptions) -> Result<PermissionMode
 }
 
 pub fn resolve_native_sessions_dir() -> Result<str, str> needs { std.sys.Env } {
+    if (std.sys.Env.var("MILO_NATIVE_SESSIONS_DIR") is .Some(raw)) {
+        let trimmed = raw.trim()
+        if (!trimmed.is_empty()) {
+            return .Ok(strip_trailing_slashes_path(trimmed))
+        }
+    }
     let home = milo_home_dir()?
     let base = strip_trailing_slashes_path(home)
     if (base == "/") {
-        .Ok("/sessions/native")
+        .Ok("/sessions")
     } else {
-        .Ok("${base}/sessions/native")
+        .Ok("${base}/sessions")
     }
 }
 

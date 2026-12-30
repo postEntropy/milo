@@ -300,7 +300,25 @@ pub fn encode_milo_config_json(parsed: MiloParsedConfig) -> str {
         out.push("\"reasoningEffort\":${std.json.encode(eff)}")
         first = false
     }
-    if (parsed.permission_mode is .Some(pm)) {
+    if (parsed.had_permissions_block || parsed.permissions_extra_json_fields.len() > 0) {
+        if (!first) { out.push(",") }
+        out.push("\"permissions\":{")
+        let pm_first = true
+        if (parsed.permission_mode is .Some(pm)) {
+            out.push("\"mode\":${std.json.encode(pm)}")
+            pm_first = false
+        }
+        let pi: u64 = 0
+        while (pi < parsed.permissions_extra_json_fields.len()) {
+            let (pk, pv) = parsed.permissions_extra_json_fields[pi]
+            if (!pm_first) { out.push(",") }
+            out.push("${std.json.encode(pk)}:${pv}")
+            pm_first = false
+            pi += 1
+        }
+        out.push("}")
+        first = false
+    } else if (parsed.permission_mode is .Some(pm)) {
         if (!first) { out.push(",") }
         out.push("\"permissionMode\":${std.json.encode(pm)}")
         first = false
@@ -414,7 +432,17 @@ fn encode_milo_config_yaml(parsed: MiloParsedConfig) -> str {
     if (parsed.reasoning_effort is .Some(eff)) {
         out.push("reasoningEffort: ${std.json.encode(eff)}\n")
     }
-    if (parsed.permission_mode is .Some(pm)) {
+    if (parsed.had_permissions_block || parsed.permissions_extra_yaml_lines.len() > 0) {
+        out.push("permissions:\n")
+        if (parsed.permission_mode is .Some(pm)) {
+            out.push("  mode: ${std.json.encode(pm)}\n")
+        }
+        let pi: u64 = 0
+        while (pi < parsed.permissions_extra_yaml_lines.len()) {
+            out.push("${parsed.permissions_extra_yaml_lines[pi]}\n")
+            pi += 1
+        }
+    } else if (parsed.permission_mode is .Some(pm)) {
         out.push("permissionMode: ${std.json.encode(pm)}\n")
     }
     if (parsed.sandbox is .Some(sb)) {
@@ -486,7 +514,7 @@ pub fn save_parsed_config(milo_home: str, parsed: MiloParsedConfig) -> Result<()
         return .Ok(())
     }
     let path = milo_config_path(milo_home)
-    let serialized = if (parsed.was_yaml && parsed.extra_yaml_blocks.len() > 0) {
+    let serialized = if (parsed.was_yaml && (parsed.extra_yaml_blocks.len() > 0 || parsed.had_permissions_block || parsed.permissions_extra_yaml_lines.len() > 0)) {
         encode_milo_config_yaml(parsed)
     } else {
         encode_milo_config_json(parsed)
@@ -933,7 +961,7 @@ pub fn apply_provider_select(
     body: str,
     mut config: NativeConfig,
     mut state: ServerSettingsState,
-) -> Result<str, str> needs { std.sys.Fs } {
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
     let compacted = compact_json(body)?
     let cursor = std.json.Cursor.new(compacted)
     let kind = cursor.kind() catch {
@@ -1036,14 +1064,8 @@ pub fn apply_provider_select(
             }
         }
     } else {
-        let secrets = load_secrets_store(milo_home)?
-        next_api_key = match (entry_opt) {
-            .Some(e) => match (e.api_key) {
-                .Some(k) if !k.trim().is_empty() => .Some(k.trim())
-                _ => sa_map_get_str(secrets, id)
-            }
-            .None => sa_map_get_str(secrets, id)
-        }
+        let (providers_keys, _, _, _) = ios_collect_resolved_auth(milo_home, parsed)
+        next_api_key = sa_map_get_str(providers_keys, id)
     }
 
     let next_provider = wire_to_provider_kind(raw_wire, next_model)
@@ -1052,6 +1074,7 @@ pub fn apply_provider_select(
     save_parsed_config(milo_home, parsed)?
 
     config.provider = next_provider
+    config.provider_id = id.clone()
     config.base_url = base_url
     config.is_http = is_http
     config.model = next_model
@@ -1599,7 +1622,9 @@ pub fn parse_settings_update_full(
         std.json.Bad { .. } => { return .Err("Field \"reasoningEffort\" must be a string.") }
     }
     if (eff_opt is .Some(raw_eff)) {
-        next_state.reasoning_effort = validate_reasoning_effort(raw_eff)?
+        let eff = validate_reasoning_effort(raw_eff)?
+        next_state.reasoning_effort = eff.clone()
+        next_cfg.reasoning_effort = .Some(eff)
     }
 
     let sp_opt = cursor.opt_field("systemPrompt") catch {
