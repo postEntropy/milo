@@ -1111,9 +1111,8 @@ pub fn cli_trim_command(sessions_dir: str, sub_args: [str]) -> Result<str, str> 
 }
 
 pub fn cli_prune_memory_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
-    let i: u64 = 0
-    while (i < sub_args.len()) {
-        let arg = sub_args[i]
+    if (sub_args.len() > 0) {
+        let arg = sub_args[0]
         if (arg.starts_with("-")) {
             return .Err("Unknown flag \"${arg}\" for `prune-memory`. Valid flags: --help (-h).")
         }

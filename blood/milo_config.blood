@@ -1930,7 +1930,7 @@ fn mc_resolve_api_key(
     .Err("No API key found for provider \"${provider_id}\". Set apiKey, apiKeyEnv, or a standard env var/secrets entry.")
 }
 
-pub fn parsed_computer_enabled(parsed: MiloParsedConfig) -> Option<bool> {
+pub fn parsed_computer_enabled(parsed: MiloParsedConfig) -> Result<Option<bool>, str> {
     let i: u64 = 0
     while (i < parsed.extra_yaml_blocks.len()) {
         let block = parsed.extra_yaml_blocks[i].trim()
@@ -1942,8 +1942,10 @@ pub fn parsed_computer_enabled(parsed: MiloParsedConfig) -> Option<bool> {
                 if (raw.starts_with("enabled:")) {
                     let val = raw[8..raw.len()].trim()
                     match (mc_parse_bool(val)) {
-                        .Ok(b) => { return .Some(b) }
-                        .Err(_) => {}
+                        .Ok(b) => { return .Ok(.Some(b)) }
+                        .Err(_) => {
+                            return .Err("Invalid \"computer.enabled\" value \"${val}\" in config.yml (expected true or false).")
+                        }
                     }
                 }
                 li += 1
@@ -1956,13 +1958,18 @@ pub fn parsed_computer_enabled(parsed: MiloParsedConfig) -> Option<bool> {
         let (k, raw_val) = parsed.extra_json_fields[j].clone()
         if (k == "computer") {
             let cur = std.json.Cursor.new(raw_val)
-            if ((cur.opt_bool("enabled") catch { std.json.Bad { .. } => .None }) is .Some(b)) {
-                return .Some(b)
+            match (cur.opt_bool("enabled") catch {
+                std.json.Bad { .. } => {
+                    return .Err("Invalid \"computer.enabled\" value in config.yml (expected true or false).")
+                }
+            }) {
+                .Some(b) => { return .Ok(.Some(b)) }
+                .None => {}
             }
         }
         j += 1
     }
-    .None
+    .Ok(.None)
 }
 
 pub fn apply_computer_enabled_override(tools: NativeToolConfig, enabled: Option<bool>) -> NativeToolConfig {
