@@ -2,6 +2,7 @@ namespace milo_blood
 
 pub const WS_PROTOCOL_VERSION: i64 = 21
 pub const WS_MAX_FRAME_BYTES: u64 = 1048576
+pub const WS_MAX_CLIENTS: u64 = 16
 const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 const WS_POLL_SLICE_MS: u64 = 25
 const WS_FRAME_TIMEOUT_MS: u64 = 300000
@@ -1162,421 +1163,431 @@ fn ws_run_agent_turn(
     }
 }
 
-fn ws_service_pending_http(
-    mut config: NativeConfig,
-    mut state: ServerSettingsState,
-    bound_port: u16,
-    extra_allow_origin: Option<str>,
-    move http_pool: NativeHttpPool,
-    mut mem_store: MemoryStore,
-    mem_path: str,
-    move mcp_reg: McpRegistry,
-    mut session_perms: Map<str, PermissionStore>,
-    mut claim_limiter: ClaimLimiter,
-    listener: view std.os.Fd,
-    sig_watcher: view std.sys.SignalWatcher,
-    mut shutdown_requested: bool,
-) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
-    let listener_raw_fd = raw_fd_of(listener)
-    let pool = move http_pool
-    let reg = move mcp_reg
-    while (std.os.term_poll(listener_raw_fd, std.os.POLLIN, 0) > 0) {
-        let http_fd = std.sys.Net.accept_nonblocking(listener) catch {
-            err => {
-                if (err.kind is .WouldBlock) {
-                    break
-                }
-                break
-            }
-        }
-        std.sys.Net.set_nonblocking(http_fd, true) catch {
-            err => {
-                std.sys.Stdio.eprintln("Failed to set client socket non-blocking: ${format_fs_error(err)}")
-                std.sys.Net.close_quiet(move http_fd)
-                continue
-            }
-        }
-        let (next_pool, next_mcp) = handle_client_connection(
-            mut config,
-            mut state,
-            bound_port,
-            extra_allow_origin,
-            move pool,
-            mut mem_store,
-            mem_path,
-            move reg,
-            mut session_perms,
-            mut claim_limiter,
-            listener,
-            http_fd,
-            sig_watcher,
-            mut shutdown_requested,
-            .Busy,
-        )
-        pool = next_pool
-        reg = next_mcp
-        std.sys.Net.shutdown_write(http_fd) catch {
-            err => {
-                if (!(err.kind is .BrokenPipe)) {
-                    std.sys.Stdio.eprintln("Client socket shutdown warning: ${format_fs_error(err)}")
-                }
-            }
-        }
-        std.sys.Net.close_quiet(move http_fd)
-        if (shutdown_requested) {
-            break
-        }
-    }
-    (pool, reg)
+pub struct WsClient {
+    raw_fd: i32
+    rx_buf: Vec<u8>
+    frag_active: bool
+    frag_opcode: u8
+    frag_payload: Vec<u8>
+    active_session: Option<NativeSession>
+    turn_seq: u64
 }
 
-fn ws_read_frame_serving_http(
-    mut config: NativeConfig,
-    mut state: ServerSettingsState,
-    bound_port: u16,
-    extra_allow_origin: Option<str>,
-    move http_pool: NativeHttpPool,
-    mut mem_store: MemoryStore,
-    mem_path: str,
-    move mcp_reg: McpRegistry,
-    mut session_perms: Map<str, PermissionStore>,
-    mut claim_limiter: ClaimLimiter,
-    listener: view std.os.Fd,
-    fd: view std.os.Fd,
-    mut rx_buf: Vec<u8>,
-    sig_watcher: view std.sys.SignalWatcher,
-    mut shutdown_requested: bool,
-    timeout_ms: u64,
-) -> (Result<WsFrame, str>, NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
-    let deadline_ns = std.sys.Clock.now() + timeout_ms * SERVER_NS_PER_MS
-    let raw_fd = raw_fd_of(fd)
-    let frag_active = false
-    let frag_opcode: u8 = WS_OP_TEXT
-    let frag_payload: Vec<u8> = []
-    let pool = move http_pool
-    let reg = move mcp_reg
+pub fn ws_client_new(raw_fd: i32) -> WsClient {
+    WsClient {
+        raw_fd,
+        rx_buf: [],
+        frag_active: false,
+        frag_opcode: WS_OP_TEXT,
+        frag_payload: [],
+        active_session: .None,
+        turn_seq: 0,
+    }
+}
 
+pub fn ws_close_raw_fd(raw_fd: i32) needs { std.sys.Net, std.sys.Stdio } {
+    if (raw_fd < 0) {
+        return
+    }
+    let fd = std.os.from_raw(raw_fd)
+    std.sys.Net.shutdown_write(fd) catch {
+        err => {
+            if (!(err.kind is .BrokenPipe)) {
+                std.sys.Stdio.eprintln("Client socket shutdown warning: ${format_fs_error(err)}")
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn ws_close_all_clients(mut clients: Vec<WsClient>) needs { std.sys.Net, std.sys.Stdio } {
+    let i: u64 = 0
+    while (i < clients.len()) {
+        ws_close_raw_fd(clients[i].raw_fd)
+        i += 1
+    }
+    clients = []
+}
+
+enum WsRecvChunk {
+    Data { bytes: std.bytes.Bytes, len: u64 }
+    WouldBlock
+    Closed
+}
+
+fn ws_raw_recv_upto(raw_fd: i32, max_bytes: u64) -> WsRecvChunk needs { std.sys.Net, std.os.Libc } {
+    let fd = std.os.from_raw(raw_fd)
+    let chunk = std.bytes.Bytes.new()
+    let outcome: WsRecvChunk = try {
+        let n = std.sys.Net.recv_upto(fd, mut chunk, max_bytes)?
+        if (n == 0) {
+            .Closed
+        } else {
+            .Data { bytes: chunk, len: n }
+        }
+    } catch {
+        err => {
+            if (err.kind is .WouldBlock) {
+                .WouldBlock
+            } else {
+                .Closed
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    outcome
+}
+
+fn ws_raw_send_bytes(raw_fd: i32, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let fd = std.os.from_raw(raw_fd)
+    let ok = ws_send_bytes(fd, data)
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+fn ws_raw_send_text(raw_fd: i32, text: str) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let frame = ws_encode_text(text)
+    ws_raw_send_bytes(raw_fd, frame.view_of())
+}
+
+fn ws_raw_send_close(raw_fd: i32, code: u16, reason: str) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let frame = ws_encode_close(code, reason)
+    let _ = ws_raw_send_bytes(raw_fd, frame.view_of())
+}
+
+fn ws_poll_and_drain_client(mut client: WsClient) -> Result<Vec<WsFrame>, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let p = std.os.term_poll(client.raw_fd, std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR, 0)
+    if (p < 0) {
+        return .Err("poll failed")
+    }
+    if (p > 0) {
+        let reads: u64 = 0
+        while (reads < 4) {
+            match (ws_raw_recv_upto(client.raw_fd, 16384)) {
+                .WouldBlock => { break }
+                .Closed => { return .Err("disconnected") }
+                .Data { bytes, len } => {
+                    if (client.rx_buf.len() + len > WS_MAX_FRAME_BYTES + 14) {
+                        ws_raw_send_close(client.raw_fd, 1009, "Frame too big.")
+                        return .Err("WebSocket frame exceeds maximum size.")
+                    }
+                    let bi: u64 = 0
+                    while (bi < len) {
+                        client.rx_buf.push(bytes.byte(bi))
+                        bi += 1
+                    }
+                    if (len < 16384) {
+                        break
+                    }
+                }
+            }
+            reads += 1
+        }
+    }
+
+    let ready: Vec<WsFrame> = []
     loop {
-        match (ws_decode_client_frame(rx_buf.view_of())) {
+        match (ws_decode_client_frame(client.rx_buf.view_of())) {
             .Err(msg) => {
-                ws_send_close(fd, 1002, msg)
-                return (.Err(msg), pool, reg)
+                ws_raw_send_close(client.raw_fd, 1002, msg)
+                return .Err(msg)
+            }
+            .Ok(.None) => {
+                break
             }
             .Ok(.Some((frame, consumed))) => {
-                ws_drop_prefix(mut rx_buf, consumed)
+                ws_drop_prefix(mut client.rx_buf, consumed)
                 if (frame.opcode == WS_OP_PING) {
                     let pong = ws_encode_pong(frame.payload.view_of())
-                    let _ = ws_send_bytes(fd, pong.view_of())
+                    if (!ws_raw_send_bytes(client.raw_fd, pong.view_of())) {
+                        return .Err("disconnected")
+                    }
                     continue
                 }
                 if (frame.opcode == WS_OP_PONG) {
                     continue
                 }
                 if (frame.opcode == WS_OP_CLOSE) {
-                    ws_send_close(fd, 1000, "")
-                    return (.Err("closed"), pool, reg)
+                    ws_raw_send_close(client.raw_fd, 1000, "")
+                    return .Err("closed")
                 }
                 if (frame.opcode == WS_OP_CONT) {
-                    if (!frag_active) {
-                        ws_send_close(fd, 1002, "Unexpected continuation frame.")
-                        return (.Err("Unexpected continuation frame."), pool, reg)
+                    if (!client.frag_active) {
+                        ws_raw_send_close(client.raw_fd, 1002, "Unexpected continuation frame.")
+                        return .Err("Unexpected continuation frame.")
                     }
-                    if (frag_payload.len() + frame.payload.len() > WS_MAX_FRAME_BYTES) {
-                        ws_send_close(fd, 1009, "Message too big.")
-                        return (.Err("WebSocket message exceeds maximum size."), pool, reg)
+                    if (client.frag_payload.len() + frame.payload.len() > WS_MAX_FRAME_BYTES) {
+                        ws_raw_send_close(client.raw_fd, 1009, "Message too big.")
+                        return .Err("WebSocket message exceeds maximum size.")
                     }
                     let i: u64 = 0
                     while (i < frame.payload.len()) {
-                        frag_payload.push(frame.payload[i])
+                        client.frag_payload.push(frame.payload[i])
                         i += 1
                     }
                     if (frame.fin) {
-                        return (.Ok(WsFrame { fin: true, opcode: frag_opcode, payload: frag_payload }), pool, reg)
+                        let assembled = WsFrame { fin: true, opcode: client.frag_opcode, payload: client.frag_payload }
+                        client.frag_active = false
+                        client.frag_opcode = WS_OP_TEXT
+                        client.frag_payload = []
+                        ready.push(assembled)
                     }
                     continue
                 }
                 if (!frame.fin) {
-                    frag_active = true
-                    frag_opcode = frame.opcode
-                    frag_payload = frame.payload
+                    client.frag_active = true
+                    client.frag_opcode = frame.opcode
+                    client.frag_payload = frame.payload
                     continue
                 }
-                return (.Ok(frame), pool, reg)
+                ready.push(frame)
             }
-            .Ok(.None) => {}
-        }
-
-        if (check_shutdown(sig_watcher, mut shutdown_requested)) {
-            ws_send_close(fd, 1001, "Server shutting down.")
-            return (.Err("shutdown"), pool, reg)
-        }
-
-        let (next_pool, next_reg) = ws_service_pending_http(
-            mut config,
-            mut state,
-            bound_port,
-            extra_allow_origin,
-            move pool,
-            mut mem_store,
-            mem_path,
-            move reg,
-            mut session_perms,
-            mut claim_limiter,
-            listener,
-            sig_watcher,
-            mut shutdown_requested,
-        )
-        pool = next_pool
-        reg = next_reg
-
-        if (check_shutdown(sig_watcher, mut shutdown_requested)) {
-            ws_send_close(fd, 1001, "Server shutting down.")
-            return (.Err("shutdown"), pool, reg)
-        }
-
-        let cur = std.sys.Clock.now()
-        if (cur >= deadline_ns) {
-            return (.Err("timeout"), pool, reg)
-        }
-        let rem_ms = remaining_ms_ceil(cur, deadline_ns)
-        let slice_ms = if (rem_ms > WS_POLL_SLICE_MS) { WS_POLL_SLICE_MS } else { rem_ms }
-        let p = std.os.term_poll(raw_fd, std.os.POLLIN, slice_ms.to_i32())
-        if (p < 0) {
-            if (check_shutdown(sig_watcher, mut shutdown_requested)) {
-                ws_send_close(fd, 1001, "Server shutting down.")
-                return (.Err("shutdown"), pool, reg)
-            }
-            return (.Err("poll failed"), pool, reg)
-        }
-        if (p == 0) {
-            continue
-        }
-        let chunk = std.bytes.Bytes.new()
-        let n = std.sys.Net.recv_upto(fd, mut chunk, 16384) catch {
-            err => {
-                if (err.kind is .WouldBlock) {
-                    continue
-                }
-                return (.Err("disconnected"), pool, reg)
-            }
-        }
-        if (n == 0) {
-            return (.Err("disconnected"), pool, reg)
-        }
-        if (rx_buf.len() + n > WS_MAX_FRAME_BYTES + 14) {
-            ws_send_close(fd, 1009, "Frame too big.")
-            return (.Err("WebSocket frame exceeds maximum size."), pool, reg)
-        }
-        let i: u64 = 0
-        while (i < n) {
-            rx_buf.push(chunk.byte(i))
-            i += 1
         }
     }
+    .Ok(ready)
 }
 
-pub fn handle_ws_connection(
-    mut config: NativeConfig,
-    mut state: ServerSettingsState,
-    bound_port: u16,
-    extra_allow_origin: Option<str>,
+fn ws_dispatch_client_text(
+    config: NativeConfig,
     move http_pool: NativeHttpPool,
     mut mem_store: MemoryStore,
     mem_path: str,
     move mcp_reg: McpRegistry,
     mut session_perms: Map<str, PermissionStore>,
-    mut claim_limiter: ClaimLimiter,
-    listener: view std.os.Fd,
-    client_fd: view std.os.Fd,
-    sec_websocket_key: str,
+    mut client: WsClient,
+    text: str,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
-    let upgrade_resp = ws_handshake_response(sec_websocket_key)
-    if (!server_send_all(client_fd, upgrade_resp)) {
-        return (http_pool, mcp_reg)
-    }
-
-    let rx_buf: Vec<u8> = []
-    let active_session: Option<NativeSession> = .None
-    let turn_seq: u64 = 0
+) -> (bool, NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let pool = move http_pool
     let reg = move mcp_reg
-
-    loop {
-        let (frame_res, next_pool, next_reg) = ws_read_frame_serving_http(
-            mut config,
-            mut state,
-            bound_port,
-            extra_allow_origin,
-            move pool,
-            mut mem_store,
-            mem_path,
-            move reg,
-            mut session_perms,
-            mut claim_limiter,
-            listener,
-            client_fd,
-            mut rx_buf,
-            sig_watcher,
-            mut shutdown_requested,
-            WS_FRAME_TIMEOUT_MS,
-        )
-        pool = next_pool
-        reg = next_reg
-        let frame = match (frame_res) {
-            .Ok(f) => f
-            .Err(_) => { break }
+    let parsed = match (ws_parse_client_frame(text)) {
+        .Ok(cf) => cf
+        .Err(msg) => {
+            let ok = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
+            return (ok, pool, reg)
         }
-        if (frame.opcode != WS_OP_TEXT) {
-            continue
-        }
-        let text = std.text.from_utf8_lossy(frame.payload.view_of())
-        let parsed = match (ws_parse_client_frame(text)) {
-            .Ok(cf) => cf
-            .Err(msg) => {
-                let _ = ws_send_text(client_fd, ws_error_frame_json(msg))
-                continue
+    }
+    match (parsed) {
+        .Hello { version, chat_id } => {
+            if (version != WS_PROTOCOL_VERSION) {
+                let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(ws_protocol_refusal(version)))
+                ws_raw_send_close(client.raw_fd, 1002, "Protocol version mismatch.")
+                return (false, pool, reg)
+            }
+            match (ws_resolve_or_create_session(config.sessions_dir, chat_id)) {
+                .Ok(s) => {
+                    let ready = ws_ready_frame_json(s, config)
+                    client.active_session = .Some(s)
+                    if (!ws_raw_send_text(client.raw_fd, ready)) {
+                        return (false, pool, reg)
+                    }
+                }
+                .Err(msg) => {
+                    let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
+                }
             }
         }
-        match (parsed) {
-            .Hello { version, chat_id } => {
-                if (version != WS_PROTOCOL_VERSION) {
-                    let _ = ws_send_text(client_fd, ws_error_frame_json(ws_protocol_refusal(version)))
-                    ws_send_close(client_fd, 1002, "Protocol version mismatch.")
-                    break
+        .ListSessions => {
+            match (session_list(config.sessions_dir)) {
+                .Ok(list_res) => {
+                    if (!ws_raw_send_text(client.raw_fd, ws_sessions_list_json(list_res.summaries.view_of()))) {
+                        return (false, pool, reg)
+                    }
                 }
-                match (ws_resolve_or_create_session(config.sessions_dir, chat_id)) {
+                .Err(msg) => {
+                    let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
+                }
+            }
+        }
+        .NewSession { id } => {
+            match (session_create(config.sessions_dir, id, wall_now_ms())) {
+                .Ok(s) => {
+                    let ready = ws_ready_frame_json(s, config)
+                    client.active_session = .Some(s)
+                    if (!ws_raw_send_text(client.raw_fd, ready)) {
+                        return (false, pool, reg)
+                    }
+                }
+                .Err(msg) => {
+                    let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
+                }
+            }
+        }
+        .SwitchSession { id } => {
+            match (session_load(config.sessions_dir, id)) {
+                .Ok(s) => {
+                    let ready = ws_ready_frame_json(s, config)
+                    client.active_session = .Some(s)
+                    if (!ws_raw_send_text(client.raw_fd, ready)) {
+                        return (false, pool, reg)
+                    }
+                }
+                .Err(msg) => {
+                    let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
+                }
+            }
+        }
+        .Command { text: cmd_text, .. } => {
+            let trimmed = cmd_text.trim()
+            if (trimmed == "/new") {
+                match (session_create(config.sessions_dir, .None, wall_now_ms())) {
                     .Ok(s) => {
                         let ready = ws_ready_frame_json(s, config)
-                        active_session = .Some(s)
-                        if (!ws_send_text(client_fd, ready)) {
+                        client.active_session = .Some(s)
+                        if (!ws_raw_send_text(client.raw_fd, ready)) {
+                            return (false, pool, reg)
+                        }
+                    }
+                    .Err(msg) => {
+                        let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
+                    }
+                }
+            } else if (trimmed == "/sessions") {
+                match (session_list(config.sessions_dir)) {
+                    .Ok(list_res) => {
+                        if (!ws_raw_send_text(client.raw_fd, ws_sessions_list_json(list_res.summaries.view_of()))) {
+                            return (false, pool, reg)
+                        }
+                    }
+                    .Err(msg) => {
+                        let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
+                    }
+                }
+            } else {
+                let _ = ws_raw_send_text(client.raw_fd, "{\"type\":\"command-result\",\"reply\":${std.json.encode("Unknown command: ${trimmed}")}}")
+            }
+        }
+        .Send { text: prompt, request_id } => {
+            let rid = match (request_id) {
+                .Some(r) => r
+                .None => ""
+            }
+            let trimmed = prompt.trim()
+            if (trimmed.is_empty()) {
+                let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, "Message text must not be empty."))
+                return (true, pool, reg)
+            }
+            let sess = match (client.active_session) {
+                .Some(s) => s.clone()
+                .None => {
+                    match (ws_resolve_or_create_session(config.sessions_dir, .None)) {
+                        .Ok(s) => s
+                        .Err(msg) => {
+                            let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, msg))
+                            return (true, pool, reg)
+                        }
+                    }
+                }
+            }
+            if (!ws_raw_send_text(client.raw_fd, ws_send_result_ok_json(rid, false))) {
+                return (false, pool, reg)
+            }
+            client.turn_seq += 1
+            let turn_id = "turn-${client.turn_seq}"
+            if (!ws_raw_send_text(client.raw_fd, ws_turn_start_json(turn_id, trimmed, request_id))) {
+                return (false, pool, reg)
+            }
+            let perm_store = get_session_perm_store(session_perms, sess.id)
+            let client_fd = std.os.from_raw(client.raw_fd)
+            let (next_sess, next_pool, next_reg, disconnected) = ws_run_agent_turn(
+                config,
+                move sess,
+                trimmed,
+                turn_id,
+                move pool,
+                mut mem_store,
+                mem_path,
+                move reg,
+                mut perm_store,
+                client_fd,
+                mut client.rx_buf,
+                sig_watcher,
+                mut shutdown_requested,
+            )
+            let _ = std.os.into_raw(move client_fd)
+            client.active_session = .Some(next_sess)
+            pool = next_pool
+            reg = next_reg
+            if (disconnected) {
+                return (false, pool, reg)
+            }
+        }
+        .Cancel => {}
+        .Control { .. } => {}
+        .Unknown { frame_type } => {
+            let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("Unsupported frame type: ${frame_type}."))
+        }
+    }
+    (true, pool, reg)
+}
+
+pub fn ws_service_all_clients(
+    config: NativeConfig,
+    move http_pool: NativeHttpPool,
+    mut mem_store: MemoryStore,
+    mem_path: str,
+    move mcp_reg: McpRegistry,
+    mut session_perms: Map<str, PermissionStore>,
+    move ws_clients: Vec<WsClient>,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> (NativeHttpPool, McpRegistry, Vec<WsClient>, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    let pool = move http_pool
+    let reg = move mcp_reg
+    let did_work = false
+    let kept: Vec<WsClient> = []
+
+    let i: u64 = 0
+    while (i < ws_clients.len()) {
+        let client = ws_clients[i].clone()
+        let keep = true
+        match (ws_poll_and_drain_client(mut client)) {
+            .Err(_) => {
+                did_work = true
+                ws_close_raw_fd(client.raw_fd)
+                keep = false
+            }
+            .Ok(frames) => {
+                if (frames.len() > 0) {
+                    did_work = true
+                }
+                let fi: u64 = 0
+                while (fi < frames.len()) {
+                    let frame = frames[fi]
+                    if (frame.opcode == WS_OP_TEXT) {
+                        let text = std.text.from_utf8_lossy(frame.payload.view_of())
+                        let (ok_open, next_pool, next_reg) = ws_dispatch_client_text(
+                            config,
+                            move pool,
+                            mut mem_store,
+                            mem_path,
+                            move reg,
+                            mut session_perms,
+                            mut client,
+                            text,
+                            sig_watcher,
+                            mut shutdown_requested,
+                        )
+                        pool = next_pool
+                        reg = next_reg
+                        if (!ok_open) {
+                            keep = false
                             break
                         }
                     }
-                    .Err(msg) => {
-                        let _ = ws_send_text(client_fd, ws_error_frame_json(msg))
-                    }
+                    fi += 1
                 }
-            }
-            .ListSessions => {
-                match (session_list(config.sessions_dir)) {
-                    .Ok(list_res) => {
-                        let _ = ws_send_text(client_fd, ws_sessions_list_json(list_res.summaries.view_of()))
-                    }
-                    .Err(msg) => {
-                        let _ = ws_send_text(client_fd, ws_error_frame_json(msg))
-                    }
+                if (!keep) {
+                    ws_close_raw_fd(client.raw_fd)
                 }
-            }
-            .NewSession { id } => {
-                match (session_create(config.sessions_dir, id, wall_now_ms())) {
-                    .Ok(s) => {
-                        let ready = ws_ready_frame_json(s, config)
-                        active_session = .Some(s)
-                        let _ = ws_send_text(client_fd, ready)
-                    }
-                    .Err(msg) => {
-                        let _ = ws_send_text(client_fd, ws_error_frame_json(msg))
-                    }
-                }
-            }
-            .SwitchSession { id } => {
-                match (session_load(config.sessions_dir, id)) {
-                    .Ok(s) => {
-                        let ready = ws_ready_frame_json(s, config)
-                        active_session = .Some(s)
-                        let _ = ws_send_text(client_fd, ready)
-                    }
-                    .Err(msg) => {
-                        let _ = ws_send_text(client_fd, ws_error_frame_json(msg))
-                    }
-                }
-            }
-            .Command { text: cmd_text, .. } => {
-                let trimmed = cmd_text.trim()
-                if (trimmed == "/new") {
-                    match (session_create(config.sessions_dir, .None, wall_now_ms())) {
-                        .Ok(s) => {
-                            let ready = ws_ready_frame_json(s, config)
-                            active_session = .Some(s)
-                            let _ = ws_send_text(client_fd, ready)
-                        }
-                        .Err(msg) => {
-                            let _ = ws_send_text(client_fd, ws_error_frame_json(msg))
-                        }
-                    }
-                } else if (trimmed == "/sessions") {
-                    match (session_list(config.sessions_dir)) {
-                        .Ok(list_res) => {
-                            let _ = ws_send_text(client_fd, ws_sessions_list_json(list_res.summaries.view_of()))
-                        }
-                        .Err(msg) => {
-                            let _ = ws_send_text(client_fd, ws_error_frame_json(msg))
-                        }
-                    }
-                } else {
-                    let _ = ws_send_text(client_fd, "{\"type\":\"command-result\",\"reply\":${std.json.encode("Unknown command: ${trimmed}")}}")
-                }
-            }
-            .Send { text: prompt, request_id } => {
-                let rid = match (request_id) {
-                    .Some(r) => r
-                    .None => ""
-                }
-                let trimmed = prompt.trim()
-                if (trimmed.is_empty()) {
-                    let _ = ws_send_text(client_fd, ws_send_result_err_json(rid, "Message text must not be empty."))
-                    continue
-                }
-                let sess = match (active_session) {
-                    .Some(s) => s.clone()
-                    .None => {
-                        match (ws_resolve_or_create_session(config.sessions_dir, .None)) {
-                            .Ok(s) => s
-                            .Err(msg) => {
-                                let _ = ws_send_text(client_fd, ws_send_result_err_json(rid, msg))
-                                continue
-                            }
-                        }
-                    }
-                }
-                if (!ws_send_text(client_fd, ws_send_result_ok_json(rid, false))) {
-                    break
-                }
-                turn_seq += 1
-                let turn_id = "turn-${turn_seq}"
-                let _ = ws_send_text(client_fd, ws_turn_start_json(turn_id, trimmed, request_id))
-                let perm_store = get_session_perm_store(session_perms, sess.id)
-                let (next_sess, next_pool, next_reg, disconnected) = ws_run_agent_turn(
-                    config,
-                    move sess,
-                    trimmed,
-                    turn_id,
-                    move pool,
-                    mut mem_store,
-                    mem_path,
-                    move reg,
-                    mut perm_store,
-                    client_fd,
-                    mut rx_buf,
-                    sig_watcher,
-                    mut shutdown_requested,
-                )
-                active_session = .Some(next_sess)
-                pool = next_pool
-                reg = next_reg
-                if (disconnected) {
-                    break
-                }
-            }
-            .Cancel => {}
-            .Control { .. } => {}
-            .Unknown { frame_type } => {
-                let _ = ws_send_text(client_fd, ws_error_frame_json("Unsupported frame type: ${frame_type}."))
             }
         }
+        if (keep) {
+            kept.push(move client)
+        }
+        i += 1
     }
 
-    (pool, reg)
+    (pool, reg, kept, did_work)
 }

@@ -2514,12 +2514,12 @@ priv fn handle_post_session_message(
 }
 
 @derive(Copy)
-pub enum WsUpgradePolicy {
-    Allow
-    Busy
+pub enum HandleClientOutcome {
+    HttpDone
+    WsUpgraded
 }
 
-fn handle_client_connection(
+priv fn handle_client_connection(
     mut config: NativeConfig,
     mut state: ServerSettingsState,
     bound_port: u16,
@@ -2534,20 +2534,20 @@ fn handle_client_connection(
     client_fd: view std.os.Fd,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-    ws_policy: WsUpgradePolicy,
-) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    ws_can_accept: bool,
+) -> (NativeHttpPool, McpRegistry, HandleClientOutcome) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let req = match (read_http_request(client_fd, sig_watcher, mut shutdown_requested)) {
         .Ok(r) => r
         .Err(err) => {
             let _ = server_send_all(client_fd, format_json_error(err.status, err.reason, err.message, .None))
-            return (http_pool, mcp_reg)
+            return (http_pool, mcp_reg, .HttpDone)
         }
     }
     let allow_origin = match (validate_request_security_for_mode(req, bound_port, extra_allow_origin, state.allow_lan)) {
         .Ok(o) => o
         .Err(err) => {
             let _ = server_send_all(client_fd, format_json_error(err.status, err.reason, err.message, .None))
-            return (http_pool, mcp_reg)
+            return (http_pool, mcp_reg, .HttpDone)
         }
     }
 
@@ -2569,7 +2569,7 @@ fn handle_client_connection(
                 let body = "{\"error\":\"Authentication required. Provide a valid token query parameter or Authorization: Bearer <token>.\"}"
                 let extra = "WWW-Authenticate: Bearer\r\n"
                 let _ = server_send_all(client_fd, format_http_response(401, "Unauthorized", "application/json; charset=utf-8", body, allow_origin, extra))
-                return (http_pool, mcp_reg)
+                return (http_pool, mcp_reg, .HttpDone)
             }
         }
     }
@@ -2590,11 +2590,76 @@ fn handle_client_connection(
                 let body = "{\"error\":\"Authentication required. Provide Authorization: Bearer <token> or pair a device.\"}"
                 let extra = "WWW-Authenticate: Bearer\r\n"
                 let _ = server_send_all(client_fd, format_http_response(401, "Unauthorized", "application/json; charset=utf-8", body, allow_origin, extra))
-                return (http_pool, mcp_reg)
+                return (http_pool, mcp_reg, .HttpDone)
             }
         }
     }
 
+    if (route is .WebSocket) {
+        let upgrade_opt: Option<str> = try { .Some(req.headers.get_str("upgrade")?) } catch { std.NotFound { .. } => .None }
+        let conn_opt: Option<str> = try { .Some(req.headers.get_str("connection")?) } catch { std.NotFound { .. } => .None }
+        let ws_ver_opt: Option<str> = try { .Some(req.headers.get_str("sec-websocket-version")?) } catch { std.NotFound { .. } => .None }
+        let ws_key_opt: Option<str> = try { .Some(req.headers.get_str("sec-websocket-key")?) } catch { std.NotFound { .. } => .None }
+        let upgrade_hdr = match (upgrade_opt) { .Some(v) => ascii_lower_str(v.trim()), .None => "" }
+        let conn_hdr = match (conn_opt) { .Some(v) => ascii_lower_str(v.trim()), .None => "" }
+        let ws_ver = match (ws_ver_opt) { .Some(v) => v.trim(), .None => "" }
+        let ws_key = match (ws_key_opt) { .Some(v) => v.trim(), .None => "" }
+        if (upgrade_hdr != "websocket" || !conn_hdr.contains("upgrade") || ws_ver != "13" || ws_key.is_empty()) {
+            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid WebSocket upgrade headers.", allow_origin))
+            return (http_pool, mcp_reg, .HttpDone)
+        }
+        if (!ws_can_accept) {
+            let _ = server_send_all(client_fd, format_json_error(503, "Service Unavailable", "WebSocket client limit reached.", allow_origin))
+            return (http_pool, mcp_reg, .HttpDone)
+        }
+        let upgrade_resp = ws_handshake_response(ws_key)
+        if (!server_send_all(client_fd, upgrade_resp)) {
+            return (http_pool, mcp_reg, .HttpDone)
+        }
+        return (http_pool, mcp_reg, .WsUpgraded)
+    }
+
+    let (next_pool, next_mcp) = handle_http_route(
+        mut config,
+        mut state,
+        bound_port,
+        extra_allow_origin,
+        route,
+        req,
+        allow_origin,
+        move http_pool,
+        mut mem_store,
+        mem_path,
+        move mcp_reg,
+        mut session_perms,
+        mut claim_limiter,
+        listener,
+        client_fd,
+        sig_watcher,
+        mut shutdown_requested,
+    )
+    (next_pool, next_mcp, .HttpDone)
+}
+
+fn handle_http_route(
+    mut config: NativeConfig,
+    mut state: ServerSettingsState,
+    bound_port: u16,
+    extra_allow_origin: Option<str>,
+    route: ServerRoute,
+    req: HttpRequest,
+    allow_origin: Option<str>,
+    move http_pool: NativeHttpPool,
+    mut mem_store: MemoryStore,
+    mem_path: str,
+    move mcp_reg: McpRegistry,
+    mut session_perms: Map<str, PermissionStore>,
+    mut claim_limiter: ClaimLimiter,
+    listener: view std.os.Fd,
+    client_fd: view std.os.Fd,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     match (route) {
         .WebUi => {
             let extra = "Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'\r\n"
@@ -3968,39 +4033,7 @@ fn handle_client_connection(
             (http_pool, mcp_reg)
         }
         .WebSocket => {
-            let upgrade_opt: Option<str> = try { .Some(req.headers.get_str("upgrade")?) } catch { std.NotFound { .. } => .None }
-            let conn_opt: Option<str> = try { .Some(req.headers.get_str("connection")?) } catch { std.NotFound { .. } => .None }
-            let ws_ver_opt: Option<str> = try { .Some(req.headers.get_str("sec-websocket-version")?) } catch { std.NotFound { .. } => .None }
-            let ws_key_opt: Option<str> = try { .Some(req.headers.get_str("sec-websocket-key")?) } catch { std.NotFound { .. } => .None }
-            let upgrade_hdr = match (upgrade_opt) { .Some(v) => ascii_lower_str(v.trim()), .None => "" }
-            let conn_hdr = match (conn_opt) { .Some(v) => ascii_lower_str(v.trim()), .None => "" }
-            let ws_ver = match (ws_ver_opt) { .Some(v) => v.trim(), .None => "" }
-            let ws_key = match (ws_key_opt) { .Some(v) => v.trim(), .None => "" }
-            if (upgrade_hdr != "websocket" || !conn_hdr.contains("upgrade") || ws_ver != "13" || ws_key.is_empty()) {
-                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid WebSocket upgrade headers.", allow_origin))
-                return (http_pool, mcp_reg)
-            }
-            if (ws_policy is .Busy) {
-                let _ = server_send_all(client_fd, format_json_error(503, "Service Unavailable", "WebSocket busy.", allow_origin))
-                return (http_pool, mcp_reg)
-            }
-            handle_ws_connection(
-                mut config,
-                mut state,
-                bound_port,
-                extra_allow_origin,
-                move http_pool,
-                mut mem_store,
-                mem_path,
-                move mcp_reg,
-                mut session_perms,
-                mut claim_limiter,
-                listener,
-                client_fd,
-                ws_key,
-                sig_watcher,
-                mut shutdown_requested,
-            )
+            (http_pool, mcp_reg)
         }
         .MethodNotAllowed { allowed } => {
             let extra = "Allow: ${allowed}\r\n"
@@ -4382,6 +4415,8 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
     defer native_http_pool_close(move http_pool)
     let session_perms = Map.new<str, PermissionStore>()
     let claim_limiter = new_claim_limiter()
+    let ws_clients: Vec<WsClient> = []
+    defer ws_close_all_clients(mut ws_clients)
 
     let display_host = display_host_for_url(opts.host)
     std.sys.Stdio.write_out("Milo Blood API listening on http://${display_host}:${actual_port}\n") catch {
@@ -4415,7 +4450,27 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
                         last_routine_check_ms = now_ms
                         http_pool = check_and_run_due_routine(live_config, now_ms, move http_pool)
                     }
-                    let _p = std.os.term_poll(listener_raw_fd, std.os.POLLIN, 100)
+                    let (next_pool, next_mcp, next_clients, did_ws_work) = ws_service_all_clients(
+                        live_config,
+                        move http_pool,
+                        mut mem_store,
+                        mem_path,
+                        move mcp_reg,
+                        mut session_perms,
+                        move ws_clients,
+                        sig_watcher,
+                        mut shutdown_requested,
+                    )
+                    http_pool = next_pool
+                    mcp_reg = next_mcp
+                    ws_clients = next_clients
+                    if (shutdown_requested) {
+                        break
+                    }
+                    if (!did_ws_work) {
+                        let poll_ms: i32 = if (ws_clients.len() > 0) { 25 } else { 200 }
+                        let _p = std.os.term_poll(listener_raw_fd, std.os.POLLIN, poll_ms)
+                    }
                     continue
                 }
                 continue
@@ -4428,7 +4483,8 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
                 continue
             }
         }
-        let (next_pool, next_mcp) = handle_client_connection(
+        let can_ws = ws_clients.len() < WS_MAX_CLIENTS
+        let (next_pool, next_mcp, outcome) = handle_client_connection(
             mut live_config,
             mut live_state,
             actual_port,
@@ -4443,18 +4499,42 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             client_fd,
             sig_watcher,
             mut shutdown_requested,
-            .Allow,
+            can_ws,
         )
         http_pool = next_pool
         mcp_reg = next_mcp
-        std.sys.Net.shutdown_write(client_fd) catch {
-            err => {
-                if (!(err.kind is .BrokenPipe)) {
-                    std.sys.Stdio.eprintln("Client socket shutdown warning: ${format_fs_error(err)}")
+        match (outcome) {
+            .WsUpgraded => {
+                let raw = std.os.into_raw(move client_fd)
+                ws_clients.push(ws_client_new(raw))
+            }
+            .HttpDone => {
+                std.sys.Net.shutdown_write(client_fd) catch {
+                    err => {
+                        if (!(err.kind is .BrokenPipe)) {
+                            std.sys.Stdio.eprintln("Client socket shutdown warning: ${format_fs_error(err)}")
+                        }
+                    }
                 }
+                std.sys.Net.close_quiet(move client_fd)
             }
         }
-        std.sys.Net.close_quiet(move client_fd)
+        if (ws_clients.len() > 0 && !shutdown_requested) {
+            let (next_pool2, next_mcp2, next_clients2, _did_ws_work) = ws_service_all_clients(
+                live_config,
+                move http_pool,
+                mut mem_store,
+                mem_path,
+                move mcp_reg,
+                mut session_perms,
+                move ws_clients,
+                sig_watcher,
+                mut shutdown_requested,
+            )
+            http_pool = next_pool2
+            mcp_reg = next_mcp2
+            ws_clients = next_clients2
+        }
         if (shutdown_requested) {
             break
         }

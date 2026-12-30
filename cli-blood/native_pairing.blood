@@ -646,6 +646,297 @@ pub fn is_non_loopback_host(host: str) -> bool {
     lower == "0.0.0.0" || lower == "::"
 }
 
+fn parse_ipv4_octets(host: str) -> Option<(u64, u64, u64, u64)> {
+    let parts = host.trim().split(".")
+    if (parts.len() != 4) {
+        return .None
+    }
+    let octets: Vec<u64> = []
+    let i: u64 = 0
+    while (i < 4) {
+        let p = parts[i]
+        if (p.is_empty() || p.len() > 3) {
+            return .None
+        }
+        let val: u64 = 0
+        let j: u64 = 0
+        while (j < p.len()) {
+            let b = p.byte(j)
+            if (b < '0' || b > '9') {
+                return .None
+            }
+            val = val * 10 + (b - '0').to_u64()
+            j += 1
+        }
+        if (val > 255) {
+            return .None
+        }
+        octets.push(val)
+        i += 1
+    }
+    .Some((octets[0], octets[1], octets[2], octets[3]))
+}
+
+pub fn is_tailnet_ipv4(host: str) -> bool {
+    match (parse_ipv4_octets(host)) {
+        .Some((a, b, _, _)) => a == 100 && b >= 64 && b <= 127
+        .None => false
+    }
+}
+
+pub fn is_rfc1918_ipv4(host: str) -> bool {
+    match (parse_ipv4_octets(host)) {
+        .Some((a, b, _, _)) => a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168)
+        .None => false
+    }
+}
+
+pub fn prefer_tailnet_hosts(hosts: [str]) -> Vec<str> {
+    let tailnet: Vec<str> = []
+    let lan: Vec<str> = []
+    let other: Vec<str> = []
+    let i: u64 = 0
+    while (i < hosts.len()) {
+        let h = hosts[i].trim()
+        if (!h.is_empty() && !is_loopback_host(h)) {
+            if (is_tailnet_ipv4(h)) {
+                tailnet.push(h.clone())
+            } else if (is_rfc1918_ipv4(h)) {
+                lan.push(h.clone())
+            } else {
+                other.push(h.clone())
+            }
+        }
+        i += 1
+    }
+    let out: Vec<str> = []
+    i = 0
+    while (i < tailnet.len()) { out.push(tailnet[i].clone()); i += 1 }
+    i = 0
+    while (i < lan.len()) { out.push(lan[i].clone()); i += 1 }
+    i = 0
+    while (i < other.len()) { out.push(other[i].clone()); i += 1 }
+    out
+}
+
+pub fn parse_web_pair_config_yaml(raw: str) -> (Option<str>, u64) {
+    let host: Option<str> = .None
+    let port: u64 = 7717
+    let in_web = false
+    let web_indent: u64 = 0
+    let lines = raw.split("\n")
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let line_no = i + 1
+        let no_comment = mc_yaml_strip_comment(lines[i])
+        let trimmed = no_comment.trim()
+        if (!trimmed.is_empty()) {
+            let indent = match (mc_yaml_count_indent(no_comment, line_no)) {
+                .Ok(v) => v
+                .Err(_) => {
+                    i += 1
+                    continue
+                }
+            }
+            if (indent == 0) {
+                match (mc_yaml_split_kv(trimmed, line_no)) {
+                    .Ok((k, _)) => {
+                        in_web = k == "web"
+                        web_indent = 0
+                    }
+                    .Err(_) => {
+                        in_web = false
+                    }
+                }
+            } else if (in_web) {
+                if (web_indent == 0) {
+                    web_indent = indent
+                }
+                if (indent == web_indent) {
+                    match (mc_yaml_split_kv(trimmed, line_no)) {
+                        .Ok((k, v_raw)) => {
+                            if (k == "host") {
+                                match (mc_yaml_parse_scalar(v_raw, line_no)) {
+                                    .Ok(.Some(s)) => {
+                                        let st = s.trim()
+                                        if (!st.is_empty()) {
+                                            host = .Some(st)
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            } else if (k == "port") {
+                                match (mc_yaml_parse_scalar(v_raw, line_no)) {
+                                    .Ok(.Some(s)) => {
+                                        let st = s.trim()
+                                        if (!st.is_empty() && st.len() <= 5) {
+                                            let parsed: u64 = 0
+                                            let all_digits = true
+                                            let di: u64 = 0
+                                            while (di < st.len()) {
+                                                let b = st.byte(di)
+                                                if (b >= '0' && b <= '9') {
+                                                    parsed = parsed * 10 + (b - '0').to_u64()
+                                                } else {
+                                                    all_digits = false
+                                                    break
+                                                }
+                                                di += 1
+                                            }
+                                            if (all_digits && parsed > 0 && parsed <= 65535) {
+                                                port = parsed
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    (host, port)
+}
+
+pub fn read_web_pair_config(milo_home: str) -> (Option<str>, u64) needs { std.sys.Fs } {
+    let path = "${milo_home}/config.yml"
+    let raw = match (read_optional_regular_text(path, MAX_AUTH_FILE_BYTES)) {
+        .Ok(.Some(text)) => text
+        _ => { return (.None, 7717) }
+    }
+    parse_web_pair_config_yaml(raw)
+}
+
+fn push_unique_ipv4(mut out: Vec<str>, candidate: str) {
+    let c = candidate.trim()
+    if (c.is_empty() || is_loopback_host(c)) {
+        return
+    }
+    match (parse_ipv4_octets(c)) {
+        .Some(_) => {}
+        .None => { return }
+    }
+    let i: u64 = 0
+    while (i < out.len()) {
+        if (out[i] == c) {
+            return
+        }
+        i += 1
+    }
+    out.push(c.clone())
+}
+
+pub fn detect_reachable_ipv4_hosts() -> Vec<str> needs { std.sys.Process } {
+    let found: Vec<str> = []
+
+    // Primary: `ip -4 -o addr show scope global`
+    let ip_cmd = std.sys.command("ip")
+    ip_cmd.args = ["-4", "-o", "addr", "show", "scope", "global"]
+    ip_cmd.stdout = .Capture
+    ip_cmd.stderr = .Capture
+    ip_cmd.timeout_ns = 3000 * 1000000
+    let ip_out = std.sys.Process.run(ip_cmd) catch {
+        std.sys.Nonzero { output } => output
+        std.sys.IoError { .. } => std.sys.Output {
+            status: .Code { code: 1 },
+            stdout: "",
+            stderr: "",
+        }
+    }
+    if (!ip_out.stdout.is_empty()) {
+        let lines = ip_out.stdout.split("\n")
+        let i: u64 = 0
+        while (i < lines.len()) {
+            let parts = lines[i].trim().split(" ")
+            let j: u64 = 0
+            while (j + 1 < parts.len()) {
+                if (parts[j] == "inet") {
+                    let addr_part = parts[j + 1]
+                    let ip_only = match (addr_part.find("/") catch { std.NotFound { .. } => addr_part.len() }) {
+                        idx => addr_part[0..idx]
+                    }
+                    push_unique_ipv4(mut found, ip_only)
+                    break
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+
+    // Fallback: `hostname -I`
+    if (found.len() == 0) {
+        let hn_cmd = std.sys.command("hostname")
+        hn_cmd.args = ["-I"]
+        hn_cmd.stdout = .Capture
+        hn_cmd.stderr = .Capture
+        hn_cmd.timeout_ns = 3000 * 1000000
+        let hn_out = std.sys.Process.run(hn_cmd) catch {
+            std.sys.Nonzero { output } => output
+            std.sys.IoError { .. } => std.sys.Output {
+                status: .Code { code: 1 },
+                stdout: "",
+                stderr: "",
+            }
+        }
+        if (!hn_out.stdout.is_empty()) {
+            let tokens = hn_out.stdout.trim().split(" ")
+            let i: u64 = 0
+            while (i < tokens.len()) {
+                push_unique_ipv4(mut found, tokens[i])
+                i += 1
+            }
+        }
+    }
+
+    prefer_tailnet_hosts(found.view_of())
+}
+
+pub fn resolve_pair_hosts(configured_host: Option<str>) -> Vec<str> needs { std.sys.Process } {
+    match (configured_host) {
+        .Some(h) => {
+            let trimmed = h.trim()
+            if (!trimmed.is_empty() && !is_non_loopback_host(trimmed)) {
+                return [trimmed.clone()]
+            }
+        }
+        .None => {}
+    }
+    detect_reachable_ipv4_hosts()
+}
+
+fn format_host_with_port(host: str, port: u64) -> str {
+    if (host.contains(":")) {
+        "[${host}]:${port}"
+    } else {
+        "${host}:${port}"
+    }
+}
+
+pub fn describe_pair_addresses(hosts: [str], port: u64) -> str {
+    if (hosts.len() == 0) {
+        return "(no address of its own) · port ${port}"
+    }
+    let out = format_host_with_port(hosts[0], port)
+    if (hosts.len() > 1) {
+        out.push("   (also ")
+        let i: u64 = 1
+        while (i < hosts.len()) {
+            if (i > 1) {
+                out.push(", ")
+            }
+            out.push(format_host_with_port(hosts[i], port))
+            i += 1
+        }
+        out.push(")")
+    }
+    out
+}
+
 pub fn is_lan_host_header_valid(host_header: str) -> bool {
     let trimmed = host_header.trim()
     if (trimmed.is_empty() || has_control_or_nul(trimmed) || has_whitespace(trimmed)) {
