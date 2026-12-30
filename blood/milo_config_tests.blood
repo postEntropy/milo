@@ -210,3 +210,38 @@ test "builds system prompt and loads workspace AGENTS.md or CLAUDE.md rules" {
         assert read_workspace_rules("/ws-bin") is .Err(_)
     }
 }
+
+test "parses nested permissions.mode from YAML and JSON and resolves to Yolo" {
+    let yaml = "provider: ollama\nmodel: qwen2.5\npermissions:\n  mode: yolo\n  allow: []\n  deny: []\n  jevThreshold: 0.35\n"
+    let .Ok(parsed_yaml) = parse_milo_config(yaml) else { assert false }
+    assert parsed_yaml.permission_mode == .Some("yolo")
+    assert parsed_yaml.had_permissions_block
+    assert parsed_yaml.permissions_extra_yaml_lines.len() == 3
+
+    let r_yaml = resolve_milo_config_from_parsed(parsed_yaml, .None, .None, Map.new<str, str>(), Map.new<str, str>())
+    let .Ok { config: c_yaml, .. } = r_yaml else { assert false }
+    assert c_yaml.permission_mode is .Yolo
+
+    // Nested permissions.mode overrides top-level permissionMode fallback.
+    let json = "{\"provider\":\"ollama\",\"model\":\"qwen2.5\",\"permissionMode\":\"ask\",\"permissions\":{\"mode\":\"yolo\",\"allow\":[],\"deny\":[],\"jevThreshold\":0.35}}"
+    let .Ok(parsed_json) = parse_milo_config(json) else { assert false }
+    assert parsed_json.permission_mode == .Some("yolo")
+    assert parsed_json.had_permissions_block
+    assert parsed_json.permissions_extra_json_fields.len() == 3
+
+    let r_json = resolve_milo_config_from_parsed(parsed_json, .None, .None, Map.new<str, str>(), Map.new<str, str>())
+    let .Ok { config: c_json, .. } = r_json else { assert false }
+    assert c_json.permission_mode is .Yolo
+
+    // Round-trip save preserves allow, deny, and jevThreshold in YAML.
+    provide { std.sys.MemFs } {
+        let dir = "/milo-test-nested-perms"
+        assert save_parsed_config(dir, parsed_yaml) is .Ok(())
+        let .Ok(.Some(saved_text)) = mc_read_optional_file("${dir}/config.yml", MILO_MAX_CONFIG_BYTES) else { assert false }
+        assert saved_text.contains("permissions:")
+        assert saved_text.contains("mode: \"yolo\"")
+        assert saved_text.contains("allow: []")
+        assert saved_text.contains("deny: []")
+        assert saved_text.contains("jevThreshold: 0.35")
+    }
+}

@@ -118,6 +118,7 @@ test "lists shows and deletes Sessions via history command" {
             updated_at: 2000,
             version: 1,
             messages: [user_message("Hello")],
+            extra_json_fields: Map.new<str, str>(),
         }
         assert session_save(dir, sess) is .Ok(_)
 

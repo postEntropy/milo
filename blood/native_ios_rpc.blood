@@ -1,0 +1,2177 @@
+namespace milo_blood
+
+const IOS_RPC_DEFAULT_PALETTE: str = "peach"
+const IOS_RPC_PEEK_LIMIT: u64 = 12
+const IOS_RPC_PEEK_TEXT_LIMIT: u64 = 240
+
+pub fn is_ios_user_agent(headers: Map<str, str>) -> bool {
+    let ua = headers.get_str("user-agent") catch {
+        std.NotFound { .. } => { return false }
+    }
+    ua.contains("Milo/") || ua.contains("CFNetwork") || ua.contains("Darwin")
+}
+
+pub fn is_ios_crew_list_body(body: str) -> bool {
+    let trimmed = body.trim()
+    if (trimmed.is_empty() || trimmed == "{}") {
+        return true
+    }
+    let compacted = match (compact_json(trimmed)) {
+        .Ok(c) => c
+        .Err(_) => { return false }
+    }
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return false }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return false }
+    }
+    let name_opt = cur.opt_str("name") catch {
+        std.json.Bad { .. } => { return false }
+    }
+    match (name_opt) {
+        .Some(n) => n.trim().is_empty()
+        .None => true
+    }
+}
+
+pub fn ios_session_label(summary: NativeSessionSummary) -> str {
+    match (summary.title) {
+        .Some(t) if !t.trim().is_empty() => t.trim().clone()
+        _ => {
+            let p = summary.preview.trim()
+            if (!p.is_empty()) {
+                p.clone()
+            } else {
+                "New Session"
+            }
+        }
+    }
+}
+
+pub fn format_ios_sessions_array_json(summaries: [NativeSessionSummary]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while (i < summaries.len()) {
+        if (i > 0) {
+            out.push(",")
+        }
+        let s = summaries[i]
+        let label = ios_session_label(s)
+        let title_prefix = match (s.title) {
+            .Some(t) => t.clone()
+            .None => ""
+        }
+        let search_text = ascii_lower_str("${title_prefix} ${s.preview} ${s.id}")
+        out.push("{\"id\":${std.json.encode(s.id)}")
+        match (s.title) {
+            .Some(t) => { out.push(",\"title\":${std.json.encode(t)}") }
+            .None => { out.push(",\"title\":null") }
+        }
+        out.push(",\"createdAt\":${s.created_at}")
+        out.push(",\"updatedAt\":${s.updated_at}")
+        out.push(",\"messageCount\":${s.message_count}")
+        out.push(",\"preview\":${std.json.encode(s.preview)}")
+        out.push(",\"label\":${std.json.encode(label)}")
+        out.push(",\"work\":false")
+        out.push(",\"workInline\":false")
+        out.push(",\"searchText\":${std.json.encode(search_text)}}")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn ios_clip_text(raw: str, max_len: u64) -> str {
+    let trimmed = raw.trim()
+    if (trimmed.len() <= max_len) {
+        return trimmed.clone()
+    }
+    let end = max_len
+    while (end > 0 && (trimmed.byte(end) & 192) == 128) {
+        end -= 1
+    }
+    trimmed[0..end].clone()
+}
+
+pub fn format_ios_session_peek_json(session: NativeSession) -> str {
+    let lines: Vec<(str, str)> = []
+    let i: u64 = 0
+    while (i < session.messages.len()) {
+        let msg = session.messages[i]
+        i += 1
+        if (msg.role == "user" || msg.role == "assistant") {
+            let text = ios_clip_text(msg.content, IOS_RPC_PEEK_TEXT_LIMIT)
+            if (text.is_empty()) {
+                continue
+            }
+            let who = if (msg.role == "user") { "you" } else { "milo" }
+            lines.push((who, text))
+        }
+    }
+    let start: u64 = if (lines.len() > IOS_RPC_PEEK_LIMIT) {
+        lines.len() - IOS_RPC_PEEK_LIMIT
+    } else {
+        0
+    }
+    let out = "["
+    let j = start
+    while (j < lines.len()) {
+        if (j > start) {
+            out.push(",")
+        }
+        let (who, text) = lines[j]
+        out.push("{\"who\":${std.json.encode(who)},\"text\":${std.json.encode(text)}}")
+        j += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn ios_bind_session(sessions_dir: str, chat_id: str, session_id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let trimmed_chat = chat_id.trim()
+    if (trimmed_chat.is_empty() || has_control_or_nul(trimmed_chat)) {
+        return .Ok(())
+    }
+    let bindings = gateway_load_bindings(sessions_dir)?
+    let key = gateway_binding_key("web", trimmed_chat)
+    let _ = bindings.insert(key, session_id.clone())
+    gateway_save_bindings(sessions_dir, bindings)
+}
+
+pub fn ios_resolve_bound_session_id(sessions_dir: str, chat_id: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed_chat = chat_id.trim()
+    if (trimmed_chat.is_empty()) {
+        return .None
+    }
+    let bindings = match (gateway_load_bindings(sessions_dir)) {
+        .Ok(b) => b
+        .Err(_) => { return .None }
+    }
+    let key = gateway_binding_key("web", trimmed_chat)
+    match (sa_map_get_str(bindings, key)) {
+        .Some(sid) if is_valid_session_id(sid) => .Some(sid)
+        _ => .None
+    }
+}
+
+pub fn format_ios_providers_array_json(milo_home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    format_ios_providers_array_json_with_active(milo_home, "")
+}
+
+pub fn format_ios_providers_array_json_with_active(milo_home: str, active_provider: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let parsed = match (load_parsed_config_or_empty(milo_home)) {
+        .Ok(p) => p
+        .Err(_) => empty_milo_parsed_config()
+    }
+    let (providers_keys, _, _, _) = ios_collect_resolved_auth(milo_home, parsed)
+    let chatgpt_signed_in = match (load_chatgpt_auth_from_home(milo_home)) {
+        .Ok(st) => st.active is .Some(_)
+        .Err(_) => false
+    }
+    let seen = Set.new<str>()
+    let out = "["
+    let first = true
+
+    let pids = preset_ids()
+    let i: u64 = 0
+    while (i < pids.len()) {
+        let pid = pids[i]
+        i += 1
+        if (find_milo_preset(pid) is .Some(preset)) {
+            seen.insert(pid.clone())
+            let entry_opt = sa_map_get_provider(parsed.providers, pid)
+            let name = match (entry_opt) {
+                .Some(e) => match (e.name) {
+                    .Some(n) if !n.trim().is_empty() => n.clone()
+                    _ => preset.name.clone()
+                }
+                .None => preset.name.clone()
+            }
+            let configured = if (pid == "chatgpt") {
+                chatgpt_signed_in
+            } else if (preset.keyless) {
+                true
+            } else {
+                sa_map_get_str(providers_keys, pid) is .Some(_)
+            }
+            let is_active = !active_provider.is_empty() && active_provider == pid
+            if (!first) {
+                out.push(",")
+            }
+            out.push("{\"id\":${std.json.encode(pid)},\"name\":${std.json.encode(name)},\"configured\":${if (configured) { "true" } else { "false" }},\"active\":${if (is_active) { "true" } else { "false" }}}")
+            first = false
+        }
+    }
+
+    for (pid, entry) in parsed.providers.entries() {
+        if (seen.contains(pid)) {
+            continue
+        }
+        seen.insert(pid.clone())
+        let name = match (entry.name) {
+            .Some(n) if !n.trim().is_empty() => n.clone()
+            _ => pid.clone()
+        }
+        let configured = entry.keyless || (sa_map_get_str(providers_keys, pid) is .Some(_))
+        let is_active = !active_provider.is_empty() && active_provider == pid
+        if (!first) {
+            out.push(",")
+        }
+        out.push("{\"id\":${std.json.encode(pid)},\"name\":${std.json.encode(name)},\"configured\":${if (configured) { "true" } else { "false" }},\"active\":${if (is_active) { "true" } else { "false" }}}")
+        first = false
+    }
+
+    out.push("]")
+    out
+}
+
+pub fn ios_provider_display_name(milo_home: str, provider_id: str) -> str needs { std.sys.Fs } {
+    let parsed = match (load_parsed_config_or_empty(milo_home)) {
+        .Ok(p) => p
+        .Err(_) => empty_milo_parsed_config()
+    }
+    if (sa_map_get_provider(parsed.providers, provider_id) is .Some(entry)) {
+        if (entry.name is .Some(n) && !n.trim().is_empty()) {
+            return n.clone()
+        }
+    }
+    match (find_milo_preset(provider_id)) {
+        .Some(p) => p.name.clone()
+        .None => provider_id.clone()
+    }
+}
+
+pub fn format_ios_models_array_json(active_model: str, provider_id: str) -> str {
+    let models: Vec<str> = []
+    if (provider_id == "openai" || provider_id == "chatgpt") {
+        models.push("gpt-5.4")
+        models.push("gpt-5")
+        models.push("gpt-5-mini")
+        models.push("gpt-4.1")
+        models.push("gpt-4.1-mini")
+        models.push("o4-mini")
+        models.push("o3")
+    } else if (provider_id == "anthropic") {
+        models.push("claude-opus-4-20250514")
+        models.push("claude-sonnet-4-20250514")
+        models.push("claude-3-7-sonnet-latest")
+        models.push("claude-3-5-haiku-latest")
+    } else if (provider_id == "openrouter") {
+        models.push("anthropic/claude-sonnet-4")
+        models.push("openai/gpt-5.4")
+        models.push("openai/gpt-5")
+        models.push("google/gemini-2.5-pro")
+        models.push("google/gemini-2.5-flash")
+    } else if (provider_id == "gemini") {
+        models.push("gemini-2.5-pro")
+        models.push("gemini-2.5-flash")
+        models.push("gemini-2.0-flash")
+    } else if (provider_id == "ollama") {
+        models.push("llama3.3")
+        models.push("qwen2.5-coder:32b")
+        models.push("deepseek-r1:14b")
+    } else if (provider_id == "commandcode") {
+        models.push("claude-sonnet-4")
+        models.push("gpt-5.4")
+        models.push("gpt-5")
+    } else if (provider_id == "opencode") {
+        models.push("claude-sonnet-4")
+        models.push("gpt-5.4")
+        models.push("gemini-2.5-pro")
+    }
+    if (!active_model.trim().is_empty()) {
+        let already = false
+        let i: u64 = 0
+        while (i < models.len()) {
+            if (models[i] == active_model) {
+                already = true
+                break
+            }
+            i += 1
+        }
+        if (!already) {
+            models.push(active_model.clone())
+        }
+    }
+    let out = "["
+    let j: u64 = 0
+    while (j < models.len()) {
+        if (j > 0) {
+            out.push(",")
+        }
+        let m = models[j]
+        out.push("{\"id\":${std.json.encode(m)},\"name\":${std.json.encode(m)},\"context\":null,\"label\":${std.json.encode(m)},\"note\":null}")
+        j += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn format_ios_skills_array_json(skills: [InstalledSkill]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while (i < skills.len()) {
+        if (i > 0) {
+            out.push(",")
+        }
+        let s = skills[i]
+        out.push("{\"name\":${std.json.encode(s.name)}")
+        out.push(",\"description\":${std.json.encode(s.description)}")
+        out.push(",\"origin\":${std.json.encode(s.source)}")
+        out.push(",\"installedAt\":null}")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn format_ios_memory_page_json(store: MemoryStore) -> str {
+    let out = "{\"notes\":["
+    let i: u64 = 0
+    while (i < store.entries.len()) {
+        if (i > 0) {
+            out.push(",")
+        }
+        let e = store.entries[i]
+        out.push("{\"id\":${std.json.encode(e.id)}")
+        out.push(",\"text\":${std.json.encode(e.text)}")
+        out.push(",\"createdAt\":${e.created_at}")
+        out.push(",\"category\":${std.json.encode(e.category)}")
+        out.push(",\"projectId\":null,\"projectName\":null,\"validUntil\":null,\"conflictsWith\":null,\"source\":null}")
+        i += 1
+    }
+    out.push("],\"hasMore\":false}")
+    out
+}
+
+pub fn format_ios_palette_json(palette: str, sync: bool) -> str {
+    let name = if (palette.trim().is_empty()) { IOS_RPC_DEFAULT_PALETTE } else { palette.trim() }
+    let sync_s = if (sync) { "true" } else { "false" }
+    "{\"palette\":${std.json.encode(name)},\"sync\":${sync_s}}"
+}
+
+pub fn format_ios_update_status_json(version: str) -> str {
+    "{\"version\":${std.json.encode(version)},\"commit\":null,\"branch\":null,\"active\":false,\"hasUpdate\":false,\"incoming\":0,\"canRollback\":false,\"checkIntervalMinutes\":null}"
+}
+
+pub fn format_ios_update_overview_json(version: str, install_root: str) -> str {
+    let installed = "{\"version\":${std.json.encode(version)},\"installRoot\":${std.json.encode(install_root)},\"isGitRepo\":false,\"commit\":null,\"fullCommit\":null,\"branch\":null,\"commitDate\":null,\"dirty\":null}"
+    let service = "{\"kind\":\"manual\",\"installed\":false,\"running\":true,\"system\":false}"
+    "{\"installed\":${installed},\"service\":${service},\"canUpdate\":false,\"disabledReason\":\"Native runtime updates are managed externally.\",\"canRollback\":false,\"rollbackTarget\":null,\"active\":false,\"run\":null,\"lastCheck\":null,\"checkIntervalMinutes\":null}"
+}
+
+pub fn format_ios_routines_array_json(routines: [RoutineRecord]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while (i < routines.len()) {
+        if (i > 0) { out.push(",") }
+        let r = routines[i]
+        let allow_parts: Vec<str> = []
+        let j: u64 = 0
+        while (j < r.allow_tools.len()) {
+            allow_parts.push(std.json.encode(r.allow_tools[j]))
+            j += 1
+        }
+        let last_run_str = match (r.last_run_at) {
+            .Some(ts) => "${ts}"
+            .None => "null"
+        }
+        let last_result_str = if (r.last_summary.trim().is_empty()) {
+            "null"
+        } else {
+            std.json.encode(r.last_summary)
+        }
+        out.push("{\"id\":${std.json.encode(r.id)}")
+        out.push(",\"name\":${std.json.encode(r.name)}")
+        out.push(",\"icon\":null")
+        out.push(",\"prompt\":${std.json.encode(r.prompt)}")
+        out.push(",\"when\":null,\"target\":null")
+        out.push(",\"whenLabel\":${std.json.encode(r.schedule)}")
+        out.push(",\"targetLabel\":\"\"")
+        out.push(",\"nextRunAt\":null,\"nextRuns\":[]")
+        out.push(",\"enabled\":${if (r.enabled) { "true" } else { "false" }}")
+        out.push(",\"finished\":false")
+        out.push(",\"allow\":[${std.text.join(allow_parts, ",")}]")
+        out.push(",\"silent\":null,\"silentLabel\":null")
+        out.push(",\"lastRunAt\":${last_run_str}")
+        out.push(",\"lastResult\":${last_result_str}}")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn format_ios_task_lists_array_json(lists: [TaskList]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while (i < lists.len()) {
+        if (i > 0) { out.push(",") }
+        let list = lists[i]
+        out.push("{\"id\":${std.json.encode(list.id)}")
+        out.push(",\"name\":${std.json.encode(list.name)}")
+        out.push(",\"createdAt\":${list.created_at}")
+        out.push(",\"items\":[")
+        let j: u64 = 0
+        while (j < list.items.len()) {
+            if (j > 0) { out.push(",") }
+            let item = list.items[j]
+            out.push("{\"id\":${std.json.encode(item.id)}")
+            out.push(",\"content\":${std.json.encode(item.title)}")
+            out.push(",\"completed\":${if (item.done) { "true" } else { "false" }}")
+            out.push(",\"createdAt\":${item.created_at}}")
+            j += 1
+        }
+        out.push("]}")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn is_ios_empty_routine_list_body(body: str) -> bool {
+    let trimmed = body.trim()
+    if (trimmed.is_empty() || trimmed == "{}") {
+        return true
+    }
+    let compacted = match (compact_json(trimmed)) {
+        .Ok(c) => c
+        .Err(_) => { return false }
+    }
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return false }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return false }
+    }
+    let has_name = match (cur.opt_str("name") catch { std.json.Bad { .. } => .None }) {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+    let has_sched = match (cur.opt_str("schedule") catch { std.json.Bad { .. } => .None }) {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+    let has_prompt = match (cur.opt_str("prompt") catch { std.json.Bad { .. } => .None }) {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+    !has_name && !has_sched && !has_prompt
+}
+
+pub fn is_ios_empty_task_list_body(body: str) -> bool {
+    let trimmed = body.trim()
+    if (trimmed.is_empty() || trimmed == "{}") {
+        return true
+    }
+    let compacted = match (compact_json(trimmed)) {
+        .Ok(c) => c
+        .Err(_) => { return false }
+    }
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return false }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return false }
+    }
+    let has_title = match (cur.opt_str("title") catch { std.json.Bad { .. } => .None }) {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+    let has_name = match (cur.opt_str("name") catch { std.json.Bad { .. } => .None }) {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+    !has_title && !has_name
+}
+
+pub fn load_ios_projects_json(milo_home: str) -> Result<str, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Ok("[]")
+    }
+    let path = "${mc_strip_trailing_slashes(milo_home)}/projects.json"
+    let raw_opt = read_optional_regular_text(path, 1048576)?
+    let raw = match (raw_opt) {
+        .Some(t) if !t.trim().is_empty() => t
+        _ => { return .Ok("[]") }
+    }
+    let compacted = compact_json(raw.trim())?
+    if (compacted.starts_with("[")) {
+        .Ok(compacted)
+    } else {
+        .Err("projects.json must contain a JSON array.")
+    }
+}
+
+pub fn parse_ios_opt_str_field(body: str, field: str) -> Result<Option<str>, str> {
+    let trimmed = body.trim()
+    if (trimmed.is_empty() || trimmed == "{}") {
+        return .Ok(.None)
+    }
+    let compacted = compact_json(trimmed)?
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Request body must be valid JSON.") }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Err("Request body must be a JSON object.") }
+    }
+    let val = cur.opt_str(field) catch {
+        std.json.Bad { .. } => { return .Err("Field \"${field}\" must be a string.") }
+    }
+    .Ok(val)
+}
+
+pub fn parse_ios_required_str_field(body: str, field: str) -> Result<str, str> {
+    match (parse_ios_opt_str_field(body, field)?) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if (trimmed.is_empty() || has_control_or_nul(trimmed)) {
+                return .Err("Field \"${field}\" must be a non-empty string without control characters.")
+            }
+            .Ok(trimmed.clone())
+        }
+        .None => .Err("Field \"${field}\" is required.")
+    }
+}
+
+// --- Secret masking and SettingsOverview for iOS ---
+
+pub fn mask_secret_value(raw: str) -> str {
+    let trimmed = raw.trim()
+    let len = trimmed.len()
+    if (len == 0) {
+        return ""
+    }
+    if (len >= 10) {
+        let head = trimmed[0..4].clone()
+        let tail = trimmed[(len - 4)..len].clone()
+        return "${head}...${tail}"
+    }
+    if (len >= 5) {
+        let tail = trimmed[(len - 4)..len].clone()
+        return "...${tail}"
+    }
+    "****"
+}
+
+fn is_valid_secret_group(group: str) -> bool {
+    group == "providers" || group == "search" || group == "gateways" || group == "audio"
+}
+
+fn is_valid_secret_id(id: str) -> bool {
+    if (id.is_empty() || id.len() > 64) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < id.len()) {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+        if (!ok) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn ios_extract_secret_string(cur: std.json.Cursor) -> Option<str> {
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    match (kind) {
+        .Str => {
+            let s = cur.as_str() catch {
+                std.json.Bad { .. } => { return .None }
+            }
+            let trimmed = s.trim()
+            if (trimmed.is_empty()) { .None } else { .Some(trimmed.clone()) }
+        }
+        .Object => {
+            let keys: [str; 3] = ["token", "apiKey", "key"]
+            let ki: u64 = 0
+            while (ki < keys.len()) {
+                let opt = cur.opt_str(keys[ki]) catch {
+                    std.json.Bad { .. } => .None
+                }
+                if (opt is .Some(v)) {
+                    let trimmed = v.trim()
+                    if (!trimmed.is_empty()) {
+                        return .Some(trimmed.clone())
+                    }
+                }
+                ki += 1
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn ios_load_auth_raw(milo_home: str) -> str needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return ""
+    }
+    let path = milo_auth_path(milo_home)
+    match (read_optional_regular_text(path, GATEWAY_MAX_AUTH_BYTES)) {
+        .Ok(.Some(raw)) => raw
+        _ => ""
+    }
+}
+
+fn ios_extract_auth_group_map(raw: str, group: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    if (raw.trim().is_empty()) {
+        return out
+    }
+    let compacted = match (compact_json(raw)) {
+        .Ok(c) => c
+        .Err(_) => { return out }
+    }
+    let top_fields = match (cg_extract_top_level_fields(compacted)) {
+        .Ok(f) => f
+        .Err(_) => { return out }
+    }
+    let group_raw = ""
+    let ti: u64 = 0
+    while (ti < top_fields.len()) {
+        let (tk, tv) = top_fields[ti]
+        if (tk == group) {
+            group_raw = tv.clone()
+            break
+        }
+        ti += 1
+    }
+    if (group_raw.is_empty()) {
+        return out
+    }
+    let gc = std.json.Cursor.new(group_raw)
+    let gkind = gc.kind() catch {
+        std.json.Bad { .. } => { return out }
+    }
+    match (gkind) {
+        .Object => {}
+        _ => { return out }
+    }
+    let entries = match (cg_extract_top_level_fields(group_raw)) {
+        .Ok(e) => e
+        .Err(_) => { return out }
+    }
+    let ei: u64 = 0
+    while (ei < entries.len()) {
+        let (k, v_raw) = entries[ei]
+        let vc = std.json.Cursor.new(v_raw)
+        if (ios_extract_secret_string(vc) is .Some(secret)) {
+            out.insert(k.clone(), secret)
+        }
+        ei += 1
+    }
+    out
+}
+
+fn ios_merge_env_secret(mut target: Map<str, str>, id: str, env_name: str) needs { std.sys.Env } {
+    if (sa_map_get_str(target, id) is .Some(_)) {
+        return
+    }
+    if (std.sys.Env.var(env_name) is .Some(val)) {
+        let trimmed = val.trim()
+        if (!trimmed.is_empty()) {
+            target.insert(id.clone(), trimmed.clone())
+        }
+    }
+}
+
+fn ios_encode_secret_state_map(values: Map<str, str>, defaults: [str]) -> str {
+    let seen = Set.new<str>()
+    let out = "{"
+    let first = true
+
+    let di: u64 = 0
+    while (di < defaults.len()) {
+        let id = defaults[di]
+        di += 1
+        seen.insert(id.clone())
+        if (!first) { out.push(",") }
+        first = false
+        match (sa_map_get_str(values, id)) {
+            .Some(v) => {
+                let masked = mask_secret_value(v)
+                out.push("${std.json.encode(id)}:{")
+                out.push("\"set\":true,\"masked\":${std.json.encode(masked)}}")
+            }
+            .None => {
+                out.push("${std.json.encode(id)}:{")
+                out.push("\"set\":false,\"masked\":null}")
+            }
+        }
+    }
+
+    for (k, v) in values.entries() {
+        if (seen.contains(k)) {
+            continue
+        }
+        seen.insert(k.clone())
+        if (!first) { out.push(",") }
+        first = false
+        let masked = mask_secret_value(v)
+        out.push("${std.json.encode(k)}:{")
+        out.push("\"set\":true,\"masked\":${std.json.encode(masked)}}")
+    }
+
+    out.push("}")
+    out
+}
+
+fn ios_merge_standard_provider_envs(mut providers: Map<str, str>) needs { std.sys.Env } {
+    ios_merge_env_secret(mut providers, "openai", "OPENAI_API_KEY")
+    ios_merge_env_secret(mut providers, "anthropic", "ANTHROPIC_API_KEY")
+    ios_merge_env_secret(mut providers, "openrouter", "OPENROUTER_API_KEY")
+    ios_merge_env_secret(mut providers, "groq", "GROQ_API_KEY")
+    ios_merge_env_secret(mut providers, "gemini", "GEMINI_API_KEY")
+    ios_merge_env_secret(mut providers, "xai", "XAI_API_KEY")
+    ios_merge_env_secret(mut providers, "mistral", "MISTRAL_API_KEY")
+    ios_merge_env_secret(mut providers, "deepseek", "DEEPSEEK_API_KEY")
+    ios_merge_env_secret(mut providers, "commandcode", "COMMANDCODE_API_KEY")
+    ios_merge_env_secret(mut providers, "commandcode", "CMD_API_KEY")
+    ios_merge_env_secret(mut providers, "opencode", "OPENCODE_API_KEY")
+}
+
+fn ios_collect_auth_groups_from_home(
+    milo_home: str,
+    parsed: MiloParsedConfig,
+) -> (Map<str, str>, Map<str, str>, Map<str, str>, Map<str, str>) needs { std.sys.Fs } {
+    let auth_raw = ios_load_auth_raw(milo_home)
+    let providers = ios_extract_auth_group_map(auth_raw, "providers")
+    let audio = ios_extract_auth_group_map(auth_raw, "audio")
+    let search = ios_extract_auth_group_map(auth_raw, "search")
+    let gateways = ios_extract_auth_group_map(auth_raw, "gateways")
+
+    let secrets = match (load_secrets_store(milo_home)) {
+        .Ok(m) => m
+        .Err(_) => Map.new<str, str>()
+    }
+    for (k, v) in secrets.entries() {
+        let trimmed = v.trim()
+        if (!trimmed.is_empty() && !(sa_map_get_str(providers, k) is .Some(_))) {
+            providers.insert(k.clone(), trimmed.clone())
+        }
+    }
+
+    for (pid, entry) in parsed.providers.entries() {
+        if (sa_map_get_str(providers, pid) is .Some(_)) {
+            continue
+        }
+        if (entry.api_key is .Some(ak)) {
+            let trimmed = ak.trim()
+            if (!trimmed.is_empty()) {
+                providers.insert(pid.clone(), trimmed.clone())
+            }
+        }
+    }
+
+    if (sa_map_get_str(providers, "groq") is .Some(gk)) {
+        if (!(sa_map_get_str(audio, "groq") is .Some(_))) {
+            audio.insert("groq", gk.clone())
+        }
+    }
+
+    (providers, audio, search, gateways)
+}
+
+fn ios_encode_auth_overview(
+    providers: Map<str, str>,
+    audio: Map<str, str>,
+    search: Map<str, str>,
+    gateways: Map<str, str>,
+) -> str {
+    let provider_defaults: [str; 8] = ["openai", "anthropic", "openrouter", "groq", "gemini", "xai", "mistral", "deepseek"]
+    let audio_defaults: [str; 1] = ["groq"]
+    let search_defaults: [str; 3] = ["tavily", "brave", "exa"]
+    let gateway_defaults: [str; 3] = ["telegram", "discord", "web"]
+
+    let p_json = ios_encode_secret_state_map(providers, provider_defaults)
+    let a_json = ios_encode_secret_state_map(audio, audio_defaults)
+    let s_json = ios_encode_secret_state_map(search, search_defaults)
+    let g_json = ios_encode_secret_state_map(gateways, gateway_defaults)
+    "{\"providers\":${p_json},\"audio\":${a_json},\"search\":${s_json},\"gateways\":${g_json}}"
+}
+
+fn ios_collect_resolved_auth(milo_home: str, parsed: MiloParsedConfig) -> (Map<str, str>, Map<str, str>, Map<str, str>, Map<str, str>) needs { std.sys.Env, std.sys.Fs } {
+    let (providers, audio, search, gateways) = ios_collect_auth_groups_from_home(milo_home, parsed)
+
+    for (pid, entry) in parsed.providers.entries() {
+        if (sa_map_get_str(providers, pid) is .Some(_)) {
+            continue
+        }
+        if (entry.api_key_env is .Some(env_name)) {
+            let trimmed_env = env_name.trim()
+            if (!trimmed_env.is_empty()) {
+                ios_merge_env_secret(mut providers, pid, trimmed_env)
+            }
+        }
+    }
+
+    ios_merge_standard_provider_envs(mut providers)
+
+    ios_merge_env_secret(mut audio, "groq", "GROQ_API_KEY")
+
+    ios_merge_env_secret(mut search, "tavily", "TAVILY_API_KEY")
+    ios_merge_env_secret(mut search, "brave", "BRAVE_API_KEY")
+    ios_merge_env_secret(mut search, "exa", "EXA_API_KEY")
+
+    ios_merge_env_secret(mut gateways, "telegram", "TELEGRAM_BOT_TOKEN")
+    ios_merge_env_secret(mut gateways, "discord", "DISCORD_BOT_TOKEN")
+    ios_merge_env_secret(mut gateways, "web", "MILO_WEB_TOKEN")
+
+    (providers, audio, search, gateways)
+}
+
+pub fn format_ios_auth_overview_json(milo_home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let parsed = match (load_parsed_config_or_empty(milo_home)) {
+        .Ok(p) => p
+        .Err(_) => empty_milo_parsed_config()
+    }
+    let (providers, audio, search, gateways) = ios_collect_resolved_auth(milo_home, parsed)
+    ios_encode_auth_overview(providers, audio, search, gateways)
+}
+
+fn format_ios_provider_accounts_json(milo_home: str, providers: Map<str, str>) -> str needs { std.sys.Fs } {
+    let out = "{"
+    let first_group = true
+
+    match (load_chatgpt_auth_from_home(milo_home)) {
+        .Ok(cg_state) if cg_state.accounts.len() > 0 => {
+            if (!first_group) { out.push(",") }
+            first_group = false
+            out.push("\"chatgpt\":[")
+            let i: u64 = 0
+            while (i < cg_state.accounts.len()) {
+                if (i > 0) { out.push(",") }
+                let acct = cg_state.accounts[i]
+                let akey = chatgpt_account_key(acct)
+                let label = match (cg_non_empty_opt(acct.email)) {
+                    .Some(em) => em
+                    .None => akey.clone()
+                }
+                let is_active = match (cg_state.active_key) {
+                    .Some(ak) => ak == akey
+                    .None => false
+                }
+                out.push("{\"id\":${std.json.encode(akey)}")
+                out.push(",\"providerId\":\"chatgpt\",\"kind\":\"oauth\"")
+                out.push(",\"label\":${std.json.encode(label)}")
+                if (chatgpt_plan_name(acct.plan_type) is .Some(pn)) {
+                    out.push(",\"detail\":${std.json.encode(pn)}")
+                }
+                out.push(",\"active\":${if (is_active) { "true" } else { "false" }}")
+                if (acct.expires_at is .Some(exp)) {
+                    out.push(",\"expiresAt\":${exp}")
+                }
+                out.push("}")
+                i += 1
+            }
+            out.push("]")
+        }
+        _ => {}
+    }
+
+    for (pid, key_val) in providers.entries() {
+        if (pid == "chatgpt") {
+            continue
+        }
+        let masked = mask_secret_value(key_val)
+        if (!first_group) { out.push(",") }
+        first_group = false
+        out.push("${std.json.encode(pid)}:[{\"id\":\"default\",\"providerId\":${std.json.encode(pid)},\"kind\":\"key\",\"label\":\"Default\",\"detail\":${std.json.encode(masked)},\"active\":true}]")
+    }
+
+    out.push("}")
+    out
+}
+
+fn format_ios_config_providers_json(parsed: MiloParsedConfig) -> str {
+    let out = "{"
+    let first = true
+    for (pid, entry) in parsed.providers.entries() {
+        if (!first) { out.push(",") }
+        first = false
+        out.push("${std.json.encode(pid)}:{")
+        let pf = true
+        if (entry.name is .Some(n)) {
+            if (!pf) { out.push(",") }
+            pf = false
+            out.push("\"name\":${std.json.encode(n)}")
+        }
+        if (entry.base_url is .Some(u)) {
+            if (!pf) { out.push(",") }
+            pf = false
+            out.push("\"baseURL\":${std.json.encode(u)}")
+        }
+        if (entry.wire is .Some(w)) {
+            if (!pf) { out.push(",") }
+            pf = false
+            out.push("\"wire\":${std.json.encode(w)}")
+        }
+        if (entry.keyless) {
+            if (!pf) { out.push(",") }
+            pf = false
+            out.push("\"keyless\":true")
+        }
+        if (entry.api_key_env is .Some(ke)) {
+            if (!pf) { out.push(",") }
+            pf = false
+            out.push("\"keyEnv\":${std.json.encode(ke)}")
+        }
+        if (entry.oauth is .Some(oa)) {
+            if (!pf) { out.push(",") }
+            pf = false
+            out.push("\"oauth\":${std.json.encode(oa)}")
+        }
+        out.push("}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn format_ios_overview_json(
+    config: NativeConfig,
+    state: ServerSettingsState,
+    mem_store: MemoryStore,
+    version: str,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let parsed = match (load_parsed_config_or_empty(config.milo_home)) {
+        .Ok(p) => p
+        .Err(_) => empty_milo_parsed_config()
+    }
+    let (providers_map, audio_map, search_map, gateways_map) = ios_collect_resolved_auth(config.milo_home, parsed)
+    let auth_json = ios_encode_auth_overview(providers_map, audio_map, search_map, gateways_map)
+    let provider_accounts_json = format_ios_provider_accounts_json(config.milo_home, providers_map)
+    let chatgpt_json = format_chatgpt_status_json(config.milo_home)
+    let presets_json = format_ios_providers_array_json_with_active(config.milo_home, state.provider_id)
+    let providers_cfg_json = format_ios_config_providers_json(parsed)
+    let mode_s = permission_mode_label(config.permission_mode)
+    let skills = scan_installed_skills(config.milo_home, config.tools.root)
+    let skills_json = format_ios_skills_array_json(skills.view_of())
+    let updates_json = format_ios_update_status_json(version)
+    let mem_bytes: u64 = 0
+    let mi: u64 = 0
+    while (mi < mem_store.entries.len()) {
+        mem_bytes += mem_store.entries[mi].text.len()
+        mi += 1
+    }
+    let mem_loc = if (config.milo_home.trim().is_empty()) {
+        "memory"
+    } else {
+        "${mc_strip_trailing_slashes(config.milo_home)}/memory.json"
+    }
+
+    let out = "{"
+    out.push("\"auth\":${auth_json}")
+    out.push(",\"chatgpt\":${chatgpt_json}")
+    out.push(",\"providerAccounts\":${provider_accounts_json}")
+    out.push(",\"config\":{")
+    out.push("\"providers\":${providers_cfg_json}")
+    out.push(",\"reasoningEffort\":${std.json.encode(state.reasoning_effort)}")
+    out.push(",\"permissions\":{\"mode\":${std.json.encode(mode_s)}}")
+    out.push(",\"web\":{\"enabled\":true,\"host\":${std.json.encode(state.host)},\"port\":${state.port}}")
+    out.push("}")
+    out.push(",\"presets\":${presets_json}")
+    out.push(",\"live\":{")
+    out.push("\"provider\":${std.json.encode(state.provider_id)}")
+    out.push(",\"model\":${std.json.encode(config.model)}")
+    out.push(",\"effort\":${std.json.encode(state.reasoning_effort)}")
+    out.push(",\"permissionMode\":${std.json.encode(mode_s)}}")
+    out.push(",\"skills\":${skills_json}")
+    out.push(",\"memoryStats\":{\"facts\":${mem_store.entries.len()},\"bytes\":${mem_bytes},\"location\":${std.json.encode(mem_loc)}}")
+    out.push(",\"updates\":${updates_json}")
+    out.push(",\"options\":{\"permissionModes\":[\"ask\",\"yolo\"],\"efforts\":[\"low\",\"medium\",\"high\"],\"searchProviders\":[\"tavily\",\"brave\",\"exa\"]}")
+    out.push("}")
+    out
+}
+
+fn ios_extract_auth_group_raw_fields(raw: str, group: str) -> Vec<(str, str)> {
+    if (raw.trim().is_empty()) {
+        return []
+    }
+    let compacted = match (compact_json(raw)) {
+        .Ok(c) => c
+        .Err(_) => { return [] }
+    }
+    let top_fields = match (cg_extract_top_level_fields(compacted)) {
+        .Ok(f) => f
+        .Err(_) => { return [] }
+    }
+    let ti: u64 = 0
+    while (ti < top_fields.len()) {
+        let (tk, tv) = top_fields[ti]
+        if (tk == group) {
+            let gc = std.json.Cursor.new(tv)
+            let gkind = gc.kind() catch {
+                std.json.Bad { .. } => { return [] }
+            }
+            match (gkind) {
+                .Object => {
+                    return match (cg_extract_top_level_fields(tv)) {
+                        .Ok(entries) => entries
+                        .Err(_) => []
+                    }
+                }
+                _ => { return [] }
+            }
+        }
+        ti += 1
+    }
+    []
+}
+
+fn ios_rewrite_auth_group(
+    raw: str,
+    group: str,
+    id: str,
+    new_value: Option<str>,
+) -> Result<(str, bool), str> {
+    let fields: Vec<(str, str)> = if (raw.trim().is_empty()) {
+        []
+    } else {
+        cg_extract_top_level_fields(raw)?
+    }
+    let group_entries = ios_extract_auth_group_raw_fields(raw, group)
+    let existed = false
+    let next_group_json = "{"
+    let gf = true
+    let gi: u64 = 0
+    while (gi < group_entries.len()) {
+        let (k, raw_v) = group_entries[gi]
+        gi += 1
+        if (k == id) {
+            existed = true
+            continue
+        }
+        if (!gf) { next_group_json.push(",") }
+        next_group_json.push("${std.json.encode(k)}:${raw_v}")
+        gf = false
+    }
+    if (new_value is .Some(val)) {
+        if (!gf) { next_group_json.push(",") }
+        next_group_json.push("${std.json.encode(id)}:${std.json.encode(val)}")
+        gf = false
+    }
+    next_group_json.push("}")
+
+    let out = "{"
+    let first = true
+    let i: u64 = 0
+    while (i < fields.len()) {
+        let (k, v) = fields[i]
+        i += 1
+        if (k == group) {
+            continue
+        }
+        if (!first) { out.push(",") }
+        out.push("${std.json.encode(k)}:${v}")
+        first = false
+    }
+    if (!gf) {
+        if (!first) { out.push(",") }
+        out.push("${std.json.encode(group)}:${next_group_json}")
+    }
+    out.push("}\n")
+    .Ok((out, existed))
+}
+
+pub struct IosSecretWrite {
+    group: str
+    id: str
+    value: str
+}
+
+pub fn ios_save_secret(milo_home: str, req: IosSecretWrite) -> Result<(), str> needs { std.sys.Fs } {
+    let group = req.group
+    let id = req.id
+    let value = req.value
+    if (milo_home.trim().is_empty()) {
+        return .Err("MILO_HOME is not configured.")
+    }
+    if (!is_valid_secret_group(group)) {
+        return .Err("Invalid secret group \"${group}\". Valid groups: providers, audio, search, gateways.")
+    }
+    if (!is_valid_secret_id(id)) {
+        return .Err("Invalid secret id \"${id}\".")
+    }
+    let clean = value.trim()
+    if (clean.is_empty() || has_control_or_nul(clean)) {
+        return .Err("Field \"value\" must be a non-empty string without control characters.")
+    }
+    let path = milo_auth_path(milo_home)
+    ensure_parent_dir(path)?
+    let existing = match (read_optional_regular_text(path, GATEWAY_MAX_AUTH_BYTES)?) {
+        .Some(raw) => raw
+        .None => ""
+    }
+    let (encoded, _) = ios_rewrite_auth_group(existing, group, id, .Some(clean))?
+    write_text_atomic(path, encoded)
+}
+
+pub fn ios_remove_secret(milo_home: str, group: str, id: str) -> Result<bool, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Err("MILO_HOME is not configured.")
+    }
+    if (!is_valid_secret_group(group)) {
+        return .Err("Invalid secret group \"${group}\". Valid groups: providers, audio, search, gateways.")
+    }
+    if (!is_valid_secret_id(id)) {
+        return .Err("Invalid secret id \"${id}\".")
+    }
+    let path = milo_auth_path(milo_home)
+    let existing = match (read_optional_regular_text(path, GATEWAY_MAX_AUTH_BYTES)?) {
+        .Some(raw) => raw
+        .None => { return .Ok(false) }
+    }
+    let (encoded, existed) = ios_rewrite_auth_group(existing, group, id, .None)?
+    if (existed) {
+        write_text_atomic(path, encoded)?
+    }
+    let removed_secret = if (group == "providers" && is_valid_provider_id(id)) {
+        match (remove_provider_secret(milo_home, id)) {
+            .Ok(r) => r
+            .Err(_) => false
+        }
+    } else {
+        false
+    }
+    .Ok(existed || removed_secret)
+}
+
+pub fn parse_ios_save_config_patch(
+    body: str,
+    mut config: NativeConfig,
+    mut state: ServerSettingsState,
+) -> Result<(), str> {
+    let trimmed = body.trim()
+    if (trimmed.is_empty() || trimmed == "{}") {
+        return .Ok(())
+    }
+    let compacted = compact_json(trimmed)?
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Request body must be valid JSON.") }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Err("Request body must be a JSON object.") }
+    }
+    let patch_cur = match (cur.opt_field("config") catch {
+        std.json.Bad { .. } => { return .Err("Field \"config\" must be a JSON object.") }
+    }) {
+        .Some(c) => {
+            let pk = c.kind() catch {
+                std.json.Bad { .. } => { return .Err("Field \"config\" must be a JSON object.") }
+            }
+            match (pk) {
+                .Object => c
+                _ => { return .Err("Field \"config\" must be a JSON object.") }
+            }
+        }
+        .None => cur
+    }
+
+    if ((patch_cur.opt_str("reasoningEffort") catch {
+        std.json.Bad { .. } => { return .Err("Field \"reasoningEffort\" must be a string.") }
+    }) is .Some(eff)) {
+        let valid_eff = validate_reasoning_effort(eff)?
+        state.reasoning_effort = valid_eff.clone()
+        config.reasoning_effort = .Some(valid_eff)
+    }
+    if ((patch_cur.opt_field("permissions") catch {
+        std.json.Bad { .. } => { return .Err("Field \"permissions\" must be a JSON object.") }
+    }) is .Some(perm_c)) {
+        if ((perm_c.opt_str("mode") catch {
+            std.json.Bad { .. } => { return .Err("Field \"permissions.mode\" must be a string.") }
+        }) is .Some(mode_raw)) {
+            let mode = parse_permission_mode(mode_raw)?
+            config.permission_mode = mode
+        }
+    }
+    .Ok(())
+}
+
+// ============================================================
+// Batch 1 iOS HTTP RPC helpers:
+//   - P0: rewind/fork/folder/export, upload/attachment/tool-preview/panel
+//   - P1: analytics, analytics-turns, analytics-detail, session-traces
+//   - P1: routines & task-list-action
+// ============================================================
+
+pub const IOS_UPLOAD_MAX_BYTES: u64 = 10485760
+
+pub fn is_valid_upload_id(id: str) -> bool {
+    if (id.is_empty() || id.len() > 128) {
+        return false
+    }
+    if (id == "." || id == ".." || id.contains("..")) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < id.len()) {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+        if (!ok) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn ios_parse_opt_u64_field(body: str, field: str) -> Result<Option<u64>, str> {
+    let trimmed = body.trim()
+    if (trimmed.is_empty() || trimmed == "{}") {
+        return .Ok(.None)
+    }
+    let compacted = compact_json(trimmed)?
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Request body must be valid JSON.") }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Err("Request body must be a JSON object.") }
+    }
+    let val = cur.opt_u64(field) catch {
+        std.json.Bad { .. } => { return .Err("Field \"${field}\" must be a non-negative integer.") }
+    }
+    .Ok(val)
+}
+
+pub fn ios_parse_opt_bool_field(body: str, field: str) -> Result<Option<bool>, str> {
+    let trimmed = body.trim()
+    if (trimmed.is_empty() || trimmed == "{}") {
+        return .Ok(.None)
+    }
+    let compacted = compact_json(trimmed)?
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Request body must be valid JSON.") }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Err("Request body must be a JSON object.") }
+    }
+    let val = cur.opt_bool(field) catch {
+        std.json.Bad { .. } => { return .Err("Field \"${field}\" must be a boolean.") }
+    }
+    .Ok(val)
+}
+
+pub fn ios_truncate_messages_to_turn(messages: [ChatMessage], up_to_turn: u64) -> Vec<ChatMessage> {
+    let user_turns: u64 = 0
+    let keep_len: u64 = 0
+    while (keep_len < messages.len()) {
+        if (messages[keep_len].role == "user") {
+            if (user_turns >= up_to_turn) {
+                break
+            }
+            user_turns += 1
+        }
+        keep_len += 1
+    }
+    clone_messages(messages[0..keep_len])
+}
+
+pub fn ios_format_session_markdown(session: NativeSession) -> str {
+    let heading = match (session.title) {
+        .Some(t) if !t.trim().is_empty() => t.trim().clone()
+        _ => session.id.clone()
+    }
+    let out = "# ${heading}\n"
+    let i: u64 = 0
+    while (i < session.messages.len()) {
+        let msg = session.messages[i]
+        i += 1
+        if (msg.role == "system" || msg.role == "tool") {
+            continue
+        }
+        let body = msg.content.trim()
+        if (body.is_empty()) {
+            continue
+        }
+        let speaker = if (msg.role == "user") { "You" } else { "Milo" }
+        out.push("\n**${speaker}:**\n\n${body}\n")
+    }
+    out
+}
+
+fn ios_hex_nibble(b: u8) -> Option<u8> {
+    if (b >= '0' && b <= '9') {
+        .Some(b - '0')
+    } else if (b >= 'a' && b <= 'f') {
+        .Some(10 + (b - 'a'))
+    } else if (b >= 'A' && b <= 'F') {
+        .Some(10 + (b - 'A'))
+    } else {
+        .None
+    }
+}
+
+pub fn ios_percent_decode(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while (i < raw.len()) {
+        let b = raw.byte(i)
+        if (b == '%' && i + 2 < raw.len()) {
+            if (ios_hex_nibble(raw.byte(i + 1)) is .Some(hi) && ios_hex_nibble(raw.byte(i + 2)) is .Some(lo)) {
+                out.push_byte((hi * 16) + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn ios_sanitize_upload_filename(raw: str) -> str {
+    let decoded = ios_percent_decode(raw.trim())
+    let base_start: u64 = 0
+    let i: u64 = 0
+    while (i < decoded.len()) {
+        let b = decoded.byte(i)
+        if (b == '/' || b == '\\') {
+            base_start = i + 1
+        }
+        i += 1
+    }
+    let name = decoded[base_start..decoded.len()].trim()
+    let clean = std.bytes.Bytes.new()
+    let j: u64 = 0
+    while (j < name.len()) {
+        let b = name.byte(j)
+        if (b >= 32 && b != 127) {
+            clean.push_byte(b)
+        }
+        j += 1
+    }
+    let clean_str = std.text.from_utf8_lossy(clean.view_of())
+    if (clean_str.is_empty() || clean_str == "." || clean_str == "..") {
+        "upload.bin"
+    } else {
+        clean_str
+    }
+}
+
+pub fn ios_uploads_dir(milo_home: str) -> str {
+    "${mc_strip_trailing_slashes(milo_home)}/uploads"
+}
+
+pub fn ios_screenshots_dir(milo_home: str) -> str {
+    "${mc_strip_trailing_slashes(milo_home)}/screenshots"
+}
+
+pub fn ios_panels_dir(milo_home: str) -> str {
+    "${mc_strip_trailing_slashes(milo_home)}/panels"
+}
+
+pub fn ios_guess_content_type_for_id(id: str) -> str {
+    let lower = ascii_lower_str(id)
+    if (lower.ends_with(".png")) { "image/png" }
+    else if (lower.ends_with(".jpg") || lower.ends_with(".jpeg")) { "image/jpeg" }
+    else if (lower.ends_with(".webp")) { "image/webp" }
+    else if (lower.ends_with(".gif")) { "image/gif" }
+    else if (lower.ends_with(".svg")) { "image/svg+xml" }
+    else if (lower.ends_with(".html") || lower.ends_with(".htm")) { "text/html; charset=utf-8" }
+    else if (lower.ends_with(".json")) { "application/json; charset=utf-8" }
+    else if (lower.ends_with(".txt") || lower.ends_with(".md")) { "text/plain; charset=utf-8" }
+    else if (lower.ends_with(".pdf")) { "application/pdf" }
+    else { "application/octet-stream" }
+}
+
+pub struct IosUploadMeta {
+    id: str
+    file_name: str
+    content_type: str
+}
+
+pub fn ios_save_upload(
+    milo_home: str,
+    meta_req: IosUploadMeta,
+    data: [u8],
+) -> Result<(), str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Err("MILO_HOME is not configured.")
+    }
+    let upload_id = meta_req.id
+    if (!is_valid_upload_id(upload_id)) {
+        return .Err("Invalid upload id.")
+    }
+    if (data.len() > IOS_UPLOAD_MAX_BYTES) {
+        return .Err("Upload exceeds the 10 MiB limit.")
+    }
+    let dir = ios_uploads_dir(milo_home)
+    std.sys.Fs.make_dir_all(dir) catch {
+        err => { return .Err("Could not create uploads directory: ${format_fs_error(err)}.") }
+    }
+    let data_path = "${dir}/${upload_id}"
+    let meta_path = "${dir}/${upload_id}.meta.json"
+    let clean_name = ios_sanitize_upload_filename(meta_req.file_name)
+    let clean_ct = if (meta_req.content_type.trim().is_empty() || has_control_or_nul(meta_req.content_type.trim())) {
+        "application/octet-stream"
+    } else {
+        meta_req.content_type.trim().clone()
+    }
+    let meta = "{\"name\":${std.json.encode(clean_name)},\"contentType\":${std.json.encode(clean_ct)},\"size\":${data.len()}}\n"
+    std.sys.Fs.write_atomic(data_path, data) catch {
+        err => { return .Err("Could not write upload data: ${format_fs_error(err)}.") }
+    }
+    std.sys.Fs.write_atomic(meta_path, std.bytes.of_str(meta).view_of()) catch {
+        err => { return .Err("Could not write upload metadata: ${format_fs_error(err)}.") }
+    }
+    .Ok(())
+}
+
+fn ios_load_upload_only(
+    milo_home: str,
+    upload_id: str,
+) -> Result<Option<(str, std.bytes.Bytes)>, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty() || !is_valid_upload_id(upload_id)) {
+        return .Ok(.None)
+    }
+    let dir = ios_uploads_dir(milo_home)
+    let data_path = "${dir}/${upload_id}"
+    let exists = std.sys.Fs.exists(data_path) catch {
+        err => { return .Err("Failed to check upload: ${format_fs_error(err)}.") }
+    }
+    if (!exists) {
+        return .Ok(.None)
+    }
+    let st = std.sys.Fs.lstat(data_path) catch {
+        err => { return .Err("Failed to inspect upload: ${format_fs_error(err)}.") }
+    }
+    match (st.kind) {
+        .File => {}
+        _ => { return .Ok(.None) }
+    }
+    if (st.len > IOS_UPLOAD_MAX_BYTES) {
+        return .Err("Stored upload exceeds the 10 MiB limit.")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(data_path, IOS_UPLOAD_MAX_BYTES) catch {
+        err => { return .Err("Failed to read upload: ${format_fs_error(err)}.") }
+    }
+    let ct = ios_guess_content_type_for_id(upload_id)
+    let meta_path = "${dir}/${upload_id}.meta.json"
+    if (read_optional_regular_text(meta_path, 65536) is .Ok(.Some(meta_raw))) {
+        if (parse_ios_opt_str_field(meta_raw, "contentType") is .Ok(.Some(saved_ct)) && !saved_ct.trim().is_empty() && !has_control_or_nul(saved_ct.trim())) {
+            ct = saved_ct.trim().clone()
+        }
+    }
+    .Ok(.Some((ct, bytes)))
+}
+
+fn ios_load_screenshot_file(
+    milo_home: str,
+    file_id: str,
+) -> Result<Option<(str, std.bytes.Bytes)>, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty() || !is_valid_upload_id(file_id)) {
+        return .Ok(.None)
+    }
+    let shot_path = "${ios_screenshots_dir(milo_home)}/${file_id}"
+    let shot_exists = std.sys.Fs.exists(shot_path) catch {
+        err => { return .Err("Failed to check screenshot: ${format_fs_error(err)}.") }
+    }
+    if (!shot_exists) {
+        return .Ok(.None)
+    }
+    let st = std.sys.Fs.lstat(shot_path) catch {
+        err => { return .Err("Failed to inspect screenshot: ${format_fs_error(err)}.") }
+    }
+    match (st.kind) {
+        .File => {}
+        _ => { return .Ok(.None) }
+    }
+    if (st.len > IOS_UPLOAD_MAX_BYTES) {
+        return .Err("Stored screenshot exceeds the 10 MiB limit.")
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(shot_path, IOS_UPLOAD_MAX_BYTES) catch {
+        err => { return .Err("Failed to read screenshot: ${format_fs_error(err)}.") }
+    }
+    .Ok(.Some((ios_guess_content_type_for_id(file_id), bytes)))
+}
+
+pub fn ios_load_upload(
+    milo_home: str,
+    upload_id: str,
+) -> Result<Option<(str, std.bytes.Bytes)>, str> needs { std.sys.Fs } {
+    match (ios_load_upload_only(milo_home, upload_id)?) {
+        .Some(found) => .Ok(.Some(found))
+        .None => ios_load_screenshot_file(milo_home, upload_id)
+    }
+}
+
+pub fn ios_load_tool_preview(
+    milo_home: str,
+    preview_id: str,
+) -> Result<Option<(str, std.bytes.Bytes)>, str> needs { std.sys.Fs } {
+    match (ios_load_screenshot_file(milo_home, preview_id)?) {
+        .Some(found) => .Ok(.Some(found))
+        .None => ios_load_upload_only(milo_home, preview_id)
+    }
+}
+
+pub fn ios_load_panel_html(
+    milo_home: str,
+    panel_id: str,
+) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty() || !is_valid_upload_id(panel_id)) {
+        return .Ok(.None)
+    }
+    let dir = ios_panels_dir(milo_home)
+    let html_path = "${dir}/${panel_id}.html"
+    if (read_optional_regular_text(html_path, IOS_UPLOAD_MAX_BYTES) is .Ok(.Some(html))) {
+        return .Ok(.Some(html))
+    }
+    let raw_path = "${dir}/${panel_id}"
+    match (read_optional_regular_text(raw_path, IOS_UPLOAD_MAX_BYTES)?) {
+        .Some(html) => .Ok(.Some(html))
+        .None => .Ok(.None)
+    }
+}
+
+// --- Analytics ISO-8601 & iOS JSON formatting ---
+
+fn ios_pad2(n: u64) -> str {
+    if (n < 10) { "0${n}" } else { "${n}" }
+}
+
+fn ios_pad3(n: u64) -> str {
+    if (n < 10) { "00${n}" }
+    else if (n < 100) { "0${n}" }
+    else { "${n}" }
+}
+
+pub fn ios_format_iso8601_utc(epoch_ms: u64) -> str {
+    let total_secs = epoch_ms / 1000
+    let ms = epoch_ms % 1000
+    let days = (total_secs / 86400).to_i64()
+    let day_secs = total_secs % 86400
+    let hour = day_secs / 3600
+    let minute = (day_secs % 3600) / 60
+    let second = day_secs % 60
+
+    let z = days + 719468
+    let era: i64 = if (z >= 0) { z } else { z - 146096 }
+    let era_q = era / 146097
+    let doe = (z - era_q * 146097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe.to_i64() + era_q * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if (mp < 10) { mp + 3 } else { mp - 9 }
+    let year = if (m <= 2) { y + 1 } else { y }
+    "${year}-${ios_pad2(m)}-${ios_pad2(d)}T${ios_pad2(hour)}:${ios_pad2(minute)}:${ios_pad2(second)}.${ios_pad3(ms)}Z"
+}
+
+fn ios_encode_analytics_event(t: TurnTrace) -> str {
+    let ended_at_ms = t.started_at + t.duration_ms
+    let started_iso = ios_format_iso8601_utc(t.started_at)
+    let ended_iso = ios_format_iso8601_utc(ended_at_ms)
+    let ok_s = if (t.status == "ok") { "true" } else { "false" }
+    let out = "{\"id\":${std.json.encode(t.id)}"
+    out.push(",\"at\":${std.json.encode(ended_iso)}")
+    out.push(",\"startedAt\":${std.json.encode(started_iso)}")
+    out.push(",\"event\":\"turn\"")
+    out.push(",\"ok\":${ok_s}")
+    out.push(",\"ms\":${t.duration_ms}")
+    if (!t.model.trim().is_empty()) {
+        out.push(",\"model\":${std.json.encode(t.model)}")
+    }
+    if (!t.provider.trim().is_empty()) {
+        out.push(",\"provider\":${std.json.encode(t.provider)}")
+    }
+    if (!t.session_id.trim().is_empty()) {
+        out.push(",\"session\":${std.json.encode(t.session_id)}")
+    }
+    out.push(",\"inputTokens\":${t.input_tokens}")
+    out.push(",\"outputTokens\":${t.output_tokens}")
+    if (t.status != "ok") {
+        out.push(",\"error\":${std.json.encode(t.status)}")
+    }
+    out.push("}")
+    out
+}
+
+fn ios_encode_analytics_models(models: [ModelAnalyticsSummary]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while (i < models.len()) {
+        if (i > 0) { out.push(",") }
+        let m = models[i]
+        out.push("{\"model\":${std.json.encode(m.model)}")
+        out.push(",\"requests\":${m.turns}")
+        out.push(",\"failures\":0")
+        out.push(",\"inputTokens\":${m.input_tokens}")
+        out.push(",\"outputTokens\":${m.output_tokens}")
+        out.push("}")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn ios_encode_session_trace_turn(t: TurnTrace, idx: u64) -> str {
+    let ended_at_ms = t.started_at + t.duration_ms
+    let started_iso = ios_format_iso8601_utc(t.started_at)
+    let ended_iso = ios_format_iso8601_utc(ended_at_ms)
+    let ok_s = if (t.status == "ok") { "true" } else { "false" }
+    let failures: u64 = if (t.status == "ok") { 0 } else { 1 }
+    let ev = ios_encode_analytics_event(t)
+    let out = "{\"id\":${std.json.encode(t.id)}"
+    out.push(",\"index\":${idx}")
+    out.push(",\"startedAt\":${std.json.encode(started_iso)}")
+    out.push(",\"endedAt\":${std.json.encode(ended_iso)}")
+    out.push(",\"ms\":${t.duration_ms}")
+    out.push(",\"spanMs\":${t.duration_ms}")
+    out.push(",\"ok\":${ok_s}")
+    if (!t.session_id.trim().is_empty()) {
+        out.push(",\"session\":${std.json.encode(t.session_id)}")
+    }
+    if (!t.model.trim().is_empty()) {
+        out.push(",\"model\":${std.json.encode(t.model)}")
+    }
+    out.push(",\"requests\":1")
+    out.push(",\"toolCalls\":${t.tool_calls}")
+    out.push(",\"failures\":${failures}")
+    out.push(",\"inputTokens\":${t.input_tokens}")
+    out.push(",\"outputTokens\":${t.output_tokens}")
+    out.push(",\"events\":[${ev}]}")
+    out
+}
+
+fn ios_filter_traces(traces: [TurnTrace], query: str, days: u64, now_ms: u64) -> Vec<TurnTrace> {
+    let q = ascii_lower_str(query.trim())
+    let cutoff: u64 = if (days > 0) {
+        let span = days * 86400000
+        if (now_ms > span) { now_ms - span } else { 0 }
+    } else {
+        0
+    }
+    let out: Vec<TurnTrace> = []
+    let i: u64 = 0
+    while (i < traces.len()) {
+        let t = traces[i]
+        i += 1
+        if (cutoff > 0 && t.started_at < cutoff) {
+            continue
+        }
+        if (!q.is_empty()) {
+            let hay = ascii_lower_str("${t.id} ${t.session_id} ${t.provider} ${t.model} ${t.status}")
+            if (!hay.contains(q)) {
+                continue
+            }
+        }
+        out.push(TurnTrace {
+            id: t.id.clone(),
+            session_id: t.session_id.clone(),
+            provider: t.provider.clone(),
+            model: t.model.clone(),
+            started_at: t.started_at,
+            duration_ms: t.duration_ms,
+            input_tokens: t.input_tokens,
+            output_tokens: t.output_tokens,
+            tool_calls: t.tool_calls,
+            status: t.status.clone(),
+        })
+    }
+    out
+}
+
+pub fn format_ios_analytics_report_json(
+    traces: [TurnTrace],
+    query: str,
+    days: u64,
+    offset: u64,
+    now_ms: u64,
+) -> str {
+    let filtered = ios_filter_traces(traces, query, days, now_ms)
+    let summary = analytics_summary(filtered.view_of())
+    let total = filtered.len()
+    let page_limit: u64 = 50
+    let start = if (offset < total) { offset } else { total }
+    let end = if (start + page_limit < total) { start + page_limit } else { total }
+    let events_json = "["
+    let i = start
+    while (i < end) {
+        if (i > start) { events_json.push(",") }
+        let idx = total - 1 - i
+        events_json.push(ios_encode_analytics_event(filtered[idx]))
+        i += 1
+    }
+    events_json.push("]")
+    let avg_s = if (summary.total_turns > 0) { "${summary.avg_duration_ms}" } else { "null" }
+    let models_json = ios_encode_analytics_models(summary.by_model.view_of())
+    "{\"events\":${events_json},\"total\":${total},\"requests\":${summary.total_turns},\"embeddingRequests\":0,\"requestsWithUsage\":${summary.total_turns},\"failures\":${summary.error_turns},\"inputTokens\":${summary.total_input_tokens},\"outputTokens\":${summary.total_output_tokens},\"averageMs\":${avg_s},\"models\":${models_json}}"
+}
+
+pub fn format_ios_analytics_turns_json(
+    traces: [TurnTrace],
+    query: str,
+    days: u64,
+    offset: u64,
+    now_ms: u64,
+) -> str {
+    let filtered = ios_filter_traces(traces, query, days, now_ms)
+    let summary = analytics_summary(filtered.view_of())
+    let total = filtered.len()
+    let page_limit: u64 = 50
+    let start = if (offset < total) { offset } else { total }
+    let end = if (start + page_limit < total) { start + page_limit } else { total }
+    let turns_json = "["
+    let i = start
+    while (i < end) {
+        if (i > start) { turns_json.push(",") }
+        let idx = total - 1 - i
+        turns_json.push(ios_encode_session_trace_turn(filtered[idx], idx + 1))
+        i += 1
+    }
+    turns_json.push("]")
+    let avg_s = if (summary.total_turns > 0) { "${summary.avg_duration_ms}" } else { "null" }
+    let models_json = ios_encode_analytics_models(summary.by_model.view_of())
+    "{\"turns\":${turns_json},\"total\":${total},\"totalEvents\":${total},\"requests\":${summary.total_turns},\"embeddingRequests\":0,\"requestsWithUsage\":${summary.total_turns},\"failures\":${summary.error_turns},\"inputTokens\":${summary.total_input_tokens},\"outputTokens\":${summary.total_output_tokens},\"averageMs\":${avg_s},\"models\":${models_json}}"
+}
+
+pub fn format_ios_analytics_detail_json(traces: [TurnTrace], id: str) -> Option<str> {
+    let i: u64 = 0
+    while (i < traces.len()) {
+        if (traces[i].id == id) {
+            let ev = ios_encode_analytics_event(traces[i])
+            return .Some("{\"event\":${ev}}")
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn format_ios_session_traces_json(traces: [TurnTrace], session_id: str) -> str {
+    let matched: Vec<TurnTrace> = []
+    let i: u64 = 0
+    while (i < traces.len()) {
+        let t = traces[i]
+        i += 1
+        if (t.session_id == session_id) {
+            matched.push(TurnTrace {
+                id: t.id.clone(),
+                session_id: t.session_id.clone(),
+                provider: t.provider.clone(),
+                model: t.model.clone(),
+                started_at: t.started_at,
+                duration_ms: t.duration_ms,
+                input_tokens: t.input_tokens,
+                output_tokens: t.output_tokens,
+                tool_calls: t.tool_calls,
+                status: t.status.clone(),
+            })
+        }
+    }
+    let summary = analytics_summary(matched.view_of())
+    let total_ms: u64 = 0
+    let turns_json = "["
+    let j: u64 = 0
+    while (j < matched.len()) {
+        if (j > 0) { turns_json.push(",") }
+        total_ms += matched[j].duration_ms
+        turns_json.push(ios_encode_session_trace_turn(matched[j], j + 1))
+        j += 1
+    }
+    turns_json.push("]")
+    let models_json = ios_encode_analytics_models(summary.by_model.view_of())
+    "{\"session\":${std.json.encode(session_id)},\"totalEvents\":${matched.len()},\"turnsCount\":${matched.len()},\"requests\":${summary.total_turns},\"toolCalls\":${summary.total_tool_calls},\"failures\":${summary.error_turns},\"inputTokens\":${summary.total_input_tokens},\"outputTokens\":${summary.total_output_tokens},\"totalMs\":${total_ms},\"models\":${models_json},\"turns\":${turns_json}}"
+}
+
+// --- Routines & Task Lists iOS helpers ---
+
+pub fn ios_routine_update(
+    routines: [RoutineRecord],
+    id: str,
+    body: str,
+    now_ms: u64,
+) -> Result<Vec<RoutineRecord>, str> {
+    let name_opt = parse_ios_opt_str_field(body, "name")?
+    let prompt_opt = parse_ios_opt_str_field(body, "prompt")?
+    let schedule_opt = parse_ios_opt_str_field(body, "schedule")?
+    let every_opt = parse_ios_opt_str_field(body, "every")?
+    let at_opt = parse_ios_opt_str_field(body, "at")?
+    let enabled_opt = ios_parse_opt_bool_field(body, "enabled")?
+
+    let out: Vec<RoutineRecord> = []
+    let found = false
+    let i: u64 = 0
+    while (i < routines.len()) {
+        let r = routines[i]
+        i += 1
+        if (r.id == id) {
+            found = true
+            let next_name = match (name_opt) {
+                .Some(n) if !n.trim().is_empty() => n.trim().clone()
+                _ => r.name.clone()
+            }
+            let next_prompt = match (prompt_opt) {
+                .Some(p) if !p.trim().is_empty() => p.trim().clone()
+                _ => r.prompt.clone()
+            }
+            let next_schedule = match (schedule_opt) {
+                .Some(s) if !s.trim().is_empty() => s.trim().clone()
+                _ => match (every_opt) {
+                    .Some(ev) if !ev.trim().is_empty() => ev.trim().clone()
+                    _ => match (at_opt) {
+                        .Some(a) if !a.trim().is_empty() => a.trim().clone()
+                        _ => r.schedule.clone()
+                    }
+                }
+            }
+            let next_enabled = match (enabled_opt) {
+                .Some(e) => e
+                .None => r.enabled
+            }
+            let tools_copy: Vec<str> = []
+            let ti: u64 = 0
+            while (ti < r.allow_tools.len()) {
+                tools_copy.push(r.allow_tools[ti].clone())
+                ti += 1
+            }
+            out.push(RoutineRecord {
+                id: r.id.clone(),
+                name: next_name,
+                schedule: next_schedule,
+                prompt: next_prompt,
+                enabled: next_enabled,
+                allow_tools: tools_copy,
+                last_run_at: r.last_run_at,
+                last_status: r.last_status.clone(),
+                last_summary: r.last_summary.clone(),
+                created_at: r.created_at,
+                updated_at: now_ms,
+            })
+        } else {
+            let tools_copy: Vec<str> = []
+            let ti: u64 = 0
+            while (ti < r.allow_tools.len()) {
+                tools_copy.push(r.allow_tools[ti].clone())
+                ti += 1
+            }
+            out.push(RoutineRecord {
+                id: r.id.clone(),
+                name: r.name.clone(),
+                schedule: r.schedule.clone(),
+                prompt: r.prompt.clone(),
+                enabled: r.enabled,
+                allow_tools: tools_copy,
+                last_run_at: r.last_run_at,
+                last_status: r.last_status.clone(),
+                last_summary: r.last_summary.clone(),
+                created_at: r.created_at,
+                updated_at: r.updated_at,
+            })
+        }
+    }
+    if (!found) {
+        return .Err("Routine \"${id}\" not found.")
+    }
+    .Ok(out)
+}
+
+pub fn ios_routine_set_enabled(
+    routines: [RoutineRecord],
+    id: str,
+    enabled_opt: Option<bool>,
+    now_ms: u64,
+) -> Result<Vec<RoutineRecord>, str> {
+    let out: Vec<RoutineRecord> = []
+    let found = false
+    let i: u64 = 0
+    while (i < routines.len()) {
+        let r = routines[i]
+        i += 1
+        let next_enabled = if (r.id == id) {
+            found = true
+            match (enabled_opt) {
+                .Some(e) => e
+                .None => !r.enabled
+            }
+        } else {
+            r.enabled
+        }
+        let tools_copy: Vec<str> = []
+        let ti: u64 = 0
+        while (ti < r.allow_tools.len()) {
+            tools_copy.push(r.allow_tools[ti].clone())
+            ti += 1
+        }
+        let next_updated = if (r.id == id) { now_ms } else { r.updated_at }
+        out.push(RoutineRecord {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            schedule: r.schedule.clone(),
+            prompt: r.prompt.clone(),
+            enabled: next_enabled,
+            allow_tools: tools_copy,
+            last_run_at: r.last_run_at,
+            last_status: r.last_status.clone(),
+            last_summary: r.last_summary.clone(),
+            created_at: r.created_at,
+            updated_at: next_updated,
+        })
+    }
+    if (!found) {
+        return .Err("Routine \"${id}\" not found.")
+    }
+    .Ok(out)
+}
+
+pub fn format_ios_routine_runs_json(routines: [RoutineRecord], id: str) -> str {
+    match (find_routine(routines, id)) {
+        .Some(r) => match (r.last_run_at) {
+            .Some(ts) => {
+                let run_id = "${r.id}-${ts}"
+                "{\"total\":1,\"runs\":[{\"id\":${std.json.encode(run_id)},\"at\":${ts}}]}"
+            }
+            .None => "{\"total\":0,\"runs\":[]}"
+        }
+        .None => "{\"total\":0,\"runs\":[]}"
+    }
+}
+
+pub fn format_ios_routine_feed_json(routines: [RoutineRecord]) -> str {
+    let out = "["
+    let first = true
+    let i: u64 = 0
+    while (i < routines.len()) {
+        let r = routines[i]
+        i += 1
+        if (r.last_run_at is .Some(ts)) {
+            if (!first) { out.push(",") }
+            first = false
+            let run_id = "${r.id}-${ts}"
+            out.push("{\"id\":${std.json.encode(r.id)}")
+            out.push(",\"runId\":${std.json.encode(run_id)}")
+            out.push(",\"routine\":${std.json.encode(r.name)}")
+            out.push(",\"icon\":null")
+            out.push(",\"at\":${ts}")
+            out.push(",\"answer\":${std.json.encode(r.last_summary)}}")
+        }
+    }
+    out.push("]")
+    out
+}
+
+fn ios_find_task_list_id_by_name_or_id(lists: [TaskList], key: str) -> Option<str> {
+    let trimmed = key.trim()
+    let lower = ascii_lower_str(trimmed)
+    let i: u64 = 0
+    while (i < lists.len()) {
+        if (lists[i].id == trimmed || ascii_lower_str(lists[i].name) == lower) {
+            return .Some(lists[i].id.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn ios_apply_task_list_action(
+    lists: [TaskList],
+    body: str,
+    now_ms: u64,
+) -> Result<(Vec<TaskList>, str), str> {
+    let action = ascii_lower_str(parse_ios_required_str_field(body, "action")?)
+    let name_opt = parse_ios_opt_str_field(body, "name")?
+    let list_id_opt = parse_ios_opt_str_field(body, "listId")?
+    let item_opt = parse_ios_opt_str_field(body, "item")?
+    let title_opt = parse_ios_opt_str_field(body, "title")?
+    let item_id_opt = parse_ios_opt_str_field(body, "itemId")?
+    let new_name_opt = parse_ios_opt_str_field(body, "newName")?
+
+    let list_key = match (list_id_opt) {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone()
+        _ => match (name_opt) {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone()
+            _ => ""
+        }
+    }
+
+    if (action == "create" || action == "create-list") {
+        let name = if (!list_key.is_empty()) {
+            list_key
+        } else {
+            return .Err("Field \"name\" is required.")
+        }
+        let (next, created) = task_list_create(lists, name, now_ms)?
+        return .Ok((next, "Created list \"${created.name}\"."))
+    }
+    if (action == "delete" || action == "delete-list") {
+        let resolved = match (ios_find_task_list_id_by_name_or_id(lists, list_key)) {
+            .Some(lid) => lid
+            .None => { return .Err("Task list \"${list_key}\" not found.") }
+        }
+        let next = task_list_delete(lists, resolved)?
+        return .Ok((next, "Deleted list \"${list_key}\"."))
+    }
+    if (action == "rename" || action == "rename-list") {
+        let new_name = match (new_name_opt) {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone()
+            _ => { return .Err("Field \"newName\" is required.") }
+        }
+        let resolved = match (ios_find_task_list_id_by_name_or_id(lists, list_key)) {
+            .Some(lid) => lid
+            .None => { return .Err("Task list \"${list_key}\" not found.") }
+        }
+        let next: Vec<TaskList> = []
+        let i: u64 = 0
+        while (i < lists.len()) {
+            let l = lists[i]
+            i += 1
+            let items_copy: Vec<TaskItem> = []
+            let j: u64 = 0
+            while (j < l.items.len()) {
+                let it = l.items[j]
+                j += 1
+                items_copy.push(TaskItem {
+                    id: it.id.clone(),
+                    title: it.title.clone(),
+                    done: it.done,
+                    created_at: it.created_at,
+                    updated_at: it.updated_at,
+                })
+            }
+            if (l.id == resolved) {
+                next.push(TaskList {
+                    id: l.id.clone(),
+                    name: new_name.clone(),
+                    items: items_copy,
+                    created_at: l.created_at,
+                    updated_at: now_ms,
+                })
+            } else {
+                next.push(TaskList {
+                    id: l.id.clone(),
+                    name: l.name.clone(),
+                    items: items_copy,
+                    created_at: l.created_at,
+                    updated_at: l.updated_at,
+                })
+            }
+        }
+        return .Ok((next, "Renamed list to \"${new_name}\"."))
+    }
+    if (action == "add" || action == "add-item") {
+        let item_title = match (item_opt) {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone()
+            _ => match (title_opt) {
+                .Some(v) if !v.trim().is_empty() => v.trim().clone()
+                _ => { return .Err("Field \"item\" is required.") }
+            }
+        }
+        let resolved = match (ios_find_task_list_id_by_name_or_id(lists, list_key)) {
+            .Some(lid) => lid
+            .None => { return .Err("Task list \"${list_key}\" not found.") }
+        }
+        let (next, added) = task_item_add(lists, resolved, item_title, now_ms)?
+        return .Ok((next, "Added \"${added.title}\"."))
+    }
+    if (action == "complete" || action == "reopen" || action == "toggle" || action == "toggle-item") {
+        let iid = match (item_id_opt) {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone()
+            _ => { return .Err("Field \"itemId\" is required.") }
+        }
+        let resolved = match (ios_find_task_list_id_by_name_or_id(lists, list_key)) {
+            .Some(lid) => lid
+            .None => { return .Err("Task list \"${list_key}\" not found.") }
+        }
+        let desired_done: Option<bool> = if (action == "complete") {
+            .Some(true)
+        } else if (action == "reopen") {
+            .Some(false)
+        } else {
+            .None
+        }
+        // Check current state so complete/reopen are idempotent.
+        let need_toggle = true
+        let li: u64 = 0
+        while (li < lists.len()) {
+            if (lists[li].id == resolved) {
+                let ii: u64 = 0
+                while (ii < lists[li].items.len()) {
+                    if (lists[li].items[ii].id == iid) {
+                        if (desired_done is .Some(d) && lists[li].items[ii].done == d) {
+                            need_toggle = false
+                        }
+                        break
+                    }
+                    ii += 1
+                }
+                break
+            }
+            li += 1
+        }
+        if (!need_toggle) {
+            let copy: Vec<TaskList> = []
+            let ci: u64 = 0
+            while (ci < lists.len()) {
+                let l = lists[ci]
+                ci += 1
+                let items_copy: Vec<TaskItem> = []
+                let cj: u64 = 0
+                while (cj < l.items.len()) {
+                    let it = l.items[cj]
+                    cj += 1
+                    items_copy.push(TaskItem {
+                        id: it.id.clone(),
+                        title: it.title.clone(),
+                        done: it.done,
+                        created_at: it.created_at,
+                        updated_at: it.updated_at,
+                    })
+                }
+                copy.push(TaskList {
+                    id: l.id.clone(),
+                    name: l.name.clone(),
+                    items: items_copy,
+                    created_at: l.created_at,
+                    updated_at: l.updated_at,
+                })
+            }
+            return .Ok((copy, "Task updated."))
+        }
+        let (next, updated) = task_item_toggle(lists, resolved, iid, now_ms)?
+        let verb = if (updated.done) { "Completed" } else { "Reopened" }
+        return .Ok((next, "${verb} \"${updated.title}\"."))
+    }
+    if (action == "remove" || action == "delete-item") {
+        let iid = match (item_id_opt) {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone()
+            _ => { return .Err("Field \"itemId\" is required.") }
+        }
+        let resolved = match (ios_find_task_list_id_by_name_or_id(lists, list_key)) {
+            .Some(lid) => lid
+            .None => { return .Err("Task list \"${list_key}\" not found.") }
+        }
+        let next = task_item_delete(lists, resolved, iid, now_ms)?
+        return .Ok((next, "Removed task item."))
+    }
+    .Err("Unknown task list action \"${action}\". Valid actions: create, rename, delete, add, complete, reopen, toggle, remove.")
+}

@@ -3,8 +3,10 @@ namespace milo_blood
 fn test_openai_config(base_url: str, api_key: Option<str>) -> NativeConfig {
     NativeConfig {
         provider: .OpenAI,
+        provider_id: "openai",
         base_url: base_url.clone(),
         model: "test-model",
+        reasoning_effort: .None,
         api_key: api_key.clone(),
         oauth: .None,
         chatgpt_account_id: .None,
@@ -24,8 +26,10 @@ fn test_openai_config(base_url: str, api_key: Option<str>) -> NativeConfig {
 fn test_anthropic_config(base_url: str, api_key: Option<str>) -> NativeConfig {
     NativeConfig {
         provider: .Anthropic,
+        provider_id: "anthropic",
         base_url: base_url.clone(),
         model: "claude-test",
+        reasoning_effort: .None,
         api_key: api_key.clone(),
         oauth: .None,
         chatgpt_account_id: .None,

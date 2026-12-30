@@ -2,6 +2,7 @@ namespace milo_blood
 
 pub const WS_PROTOCOL_VERSION: i64 = 21
 pub const WS_MAX_FRAME_BYTES: u64 = 1048576
+pub const WS_READY_MAX_BYTES: u64 = 524288
 pub const WS_MAX_CLIENTS: u64 = 16
 const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 const WS_POLL_SLICE_MS: u64 = 25
@@ -528,16 +529,141 @@ pub fn ws_event_frame_json(turn_id: str, event_json: str) -> str {
     "{\"type\":\"event\",\"turnId\":${std.json.encode(turn_id)},\"event\":${event_json}}"
 }
 
+pub fn ws_event_frame_with_says_json(turn_id: str, event_json: str, says: str) -> str {
+    "{\"type\":\"event\",\"turnId\":${std.json.encode(turn_id)},\"event\":${event_json},\"says\":${std.json.encode(says)}}"
+}
+
+pub struct WsFrameAttachment {
+    id: str
+    name: str
+    mime_type: str
+    size: u64
+    image: bool
+}
+
+pub fn ws_frame_attachment_json(att: WsFrameAttachment) -> str {
+    "{\"id\":${std.json.encode(att.id)},\"name\":${std.json.encode(att.name)},\"mimeType\":${std.json.encode(att.mime_type)},\"size\":${att.size},\"image\":${if (att.image) { "true" } else { "false" }}}"
+}
+
+fn ws_frame_attachments_array_json(attachments: [WsFrameAttachment]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while (i < attachments.len()) {
+        if (i > 0) {
+            out.push(",")
+        }
+        out.push(ws_frame_attachment_json(attachments[i]))
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+pub fn ws_extract_screenshot_filename(output: str) -> Option<str> {
+    let i: u64 = 0
+    while (i + 9 <= output.len()) {
+        if (output[i..(i + 5)] == "shot-") {
+            let j = i + 5
+            while (j < output.len()) {
+                let b = output.byte(j)
+                let ok = (b >= 'a' && b <= 'z')
+                    || (b >= 'A' && b <= 'Z')
+                    || (b >= '0' && b <= '9')
+                    || b == '-'
+                    || b == '_'
+                    || b == '.'
+                if (!ok) {
+                    break
+                }
+                j += 1
+            }
+            let cand = output[i..j].clone()
+            if (cand.ends_with(".png") && is_valid_upload_id(cand)) {
+                return .Some(cand)
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+fn ws_screenshot_attachment_for_tool(
+    milo_home: str,
+    tool_name: str,
+    result_text: str,
+    is_error: bool,
+) -> Option<WsFrameAttachment> needs { std.sys.Fs } {
+    if (is_error || tool_name != "computer_screenshot") {
+        return .None
+    }
+    let filename = ws_extract_screenshot_filename(result_text)?
+    let size: u64 = 0
+    if (!milo_home.trim().is_empty()) {
+        let shot_path = "${ios_screenshots_dir(milo_home)}/${filename}"
+        let st = std.sys.Fs.lstat(shot_path) catch {
+            std.sys.IoError { .. } => { return .None }
+        }
+        if (st.kind is .File && st.len <= IOS_UPLOAD_MAX_BYTES) {
+            size = st.len
+        } else {
+            return .None
+        }
+    }
+    .Some(WsFrameAttachment {
+        id: filename.clone(),
+        name: filename,
+        mime_type: "image/png",
+        size,
+        image: true,
+    })
+}
+
 pub fn ws_turn_end_json(turn_id: str, status: str) -> str {
     "{\"type\":\"turn-end\",\"id\":${std.json.encode(turn_id)},\"status\":${std.json.encode(status)}}"
 }
 
-pub fn ws_permission_frame_json(perm_id: str, tool: str, summary: str, expires_at: u64) -> str {
-    "{\"type\":\"permission\",\"id\":${std.json.encode(perm_id)},\"request\":{\"tool\":${std.json.encode(tool)},\"summary\":${std.json.encode(summary)},\"approvalScope\":\"session\"},\"expiresAt\":${expires_at}}"
+pub fn ws_turn_end_with_attachments_json(turn_id: str, status: str, attachments: [WsFrameAttachment]) -> str {
+    if (attachments.len() == 0) {
+        return ws_turn_end_json(turn_id, status)
+    }
+    "{\"type\":\"turn-end\",\"id\":${std.json.encode(turn_id)},\"status\":${std.json.encode(status)},\"attachments\":${ws_frame_attachments_array_json(attachments)}}"
+}
+
+pub fn ws_attachment_delivery_json(session_id: str, attachments: [WsFrameAttachment]) -> str {
+    "{\"type\":\"command-result\",\"reply\":\"\",\"markdown\":\"\",\"sessionId\":${std.json.encode(session_id)},\"attachments\":${ws_frame_attachments_array_json(attachments)}}"
+}
+
+fn ws_tool_end_event_json(id: str, name: str, result: str, is_error: bool, images: [WsFrameAttachment]) -> str {
+    let base = "{\"type\":\"tool-end\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"isError\":${if (is_error) { "true" } else { "false" }},\"drawFailure\":false,\"result\":${std.json.encode(result)}"
+    if (images.len() == 0) {
+        "${base}}"
+    } else {
+        "${base},\"images\":${ws_frame_attachments_array_json(images)}}"
+    }
+}
+
+pub fn ws_permission_frame_json(perm_id: str, tool: str, summary: str, expires_at: u64, approval_scope: Option<str>) -> str {
+    let scope_part = match (approval_scope) {
+        .Some(key) if !key.trim().is_empty() => ",\"approvalScope\":${std.json.encode(format_approval_scope(key))}"
+        _ => ""
+    }
+    "{\"type\":\"permission\",\"id\":${std.json.encode(perm_id)},\"request\":{\"tool\":${std.json.encode(tool)},\"summary\":${std.json.encode(summary)}${scope_part}},\"expiresAt\":${expires_at}}"
 }
 
 pub fn ws_permission_result_json(perm_id: str, allowed: bool) -> str {
     "{\"type\":\"permission-result\",\"id\":${std.json.encode(perm_id)},\"allowed\":${if (allowed) { "true" } else { "false" }}}"
+}
+
+fn ws_wire_message_json(msg: ChatMessage) -> Option<str> {
+    if (msg.role != "user" && msg.role != "assistant") {
+        return .None
+    }
+    if (msg.content.is_empty()) {
+        return .None
+    }
+    .Some("{\"role\":${std.json.encode(msg.role)},\"parts\":[{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}]}")
 }
 
 fn ws_wire_messages_json(messages: [ChatMessage]) -> str {
@@ -545,14 +671,12 @@ fn ws_wire_messages_json(messages: [ChatMessage]) -> str {
     let first = true
     let i: u64 = 0
     while (i < messages.len()) {
-        let msg = messages[i]
-        let role = if (msg.role == "user" || msg.role == "assistant") { msg.role } else { "" }
-        if (!role.is_empty() && !msg.content.is_empty()) {
+        if (ws_wire_message_json(messages[i]) is .Some(encoded)) {
             if (!first) {
                 out.push(",")
             }
             first = false
-            out.push("{\"role\":${std.json.encode(role)},\"parts\":[{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}]}")
+            out.push(encoded)
         }
         i += 1
     }
@@ -560,10 +684,83 @@ fn ws_wire_messages_json(messages: [ChatMessage]) -> str {
     out
 }
 
+fn ws_ready_prefix_json(session_id: str, config: NativeConfig) -> str {
+    let pid = if (config.provider_id.trim().is_empty()) {
+        provider_name(config.provider)
+    } else {
+        config.provider_id.clone()
+    }
+    let pname = match (find_milo_preset(pid)) {
+        .Some(p) => p.name.clone()
+        .None => pid.clone()
+    }
+    let effort_part = match (config.reasoning_effort) {
+        .Some(eff) if !eff.trim().is_empty() => ",\"effort\":${std.json.encode(eff)}"
+        _ => ""
+    }
+    "{\"type\":\"ready\",\"version\":${WS_PROTOCOL_VERSION},\"runtime\":\"blood\",\"sessionId\":${std.json.encode(session_id)},\"thinking\":\"collapsed\",\"provider\":${std.json.encode(pid)},\"providerName\":${std.json.encode(pname)},\"model\":${std.json.encode(config.model)}${effort_part}"
+}
+
 pub fn ws_ready_frame_json(session: NativeSession, config: NativeConfig) -> str {
     let msgs_json = ws_wire_messages_json(session.messages.view_of())
-    let prov = provider_name(config.provider)
-    "{\"type\":\"ready\",\"version\":${WS_PROTOCOL_VERSION},\"runtime\":\"blood\",\"sessionId\":${std.json.encode(session.id)},\"messages\":${msgs_json},\"thinking\":\"collapsed\",\"provider\":${std.json.encode(prov)},\"providerName\":${std.json.encode(prov)},\"model\":${std.json.encode(config.model)}}"
+    "${ws_ready_prefix_json(session.id, config)},\"messages\":${msgs_json}}"
+}
+
+pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: u64) -> Vec<str> {
+    let full = ws_ready_frame_json(session, config)
+    if (full.len() <= max_bytes) {
+        return [full]
+    }
+    let encoded_msgs: Vec<str> = []
+    let i: u64 = 0
+    while (i < session.messages.len()) {
+        if (ws_wire_message_json(session.messages[i]) is .Some(m)) {
+            encoded_msgs.push(m)
+        }
+        i += 1
+    }
+    let prefix = "${ws_ready_prefix_json(session.id, config)},\"continues\":true,\"messages\":["
+    let history_prefix = "{\"type\":\"history\",\"messages\":["
+    let out: Vec<str> = []
+    let idx: u64 = 0
+    let is_first = true
+    while (idx < encoded_msgs.len() || is_first) {
+        let frame = if (is_first) { prefix.clone() } else { history_prefix.clone() }
+        let chunk_count: u64 = 0
+        while (idx < encoded_msgs.len()) {
+            let item = encoded_msgs[idx]
+            let sep_len: u64 = if (chunk_count > 0) { 1 } else { 0 }
+            let projected = frame.len() + sep_len + item.len() + 2
+            if (chunk_count > 0 && projected > max_bytes) {
+                break
+            }
+            if (chunk_count > 0) {
+                frame.push(",")
+            }
+            frame.push(item)
+            chunk_count += 1
+            idx += 1
+        }
+        frame.push("]}")
+        out.push(frame)
+        is_first = false
+        if (idx >= encoded_msgs.len()) {
+            break
+        }
+    }
+    out
+}
+
+fn ws_send_ready_chunked(raw_fd: i32, session: NativeSession, config: NativeConfig) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let chunks = ws_ready_chunks(session, config, WS_READY_MAX_BYTES)
+    let i: u64 = 0
+    while (i < chunks.len()) {
+        if (!ws_raw_send_text(raw_fd, chunks[i])) {
+            return false
+        }
+        i += 1
+    }
+    true
 }
 
 pub fn ws_sessions_list_json(summaries: [NativeSessionSummary]) -> str {
@@ -673,11 +870,31 @@ fn ws_resolve_or_create_session(sessions_dir: str, requested_id: Option<str>) ->
     match (requested_id) {
         .Some(rid) => {
             let trimmed = rid.trim()
-            if (!trimmed.is_empty() && is_valid_session_id(trimmed)) {
-                match (session_load(sessions_dir, trimmed)) {
-                    .Ok(s) => { return .Ok(s) }
-                    .Err(_) => { return session_create(sessions_dir, .Some(trimmed), now_ms) }
+            if (!trimmed.is_empty()) {
+                if (ios_resolve_bound_session_id(sessions_dir, trimmed) is .Some(bound_id)) {
+                    match (session_load(sessions_dir, bound_id)) {
+                        .Ok(s) => { return .Ok(s) }
+                        .Err(_) => {}
+                    }
                 }
+                if (is_valid_session_id(trimmed)) {
+                    match (session_load(sessions_dir, trimmed)) {
+                        .Ok(s) => {
+                            let _ = ios_bind_session(sessions_dir, trimmed, s.id)
+                            return .Ok(s)
+                        }
+                        .Err(_) => {
+                            let created = session_create(sessions_dir, .Some(trimmed.clone()), now_ms)?
+                            let _ = ios_bind_session(sessions_dir, trimmed, created.id)
+                            return .Ok(created)
+                        }
+                    }
+                }
+                // Unknown non-empty chatId: create a fresh empty Session and bind it.
+                // Never substitute the global latest Session.
+                let created = session_create(sessions_dir, .None, now_ms)?
+                let _ = ios_bind_session(sessions_dir, trimmed, created.id)
+                return .Ok(created)
             }
         }
         .None => {}
@@ -697,8 +914,8 @@ fn ws_resolve_or_create_session(sessions_dir: str, requested_id: Option<str>) ->
 fn ws_agent_event_json(ev: ProviderEvent) -> str {
     match (ev) {
         .TextDelta { delta } => "{\"type\":\"text-delta\",\"delta\":${std.json.encode(delta)}}"
-        .ToolStart { id, name, raw_args } => "{\"type\":\"tool-start\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"text\":${std.json.encode(name)},\"input\":${std.json.encode(raw_args)}}"
-        .ToolCall { id, name, raw_args } => "{\"type\":\"tool-start\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"text\":${std.json.encode(name)},\"input\":${std.json.encode(raw_args)}}"
+        .ToolStart { id, name, raw_args } => "{\"type\":\"tool-start\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"text\":${std.json.encode(summarize_permission_request(name, raw_args))},\"input\":${std.json.encode(raw_args)}}"
+        .ToolCall { id, name, raw_args } => "{\"type\":\"tool-start\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"text\":${std.json.encode(summarize_permission_request(name, raw_args))},\"input\":${std.json.encode(raw_args)}}"
         .ToolEnd { id, name, result, is_error } => "{\"type\":\"tool-end\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"isError\":${if (is_error) { "true" } else { "false" }},\"drawFailure\":false,\"result\":${std.json.encode(result)}}"
         .Usage { input_tokens, output_tokens } => "{\"type\":\"usage\",\"inputTokens\":${input_tokens},\"outputTokens\":${output_tokens}}"
         .Done { finish_reason } => "{\"type\":\"done\",\"finishReason\":${std.json.encode(finish_reason)}}"
@@ -775,11 +992,12 @@ fn ws_wait_for_approval(
     perm_id: str,
     tool: str,
     summary: str,
+    approval_scope: Option<str>,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
 ) -> (str, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     let expires_at = wall_now_ms() + WS_PERMISSION_TIMEOUT_MS
-    let req_json = ws_permission_frame_json(perm_id, tool, summary, expires_at)
+    let req_json = ws_permission_frame_json(perm_id, tool, summary, expires_at, approval_scope)
     if (!ws_send_text(fd, req_json)) {
         return ("deny", true)
     }
@@ -803,7 +1021,13 @@ fn ws_wait_for_approval(
                         let _ = ws_send_text(fd, ws_permission_result_json(perm_id, false))
                         return ("cancel", false)
                     }
-                    .Ok(.Control { action, .. }) => {
+                    .Ok(.Control { action, id }) => {
+                        if (id is .Some(resp_id)) {
+                            let trimmed_id = resp_id.trim()
+                            if (!trimmed_id.is_empty() && trimmed_id != perm_id) {
+                                continue
+                            }
+                        }
                         if (action == "allow" || action == "always") {
                             let _ = ws_send_text(fd, ws_permission_result_json(perm_id, true))
                             return (action, false)
@@ -846,6 +1070,11 @@ fn ws_run_agent_turn(
         return (session, http_pool, mcp_reg, false)
     }
 
+    // Reload from disk before appending so concurrent turns from Web UI or another socket are not clobbered.
+    if (session_load(config.sessions_dir, session.id) is .Ok(reloaded)) {
+        session = reloaded
+    }
+
     let history = clone_chat_history(session.messages.view_of())
     history.push(user_message(prompt))
     let turn_system_prompt = effective_system_prompt(live_config, live_config.system_prompt, mem_store, prompt)
@@ -853,6 +1082,12 @@ fn ws_run_agent_turn(
     append_mcp_tool_specs(mut tool_specs, mcp_reg.tools.view_of())
     let budget = loop_budget_for_config(live_config)
     let pool = move http_pool
+    let turn_attachments: Vec<WsFrameAttachment> = []
+    let eff_home = if (!config.milo_home.trim().is_empty()) {
+        config.milo_home.clone()
+    } else {
+        config.tools.milo_home.clone()
+    }
 
     loop {
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
@@ -1051,7 +1286,10 @@ fn ws_run_agent_turn(
                 "stop"
             }
             let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Done { finish_reason: done_reason })))
-            let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "done"))
+            let _ = ws_send_text(fd, ws_turn_end_with_attachments_json(turn_id, "done", turn_attachments.view_of()))
+            if (turn_attachments.len() > 0) {
+                let _ = ws_send_text(fd, ws_attachment_delivery_json(session.id, turn_attachments.view_of()))
+            }
             return (session, pool, mcp_reg, false)
         }
 
@@ -1064,11 +1302,11 @@ fn ws_run_agent_turn(
         let ci: u64 = 0
         while (ci < calls.len()) {
             let call = calls[ci]
-            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ToolStart {
+            let _ = ws_send_text(fd, ws_event_frame_with_says_json(turn_id, ws_agent_event_json(.ToolStart {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 raw_args: call.raw_args.clone(),
-            })))
+            }), tool_start_says(call.name)))
             let allowed = true
             let result_text = ""
             let result_is_error = false
@@ -1081,7 +1319,7 @@ fn ws_run_agent_turn(
                     result_is_error = true
                 }
                 .Ask { request } => {
-                    let (ans, disc) = ws_wait_for_approval(fd, mut rx_buf, call.id, call.name, request.summary, sig_watcher, mut shutdown_requested)
+                    let (ans, disc) = ws_wait_for_approval(fd, mut rx_buf, call.id, call.name, request.summary, request.approval_scope, sig_watcher, mut shutdown_requested)
                     if (disc) {
                         persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci, mut results, "client disconnected.")
                         return (session, pool, mcp_reg, true)
@@ -1132,12 +1370,18 @@ fn ws_run_agent_turn(
                     return (session, pool, mcp_reg, false)
                 }
             }
-            if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ToolEnd {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                result: result_text,
-                is_error: result_is_error,
-            })))) {
+            let tool_images: Vec<WsFrameAttachment> = []
+            if (ws_screenshot_attachment_for_tool(eff_home, call.name, result_text, result_is_error) is .Some(att)) {
+                turn_attachments.push(att.clone())
+                tool_images.push(att)
+            }
+            if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_tool_end_event_json(
+                call.id,
+                call.name,
+                result_text,
+                result_is_error,
+                tool_images.view_of(),
+            )))) {
                 persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci + 1, mut results, "client disconnected.")
                 return (session, pool, mcp_reg, true)
             }
@@ -1154,7 +1398,10 @@ fn ws_run_agent_turn(
                     }
                 }
                 let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Paused { message, pause_reason: reason })))
-                let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "done"))
+                let _ = ws_send_text(fd, ws_turn_end_with_attachments_json(turn_id, "done", turn_attachments.view_of()))
+                if (turn_attachments.len() > 0) {
+                    let _ = ws_send_text(fd, ws_attachment_delivery_json(session.id, turn_attachments.view_of()))
+                }
                 return (session, pool, mcp_reg, false)
             }
             .Warn => {}
@@ -1192,8 +1439,9 @@ pub fn ws_close_raw_fd(raw_fd: i32) needs { std.sys.Net, std.sys.Stdio } {
     let fd = std.os.from_raw(raw_fd)
     std.sys.Net.shutdown_write(fd) catch {
         err => {
-            if (!(err.kind is .BrokenPipe)) {
-                std.sys.Stdio.eprintln("Client socket shutdown warning: ${format_fs_error(err)}")
+            let emsg = format_fs_error(err)
+            if (!(err.kind is .BrokenPipe) && emsg != "OS error 107" && emsg != "OS error 104" && emsg != "OS error 32") {
+                std.sys.Stdio.eprintln("Client socket shutdown warning: ${emsg}")
             }
         }
     }
@@ -1377,9 +1625,9 @@ fn ws_dispatch_client_text(
             }
             match (ws_resolve_or_create_session(config.sessions_dir, chat_id)) {
                 .Ok(s) => {
-                    let ready = ws_ready_frame_json(s, config)
+                    let sent = ws_send_ready_chunked(client.raw_fd, s, config)
                     client.active_session = .Some(s)
-                    if (!ws_raw_send_text(client.raw_fd, ready)) {
+                    if (!sent) {
                         return (false, pool, reg)
                     }
                 }
@@ -1403,9 +1651,9 @@ fn ws_dispatch_client_text(
         .NewSession { id } => {
             match (session_create(config.sessions_dir, id, wall_now_ms())) {
                 .Ok(s) => {
-                    let ready = ws_ready_frame_json(s, config)
+                    let sent = ws_send_ready_chunked(client.raw_fd, s, config)
                     client.active_session = .Some(s)
-                    if (!ws_raw_send_text(client.raw_fd, ready)) {
+                    if (!sent) {
                         return (false, pool, reg)
                     }
                 }
@@ -1417,9 +1665,9 @@ fn ws_dispatch_client_text(
         .SwitchSession { id } => {
             match (session_load(config.sessions_dir, id)) {
                 .Ok(s) => {
-                    let ready = ws_ready_frame_json(s, config)
+                    let sent = ws_send_ready_chunked(client.raw_fd, s, config)
                     client.active_session = .Some(s)
-                    if (!ws_raw_send_text(client.raw_fd, ready)) {
+                    if (!sent) {
                         return (false, pool, reg)
                     }
                 }
@@ -1433,9 +1681,9 @@ fn ws_dispatch_client_text(
             if (trimmed == "/new") {
                 match (session_create(config.sessions_dir, .None, wall_now_ms())) {
                     .Ok(s) => {
-                        let ready = ws_ready_frame_json(s, config)
+                        let sent = ws_send_ready_chunked(client.raw_fd, s, config)
                         client.active_session = .Some(s)
-                        if (!ws_raw_send_text(client.raw_fd, ready)) {
+                        if (!sent) {
                             return (false, pool, reg)
                         }
                     }
@@ -1506,6 +1754,7 @@ fn ws_dispatch_client_text(
                 mut shutdown_requested,
             )
             let _ = std.os.into_raw(move client_fd)
+            session_perms.insert(next_sess.id.clone(), perm_store)
             client.active_session = .Some(next_sess)
             pool = next_pool
             reg = next_reg

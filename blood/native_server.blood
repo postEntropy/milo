@@ -47,6 +47,7 @@ pub struct HttpRequest {
     headers: Map<str, str>
     content_length: u64
     body: str
+    raw_body: Vec<u8>
 }
 
 pub struct HttpParseError {
@@ -119,6 +120,98 @@ pub enum ServerRoute {
     PostPairClaim
     ListDevices
     DeleteDevice { id: str }
+    PostIosNewSession
+    PostIosResumeSession
+    PostIosSessionRename
+    PostIosSessionDelete
+    PostIosSessionSeen
+    PostIosSessionPeek
+    PostIosProviders
+    PostIosModels
+    PostIosSetModel
+    PostIosSetEffort
+    PostIosSetProvider
+    PostIosProjects
+    PostIosProjectAction
+    PostIosBrowseFolders
+    PostIosFolderCreate
+    PostIosProjectTree
+    PostIosProjectFolder
+    PostIosProjectFile
+    PostIosProjectDiff
+    PostIosProjectRules
+    PostIosProjectTrack
+    PostIosCrewOptions
+    PostIosCrewCreate
+    PostIosCrewUpdate
+    PostIosCrewRename
+    PostIosCrewAvatar
+    PostIosCrewStop
+    PostIosCrewGuide
+    PostIosCrewKeep
+    PostIosCrewRemove
+    PostIosBotTriggers
+    PostIosBotTriggerControl
+    PostIosBotTriggerFire
+    PostIosBotTriggerRemove
+    PostIosPalette
+    PostIosSetPalette
+    PostIosSkills
+    PostIosMemory
+    PostIosUpdateStatus
+    PostIosUpdateSummary
+    PostIosOverview
+    PostIosChatGptStatus
+    PostIosSaveSecret
+    PostIosRemoveSecret
+    PostIosSaveConfig
+    PostIosRewindSession
+    PostIosForkSession
+    PostIosSessionFolder
+    PostIosExport
+    PostIosUpload
+    GetIosAttachment { id: str }
+    GetIosToolPreview { id: str }
+    GetIosPanel { id: str }
+    GetIosBrowserFrames
+    PostIosAnalytics
+    PostIosAnalyticsTurns
+    PostIosAnalyticsDetail
+    PostIosSessionTraces
+    PostIosRoutineRun
+    PostIosRoutineEnable
+    PostIosRoutineUpdate
+    PostIosRoutineRemove
+    PostIosRoutineRuns
+    PostIosRunTranscript
+    PostIosRunStatus
+    PostIosRoutineFeed
+    PostIosTaskListAction
+    PostIosUpdateNote
+    PostIosForgetNote
+    PostIosMcpReload
+    PostIosMcpToggle
+    PostIosPopularSkills
+    PostIosSkillDetail
+    PostIosInstallSkill
+    PostIosRemoveSkill
+    PostIosChatGptLogin
+    PostIosChatGptLogout
+    PostIosProviderAccountAdd
+    PostIosProviderAccountSwitch
+    PostIosProviderAccountRemove
+    PostIosWebToken
+    PostIosSaveProvider
+    PostIosRemoveProvider
+    PostIosComputerStatus
+    PostIosBrowsers
+    PostIosProfiles
+    PostIosJobStart
+    PostIosJobStatus
+    PostIosUpdateCheck
+    PostIosUpdatePreferences
+    PostIosUpdateStart
+    PostIosUpdateRollback
     WebSocket
     MethodNotAllowed { allowed: str }
     NotFound
@@ -138,7 +231,7 @@ fn http_err(status: u64, reason: str, message: str) -> HttpParseError {
     HttpParseError { status, reason: reason.clone(), message: message.clone() }
 }
 
-fn parse_content_length_value(raw: str) -> Result<u64, HttpParseError> {
+fn parse_content_length_value_with_limit(raw: str, max_bytes: u64, limit_label: str) -> Result<u64, HttpParseError> {
     let trimmed = raw.trim()
     if (trimmed.is_empty()) {
         return .Err(http_err(400, "Bad Request", "Malformed Content-Length header."))
@@ -151,13 +244,13 @@ fn parse_content_length_value(raw: str) -> Result<u64, HttpParseError> {
             return .Err(http_err(400, "Bad Request", "Malformed Content-Length header."))
         }
         if (val > 100000000) {
-            return .Err(http_err(413, "Payload Too Large", "Request body exceeds the 1 MiB limit."))
+            return .Err(http_err(413, "Payload Too Large", "Request body exceeds the ${limit_label} limit."))
         }
         val = val * 10 + (b - '0').to_u64()
         i += 1
     }
-    if (val > SERVER_MAX_BODY_BYTES) {
-        return .Err(http_err(413, "Payload Too Large", "Request body exceeds the 1 MiB limit."))
+    if (val > max_bytes) {
+        return .Err(http_err(413, "Payload Too Large", "Request body exceeds the ${limit_label} limit."))
     }
     .Ok(val)
 }
@@ -253,7 +346,11 @@ pub fn parse_http_request_head(head_text: str) -> Result<HttpRequest, HttpParseE
             saw_origin = true
         }
         if (name == "content-length") {
-            let parsed_len = parse_content_length_value(value)?
+            let req_path = extract_request_path(target)
+            let is_upload = method == "POST" && req_path == "/upload"
+            let max_len = if (is_upload) { IOS_UPLOAD_MAX_BYTES } else { SERVER_MAX_BODY_BYTES }
+            let limit_label = if (is_upload) { "10 MiB" } else { "1 MiB" }
+            let parsed_len = parse_content_length_value_with_limit(value, max_len, limit_label)?
             if (saw_content_length && parsed_len != content_length) {
                 return .Err(http_err(400, "Bad Request", "Conflicting Content-Length headers."))
             }
@@ -271,6 +368,7 @@ pub fn parse_http_request_head(head_text: str) -> Result<HttpRequest, HttpParseE
         headers,
         content_length,
         body: "",
+        raw_body: [],
     })
 }
 
@@ -443,7 +541,559 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         if (method == "GET") {
             return .GetProviders
         }
+        if (method == "POST") {
+            return .PostIosProviders
+        }
+        return .MethodNotAllowed { allowed: "GET, POST, OPTIONS" }
+    }
+    if (path == "/api/new-session") {
+        if (method == "POST") {
+            return .PostIosNewSession
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/resume-session") {
+        if (method == "POST") {
+            return .PostIosResumeSession
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/session-rename") {
+        if (method == "POST") {
+            return .PostIosSessionRename
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/session-delete") {
+        if (method == "POST") {
+            return .PostIosSessionDelete
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/session-seen") {
+        if (method == "POST") {
+            return .PostIosSessionSeen
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/session-peek") {
+        if (method == "POST") {
+            return .PostIosSessionPeek
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/models") {
+        if (method == "POST") {
+            return .PostIosModels
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/set-model") {
+        if (method == "POST") {
+            return .PostIosSetModel
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/set-effort") {
+        if (method == "POST") {
+            return .PostIosSetEffort
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/set-provider") {
+        if (method == "POST") {
+            return .PostIosSetProvider
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/projects") {
+        if (method == "POST") {
+            return .PostIosProjects
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/project-action") {
+        if (method == "POST") {
+            return .PostIosProjectAction
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/browse-folders") {
+        if (method == "POST") {
+            return .PostIosBrowseFolders
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/folder-create") {
+        if (method == "POST") {
+            return .PostIosFolderCreate
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/project-tree") {
+        if (method == "POST") {
+            return .PostIosProjectTree
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/project-folder") {
+        if (method == "POST") {
+            return .PostIosProjectFolder
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/project-file") {
+        if (method == "POST") {
+            return .PostIosProjectFile
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/project-diff") {
+        if (method == "POST") {
+            return .PostIosProjectDiff
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/project-rules") {
+        if (method == "POST") {
+            return .PostIosProjectRules
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/project-track") {
+        if (method == "POST") {
+            return .PostIosProjectTrack
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/crew-options") {
+        if (method == "POST") {
+            return .PostIosCrewOptions
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/crew-create") {
+        if (method == "POST") {
+            return .PostIosCrewCreate
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/crew-update") {
+        if (method == "POST") {
+            return .PostIosCrewUpdate
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/crew-rename") {
+        if (method == "POST") {
+            return .PostIosCrewRename
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/crew-avatar") {
+        if (method == "POST") {
+            return .PostIosCrewAvatar
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/crew-stop") {
+        if (method == "POST") {
+            return .PostIosCrewStop
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/crew-guide") {
+        if (method == "POST") {
+            return .PostIosCrewGuide
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/crew-keep") {
+        if (method == "POST") {
+            return .PostIosCrewKeep
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/crew-remove") {
+        if (method == "POST") {
+            return .PostIosCrewRemove
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/bot-triggers") {
+        if (method == "POST") {
+            return .PostIosBotTriggers
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/bot-trigger-control") {
+        if (method == "POST") {
+            return .PostIosBotTriggerControl
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/bot-trigger-fire") {
+        if (method == "POST") {
+            return .PostIosBotTriggerFire
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/bot-trigger-remove") {
+        if (method == "POST") {
+            return .PostIosBotTriggerRemove
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/palette") {
+        if (method == "POST") {
+            return .PostIosPalette
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/set-palette") {
+        if (method == "POST") {
+            return .PostIosSetPalette
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/skills") {
+        if (method == "POST") {
+            return .PostIosSkills
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/memory" || path == "/api/memory-notes") {
+        if (method == "POST") {
+            return .PostIosMemory
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/update-status") {
+        if (method == "POST") {
+            return .PostIosUpdateStatus
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/update-summary") {
+        if (method == "POST") {
+            return .PostIosUpdateSummary
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/overview") {
+        if (method == "POST") {
+            return .PostIosOverview
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/chatgpt-status") {
+        if (method == "POST") {
+            return .PostIosChatGptStatus
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/save-secret") {
+        if (method == "POST") {
+            return .PostIosSaveSecret
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/remove-secret") {
+        if (method == "POST") {
+            return .PostIosRemoveSecret
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/save-config") {
+        if (method == "POST") {
+            return .PostIosSaveConfig
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/rewind-session") {
+        if (method == "POST") {
+            return .PostIosRewindSession
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/fork-session") {
+        if (method == "POST") {
+            return .PostIosForkSession
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/session-folder") {
+        if (method == "POST") {
+            return .PostIosSessionFolder
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/export") {
+        if (method == "POST") {
+            return .PostIosExport
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/upload") {
+        if (method == "POST") {
+            return .PostIosUpload
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path.starts_with("/attachment/")) {
+        let aid = path[12..path.len()].clone()
+        if (!aid.is_empty() && !aid.contains("/")) {
+            if (method == "GET") {
+                return .GetIosAttachment { id: aid }
+            }
+            return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+        }
+    }
+    if (path.starts_with("/api/tool-preview/")) {
+        let pid = path[18..path.len()].clone()
+        if (!pid.is_empty() && !pid.contains("/")) {
+            if (method == "GET") {
+                return .GetIosToolPreview { id: pid }
+            }
+            return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+        }
+    }
+    if (path.starts_with("/panel/")) {
+        let pnl_id = path[7..path.len()].clone()
+        if (!pnl_id.is_empty() && !pnl_id.contains("/")) {
+            if (method == "GET") {
+                return .GetIosPanel { id: pnl_id }
+            }
+            return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+        }
+    }
+    if (path == "/browser/frames") {
+        if (method == "GET") {
+            return .GetIosBrowserFrames
+        }
         return .MethodNotAllowed { allowed: "GET, OPTIONS" }
+    }
+    if (path == "/api/analytics-turns") {
+        if (method == "POST") {
+            return .PostIosAnalyticsTurns
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/analytics-detail") {
+        if (method == "POST") {
+            return .PostIosAnalyticsDetail
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/session-traces") {
+        if (method == "POST") {
+            return .PostIosSessionTraces
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/routine-run") {
+        if (method == "POST") {
+            return .PostIosRoutineRun
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/routine-enable") {
+        if (method == "POST") {
+            return .PostIosRoutineEnable
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/routine-update") {
+        if (method == "POST") {
+            return .PostIosRoutineUpdate
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/routine-remove") {
+        if (method == "POST") {
+            return .PostIosRoutineRemove
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/routine-runs") {
+        if (method == "POST") {
+            return .PostIosRoutineRuns
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/run-transcript") {
+        if (method == "POST") {
+            return .PostIosRunTranscript
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/run-status") {
+        if (method == "POST") {
+            return .PostIosRunStatus
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/routine-feed") {
+        if (method == "POST") {
+            return .PostIosRoutineFeed
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/task-list-action") {
+        if (method == "POST") {
+            return .PostIosTaskListAction
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/update-note") {
+        if (method == "POST") {
+            return .PostIosUpdateNote
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/forget-note") {
+        if (method == "POST") {
+            return .PostIosForgetNote
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/mcp-reload") {
+        if (method == "POST") {
+            return .PostIosMcpReload
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/mcp-toggle") {
+        if (method == "POST") {
+            return .PostIosMcpToggle
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/popular-skills") {
+        if (method == "POST") {
+            return .PostIosPopularSkills
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/skill-detail") {
+        if (method == "POST") {
+            return .PostIosSkillDetail
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/install-skill") {
+        if (method == "POST") {
+            return .PostIosInstallSkill
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/remove-skill") {
+        if (method == "POST") {
+            return .PostIosRemoveSkill
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/chatgpt-login") {
+        if (method == "POST") {
+            return .PostIosChatGptLogin
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/chatgpt-logout") {
+        if (method == "POST") {
+            return .PostIosChatGptLogout
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/provider-account-add") {
+        if (method == "POST") {
+            return .PostIosProviderAccountAdd
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/provider-account-switch") {
+        if (method == "POST") {
+            return .PostIosProviderAccountSwitch
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/provider-account-remove") {
+        if (method == "POST") {
+            return .PostIosProviderAccountRemove
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/web-token") {
+        if (method == "POST") {
+            return .PostIosWebToken
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/save-provider") {
+        if (method == "POST") {
+            return .PostIosSaveProvider
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/remove-provider") {
+        if (method == "POST") {
+            return .PostIosRemoveProvider
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/computer-status") {
+        if (method == "POST") {
+            return .PostIosComputerStatus
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/browsers") {
+        if (method == "POST") {
+            return .PostIosBrowsers
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/profiles") {
+        if (method == "POST") {
+            return .PostIosProfiles
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/job-start") {
+        if (method == "POST") {
+            return .PostIosJobStart
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/job-status") {
+        if (method == "POST") {
+            return .PostIosJobStatus
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/update-check") {
+        if (method == "POST") {
+            return .PostIosUpdateCheck
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/update-preferences") {
+        if (method == "POST") {
+            return .PostIosUpdatePreferences
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/update-start") {
+        if (method == "POST") {
+            return .PostIosUpdateStart
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/update-rollback") {
+        if (method == "POST") {
+            return .PostIosUpdateRollback
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
     if (path == "/api/providers/save") {
         if (method == "POST") {
@@ -712,10 +1362,13 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         if (method == "GET") {
             return .GetAnalytics
         }
+        if (method == "POST") {
+            return .PostIosAnalytics
+        }
         if (method == "DELETE") {
             return .DeleteAnalytics
         }
-        return .MethodNotAllowed { allowed: "GET, DELETE, OPTIONS" }
+        return .MethodNotAllowed { allowed: "GET, POST, DELETE, OPTIONS" }
     }
     if (path == "/api/crew") {
         if (method == "GET") {
@@ -1322,6 +1975,61 @@ pub fn find_crlf_header_end(buf: [u8]) -> Option<(u64, u64)> {
     .None
 }
 
+fn server_send_raw_bytes(fd: view std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (data.len() == 0) {
+        return true
+    }
+    let tx_vec: Vec<u8> = []
+    let i: u64 = 0
+    while (i < data.len()) {
+        tx_vec.push(data[i])
+        i += 1
+    }
+    let tx = std.bytes.Bytes.from_vec(move tx_vec)
+    let total = tx.len()
+    let sent: u64 = 0
+    let deadline_ns = std.sys.Clock.now() + SERVER_WRITE_TIMEOUT_MS * SERVER_NS_PER_MS
+    let raw_fd = raw_fd_of(fd)
+    while (sent < total) {
+        let n = std.sys.Net.send_from(fd, tx, sent) catch {
+            err => {
+                if (err.kind is .WouldBlock) {
+                    let cur = std.sys.Clock.now()
+                    if (cur >= deadline_ns) {
+                        return false
+                    }
+                    let wait_ms = remaining_ms_ceil(cur, deadline_ns).to_i32()
+                    let p = std.os.term_poll(raw_fd, std.os.POLLOUT, wait_ms)
+                    if (p < 0) {
+                        return false
+                    }
+                    continue
+                }
+                return false
+            }
+        }
+        if (n == 0) {
+            return false
+        }
+        sent += n
+    }
+    true
+}
+
+fn format_binary_http_headers(
+    status: u64,
+    reason: str,
+    content_type: str,
+    content_len: u64,
+    allow_origin: Option<str>,
+) -> str {
+    let cors = match (allow_origin) {
+        .Some(origin) => "Access-Control-Allow-Origin: ${origin}\r\nVary: Origin\r\n"
+        .None => ""
+    }
+    "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${content_len}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n${cors}\r\n"
+}
+
 fn server_send_all(fd: view std.os.Fd, text: str) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     if (text.is_empty()) {
         return true
@@ -1454,6 +2162,17 @@ fn read_http_request(
         body_buf.push_bytes(chunk.view_of())
     }
 
+    if (req.method == "POST" && req.path == "/upload") {
+        let raw_vec: Vec<u8> = []
+        let view = body_buf.view_of()
+        let bi: u64 = 0
+        while (bi < view.len()) {
+            raw_vec.push(view[bi])
+            bi += 1
+        }
+        req.raw_body = raw_vec
+        return .Ok(req)
+    }
     req.body = std.text.from_utf8_slice(body_buf.view_of()) catch {
         _ => { return .Err(http_err(400, "Bad Request", "Request body must be valid UTF-8.")) }
     }
@@ -2573,7 +3292,11 @@ priv fn handle_client_connection(
             }
         }
     }
-    if (state.auth_required && req.path.starts_with("/api/")) {
+    let needs_query_or_bearer_auth = (route is .GetIosAttachment { .. })
+        || (route is .GetIosPanel { .. })
+        || (route is .GetIosBrowserFrames)
+        || (route is .PostIosUpload)
+    if (state.auth_required && (req.path.starts_with("/api/") || needs_query_or_bearer_auth)) {
         let is_public = (route is .Health) || (route is .PostPairClaim) || (route is .OptionsPreflight)
         if (!is_public) {
             let auth_hdr: Option<str> = try {
@@ -3350,13 +4073,25 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .CreateSession => {
-            match (session_create(config.sessions_dir, .None, wall_now_ms())) {
-                .Ok(session) => {
-                    let body = format_session_wrapped_json(session)
-                    let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
+            if (is_ios_user_agent(req.headers)) {
+                match (session_list(config.sessions_dir)) {
+                    .Ok(list_res) => {
+                        let body = format_ios_sessions_array_json(list_res.summaries.view_of())
+                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                    }
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    }
                 }
-                .Err(msg) => {
-                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+            } else {
+                match (session_create(config.sessions_dir, .None, wall_now_ms())) {
+                    .Ok(session) => {
+                        let body = format_session_wrapped_json(session)
+                        let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
+                    }
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    }
                 }
             }
             (http_pool, mcp_reg)
@@ -3510,6 +4245,18 @@ fn handle_http_route(
             let store_path = routines_store_path(config.milo_home)
             if (store_path.is_empty()) {
                 let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", "Routines store path is not configured.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            if (is_ios_empty_routine_list_body(req.body)) {
+                match (routines_load(store_path)) {
+                    .Ok(routines) => {
+                        let body = format_ios_routines_array_json(routines.view_of())
+                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                    }
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    }
+                }
                 return (http_pool, mcp_reg)
             }
             let (name, schedule, prompt, allow_tools) = match (parse_create_routine_body(req.body)) {
@@ -3671,6 +4418,18 @@ fn handle_http_route(
             let store_path = task_lists_store_path(config.milo_home)
             if (store_path.is_empty()) {
                 let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", "Task lists store path is not configured.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            if (is_ios_empty_task_list_body(req.body)) {
+                match (task_lists_load(store_path)) {
+                    .Ok(lists) => {
+                        let body = format_ios_task_lists_array_json(lists.view_of())
+                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                    }
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    }
+                }
                 return (http_pool, mcp_reg)
             }
             let name = match (parse_name_body(req.body, "name", "Task list name")) {
@@ -3887,6 +4646,18 @@ fn handle_http_route(
             if (!require_json_content_type(req, allow_origin, client_fd)) {
                 return (http_pool, mcp_reg)
             }
+            if (is_ios_crew_list_body(req.body)) {
+                match (crew_load(config.milo_home)) {
+                    .Ok(store) => {
+                        let body = ios_format_crew_list_full_json(config.milo_home, store)
+                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                    }
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    }
+                }
+                return (http_pool, mcp_reg)
+            }
             match (compact_json(req.body)) {
                 .Ok(compacted) => {
                     let cur = std.json.Cursor.new(compacted)
@@ -4030,6 +4801,1867 @@ fn handle_http_route(
                     let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
                 }
             }
+            (http_pool, mcp_reg)
+        }
+        .PostIosNewSession => {
+            let title_opt: Option<str> = match (parse_ios_opt_str_field(req.body, "title")) {
+                .Ok(t) => t
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let chat_id_opt: Option<str> = match (parse_ios_opt_str_field(req.body, "chatId")) {
+                .Ok(c) => c
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (session_create(config.sessions_dir, .None, wall_now_ms())) {
+                .Ok(session) => {
+                    let final_id = session.id.clone()
+                    if (title_opt is .Some(raw_title) && !raw_title.trim().is_empty()) {
+                        let updated = session
+                        updated.title = .Some(raw_title.trim().clone())
+                        updated.updated_at = wall_now_ms()
+                        if (session_save(config.sessions_dir, updated) is .Err(msg)) {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                            return (http_pool, mcp_reg)
+                        }
+                    }
+                    if (chat_id_opt is .Some(cid) && !cid.trim().is_empty()) {
+                        if (ios_bind_session(config.sessions_dir, cid, final_id) is .Err(msg)) {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                            return (http_pool, mcp_reg)
+                        }
+                    }
+                    let body = "{\"id\":${std.json.encode(final_id)}}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosResumeSession => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let chat_id_opt: Option<str> = match (parse_ios_opt_str_field(req.body, "chatId")) {
+                .Ok(c) => c
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (session_load(config.sessions_dir, id)) {
+                .Ok(_) => {
+                    if (chat_id_opt is .Some(cid) && !cid.trim().is_empty()) {
+                        if (ios_bind_session(config.sessions_dir, cid, id) is .Err(msg)) {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                            return (http_pool, mcp_reg)
+                        }
+                    }
+                    let body = "{\"id\":${std.json.encode(id)},\"ok\":true}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
+                    let reason = if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosSessionRename => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let title = match (parse_ios_required_str_field(req.body, "title")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (session_load(config.sessions_dir, id)) {
+                .Ok(session) => {
+                    session.title = .Some(title)
+                    session.updated_at = wall_now_ms()
+                    match (session_save(config.sessions_dir, session)) {
+                        .Ok(_) => {
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
+                    let reason = if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosSessionDelete => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            match (session_delete(config.sessions_dir, id)) {
+                .Ok(_) => {
+                    let _ = session_perms.remove(id)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
+                    let reason = if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosSessionSeen => {
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosSessionPeek => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            match (session_load(config.sessions_dir, id)) {
+                .Ok(session) => {
+                    let body = format_ios_session_peek_json(session)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
+                    let reason = if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProviders => {
+            let body = format_ios_providers_array_json_with_active(config.milo_home, state.provider_id)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosModels => {
+            let provider_id = match (parse_ios_opt_str_field(req.body, "provider")) {
+                .Ok(.Some(p)) if !p.trim().is_empty() => p.trim().clone()
+                .Ok(_) => state.provider_id.clone()
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let body = format_ios_models_array_json(config.model, provider_id)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosSetModel => {
+            let model = match (parse_ios_required_str_field(req.body, "model")) {
+                .Ok(m) => m
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let updated_cfg = config.clone()
+            updated_cfg.model = model
+            if (!config.milo_home.is_empty()) {
+                if (persist_settings_to_config(config.milo_home, updated_cfg, state) is .Err(msg)) {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            config = updated_cfg
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosSetEffort => {
+            let effort = match (parse_ios_required_str_field(req.body, "effort")) {
+                .Ok(e) => e
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let validated = match (validate_reasoning_effort(effort)) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let updated_state = state.clone()
+            updated_state.reasoning_effort = validated.clone()
+            if (!config.milo_home.is_empty()) {
+                if (persist_settings_to_config(config.milo_home, config, updated_state) is .Err(msg)) {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            state = updated_state
+            config.reasoning_effort = .Some(validated)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosSetProvider => {
+            match (apply_provider_select(config.milo_home, req.body, mut config, mut state)) {
+                .Ok(_) => {
+                    let pname = ios_provider_display_name(config.milo_home, state.provider_id)
+                    let body = "{\"provider\":${std.json.encode(state.provider_id)},\"providerName\":${std.json.encode(pname)},\"model\":${std.json.encode(config.model)}}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProjects => {
+            match (ios_load_projects(config.milo_home)) {
+                .Ok(records) => {
+                    let body = ios_format_projects_json(records.view_of())
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProjectAction => {
+            match (ios_project_action(config.milo_home, req.body)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosBrowseFolders => {
+            let path_opt = match (parse_ios_opt_str_field(req.body, "path")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_browse_folders(path_opt.unwrap_or(""))) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosFolderCreate => {
+            let parent_opt = match (parse_ios_opt_str_field(req.body, "parent")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let name = match (parse_ios_required_str_field(req.body, "name")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_folder_create(parent_opt.unwrap_or(""), name)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProjectTree => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_project_tree_json(config.milo_home, id)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProjectFolder => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let parent = match (parse_ios_opt_str_field(req.body, "parent")) {
+                .Ok(v) => v.unwrap_or("")
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let name = match (parse_ios_required_str_field(req.body, "name")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_project_folder_create(config.milo_home, IosProjectFolderCreate { id, parent_rel: parent, name })) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProjectFile => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let rel_path = match (parse_ios_required_str_field(req.body, "path")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let offset = match (ios_parse_opt_u64_field(req.body, "offset")) {
+                .Ok(v) => v.unwrap_or(0)
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let limit = match (ios_parse_opt_u64_field(req.body, "limit")) {
+                .Ok(v) => v.unwrap_or(0)
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_project_file_json(config.milo_home, id, rel_path, offset, limit)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProjectDiff => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_project_diff_json(config.milo_home, id)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProjectRules => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_project_rules_json(config.milo_home, id)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProjectTrack => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_project_track_json(config.milo_home, id)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosCrewOptions => {
+            let body = ios_format_crew_options_json(config.milo_home, state.provider_id)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosCrewCreate => {
+            match (ios_crew_create_bot(config.milo_home, req.body, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosCrewUpdate => {
+            match (ios_crew_update_bot(config.milo_home, req.body, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosCrewRename => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let name = match (parse_ios_required_str_field(req.body, "name")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_crew_rename_bot(config.milo_home, id, name, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosCrewAvatar => {
+            match (ios_crew_avatar_bot(config.milo_home, req.body, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosCrewStop => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (crew_load(config.milo_home)) {
+                .Ok(store) => {
+                    if (crew_find(store, id) is .None) {
+                        let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "No bot has that id.", allow_origin))
+                    } else {
+                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"requested\":true}", allow_origin, ""))
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosCrewGuide => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let text = match (parse_ios_required_str_field(req.body, "text")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_crew_guide_bot(config.milo_home, id, text, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosCrewKeep => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_crew_keep_bot(config.milo_home, id, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosCrewRemove => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_crew_remove_bot(config.milo_home, id)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosBotTriggers => {
+            let bot_filter = match (parse_ios_opt_str_field(req.body, "botId")) {
+                .Ok(v) => v.unwrap_or("")
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_list_triggers_json(config.milo_home, bot_filter)) {
+                .Ok(body) => {
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosBotTriggerControl => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let action = match (parse_ios_required_str_field(req.body, "action")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_control_trigger(config.milo_home, id, action)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosBotTriggerFire => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_fire_trigger(config.milo_home, id, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosBotTriggerRemove => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_remove_trigger(config.milo_home, id)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosPalette => {
+            let body = format_ios_palette_json("peach", false)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosSetPalette => {
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosSkills => {
+            let skills = scan_installed_skills(config.milo_home, config.tools.root)
+            let body = format_ios_skills_array_json(skills.view_of())
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosMemory => {
+            let body = format_ios_memory_page_json(mem_store)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosUpdateStatus => {
+            let body = format_ios_update_overview_json(SERVER_VERSION, config.milo_home)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosUpdateSummary => {
+            let mins = ios_load_update_check_interval(config.milo_home)
+            let body = "{\"version\":${std.json.encode(SERVER_VERSION)},\"commit\":null,\"branch\":null,\"active\":false,\"hasUpdate\":false,\"incoming\":0,\"canRollback\":false,\"checkIntervalMinutes\":${mins}}"
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosOverview => {
+            let body = format_ios_overview_json(config, state, mem_store, SERVER_VERSION)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosChatGptStatus => {
+            let body = format_chatgpt_status_json(config.milo_home)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosSaveSecret => {
+            let group = match (parse_ios_required_str_field(req.body, "group")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let value = match (parse_ios_required_str_field(req.body, "value")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_save_secret(config.milo_home, IosSecretWrite { group, id, value })) {
+                .Ok(_) => {
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosRemoveSecret => {
+            let group = match (parse_ios_required_str_field(req.body, "group")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (ios_remove_secret(config.milo_home, group, id)) {
+                .Ok(_) => {
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosSaveConfig => {
+            let next_cfg = config.clone()
+            let next_state = state.clone()
+            match (parse_ios_save_config_patch(req.body, mut next_cfg, mut next_state)) {
+                .Ok(_) => {
+                    if (!config.milo_home.is_empty()) {
+                        if (persist_settings_to_config(config.milo_home, next_cfg, next_state) is .Err(msg)) {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                            return (http_pool, mcp_reg)
+                        }
+                    }
+                    config = next_cfg
+                    state = next_state
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosRewindSession => {
+            let sid = match (parse_ios_opt_str_field(req.body, "sessionId")) {
+                .Ok(.Some(v)) if !v.trim().is_empty() => v.trim().clone()
+                .Ok(_) => match (parse_ios_required_str_field(req.body, "id")) {
+                    .Ok(v) => v
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        return (http_pool, mcp_reg)
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            if (!is_valid_session_id(sid)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${sid}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let up_to_turn = match (ios_parse_opt_u64_field(req.body, "upToTurn")) {
+                .Ok(.Some(n)) => n
+                .Ok(.None) => 0
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let chat_id_opt = match (parse_ios_opt_str_field(req.body, "chatId")) {
+                .Ok(c) => c
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (session_load(config.sessions_dir, sid)) {
+                .Ok(session) => {
+                    let updated = session
+                    updated.messages = ios_truncate_messages_to_turn(session.messages.view_of(), up_to_turn)
+                    updated.updated_at = wall_now_ms()
+                    if (session_save(config.sessions_dir, updated) is .Err(msg)) {
+                        let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        return (http_pool, mcp_reg)
+                    }
+                    if (chat_id_opt is .Some(cid) && !cid.trim().is_empty()) {
+                        let _ = ios_bind_session(config.sessions_dir, cid, sid)
+                    }
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
+                    let reason = if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosForkSession => {
+            let sid = match (parse_ios_opt_str_field(req.body, "sessionId")) {
+                .Ok(.Some(v)) if !v.trim().is_empty() => v.trim().clone()
+                .Ok(_) => match (parse_ios_required_str_field(req.body, "id")) {
+                    .Ok(v) => v
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        return (http_pool, mcp_reg)
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            if (!is_valid_session_id(sid)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${sid}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let up_to_turn = match (ios_parse_opt_u64_field(req.body, "upToTurn")) {
+                .Ok(.Some(n)) => n
+                .Ok(.None) => 0
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let chat_id_opt = match (parse_ios_opt_str_field(req.body, "chatId")) {
+                .Ok(c) => c
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (session_load(config.sessions_dir, sid)) {
+                .Ok(src) => {
+                    let now_ms = wall_now_ms()
+                    match (session_create(config.sessions_dir, .None, now_ms)) {
+                        .Ok(created) => {
+                            let new_id = created.id.clone()
+                            let forked = created
+                            forked.title = src.title
+                            forked.messages = ios_truncate_messages_to_turn(src.messages.view_of(), up_to_turn)
+                            forked.extra_json_fields = clone_extra_json_fields(src.extra_json_fields)
+                            forked.updated_at = now_ms
+                            if (session_save(config.sessions_dir, forked) is .Err(msg)) {
+                                let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                return (http_pool, mcp_reg)
+                            }
+                            if (chat_id_opt is .Some(cid) && !cid.trim().is_empty()) {
+                                let _ = ios_bind_session(config.sessions_dir, cid, new_id)
+                            }
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
+                    let reason = if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosSessionFolder => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let path_opt = match (parse_ios_opt_str_field(req.body, "path")) {
+                .Ok(p) => p
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (session_load(config.sessions_dir, id)) {
+                .Ok(session) => {
+                    let updated = session
+                    match (path_opt) {
+                        .Some(p) if !p.trim().is_empty() => {
+                            let clean_p = p.trim()
+                            if (has_control_or_nul(clean_p)) {
+                                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Folder path must not contain control characters.", allow_origin))
+                                return (http_pool, mcp_reg)
+                            }
+                            updated.extra_json_fields.insert("project", std.json.encode(clean_p))
+                        }
+                        _ => {
+                            let next_extra = Map.new<str, str>()
+                            for (k, v) in updated.extra_json_fields.entries() {
+                                if (k != "project") {
+                                    next_extra.insert(k.clone(), v.clone())
+                                }
+                            }
+                            updated.extra_json_fields = next_extra
+                        }
+                    }
+                    updated.updated_at = wall_now_ms()
+                    match (session_save(config.sessions_dir, updated)) {
+                        .Ok(_) => {
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
+                    let reason = if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosExport => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            if (!is_valid_session_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            match (session_load(config.sessions_dir, id)) {
+                .Ok(session) => {
+                    let md = ios_format_session_markdown(session)
+                    let name = "${id}.md"
+                    let body = "{\"name\":${std.json.encode(name)},\"content\":${std.json.encode(md)}}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    if (msg.contains("not found")) {
+                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "null", allow_origin, ""))
+                    } else {
+                        let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    }
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosUpload => {
+            let raw_name = req.headers.get_str("x-file-name") catch {
+                std.NotFound { .. } => "upload.bin"
+            }
+            let ct = req.headers.get_str("content-type") catch {
+                std.NotFound { .. } => "application/octet-stream"
+            }
+            let now_ms = wall_now_ms()
+            let now_ns = std.sys.Clock.now()
+            let upload_id = "upl-${now_ms}-${now_ns % 1000000}"
+            let upload_meta = IosUploadMeta {
+                id: upload_id.clone(),
+                file_name: raw_name,
+                content_type: ct,
+            }
+            match (ios_save_upload(config.milo_home, upload_meta, req.raw_body.view_of())) {
+                .Ok(_) => {
+                    let body = "{\"uploadId\":${std.json.encode(upload_id)}}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetIosAttachment { id } => {
+            if (!is_valid_upload_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid attachment id.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            match (ios_load_upload(config.milo_home, id)) {
+                .Ok(.Some((ct, data))) => {
+                    let hdr = format_binary_http_headers(200, "OK", ct, data.len(), allow_origin)
+                    if (server_send_all(client_fd, hdr)) {
+                        let _ = server_send_raw_bytes(client_fd, data.view_of())
+                    }
+                }
+                .Ok(.None) => {
+                    let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Attachment not found.", allow_origin))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetIosToolPreview { id } => {
+            if (!is_valid_upload_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid preview id.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            match (ios_load_tool_preview(config.milo_home, id)) {
+                .Ok(.Some((ct, data))) => {
+                    let hdr = format_binary_http_headers(200, "OK", ct, data.len(), allow_origin)
+                    if (server_send_all(client_fd, hdr)) {
+                        let _ = server_send_raw_bytes(client_fd, data.view_of())
+                    }
+                }
+                .Ok(.None) => {
+                    let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Tool preview expired or not found.", allow_origin))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetIosPanel { id } => {
+            if (!is_valid_upload_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid panel id.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            match (ios_load_panel_html(config.milo_home, id)) {
+                .Ok(.Some(html)) => {
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "text/html; charset=utf-8", html, allow_origin, ""))
+                }
+                .Ok(.None) => {
+                    let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Panel not found.", allow_origin))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .GetIosBrowserFrames => {
+            let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "No active browser screencast.", allow_origin))
+            (http_pool, mcp_reg)
+        }
+        .PostIosAnalytics => {
+            let query = match (parse_ios_opt_str_field(req.body, "query")) {
+                .Ok(.Some(q)) => q
+                _ => ""
+            }
+            let days = match (ios_parse_opt_u64_field(req.body, "days")) {
+                .Ok(.Some(d)) => d
+                _ => 0
+            }
+            let offset = match (ios_parse_opt_u64_field(req.body, "offset")) {
+                .Ok(.Some(o)) => o
+                _ => 0
+            }
+            match (analytics_load(config.milo_home)) {
+                .Ok(traces) => {
+                    let body = format_ios_analytics_report_json(traces.view_of(), query, days, offset, wall_now_ms())
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosAnalyticsTurns => {
+            let query = match (parse_ios_opt_str_field(req.body, "query")) {
+                .Ok(.Some(q)) => q
+                _ => ""
+            }
+            let days = match (ios_parse_opt_u64_field(req.body, "days")) {
+                .Ok(.Some(d)) => d
+                _ => 0
+            }
+            let offset = match (ios_parse_opt_u64_field(req.body, "offset")) {
+                .Ok(.Some(o)) => o
+                _ => 0
+            }
+            match (analytics_load(config.milo_home)) {
+                .Ok(traces) => {
+                    let body = format_ios_analytics_turns_json(traces.view_of(), query, days, offset, wall_now_ms())
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosAnalyticsDetail => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (analytics_load(config.milo_home)) {
+                .Ok(traces) => {
+                    match (format_ios_analytics_detail_json(traces.view_of(), id)) {
+                        .Some(body) => {
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .None => {
+                            let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Analytics event not found.", allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosSessionTraces => {
+            let sid = match (parse_ios_opt_str_field(req.body, "session")) {
+                .Ok(.Some(v)) if !v.trim().is_empty() => v.trim().clone()
+                .Ok(_) => match (parse_ios_opt_str_field(req.body, "sessionId")) {
+                    .Ok(.Some(v)) if !v.trim().is_empty() => v.trim().clone()
+                    .Ok(_) => match (parse_ios_required_str_field(req.body, "id")) {
+                        .Ok(v) => v
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            return (http_pool, mcp_reg)
+                        }
+                    }
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        return (http_pool, mcp_reg)
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (analytics_load(config.milo_home)) {
+                .Ok(traces) => {
+                    let body = format_ios_session_traces_json(traces.view_of(), sid)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosRoutineRun => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            if (!is_valid_automation_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid routine id \"${id}\".", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let store_path = routines_store_path(config.milo_home)
+            let routines = match (routines_load(store_path)) {
+                .Ok(r) => r
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let routine = match (find_routine(routines.view_of(), id)) {
+                .Some(r) => r
+                .None => {
+                    let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Routine \"${id}\" not found.", allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let (ok, summary, next_pool) = run_routine_headless(config, routine, move http_pool)
+            let status_label = if (ok) { "ok" } else { "error" }
+            let now_ms = wall_now_ms()
+            let run_id = "${id}-${now_ms}"
+            match (routine_record_run(routines, id, status_label, summary, now_ms)) {
+                .Ok((next_routines, _)) => {
+                    if (routines_save(store_path, next_routines.view_of()) is .Err(msg)) {
+                        let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        return (next_pool, mcp_reg)
+                    }
+                    let failure_json = if (ok) { "null" } else { std.json.encode(summary) }
+                    let body = "{\"runId\":${std.json.encode(run_id)},\"running\":false,\"answer\":${std.json.encode(summary)},\"failure\":${failure_json}}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (next_pool, mcp_reg)
+        }
+        .PostIosRoutineEnable => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let enabled_opt = match (ios_parse_opt_bool_field(req.body, "enabled")) {
+                .Ok(e) => e
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let store_path = routines_store_path(config.milo_home)
+            match (routines_load(store_path)) {
+                .Ok(routines) => {
+                    match (ios_routine_set_enabled(routines.view_of(), id, enabled_opt, wall_now_ms())) {
+                        .Ok(next_routines) => {
+                            match (routines_save(store_path, next_routines.view_of())) {
+                                .Ok(_) => {
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosRoutineUpdate => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let store_path = routines_store_path(config.milo_home)
+            match (routines_load(store_path)) {
+                .Ok(routines) => {
+                    match (ios_routine_update(routines.view_of(), id, req.body, wall_now_ms())) {
+                        .Ok(next_routines) => {
+                            match (routines_save(store_path, next_routines.view_of())) {
+                                .Ok(_) => {
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosRoutineRemove => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let store_path = routines_store_path(config.milo_home)
+            match (routines_load(store_path)) {
+                .Ok(routines) => {
+                    match (routine_delete(routines.view_of(), id)) {
+                        .Ok(next_routines) => {
+                            match (routines_save(store_path, next_routines.view_of())) {
+                                .Ok(_) => {
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosRoutineRuns => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let store_path = routines_store_path(config.milo_home)
+            match (routines_load(store_path)) {
+                .Ok(routines) => {
+                    let body = format_ios_routine_runs_json(routines.view_of(), id)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosRunTranscript => {
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "[]", allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosRunStatus => {
+            let body = "{\"running\":false,\"failure\":null,\"messages\":[]}"
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosRoutineFeed => {
+            let store_path = routines_store_path(config.milo_home)
+            match (routines_load(store_path)) {
+                .Ok(routines) => {
+                    let body = format_ios_routine_feed_json(routines.view_of())
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosTaskListAction => {
+            let store_path = task_lists_store_path(config.milo_home)
+            match (task_lists_load(store_path)) {
+                .Ok(lists) => {
+                    match (ios_apply_task_list_action(lists.view_of(), req.body, wall_now_ms())) {
+                        .Ok((next_lists, result_msg)) => {
+                            match (task_lists_save(store_path, next_lists.view_of())) {
+                                .Ok(_) => {
+                                    let lists_json = format_ios_task_lists_array_json(next_lists.view_of())
+                                    let body = "{\"result\":${std.json.encode(result_msg)},\"lists\":${lists_json}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosUpdateNote => {
+            match (parse_memory_update_body(req.body)) {
+                .Ok((id, text)) => {
+                    let staged = mem_store.clone()
+                    match (memory_update(mut staged, id, text, wall_now_ms())) {
+                        .Ok(_) => {
+                            if (!mem_path.is_empty()) {
+                                if (memory_save(mem_path, staged) is .Err(msg)) {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                    return (http_pool, mcp_reg)
+                                }
+                            }
+                            mem_store = staged
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosForgetNote => {
+            match (parse_memory_id_body(req.body)) {
+                .Ok(id) => {
+                    let staged = mem_store.clone()
+                    match (memory_forget(mut staged, id)) {
+                        .Ok(_) => {
+                            if (!mem_path.is_empty()) {
+                                if (memory_save(mem_path, staged) is .Err(msg)) {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                    return (http_pool, mcp_reg)
+                                }
+                            }
+                            mem_store = staged
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosMcpReload => {
+            close_mcp_registry(move mcp_reg)
+            let reloaded = if (!config.milo_home.is_empty()) {
+                open_mcp_registry(config.milo_home)
+            } else {
+                empty_mcp_registry()
+            }
+            let body = format_ios_mcp_report_json(config.milo_home, reloaded.tools.view_of(), reloaded.warnings.view_of())
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, reloaded)
+        }
+        .PostIosMcpToggle => {
+            match (parse_mcp_toggle_body(req.body)) {
+                .Ok((name, enabled)) => {
+                    match (toggle_mcp_server_enabled(config.milo_home, name, enabled)) {
+                        .Ok(_) => {
+                            close_mcp_registry(move mcp_reg)
+                            let reloaded = if (!config.milo_home.is_empty()) {
+                                open_mcp_registry(config.milo_home)
+                            } else {
+                                empty_mcp_registry()
+                            }
+                            let body = format_ios_mcp_report_json(config.milo_home, reloaded.tools.view_of(), reloaded.warnings.view_of())
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                            (http_pool, reloaded)
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                            (http_pool, mcp_reg)
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    (http_pool, mcp_reg)
+                }
+            }
+        }
+        .PostIosPopularSkills => {
+            let body = format_ios_popular_skills_json()
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosSkillDetail => {
+            match (parse_ios_required_str_field(req.body, "name")) {
+                .Ok(name) => {
+                    match (ios_skill_detail_json(config.milo_home, config.tools.root, name)) {
+                        .Ok((status, body)) => {
+                            let reason = if (status == 200) { "OK" } else { "Not Found" }
+                            let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosInstallSkill => {
+            match (parse_ios_required_str_field(req.body, "source")) {
+                .Ok(source) => {
+                    let opt_skill: Option<str> = match (parse_ios_opt_str_field(req.body, "skill")) {
+                        .Ok(s) => s
+                        .Err(_) => .None
+                    }
+                    match (ios_install_skill_json(config.milo_home, source, opt_skill)) {
+                        .Ok((status, body)) => {
+                            let reason = if (status == 200) { "OK" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosRemoveSkill => {
+            match (parse_ios_required_str_field(req.body, "name")) {
+                .Ok(name) => {
+                    match (ios_remove_skill(config.milo_home, name)) {
+                        .Ok((status, body)) => {
+                            let reason = if (status == 200) { "OK" } else { "Not Found" }
+                            let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosChatGptLogin => {
+            let fresh = match (ios_parse_opt_bool_field(req.body, "new")) {
+                .Ok(.Some(b)) => b
+                _ => false
+            }
+            match (ios_chatgpt_login_json(config.milo_home, fresh)) {
+                .Ok((status, body)) => {
+                    let reason = if (status == 200) { "OK" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosChatGptLogout => {
+            let opt_id: Option<str> = match (parse_ios_opt_str_field(req.body, "accountId")) {
+                .Ok(v) => v
+                .Err(_) => .None
+            }
+            match (ios_chatgpt_logout(config.milo_home, opt_id)) {
+                .Ok(_) => {
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let status: u64 = if (msg.contains("Unknown")) { 404 } else { 400 }
+                    let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProviderAccountAdd => {
+            let pid_res = parse_ios_required_str_field(req.body, "providerId")
+            let label_res = parse_ios_required_str_field(req.body, "label")
+            let key_res = parse_ios_required_str_field(req.body, "apiKey")
+            match ((pid_res, label_res, key_res)) {
+                (.Ok(pid), .Ok(label), .Ok(api_key)) => {
+                    match (ios_provider_account_add(config.milo_home, IosProviderAccountAdd { provider_id: pid.clone(), label, api_key: api_key.clone() })) {
+                        .Ok(_) => {
+                            if (pid == state.provider_id) {
+                                config.api_key = .Some(api_key)
+                            }
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                _ => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "providerId, label, and apiKey are required.", allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProviderAccountSwitch => {
+            let pid_res = parse_ios_required_str_field(req.body, "providerId")
+            let aid_res = parse_ios_required_str_field(req.body, "accountId")
+            match ((pid_res, aid_res)) {
+                (.Ok(pid), .Ok(aid)) => {
+                    match (ios_provider_account_switch(config.milo_home, pid, aid)) {
+                        .Ok(_) => {
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found") || msg.contains("Unknown")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                _ => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "providerId and accountId are required.", allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosProviderAccountRemove => {
+            match (parse_ios_required_str_field(req.body, "providerId")) {
+                .Ok(pid) => {
+                    let opt_aid: Option<str> = match (parse_ios_opt_str_field(req.body, "accountId")) {
+                        .Ok(.Some(v)) if !v.trim().is_empty() => .Some(v)
+                        _ => match (parse_ios_opt_str_field(req.body, "id")) {
+                            .Ok(v) => v
+                            .Err(_) => .None
+                        }
+                    }
+                    match (ios_provider_account_remove(config.milo_home, pid, opt_aid)) {
+                        .Ok(_) => {
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let status: u64 = if (msg.contains("not found") || msg.contains("Unknown")) { 404 } else { 400 }
+                            let reason = if (status == 404) { "Not Found" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosWebToken => {
+            let body = format_ios_web_token_json(config.milo_home)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosSaveProvider => {
+            match (ios_normalize_save_provider_body(req.body)) {
+                .Ok(norm_body) => {
+                    match (apply_provider_save(config.milo_home, norm_body, mut config, state.provider_id)) {
+                        .Ok(_) => {
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosRemoveProvider => {
+            match (apply_provider_remove(config.milo_home, req.body, state.provider_id, config)) {
+                .Ok(_) => {
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosComputerStatus => {
+            let body = format_ios_computer_status_json()
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosBrowsers => {
+            let body = format_ios_browsers_json()
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosProfiles => {
+            let body = format_ios_profiles_json(config.milo_home)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosJobStart => {
+            match (parse_ios_required_str_field(req.body, "kind")) {
+                .Ok(kind) => {
+                    match (ios_job_start(config.milo_home, kind, wall_now_ms())) {
+                        .Ok(job_id) => {
+                            let body = "{\"jobId\":${std.json.encode(job_id)}}"
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosJobStatus => {
+            match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(id) => {
+                    match (ios_job_status_json(config.milo_home, id)) {
+                        .Ok((status, body)) => {
+                            let reason = if (status == 200) { "OK" } else { "Not Found" }
+                            let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosUpdateCheck => {
+            let env_root = std.sys.Env.var("MILO_INSTALL_ROOT")
+            let home_dir = std.sys.Env.var("HOME")
+            let root = match (resolve_update_install_root(env_root, home_dir, .None)) {
+                .Ok(r) => r
+                .Err(_) => config.milo_home.clone()
+            }
+            let body = format_ios_update_check_json(root, wall_now_ms())
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosUpdatePreferences => {
+            match (ios_parse_opt_u64_field(req.body, "checkIntervalMinutes")) {
+                .Ok(.Some(minutes)) => {
+                    match (ios_save_update_check_interval(config.milo_home, minutes)) {
+                        .Ok(_) => {
+                            let body = format_ios_update_preferences_json(SERVER_VERSION, config.milo_home, minutes)
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        }
+                    }
+                }
+                .Ok(.None) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "checkIntervalMinutes is required.", allow_origin))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosUpdateStart => {
+            let body = format_ios_update_launch_json("update", wall_now_ms(), "Run `milo update` in a terminal to update the native daemon.")
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosUpdateRollback => {
+            let body = format_ios_update_launch_json("rollback", wall_now_ms(), "No rollback snapshot is available for the native daemon.")
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }
         .WebSocket => {
@@ -4511,8 +7143,9 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             .HttpDone => {
                 std.sys.Net.shutdown_write(client_fd) catch {
                     err => {
-                        if (!(err.kind is .BrokenPipe)) {
-                            std.sys.Stdio.eprintln("Client socket shutdown warning: ${format_fs_error(err)}")
+                        let emsg = format_fs_error(err)
+                        if (!(err.kind is .BrokenPipe) && emsg != "OS error 107" && emsg != "OS error 104" && emsg != "OS error 32") {
+                            std.sys.Stdio.eprintln("Client socket shutdown warning: ${emsg}")
                         }
                     }
                 }

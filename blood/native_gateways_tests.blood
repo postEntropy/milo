@@ -94,7 +94,7 @@ test "generates valid scoped session ids and rotates bindings" {
 
     provide { std.sys.MemFs } {
         let home = "/tmp/milo-gw-bind"
-        let sessions_dir = "${home}/sessions/native"
+        let sessions_dir = "${home}/sessions"
         let .Ok(first_sid) = gateway_resolve_or_rotate_session(sessions_dir, "telegram", "1001", false, 1000) else { assert false }
         assert first_sid == tg_id
         let .Ok(same_sid) = gateway_resolve_or_rotate_session(sessions_dir, "telegram", "1001", false, 1001) else { assert false }

@@ -655,6 +655,7 @@ fn save_active_session(
         updated_at: wall_now_ms(),
         version: session.version,
         messages: clone_chat_history(history),
+        extra_json_fields: clone_extra_json_fields(session.extra_json_fields),
     }
     session_save(sessions_dir, next)
 }

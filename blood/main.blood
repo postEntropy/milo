@@ -321,16 +321,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
                             return 1
                         }
                     }
-                    match (resolve_serve_permission_mode(options)) {
-                        .Ok(mode) => {
-                            let next = config
-                            next.permission_mode = mode
-                            run_native_server(next, options)
+                    if (options.yolo || (options.mode is .Some(_))) {
+                        match (resolve_serve_permission_mode(options)) {
+                            .Ok(mode) => {
+                                let next = config
+                                next.permission_mode = mode
+                                run_native_server(next, options)
+                            }
+                            .Err(message) => {
+                                std.sys.Stdio.eprintln(message)
+                                1
+                            }
                         }
-                        .Err(message) => {
-                            std.sys.Stdio.eprintln(message)
-                            1
-                        }
+                    } else {
+                        run_native_server(config, options)
                     }
                 }
                 .Error { message } => {
@@ -373,16 +377,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
                 .Enabled { config } => {
                     match (validate_native_run_options(opts, config.from_milo_config)) {
                         .Ok(_) => {
-                            match (resolve_native_permission_mode(opts)) {
-                                .Ok(mode) => {
-                                    let next = config
-                                    next.permission_mode = mode
-                                    run_native_oneshot(next, opts)
+                            if (opts.yolo || (opts.mode is .Some(_))) {
+                                match (resolve_native_permission_mode(opts)) {
+                                    .Ok(mode) => {
+                                        let next = config
+                                        next.permission_mode = mode
+                                        run_native_oneshot(next, opts)
+                                    }
+                                    .Err(message) => {
+                                        std.sys.Stdio.eprintln(message)
+                                        1
+                                    }
                                 }
-                                .Err(message) => {
-                                    std.sys.Stdio.eprintln(message)
-                                    1
-                                }
+                            } else {
+                                run_native_oneshot(config, opts)
                             }
                         }
                         .Err(message) => {

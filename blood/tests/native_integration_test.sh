@@ -1810,7 +1810,12 @@ try:
             check("M21 GET /api/analytics reports recorded turns", st == 200 and an_data.get("totalTurns", 0) >= 1 and len(an_data.get("byModel", [])) >= 1 and len(an_data.get("recent", [])) >= 1, (st, body[:400]))
 
             st, body = m18_req("POST", "/api/analytics", {})
-            check("M21 POST /api/analytics returns 405 Method Not Allowed", st == 405, (st, body[:200]))
+            an_post = json.loads(body) if st == 200 else {}
+            check("M21 POST /api/analytics returns 200 AnalyticsReport",
+                  st == 200 and isinstance(an_post.get("events"), list) and "models" in an_post,
+                  (st, body[:200]))
+            st, body = m18_req("PUT", "/api/analytics", {})
+            check("M21 PUT /api/analytics returns 405 Method Not Allowed", st == 405, (st, body[:200]))
 
             st, body = m18_req("OPTIONS", "/api/analytics")
             check("M21 OPTIONS /api/analytics returns 204", st == 204, (st, body[:200]))
@@ -2600,6 +2605,665 @@ try:
                   (rc.returncode, rc.stdout, rc.stderr))
     finally:
         shutil.rmtree(m27_home, ignore_errors=True)
+
+    # --- iOS RPC API Compatibility ---
+    ios_home = tempfile.mkdtemp(prefix="milo-blood-ios-rpc-")
+    ios_xdg = tempfile.mkdtemp(prefix="milo-blood-ios-xdg-")
+    try:
+        with open(os.path.join(ios_home, "config.yml"), "w", encoding="utf-8") as f:
+            f.write(
+                f"provider: openai\n"
+                f"model: ios-test-model\n"
+                f"providers:\n"
+                f"  openai:\n"
+                f"    baseURL: {base_url}\n"
+                f"    wire: openai\n"
+                f"    keyless: true\n"
+            )
+        # Seed a Node v3 ISO-date session directly in $MILO_HOME/sessions plus a bindings/ subdir
+        ios_sessions_dir = os.path.join(ios_home, "sessions")
+        os.makedirs(os.path.join(ios_sessions_dir, "bindings"), exist_ok=True)
+        with open(os.path.join(ios_sessions_dir, "amber-owl-42.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "id": "amber-owl-42",
+                "title": "Legacy Node Session",
+                "createdAt": "2025-02-01T12:00:00.000Z",
+                "updatedAt": "2025-02-01T12:05:00Z",
+                "version": 3,
+                "scope": {"channel": "cli"},
+                "attachments": [],
+                "messages": [
+                    {"role": "user", "content": "Hello from Node"},
+                    {"role": "assistant", "content": [{"type": "text", "text": "Hi from Milo"}]},
+                ],
+            }, f)
+        with open(os.path.join(ios_home, "auth.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "providers": {"openrouter": "sk-or-super-secret-9876"},
+                "search": {"exa": "exa-secret-key-4321"},
+                "audio": {"groq": "gsk-audio-secret-5555"},
+            }, f)
+        ios_env = {**os.environ, "MILO_HOME": ios_home, "XDG_CONFIG_HOME": ios_xdg}
+        ios_proc = subprocess.Popen(
+            [BIN, "serve", "--host", "127.0.0.1", "--port", "0"],
+            env=ios_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready_line = ios_proc.stdout.readline().strip()
+            ios_port = int(ready_line.rsplit(":", 1)[-1])
+            import http.client
+
+            def ios_req(method, path, body=None, headers=None):
+                conn = http.client.HTTPConnection("127.0.0.1", ios_port, timeout=5)
+                hdrs = {"Content-Type": "application/json"}
+                if headers:
+                    hdrs.update(headers)
+                payload = json.dumps(body) if body is not None else None
+                conn.request(method, path, body=payload, headers=hdrs)
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8", errors="replace")
+                conn.close()
+                return resp.status, raw
+
+            ios_ua = {"User-Agent": "Milo/1 CFNetwork/1496 Darwin/23.5"}
+
+            # POST /api/sessions with iOS User-Agent -> 200 OK JSON array
+            st, raw = ios_req("POST", "/api/sessions", {}, ios_ua)
+            check("iOS POST /api/sessions returns 200 array",
+                  st == 200 and isinstance(json.loads(raw), list),
+                  (st, raw[:200]))
+
+            # POST /api/sessions without iOS User-Agent -> 201 Created REST object
+            st, raw = ios_req("POST", "/api/sessions", {})
+            check("REST POST /api/sessions still returns 201 Created",
+                  st == 201 and "session" in json.loads(raw),
+                  (st, raw[:200]))
+
+            # iOS session lifecycle: new-session, rename, seen, peek, delete
+            st, raw = ios_req("POST", "/api/new-session", {"title": "iOS Chat"}, ios_ua)
+            new_obj = json.loads(raw)
+            ios_sid = new_obj.get("id", "")
+            check("iOS POST /api/new-session returns 200 with id",
+                  st == 200 and bool(ios_sid),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/session-rename", {"id": ios_sid, "title": "Renamed iOS"}, ios_ua)
+            check("iOS POST /api/session-rename returns 200 ok",
+                  st == 200 and json.loads(raw).get("ok") is True,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/session-seen", {"id": ios_sid}, ios_ua)
+            check("iOS POST /api/session-seen returns 200 ok",
+                  st == 200 and json.loads(raw).get("ok") is True,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/resume-session", {"chatId": "ios-chat-1", "id": ios_sid}, ios_ua)
+            check("iOS POST /api/resume-session returns 200 ok for existing session",
+                  st == 200 and json.loads(raw).get("ok") is True and json.loads(raw).get("id") == ios_sid,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/resume-session", {"chatId": "ios-chat-2", "id": "missing-session-99"}, ios_ua)
+            check("iOS POST /api/resume-session returns 404 for unknown session",
+                  st == 404,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/session-peek", {"id": ios_sid}, ios_ua)
+            check("iOS POST /api/session-peek returns 200 array",
+                  st == 200 and isinstance(json.loads(raw), list),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/session-delete", {"id": ios_sid}, ios_ua)
+            check("iOS POST /api/session-delete returns 200 ok",
+                  st == 200 and json.loads(raw).get("ok") is True,
+                  (st, raw[:200]))
+
+            # Providers, models, set-model, set-effort, set-provider
+            st, raw = ios_req("POST", "/api/providers", {}, ios_ua)
+            prov_list = json.loads(raw) if st == 200 else []
+            check("iOS POST /api/providers returns 200 array with configured and active flags",
+                  st == 200
+                  and isinstance(prov_list, list)
+                  and len(prov_list) > 0
+                  and all("id" in p and "name" in p and "configured" in p and "active" in p for p in prov_list)
+                  and any(p.get("id") == "openrouter" and p.get("configured") is True for p in prov_list),
+                  (st, raw[:300]))
+
+            st, raw = ios_req("POST", "/api/models", {"provider": "openai"}, ios_ua)
+            oai_models = json.loads(raw) if st == 200 else []
+            check("iOS POST /api/models returns 200 non-empty ModelInfo array for openai",
+                  st == 200
+                  and isinstance(oai_models, list)
+                  and len(oai_models) > 0
+                  and all("id" in m and "name" in m and "label" in m for m in oai_models),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/models", {"provider": "chatgpt"}, ios_ua)
+            cg_models = json.loads(raw) if st == 200 else []
+            check("iOS POST /api/models returns 200 non-empty ModelInfo array for chatgpt",
+                  st == 200
+                  and isinstance(cg_models, list)
+                  and len(cg_models) > 0
+                  and any(m.get("id") == "gpt-5.4" for m in cg_models),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/set-model", {"model": "ios-next-model"}, ios_ua)
+            check("iOS POST /api/set-model returns 200 ok",
+                  st == 200 and json.loads(raw).get("ok") is True,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/set-effort", {"effort": "high"}, ios_ua)
+            check("iOS POST /api/set-effort returns 200 ok",
+                  st == 200 and json.loads(raw).get("ok") is True,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/set-provider", {"provider": "openai"}, ios_ua)
+            sp_obj = json.loads(raw)
+            check("iOS POST /api/set-provider returns 200 provider shape",
+                  st == 200 and sp_obj.get("provider") == "openai" and "providerName" in sp_obj and "model" in sp_obj,
+                  (st, raw[:200]))
+
+            # Projects, crew (empty -> array), palette, set-palette, skills, memory, update-status
+            st, raw = ios_req("POST", "/api/projects", {}, ios_ua)
+            check("iOS POST /api/projects returns 200 array",
+                  st == 200 and isinstance(json.loads(raw), list),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/crew", {}, ios_ua)
+            check("iOS POST /api/crew empty body returns 200 array",
+                  st == 200 and isinstance(json.loads(raw), list),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/palette", {}, ios_ua)
+            pal = json.loads(raw)
+            check("iOS POST /api/palette returns 200 palette state",
+                  st == 200 and pal.get("palette") == "peach" and pal.get("sync") is False,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/set-palette", {"palette": "peach"}, ios_ua)
+            check("iOS POST /api/set-palette returns 200 ok",
+                  st == 200 and json.loads(raw).get("ok") is True,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/skills", {}, ios_ua)
+            check("iOS POST /api/skills returns 200 array",
+                  st == 200 and isinstance(json.loads(raw), list),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/memory", {}, ios_ua)
+            mem_obj = json.loads(raw)
+            check("iOS POST /api/memory returns 200 MemoryPage",
+                  st == 200 and isinstance(mem_obj.get("notes"), list) and mem_obj.get("hasMore") is False,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/update-status", {}, ios_ua)
+            upd_obj = json.loads(raw)
+            check("iOS POST /api/update-status returns 200 UpdateOverview",
+                  st == 200
+                  and isinstance(upd_obj.get("installed"), dict)
+                  and isinstance(upd_obj.get("service"), dict)
+                  and upd_obj.get("canUpdate") is False
+                  and upd_obj.get("active") is False,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/update-summary", {}, ios_ua)
+            upd_sum = json.loads(raw)
+            check("iOS POST /api/update-summary returns 200 UpdateBadgeSummary",
+                  st == 200 and upd_sum.get("active") is False and upd_sum.get("incoming") == 0,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/routines", {}, ios_ua)
+            rtn_arr = json.loads(raw) if st == 200 else None
+            check("iOS POST /api/routines with {} returns 200 bare JSON array",
+                  st == 200 and isinstance(rtn_arr, list),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/task-lists", {}, ios_ua)
+            tl_arr = json.loads(raw) if st == 200 else None
+            check("iOS POST /api/task-lists with {} returns 200 bare JSON array",
+                  st == 200 and isinstance(tl_arr, list),
+                  (st, raw[:200]))
+
+            # Node v3 ISO-date session in $MILO_HOME/sessions is returned cleanly
+            st, raw = ios_req("POST", "/api/sessions", {}, ios_ua)
+            sess_list = json.loads(raw) if st == 200 else []
+            check("iOS POST /api/sessions loads Node v3 ISO-date session and skips bindings/",
+                  st == 200 and any(s.get("id") == "amber-owl-42" and s.get("title") == "Legacy Node Session" and s.get("createdAt") == 1738411200000 for s in sess_list),
+                  (st, raw[:300]))
+
+            # Settings overview + chatgpt-status + save/remove secret + save-config
+            st, raw = ios_req("POST", "/api/overview", {}, ios_ua)
+            ov = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/overview returns SettingsOverview without leaking secrets",
+                  st == 200
+                  and ov.get("auth", {}).get("providers", {}).get("openrouter", {}).get("set") is True
+                  and ov.get("auth", {}).get("providers", {}).get("openrouter", {}).get("masked") == "sk-o...9876"
+                  and ov.get("auth", {}).get("search", {}).get("exa", {}).get("set") is True
+                  and ov.get("auth", {}).get("search", {}).get("exa", {}).get("masked") == "exa-...4321"
+                  and ov.get("auth", {}).get("audio", {}).get("groq", {}).get("set") is True
+                  and ov.get("auth", {}).get("audio", {}).get("groq", {}).get("masked") == "gsk-...5555"
+                  and "sk-or-super-secret-9876" not in raw
+                  and "exa-secret-key-4321" not in raw
+                  and "gsk-audio-secret-5555" not in raw
+                  and isinstance(ov.get("providerAccounts"), dict)
+                  and "openrouter" in ov.get("providerAccounts", {})
+                  and "chatgpt" in ov and "config" in ov and "live" in ov and "memoryStats" in ov,
+                  (st, raw[:600]))
+
+            st, raw = ios_req("POST", "/api/chatgpt-status", {}, ios_ua)
+            cg = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/chatgpt-status returns chatgpt object",
+                  st == 200 and "signedIn" in cg and isinstance(cg.get("accounts"), list),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/save-secret", {"group": "search", "id": "tavily", "value": "tvly-live-secret-1111"}, ios_ua)
+            check("iOS POST /api/save-secret returns 200 ok",
+                  st == 200 and json.loads(raw).get("ok") is True,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/overview", {}, ios_ua)
+            ov2 = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/overview reflects saved secret masked",
+                  st == 200 and ov2.get("auth", {}).get("search", {}).get("tavily", {}).get("masked") == "tvly...1111",
+                  (st, ov2.get("auth", {}).get("search", {})))
+
+            st, raw = ios_req("POST", "/api/remove-secret", {"group": "search", "id": "tavily"}, ios_ua)
+            check("iOS POST /api/remove-secret returns 200 ok",
+                  st == 200 and json.loads(raw).get("ok") is True,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/save-config", {"config": {"reasoningEffort": "medium"}}, ios_ua)
+            check("iOS POST /api/save-config returns 200 ok",
+                  st == 200 and json.loads(raw).get("ok") is True,
+                  (st, raw[:200]))
+
+            # Batch 1: rewind, fork, folder, export
+            st, raw = ios_req("POST", "/api/new-session", {"chatId": "ios-b1-chat", "title": "Batch 1"}, ios_ua)
+            b1_sid = json.loads(raw)["id"] if st == 200 else ""
+            check("iOS Batch 1 created session", st == 200 and bool(b1_sid), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/session-folder", {"id": b1_sid, "path": "/tmp/demo-proj"}, ios_ua)
+            check("iOS POST /api/session-folder sets folder", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/export", {"id": b1_sid, "format": "md", "download": True}, ios_ua)
+            exp = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/export returns markdown",
+                  st == 200 and exp.get("name") == f"{b1_sid}.md" and "# Batch 1" in exp.get("content", ""),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/rewind-session", {"chatId": "ios-b1-chat", "sessionId": b1_sid, "upToTurn": 0}, ios_ua)
+            check("iOS POST /api/rewind-session returns 200", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/fork-session", {"chatId": "ios-b1-chat", "sessionId": b1_sid, "upToTurn": 0}, ios_ua)
+            check("iOS POST /api/fork-session returns 200", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            # Batch 1: POST /upload + GET /attachment/:id + 404 checks for preview/panel/frames
+            up_conn = http.client.HTTPConnection("127.0.0.1", ios_port, timeout=10)
+            up_bytes = b"\x89PNG\r\n\x1a\nhello"
+            up_conn.request("POST", "/upload", body=up_bytes, headers={
+                "Content-Type": "image/png",
+                "X-File-Name": "sample%20img.png",
+            })
+            up_resp = up_conn.getresponse()
+            up_raw = up_resp.read().decode("utf-8", errors="replace")
+            up_conn.close()
+            upload_id = json.loads(up_raw).get("uploadId", "") if up_resp.status == 200 else ""
+            check("iOS POST /upload stores raw binary", up_resp.status == 200 and bool(upload_id), (up_resp.status, up_raw[:200]))
+
+            att_conn = http.client.HTTPConnection("127.0.0.1", ios_port, timeout=10)
+            att_conn.request("GET", f"/attachment/{upload_id}")
+            att_resp = att_conn.getresponse()
+            att_data = att_resp.read()
+            att_ct = att_resp.getheader("Content-Type", "")
+            att_conn.close()
+            check("iOS GET /attachment/:id returns uploaded bytes",
+                  att_resp.status == 200 and att_data == up_bytes and att_ct == "image/png",
+                  (att_resp.status, att_ct, len(att_data)))
+
+            st_prev, _ = ios_req("GET", "/api/tool-preview/missing-id", None, ios_ua)
+            check("iOS GET /api/tool-preview/:id returns 404 when missing", st_prev == 404, st_prev)
+
+            shots_dir = os.path.join(ios_home, "screenshots")
+            os.makedirs(shots_dir, exist_ok=True)
+            shot_bytes = b"\x89PNG\r\n\x1a\nshot-fixture"
+            with open(os.path.join(shots_dir, "shot-test.png"), "wb") as f:
+                f.write(shot_bytes)
+            shot_conn = http.client.HTTPConnection("127.0.0.1", ios_port, timeout=10)
+            shot_conn.request("GET", "/attachment/shot-test.png?t=dummy")
+            shot_resp = shot_conn.getresponse()
+            shot_data = shot_resp.read()
+            shot_ct = shot_resp.getheader("Content-Type", "")
+            shot_conn.close()
+            check("iOS GET /attachment/shot-test.png serves screenshot PNG bytes",
+                  shot_resp.status == 200 and shot_data == shot_bytes and shot_ct == "image/png",
+                  (shot_resp.status, shot_ct, len(shot_data)))
+
+            prev_conn = http.client.HTTPConnection("127.0.0.1", ios_port, timeout=10)
+            prev_conn.request("GET", "/api/tool-preview/shot-test.png")
+            prev_resp = prev_conn.getresponse()
+            prev_data = prev_resp.read()
+            prev_ct = prev_resp.getheader("Content-Type", "")
+            prev_conn.close()
+            check("iOS GET /api/tool-preview/shot-test.png serves screenshot PNG bytes",
+                  prev_resp.status == 200 and prev_data == shot_bytes and prev_ct == "image/png",
+                  (prev_resp.status, prev_ct, len(prev_data)))
+
+            pnl_conn = http.client.HTTPConnection("127.0.0.1", ios_port, timeout=10)
+            pnl_conn.request("GET", "/panel/missing-panel")
+            pnl_resp = pnl_conn.getresponse()
+            pnl_resp.read()
+            pnl_conn.close()
+            check("iOS GET /panel/:id returns 404 when missing", pnl_resp.status == 404, pnl_resp.status)
+
+            bf_conn = http.client.HTTPConnection("127.0.0.1", ios_port, timeout=10)
+            bf_conn.request("GET", "/browser/frames")
+            bf_resp = bf_conn.getresponse()
+            bf_resp.read()
+            bf_conn.close()
+            check("iOS GET /browser/frames returns 404 cleanly", bf_resp.status == 404, bf_resp.status)
+
+            # Batch 1: POST /api/analytics, analytics-turns, analytics-detail, session-traces
+            st, raw = ios_req("POST", "/api/analytics", {"query": "", "event": "all", "days": 0, "offset": 0}, ios_ua)
+            an = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/analytics returns AnalyticsReport",
+                  st == 200 and isinstance(an.get("events"), list) and "models" in an and "total" in an,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/analytics-turns", {"query": "", "event": "all", "days": 0, "offset": 0}, ios_ua)
+            ant = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/analytics-turns returns AnalyticsTurnsReport",
+                  st == 200 and isinstance(ant.get("turns"), list) and "totalEvents" in ant,
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/analytics-detail", {"id": "missing"}, ios_ua)
+            check("iOS POST /api/analytics-detail returns 404 when missing", st == 404, (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/session-traces", {"session": b1_sid}, ios_ua)
+            strc = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/session-traces returns SessionTraceReport",
+                  st == 200 and strc.get("session") == b1_sid and isinstance(strc.get("turns"), list),
+                  (st, raw[:200]))
+
+            # Batch 1: routines enable/update/runs/feed/remove + run-transcript/status
+            st, raw = ios_req("POST", "/api/routines", {"name": "B1 Routine", "schedule": "every 1h", "prompt": "Ping"}, ios_ua)
+            rtn_id = json.loads(raw).get("routine", {}).get("id", "") if st in (200, 201) else ""
+            check("iOS Batch 1 created routine", st in (200, 201) and bool(rtn_id), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/routine-enable", {"id": rtn_id, "enabled": False}, ios_ua)
+            check("iOS POST /api/routine-enable returns 200", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/routine-update", {"id": rtn_id, "name": "B1 Updated"}, ios_ua)
+            check("iOS POST /api/routine-update returns 200", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/routine-runs", {"id": rtn_id, "offset": 0, "limit": 20}, ios_ua)
+            check("iOS POST /api/routine-runs returns RoutineRuns",
+                  st == 200 and "total" in json.loads(raw) and isinstance(json.loads(raw).get("runs"), list),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/run-transcript", {"id": "none"}, ios_ua)
+            check("iOS POST /api/run-transcript returns []", st == 200 and json.loads(raw) == [], (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/run-status", {"id": "none"}, ios_ua)
+            check("iOS POST /api/run-status returns RoutineRunStatus",
+                  st == 200 and json.loads(raw).get("running") is False and json.loads(raw).get("messages") == [],
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/routine-feed", {}, ios_ua)
+            check("iOS POST /api/routine-feed returns list", st == 200 and isinstance(json.loads(raw), list), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/routine-remove", {"id": rtn_id}, ios_ua)
+            check("iOS POST /api/routine-remove returns 200", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            # Batch 1: task-list-action create -> add -> complete -> delete
+            st, raw = ios_req("POST", "/api/task-list-action", {"action": "create", "name": "B1 Tasks"}, ios_ua)
+            tla = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/task-list-action creates list",
+                  st == 200 and any(l.get("name") == "B1 Tasks" for l in tla.get("lists", [])),
+                  (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/task-list-action", {"action": "add", "name": "B1 Tasks", "item": "Verify API"}, ios_ua)
+            tla2 = json.loads(raw) if st == 200 else {}
+            added_item_id = ""
+            for l in tla2.get("lists", []):
+                if l.get("name") == "B1 Tasks" and l.get("items"):
+                    added_item_id = l["items"][0]["id"]
+            check("iOS POST /api/task-list-action adds item", st == 200 and bool(added_item_id), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/task-list-action", {"action": "complete", "name": "B1 Tasks", "itemId": added_item_id}, ios_ua)
+            tla3 = json.loads(raw) if st == 200 else {}
+            is_done = any(
+                it.get("id") == added_item_id and it.get("completed") is True
+                for l in tla3.get("lists", [])
+                for it in l.get("items", [])
+            )
+            check("iOS POST /api/task-list-action completes item", st == 200 and is_done, (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/task-list-action", {"action": "delete", "name": "B1 Tasks"}, ios_ua)
+            check("iOS POST /api/task-list-action deletes list", st == 200, (st, raw[:200]))
+
+            # Batch 2: Folders & Projects (9 endpoints)
+            b2_repo = os.path.join(ios_home, "b2-repo")
+            os.makedirs(b2_repo, exist_ok=True)
+            with open(os.path.join(b2_repo, "README.md"), "w", encoding="utf-8") as fh:
+                fh.write("alpha\nbeta\ngamma\n")
+            with open(os.path.join(b2_repo, "AGENTS.md"), "w", encoding="utf-8") as fh:
+                fh.write("# Demo Rules\nUse English.\n")
+
+            st, raw = ios_req("POST", "/api/project-action", {"action": "add", "path": b2_repo, "name": "B2 Demo", "icon": "folder"}, ios_ua)
+            pa_add = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/project-action add", st == 200 and any(p.get("id") == "b2-demo" for p in pa_add.get("projects", [])), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/browse-folders", {"path": ios_home}, ios_ua)
+            bf = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/browse-folders", st == 200 and any(f.get("name") == "b2-repo" for f in bf.get("folders", [])), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/folder-create", {"parent": ios_home, "name": "b2-newdir"}, ios_ua)
+            fc = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/folder-create", st == 200 and fc.get("name") == "b2-newdir", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/project-tree", {"id": "b2-demo"}, ios_ua)
+            pt = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/project-tree", st == 200 and any(n.get("rel") == "README.md" for n in pt.get("nodes", [])), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/project-folder", {"id": "b2-demo", "parent": "", "name": "src"}, ios_ua)
+            pf = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/project-folder", st == 200 and any(n.get("rel") == "src" for n in pf.get("nodes", [])), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/project-file", {"id": "b2-demo", "path": "README.md", "offset": 1, "limit": 2}, ios_ua)
+            pfile = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/project-file", st == 200 and pfile.get("from") == 1 and pfile.get("next") == 3 and "alpha" in pfile.get("text", ""), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/project-rules", {"id": "b2-demo"}, ios_ua)
+            pr = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/project-rules", st == 200 and pr.get("kind") == "present" and pr.get("file") == "AGENTS.md", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/project-diff", {"id": "b2-demo"}, ios_ua)
+            pd = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/project-diff non-git", st == 200 and pd.get("source") == "none", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/project-action", {"action": "remove", "id": "b2-demo"}, ios_ua)
+            check("iOS POST /api/project-action remove", st == 200, (st, raw[:200]))
+
+            # Batch 2: Crew & Triggers (13 endpoints)
+            st, raw = ios_req("POST", "/api/crew-options", {}, ios_ua)
+            co = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/crew-options", st == 200 and isinstance(co.get("reasoningEfforts"), list) and isinstance(co.get("memoryModes"), list), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/crew-create", {"name": "Iris", "handle": "iris", "instructions": "Watch CI.", "avatar": {"shape": "gem", "eyes": "spark", "accessory": "crown", "palette": "sky"}}, ios_ua)
+            cc = json.loads(raw) if st == 200 else {}
+            iris_id = cc.get("id", "")
+            check("iOS POST /api/crew-create", st == 200 and bool(iris_id) and cc.get("assignments") == [], (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/crew", {"includeArchived": True}, ios_ua)
+            cl = json.loads(raw) if st == 200 else []
+            check("iOS POST /api/crew includes assignments", st == 200 and any(b.get("id") == iris_id and b.get("assignments") == [] for b in cl), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/crew-update", {"id": iris_id, "instructions": "Updated CI watch."}, ios_ua)
+            cu = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/crew-update", st == 200 and cu.get("instructions") == "Updated CI watch.", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/crew-rename", {"id": iris_id, "name": "Iris Prime"}, ios_ua)
+            cr = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/crew-rename", st == 200 and cr.get("name") == "Iris Prime", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/crew-avatar", {"id": iris_id, "shape": "star", "palette": "mint"}, ios_ua)
+            ca = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/crew-avatar", st == 200 and ca.get("avatar", {}).get("shape") == "star", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/crew-stop", {"id": iris_id}, ios_ua)
+            check("iOS POST /api/crew-stop", st == 200 and json.loads(raw).get("requested") is True, (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/crew-guide", {"id": iris_id, "text": "Stay focused."}, ios_ua)
+            check("iOS POST /api/crew-guide", st == 200 and json.loads(raw).get("queued") is True, (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/crew-keep", {"id": iris_id}, ios_ua)
+            check("iOS POST /api/crew-keep", st == 200 and json.loads(raw).get("ephemeral") is False, (st, raw[:200]))
+
+            trig_path = os.path.join(ios_home, "crew", "triggers.json")
+            os.makedirs(os.path.dirname(trig_path), exist_ok=True)
+            with open(trig_path, "w", encoding="utf-8") as fh:
+                json.dump([{
+                    "id": "b2-trg-1",
+                    "botId": iris_id,
+                    "name": "CI Hook",
+                    "enabled": True,
+                    "sourceKind": "webhook",
+                    "sourcePath": "/hook",
+                    "sourceAccount": "",
+                    "prompt": "Check build",
+                    "mode": "ask",
+                    "silent": False,
+                    "createdAt": 1000,
+                    "lastFiredAt": None,
+                    "consecutiveErrors": 0,
+                    "lastError": "",
+                    "autoPausedReason": "",
+                    "runsJson": "[]",
+                }], fh)
+
+            st, raw = ios_req("POST", "/api/bot-triggers", {}, ios_ua)
+            tl = json.loads(raw) if st == 200 else []
+            check("iOS POST /api/bot-triggers", st == 200 and any(t.get("id") == "b2-trg-1" for t in tl), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/bot-trigger-control", {"id": "b2-trg-1", "action": "pause"}, ios_ua)
+            tc = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/bot-trigger-control", st == 200 and tc.get("enabled") is False and tc.get("status") == "paused", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/bot-trigger-fire", {"id": "b2-trg-1"}, ios_ua)
+            tf = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/bot-trigger-fire", st == 200 and tf.get("ok") is True and bool(tf.get("runId")), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/bot-trigger-remove", {"id": "b2-trg-1"}, ios_ua)
+            check("iOS POST /api/bot-trigger-remove", st == 200 and json.loads(raw).get("ok") is True, (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/crew-remove", {"id": iris_id}, ios_ua)
+            check("iOS POST /api/crew-remove", st == 200 and json.loads(raw).get("removed") is True, (st, raw[:200]))
+
+            # Batch 3: Memory, Skills & MCP (8 endpoints)
+            st, raw = ios_req("POST", "/api/memory-notes", {"query": "", "offset": 0}, ios_ua)
+            mem_notes = (json.loads(raw) if st == 200 else {}).get("notes", [])
+            if mem_notes:
+                mid = mem_notes[0]["id"]
+                st, raw = ios_req("POST", "/api/update-note", {"id": mid, "text": "Updated via Batch 3"}, ios_ua)
+                check("iOS POST /api/update-note", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+                st, raw = ios_req("POST", "/api/forget-note", {"id": mid}, ios_ua)
+                check("iOS POST /api/forget-note", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+            else:
+                st, raw = ios_req("POST", "/api/update-note", {"id": "missing-id", "text": "x"}, ios_ua)
+                check("iOS POST /api/update-note missing 404", st == 404, (st, raw[:200]))
+                st, raw = ios_req("POST", "/api/forget-note", {"id": "missing-id"}, ios_ua)
+                check("iOS POST /api/forget-note missing 404", st == 404, (st, raw[:200]))
+
+            mcp_path = os.path.join(ios_home, "mcp.json")
+            with open(mcp_path, "w", encoding="utf-8") as fh:
+                json.dump({"servers": {"demo": {"command": "echo", "enabled": True}}}, fh)
+            st, raw = ios_req("POST", "/api/mcp-reload", {}, ios_ua)
+            mr = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/mcp-reload", st == 200 and isinstance(mr.get("servers"), list), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/mcp-toggle", {"name": "demo", "enabled": False}, ios_ua)
+            mt = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/mcp-toggle", st == 200 and any(s.get("name") == "demo" and s.get("enabled") is False for s in mt.get("servers", [])), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/popular-skills", {}, ios_ua)
+            check("iOS POST /api/popular-skills", st == 200 and isinstance(json.loads(raw), list), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/skill-detail", {"name": "nonexistent-skill"}, ios_ua)
+            check("iOS POST /api/skill-detail 404", st == 404, (st, raw[:200]))
+
+            # Batch 3: Settings & Setup (13 endpoints)
+            st, raw = ios_req("POST", "/api/save-provider", {"name": "B3 Local", "baseURL": "http://127.0.0.1:1234/v1", "wire": "openai", "keyless": True}, ios_ua)
+            check("iOS POST /api/save-provider", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/remove-provider", {"id": "b3-local"}, ios_ua)
+            check("iOS POST /api/remove-provider", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/provider-account-add", {"providerId": "openai", "label": "CI", "apiKey": "sk-ci-12345"}, ios_ua)
+            check("iOS POST /api/provider-account-add", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/provider-account-switch", {"providerId": "openai", "accountId": "ci-1"}, ios_ua)
+            check("iOS POST /api/provider-account-switch", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/provider-account-remove", {"providerId": "openai", "accountId": "ci-1"}, ios_ua)
+            check("iOS POST /api/provider-account-remove", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/chatgpt-login", {"mode": "device"}, ios_ua)
+            check("iOS POST /api/chatgpt-login", st == 400 and "chatgpt login" in raw, (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/chatgpt-logout", {}, ios_ua)
+            check("iOS POST /api/chatgpt-logout", st == 200 and raw.strip() == "{}", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/web-token", {}, ios_ua)
+            wt = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/web-token", st == 200 and "token" in wt and "source" in wt, (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/computer-status", {}, ios_ua)
+            cs = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/computer-status", st == 200 and "available" in cs and isinstance(cs.get("limitations"), list), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/browsers", {}, ios_ua)
+            check("iOS POST /api/browsers", st == 200 and isinstance(json.loads(raw), list), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/profiles", {}, ios_ua)
+            check("iOS POST /api/profiles", st == 200 and isinstance(json.loads(raw), list), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/job-start", {"kind": "setup-check"}, ios_ua)
+            js = json.loads(raw) if st == 200 else {}
+            job_id = js.get("jobId", "")
+            check("iOS POST /api/job-start", st == 200 and bool(job_id), (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/job-status", {"id": job_id}, ios_ua)
+            jst = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/job-status", st == 200 and jst.get("id") == job_id and jst.get("status") == "failed", (st, raw[:200]))
+
+            # Batch 3: Updates (4 endpoints)
+            st, raw = ios_req("POST", "/api/update-check", {}, ios_ua)
+            uc = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/update-check", st == 200 and "upToDate" in uc and "incoming" in uc, (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/update-preferences", {"checkIntervalMinutes": 30}, ios_ua)
+            up = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/update-preferences", st == 200 and up.get("checkIntervalMinutes") == 30 and up.get("summary", {}).get("checkIntervalMinutes") == 30, (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/update-start", {"force": False}, ios_ua)
+            us = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/update-start", st == 200 and bool(us.get("id")) and us.get("run", {}).get("phase") == "error", (st, raw[:200]))
+
+            st, raw = ios_req("POST", "/api/update-rollback", {}, ios_ua)
+            ur = json.loads(raw) if st == 200 else {}
+            check("iOS POST /api/update-rollback", st == 200 and bool(ur.get("id")) and ur.get("run", {}).get("mode") == "rollback", (st, raw[:200]))
+        finally:
+            ios_proc.terminate()
+            try:
+                ios_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ios_proc.kill()
+                ios_proc.wait(timeout=5)
+    finally:
+        shutil.rmtree(ios_home, ignore_errors=True)
+        shutil.rmtree(ios_xdg, ignore_errors=True)
 
 finally:
     srv.shutdown()
