@@ -1853,6 +1853,8 @@ pub fn format_settings_json_full(
     push_tool_item_json(mut out, "format", config.tools.allow_format, true, has_root, false)
     push_tool_item_json(mut out, "git_commit", config.tools.allow_git_commit, true, has_root, false)
     push_tool_item_json(mut out, "routine", config.tools.allow_routine, false, has_root, false)
+    push_tool_item_json(mut out, "bot_trigger", config.tools.allow_bot_trigger, false, has_root, false)
+    push_tool_item_json(mut out, "read_attachment", config.tools.allow_read_attachment, false, has_root, false)
     push_tool_item_json(mut out, "crew", config.tools.allow_crew, false, has_root, false)
     out.push("]}")
 

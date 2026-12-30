@@ -53,6 +53,8 @@ pub enum NativeToolKind {
     Format
     GitCommit
     Routine
+    BotTrigger
+    ReadAttachment
     Crew
     Mcp
 }
@@ -110,6 +112,8 @@ pub struct NativeToolConfig {
     allow_format: bool
     allow_git_commit: bool
     allow_routine: bool
+    allow_bot_trigger: bool
+    allow_read_attachment: bool
     allow_crew: bool
     sandbox_mode: SandboxMode
     milo_home: str
@@ -167,6 +171,8 @@ pub fn empty_native_tool_config() -> NativeToolConfig {
         allow_format: false,
         allow_git_commit: false,
         allow_routine: false,
+        allow_bot_trigger: false,
+        allow_read_attachment: false,
         allow_crew: false,
         sandbox_mode: .Off,
         milo_home: "",
@@ -322,6 +328,13 @@ pub fn active_native_tool_specs(cfg: NativeToolConfig) -> Vec<NativeToolSpec> {
     for ps in p1_specs {
         specs.push(ps.clone())
     }
+    let p2_specs = p2_tool_specs(
+        cfg.allow_bot_trigger,
+        cfg.allow_read_attachment,
+    )
+    for p2 in p2_specs {
+        specs.push(p2.clone())
+    }
     specs
 }
 
@@ -435,6 +448,8 @@ pub fn resolve_native_tool_config(
     let allow_format = false
     let allow_git_commit = false
     let allow_routine = false
+    let allow_bot_trigger = false
+    let allow_read_attachment = false
     let allow_crew = false
     let entries = raw_tools.split(",")
     for raw_entry in entries {
@@ -530,6 +545,10 @@ pub fn resolve_native_tool_config(
             allow_git_commit = true
         } else if (name == "routine") {
             allow_routine = true
+        } else if (name == "bot_trigger") {
+            allow_bot_trigger = true
+        } else if (name == "read_attachment") {
+            allow_read_attachment = true
         } else if (name == "crew") {
             allow_crew = true
         } else if (name == "browser") {
@@ -576,6 +595,7 @@ pub fn resolve_native_tool_config(
             allow_instructions = true
             allow_providers = true
             allow_settings = true
+            allow_read_attachment = true
         } else if (name == "all") {
             allow_read_file = true
             allow_list_dir = true
@@ -621,14 +641,16 @@ pub fn resolve_native_tool_config(
             allow_format = true
             allow_git_commit = true
             allow_routine = true
+            allow_bot_trigger = true
+            allow_read_attachment = true
             allow_crew = true
         } else {
-            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, google, browser_status, browser_open, browser_snapshot, browser_act, browser, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, computer, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, crew, readonly, all.")
+            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, google, browser_status, browser_open, browser_snapshot, browser_act, browser, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, computer, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, bot_trigger, read_attachment, crew, readonly, all.")
         }
     }
 
     let allow_any_google = allow_gmail_search || allow_gmail_read || allow_gmail_modify || allow_gmail_draft || allow_gmail_send || allow_mail_labels || allow_drive_search || allow_drive_read
-    let allow_any_browser_crew = allow_browser_status || allow_browser_open || allow_browser_snapshot || allow_browser_act || allow_computer_status || allow_computer_screenshot || allow_computer_list || allow_computer_open || allow_computer_snapshot || allow_computer_act || allow_computer_run || allow_task_lists || allow_memories || allow_sessions || allow_search_history || allow_instructions || allow_providers || allow_settings || allow_routine || allow_crew
+    let allow_any_browser_crew = allow_browser_status || allow_browser_open || allow_browser_snapshot || allow_browser_act || allow_computer_status || allow_computer_screenshot || allow_computer_list || allow_computer_open || allow_computer_snapshot || allow_computer_act || allow_computer_run || allow_task_lists || allow_memories || allow_sessions || allow_search_history || allow_instructions || allow_providers || allow_settings || allow_routine || allow_bot_trigger || allow_read_attachment || allow_crew
     let needs_fs_root = allow_read_file || allow_list_dir || allow_glob || allow_grep || allow_git || allow_write_file || allow_edit_file || allow_apply_patch || allow_shell_command || allow_view_image || allow_format || allow_git_commit
     if (!needs_fs_root && !allow_memory && !allow_fetch_url && !allow_web_search && !allow_read_skill && !allow_todo && !allow_any_google && !allow_any_browser_crew) {
         return .Ok(empty_native_tool_config())
@@ -680,6 +702,8 @@ pub fn resolve_native_tool_config(
             allow_format,
             allow_git_commit,
             allow_routine,
+            allow_bot_trigger,
+            allow_read_attachment,
             allow_crew,
             sandbox_mode: .Off,
             milo_home: "",
@@ -788,6 +812,8 @@ pub fn resolve_native_tool_config(
         allow_format,
         allow_git_commit,
         allow_routine,
+        allow_bot_trigger,
+        allow_read_attachment,
         allow_crew,
         sandbox_mode: .Off,
         milo_home: "",
@@ -1355,6 +1381,10 @@ pub fn check_native_tool_enabled(cfg: NativeToolConfig, name: str) -> Option<str
         if (!cfg.allow_git_commit) { .Some("Tool \"git_commit\" is not authorized.") } else { .None }
     } else if (name == "routine") {
         if (!cfg.allow_routine) { .Some("Tool \"routine\" is not authorized.") } else { .None }
+    } else if (name == "bot_trigger") {
+        if (!cfg.allow_bot_trigger) { .Some("Tool \"bot_trigger\" is not authorized.") } else { .None }
+    } else if (name == "read_attachment") {
+        if (!cfg.allow_read_attachment) { .Some("Tool \"read_attachment\" is not authorized.") } else { .None }
     } else if (name == "crew") {
         if (!cfg.allow_crew) { .Some("Tool \"crew\" is not authorized.") } else { .None }
     } else {
@@ -1619,6 +1649,16 @@ pub fn execute_native_tool(
             return ToolExecutionResult { content: "Tool \"routine\" is not authorized.", is_error: true }
         }
         exec_routine_tool(cfg.milo_home, raw_args, wall_now_ms())
+    } else if (name == "bot_trigger") {
+        if (!cfg.allow_bot_trigger) {
+            return ToolExecutionResult { content: "Tool \"bot_trigger\" is not authorized.", is_error: true }
+        }
+        exec_bot_trigger_tool(cfg.milo_home, raw_args)
+    } else if (name == "read_attachment") {
+        if (!cfg.allow_read_attachment) {
+            return ToolExecutionResult { content: "Tool \"read_attachment\" is not authorized.", is_error: true }
+        }
+        exec_read_attachment_tool(cfg.milo_home, raw_args)
     } else if (name == "crew") {
         if (!cfg.allow_crew) {
             return ToolExecutionResult { content: "Tool \"crew\" is not authorized.", is_error: true }
