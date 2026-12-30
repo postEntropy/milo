@@ -992,7 +992,11 @@ pub fn render_web_ui_html() -> str {
   }
 
   .status-pill.offline .connection-dot {
-    background: var(--danger);
+    background: var(--warn);
+  }
+
+  .status-pill[hidden] {
+    display: none;
   }
 
   .error-banner {
@@ -1451,13 +1455,13 @@ pub fn render_web_ui_html() -> str {
   .composer-shell {
     width: 100%;
     background: var(--bg);
-    padding: var(--space-3) 28px max(12px, env(safe-area-inset-bottom));
+    padding: 6px 28px max(8px, env(safe-area-inset-bottom));
     flex: none;
   }
 
   .composer-box {
     position: relative;
-    width: min(720px, 100%);
+    width: min(620px, 100%);
     margin: 0 auto;
     border: 0.5px solid color-mix(in oklab, var(--border-soft) 75%, transparent);
     border-radius: var(--radius-xl);
@@ -2866,6 +2870,41 @@ pub fn render_web_ui_html() -> str {
       grid-template-columns: 1fr;
     }
   }
+  @keyframes fade-blur-in {
+    from { opacity: 0; filter: blur(6px); transform: translateY(4px); }
+    to { opacity: 1; filter: blur(0); transform: none; }
+  }
+  @keyframes fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes status-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: .4; transform: scale(.82); }
+  }
+  .msg-user,
+  .msg-assistant,
+  .approval-card,
+  .empty-state {
+    animation: fade-blur-in 380ms var(--ease-standard) backwards;
+  }
+  .chat-view,
+  .settings-workspace {
+    animation: fade-in 260ms var(--ease-standard) backwards;
+  }
+  .status-pill.offline .connection-dot {
+    animation: status-pulse 1.6s ease-in-out infinite;
+  }
+  .send-button:not(:disabled):active {
+    transform: scale(.97);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      scroll-behavior: auto !important;
+      transition-duration: .01ms !important;
+      animation-duration: .01ms !important;
+    }
+  }
 </style>
 </head>
 <body>
@@ -2998,17 +3037,10 @@ pub fn render_web_ui_html() -> str {
         <h1 id="sessionTitle" class="is-hidden">New session</h1>
       </div>
       <div class="topbar-actions">
-        <button type="button" class="topbar-folder-btn" id="folderToggleBtn" disabled title="No workspace root configured" aria-expanded="false" aria-controls="inspectorPanel">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
-          </svg>
-          <span>Folder</span>
-        </button>
-        <div class="status-pill" id="connectionPill" role="status" aria-live="polite">
+        <div class="status-pill" id="connectionPill" hidden role="status" aria-live="polite">
           <span class="connection-dot" aria-hidden="true"></span>
           <span id="connectionLabel">Connected</span>
         </div>
-        <span class="status-pill" id="modeBadge" title="Active permission mode">Ask</span>
       </div>
     </header>
 
@@ -3048,6 +3080,15 @@ pub fn render_web_ui_html() -> str {
           <textarea id="promptInput" rows="1" placeholder="Ask Milo anything…" aria-label="Message Milo" title="Enter to send. Shift+Enter for a new line."></textarea>
           <div class="composer-row">
             <div class="composer-lead">
+              <button type="button" class="composer-pill" id="folderToggleBtn" disabled title="No workspace root configured" aria-expanded="false" aria-controls="inspectorPanel">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+                </svg>
+                <span class="composer-pill-text">Folder</span>
+              </button>
+              <span class="composer-pill" id="modeBadge" title="Active permission mode">Ask</span>
+            </div>
+            <div class="composer-trail">
               <span class="composer-pill" id="modelPill" title="Active provider and model">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="m12 3 1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6Z"/>
@@ -3055,8 +3096,6 @@ pub fn render_web_ui_html() -> str {
                 </svg>
                 <span class="composer-pill-text" id="modelPillText">Loading…</span>
               </span>
-            </div>
-            <div class="composer-trail">
               <button type="button" class="send-button" id="sendBtn" aria-label="Send message" title="Send (Enter)" disabled>
                 <svg id="sendIcon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M12 19V5M5 12l7-7 7 7"/>
@@ -6060,9 +6099,11 @@ pub fn render_web_ui_html() -> str {
   function setConnectionStatus(online, label) {
     if (online) {
       els.connectionPill.classList.remove("offline");
+      els.connectionPill.hidden = true;
       els.connectionLabel.textContent = label || "Connected";
     } else {
       els.connectionPill.classList.add("offline");
+      els.connectionPill.hidden = false;
       els.connectionLabel.textContent = label || "Disconnected";
     }
   }
