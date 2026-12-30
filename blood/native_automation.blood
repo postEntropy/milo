@@ -717,6 +717,15 @@ fn parse_required_str(cur: std.json.Cursor, key: str, err_msg: str) -> Result<st
     }
 }
 
+fn validate_routine_grants(tools: [str]) -> Result<(), str> {
+    for tool in tools {
+        if (tool.trim() == "gmail_send") {
+            return .Err("Routines cannot use gmail_send. Sending email requires approval for each message.")
+        }
+    }
+    .Ok(())
+}
+
 fn parse_routine_record_cursor(cur: std.json.Cursor) -> Result<RoutineRecord, str> {
     let id = parse_required_str(cur, "id", "Routine is missing valid string \"id\".")?
     let name = parse_required_str(cur, "name", "Routine \"${id}\" is missing valid string \"name\".")?
@@ -763,6 +772,7 @@ fn parse_routine_record_cursor(cur: std.json.Cursor) -> Result<RoutineRecord, st
     let updated_at = (cur.opt_u64("updatedAt") catch {
         std.json.Bad { .. } => { return .Err("Routine \"${id}\" has invalid \"updatedAt\".") }
     }) ?? created_at
+    validate_routine_grants(allow_tools.view_of())?
     .Ok(RoutineRecord {
         id,
         name,
@@ -852,6 +862,7 @@ pub fn routine_create(
         }
         ti += 1
     }
+    validate_routine_grants(clean_tools.view_of())?
     let rec = RoutineRecord {
         id: next_unique_routine_id(routines, clean_name, now_ms),
         name: clean_name.clone(),
@@ -1010,8 +1021,6 @@ pub fn routine_tool_config(base: NativeToolConfig, allow_tools: [str]) -> Native
             cfg.allow_gmail_modify = true
         } else if (t == "gmail_draft" && base.allow_gmail_draft) {
             cfg.allow_gmail_draft = true
-        } else if (t == "gmail_send" && base.allow_gmail_send) {
-            cfg.allow_gmail_send = true
         } else if (t == "mail_labels" && base.allow_mail_labels) {
             cfg.allow_mail_labels = true
         } else if (t == "drive_search" && base.allow_drive_search) {

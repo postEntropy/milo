@@ -320,3 +320,15 @@ test "routine_tool_config preserves authorized google tools when explicitly allo
         assert !capped.allow_drive_read
     }
 }
+
+test "routines cannot grant unattended email sending even when the account allows it" {
+    let base = empty_native_tool_config()
+    base.allow_gmail_send = true
+    let tools: Vec<str> = ["gmail_send"]
+    let scoped = routine_tool_config(base, tools.view_of())
+    assert !scoped.allow_gmail_send
+    assert routine_create([], "Digest", "every 1h", "Send mail", tools, 1) is .Err(_)
+    let .Ok((_, saved)) = routine_create([], "Digest", "every 1h", "Check mail", [], 1) else { assert false; return }
+    saved.allow_tools = ["gmail_send"]
+    assert parse_routine_record_cursor(std.json.Cursor.new(format_routine_json(saved))) is .Err(_)
+}
