@@ -736,7 +736,17 @@ fn execute_memory_and_save(
         )
     }
     budget.total_tool_calls += 1
-    let (res, dirty) = execute_memory_tool(mut mem_store, name, raw_args, wall_now_ms())
+    if (check_native_tool_enabled(config.tools, name) is .Some(msg)) {
+        return (ToolExecutionResult { content: msg, is_error: true }, false)
+    }
+    if (name == "memories" && mem_path.is_empty()) {
+        return (ToolExecutionResult { content: "Memory store is not configured (missing MILO_HOME).", is_error: true }, false)
+    }
+    let (res, dirty) = if (name == "memories") {
+        execute_memories_live(mut mem_store, raw_args, wall_now_ms())
+    } else {
+        execute_memory_tool(mut mem_store, name, raw_args, wall_now_ms())
+    }
     if (dirty && name == "remember" && !res.is_error && mem_store.entries.len() > 0) {
         if (configured_embed_model(config) is .Some(embed_model)) {
             let last_idx = mem_store.entries.len() - 1
@@ -761,6 +771,14 @@ fn execute_memory_and_save(
         }
     }
     (res, false)
+}
+
+fn execute_live_or_regular_tool(config: NativeConfig, mut store: MemoryStore, path: str, call: ToolCall, mut budget: LoopBudget) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if (call.name == "memories") {
+        execute_memory_and_save(config, mut store, path, call.name, call.raw_args, mut budget)
+    } else {
+        execute_single_tool_call(config.tools, call, mut budget)
+    }
 }
 
 fn is_memory_tool_name(name: str) -> bool {
@@ -1330,7 +1348,7 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
                                 let decision = evaluate_permission(config.permission_mode, perm_store, call.name, call.raw_args, config.tools.root)
                                 match (decision) {
                                     .Allow => {
-                                        let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                        let (tool_res, lim) = execute_live_or_regular_tool(config, mut mem_store, mem_path, call, mut budget)
                                         if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                             did_side_effect = true
                                         }
@@ -1834,7 +1852,10 @@ pub fn run_native_turn(
                     .Err(msg) => { push_item(mut state, .Error, msg) }
                 }
             }
-            let _ = maybe_record_explicit_memory(mut mem_store, mem_path, prompt, wall_now_ms())
+            match (record_configured_explicit_memory(config.milo_home, mut mem_store, mem_path, prompt, wall_now_ms())) {
+                .Ok(_) => {}
+                .Err(msg) => { push_item(mut state, .Error, msg) }
+            }
             tui_finish_turn(mut state)
             write_raw_all(1, render_frame(state))
             return
@@ -1930,7 +1951,7 @@ pub fn run_native_turn(
                                 let decision = evaluate_permission(config.permission_mode, perm_store, call.name, call.raw_args, config.tools.root)
                                 match (decision) {
                                     .Allow => {
-                                        let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                        let (tool_res, lim) = execute_live_or_regular_tool(config, mut mem_store, mem_path, call, mut budget)
                                         if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                             did_side_effect = true
                                         }
@@ -1951,7 +1972,7 @@ pub fn run_native_turn(
                                             }
                                             .Choice { choice } => match (choice) {
                                                 .AllowOnce => {
-                                                    let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                                    let (tool_res, lim) = execute_live_or_regular_tool(config, mut mem_store, mem_path, call, mut budget)
                                                     if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                                         did_side_effect = true
                                                     }
@@ -1961,7 +1982,7 @@ pub fn run_native_turn(
                                                     if (scope_opt is .Some(scope)) {
                                                         remember_approval(mut perm_store, scope)
                                                     }
-                                                    let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                                    let (tool_res, lim) = execute_live_or_regular_tool(config, mut mem_store, mem_path, call, mut budget)
                                                     if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                                         did_side_effect = true
                                                     }

@@ -1496,7 +1496,10 @@ fn ws_run_agent_turn(
                 "stop"
             }
             if (!(round.status is .Incomplete)) {
-                let _ = maybe_record_explicit_memory(mut mem_store, mem_path, prompt, wall_now_ms())
+                match (record_configured_explicit_memory(config.milo_home, mut mem_store, mem_path, prompt, wall_now_ms())) {
+                    .Ok(_) => {}
+                    .Err(msg) => { let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg }))) }
+                }
             }
             let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Done { finish_reason: done_reason })))
             let _ = ws_send_text(fd, ws_turn_end_with_attachments_json(turn_id, "done", turn_attachments.view_of()))
@@ -1569,7 +1572,7 @@ fn ws_run_agent_turn(
                 } else {
                     match (find_mcp_tool(mcp_reg.tools.view_of(), call.name)) {
                         .Some(mcp_entry) => execute_mcp_tool_call(mut mcp_reg, mcp_entry, call.raw_args, mut budget)
-                        .None => execute_single_tool_call(live_config.tools, call, mut budget)
+                        .None => execute_live_or_regular_tool(live_config, mut mem_store, mem_path, call, mut budget)
                     }
                 }
                 if (lim) {

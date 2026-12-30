@@ -191,10 +191,24 @@ pub fn exec_memories_tool(milo_home: str, raw_args: str, now_ms: u64) -> ToolExe
     if (mem_path.is_empty()) {
         return ToolExecutionResult { content: "Memory store is not configured (missing MILO_HOME).", is_error: true }
     }
+    let store = match (memory_load(mem_path)) {
+        .Ok(s) => s
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let (result, dirty) = execute_memories_live(mut store, raw_args, now_ms)
+    if (dirty) {
+        if (memory_save(mem_path, store) is .Err(err)) {
+            return ToolExecutionResult { content: err, is_error: true }
+        }
+    }
+    result
+}
+
+fn execute_memories_live(mut store: MemoryStore, raw_args: str, now_ms: u64) -> (ToolExecutionResult, bool) {
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     match (check_tool_object_args(args_text)) {
         .Ok(_) => {}
-        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+        .Err(err) => { return (ToolExecutionResult { content: err, is_error: true }, false) }
     }
     let cur = std.json.Cursor.new(args_text)
     let action = p1_ascii_lower((cur.opt_str("action") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim())
@@ -202,10 +216,6 @@ pub fn exec_memories_tool(milo_home: str, raw_args: str, now_ms: u64) -> ToolExe
     let id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
     let text = (cur.opt_str("text") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
 
-    let store = match (memory_load(mem_path)) {
-        .Ok(s) => s
-        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
-    }
     if (action == "list" || action == "search") {
         let lines: Vec<str> = []
         let i: u64 = 0
@@ -217,41 +227,28 @@ pub fn exec_memories_tool(milo_home: str, raw_args: str, now_ms: u64) -> ToolExe
             i += 1
         }
         if (lines.len() == 0) {
-            return ToolExecutionResult { content: "No matching memories found.", is_error: false }
+            return (ToolExecutionResult { content: "No matching memories found.", is_error: false }, false)
         }
-        return ToolExecutionResult { content: std.text.join(lines, "\n"), is_error: false }
+        return (ToolExecutionResult { content: std.text.join(lines, "\n"), is_error: false }, false)
     }
     if (action == "update") {
         if (id.is_empty() || text.is_empty()) {
-            return ToolExecutionResult { content: "memories update requires \"id\" and \"text\".", is_error: true }
+            return (ToolExecutionResult { content: "memories update requires id and text.", is_error: true }, false)
         }
         match (memory_update(mut store, id, text, now_ms)) {
-            .Ok(entry) => {
-                match (memory_save(mem_path, store)) {
-                    .Ok(_) => ToolExecutionResult { content: "Updated memory [${entry.id}].", is_error: false }
-                    .Err(err) => ToolExecutionResult { content: err, is_error: true }
-                }
-            }
-            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+            .Ok(entry) => (ToolExecutionResult { content: "Updated memory [${entry.id}].", is_error: false }, true)
+            .Err(err) => (ToolExecutionResult { content: err, is_error: true }, false)
         }
     } else if (action == "forget") {
         if (id.is_empty()) {
-            return ToolExecutionResult { content: "memories forget requires \"id\".", is_error: true }
+            return (ToolExecutionResult { content: "memories forget requires id.", is_error: true }, false)
         }
         match (memory_forget(mut store, id)) {
-            .Ok(entry) => {
-                match (memory_save(mem_path, store)) {
-                    .Ok(_) => ToolExecutionResult { content: "Forgot memory [${entry.id}].", is_error: false }
-                    .Err(err) => ToolExecutionResult { content: err, is_error: true }
-                }
-            }
-            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+            .Ok(entry) => (ToolExecutionResult { content: "Forgot memory [${entry.id}].", is_error: false }, true)
+            .Err(err) => (ToolExecutionResult { content: err, is_error: true }, false)
         }
     } else {
-        ToolExecutionResult {
-            content: "Invalid memories action \"${action}\". Valid values: list, search, update, forget.",
-            is_error: true,
-        }
+        (ToolExecutionResult { content: "Invalid memories action. Valid values: list, search, update, forget.", is_error: true }, false)
     }
 }
 

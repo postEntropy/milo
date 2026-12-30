@@ -1128,7 +1128,7 @@ pub fn cli_prune_memory_command(milo_home: str, sub_args: [str]) -> Result<str, 
         return .Err("Unexpected argument \"${arg}\" for `prune-memory`. Valid flags: --help (-h).")
     }
     let path = memory_store_path(milo_home)
-    let store = memory_load(path)?
+    let store = memory_load_for_prune(path, true)?
     let removed = memory_prune(mut store)
     if (removed == 0) {
         return .Ok("No duplicate or empty memories found.\n")

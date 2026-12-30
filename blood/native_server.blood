@@ -3204,7 +3204,7 @@ priv fn handle_post_session_message(
                                 let decision = evaluate_permission(config.permission_mode, perm_store, call.name, call.raw_args, config.tools.root)
                                 match (decision) {
                                     .Allow => {
-                                        let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                        let (tool_res, lim) = execute_live_or_regular_tool(live_config, mut mem_store, mem_path, call, mut budget)
                                         if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                             did_side_effect = true
                                         }
@@ -3230,7 +3230,7 @@ priv fn handle_post_session_message(
                                         )
                                         match (outcome) {
                                             .AllowOnce => {
-                                                let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                                let (tool_res, lim) = execute_live_or_regular_tool(live_config, mut mem_store, mem_path, call, mut budget)
                                                 if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                                     did_side_effect = true
                                                 }
@@ -3241,7 +3241,7 @@ priv fn handle_post_session_message(
                                                     remember_approval(mut perm_store, scope)
                                                     session_perms.insert(session_id.clone(), perm_store.clone())
                                                 }
-                                                let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                                let (tool_res, lim) = execute_live_or_regular_tool(live_config, mut mem_store, mem_path, call, mut budget)
                                                 if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                                     did_side_effect = true
                                                 }
