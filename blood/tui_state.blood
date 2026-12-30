@@ -62,6 +62,8 @@ pub struct TuiState {
     active_tool: Option<str>
     show_thinking: bool
     computer_use_enabled: bool
+    computer_use_available: bool
+    native_settings: bool
     status_note: str
     exit_armed: bool
     pending_clear: bool
@@ -96,6 +98,8 @@ pub fn new_tui_state(session_id: str, backend: str, cols: u64, rows: u64) -> Tui
         active_tool: .None,
         show_thinking: false,
         computer_use_enabled: false,
+        computer_use_available: false,
+        native_settings: true,
         status_note: "",
         exit_armed: false,
         pending_clear: false,
@@ -330,14 +334,14 @@ pub fn build_settings_picker(state: TuiState) -> PickerState {
             id: "mode",
             label: "Permission mode",
             detail: "${mode_label} (${cur_mode})",
-            disabled: false,
+            disabled: !state.native_settings,
             active: false,
         },
         PickerItem {
             id: "effort",
             label: "Reasoning effort",
             detail: effort_label,
-            disabled: false,
+            disabled: !state.native_settings,
             active: false,
         },
         PickerItem {
@@ -351,7 +355,7 @@ pub fn build_settings_picker(state: TuiState) -> PickerState {
             id: "computer_use",
             label: "Computer Use",
             detail: computer_label,
-            disabled: false,
+            disabled: !state.native_settings || !state.computer_use_available,
             active: state.computer_use_enabled,
         },
     ]
@@ -571,11 +575,23 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
                 })
                 return .Redraw
             }
+            if (!state.native_settings && (trimmed == "/model" || trimmed.starts_with("/model ") || trimmed == "/effort" || trimmed.starts_with("/effort ") || trimmed == "/mode" || trimmed.starts_with("/mode ") || trimmed == "/folder" || trimmed.starts_with("/folder "))) {
+                state.items.push(TranscriptItem { kind: .Error, text: "This setting is unavailable for external backends." })
+                return .Redraw
+            }
             if (trimmed == "/model" || trimmed.starts_with("/model ")) {
                 let arg = if (trimmed.len() > 6) { trimmed[6..trimmed.len()].trim() } else { "" }
                 if (arg.is_empty()) {
                     return .OpenModelPicker
                 } else {
+                    let parts = arg.split(" ")
+                    if (parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty()) {
+                        return .SelectModel { provider: parts[0].clone(), model: parts[1].clone() }
+                    }
+                    if (parts.len() != 1) {
+                        state.items.push(TranscriptItem { kind: .Error, text: "Use /model <model> or /model <provider> <model>." })
+                        return .Redraw
+                    }
                     state.model = arg.clone()
                     state.items.push(TranscriptItem {
                         kind: .Info,

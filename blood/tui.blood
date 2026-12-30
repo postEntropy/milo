@@ -327,6 +327,8 @@ fn run_persistent_turn(
                             force_abort = true
                         }
                         break
+                    } else if (tui_handle_key(mut state, k) is .Redraw) {
+                        dirty = true
                     }
                 }
             }
@@ -426,26 +428,6 @@ fn restore_terminal() needs { std.os.Libc } {
     let _ = std.os.term_exit_finish_for(1, 1)
 }
 
-fn set_computer_use_flags(mut tools: NativeToolConfig, enabled: bool) {
-    tools.allow_computer_status = enabled
-    tools.allow_computer_screenshot = enabled
-    tools.allow_computer_list = enabled
-    tools.allow_computer_open = enabled
-    tools.allow_computer_snapshot = enabled
-    tools.allow_computer_act = enabled
-    tools.allow_computer_run = enabled
-}
-
-fn has_any_computer_use_flag(tools: NativeToolConfig) -> bool {
-    tools.allow_computer_status ||
-        tools.allow_computer_screenshot ||
-        tools.allow_computer_list ||
-        tools.allow_computer_open ||
-        tools.allow_computer_snapshot ||
-        tools.allow_computer_act ||
-        tools.allow_computer_run
-}
-
 fn tui_expand_home_dir(path: str) -> str needs { std.sys.Env } {
     let trimmed = path.trim()
     if (trimmed == "~") {
@@ -500,51 +482,71 @@ fn tui_push_unique_folder(
     })
 }
 
-fn tui_parse_project_entries(raw: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    let compacted = match (compact_json(raw)) {
-        .Ok(c) => c
-        .Err(_) => { return out }
+fn tui_register_folder(home: str, path: str, now_ms: u64) -> Result<str, str> needs { std.sys.Fs } {
+    if (home.trim().is_empty()) { return .Err("MILO_HOME is not configured.") }
+    ensure_private_dir(mc_strip_trailing_slashes(home))?
+    // Share the projects.json.lock directory used by the Node registry.
+    let lock = ios_projects_file_path(home)
+    lock.push(".lock")
+    std.sys.Fs.create_dir(lock) catch {
+        err => { return .Err("Cannot lock the folder registry: ${format_fs_error(err)}. Try again.") }
     }
-    let cur = std.json.Cursor.new(compacted)
-    let kind = cur.kind() catch {
-        std.json.Bad { .. } => { return out }
+    let result = tui_register_folder_locked(home, path, now_ms)
+    std.sys.Fs.remove_tree(lock) catch {
+        err => { return .Err("Could not release the folder registry lock: ${format_fs_error(err)}.") }
     }
-    let arr_cur = match (kind) {
-        .Array => cur
-        .Object => {
-            let field_opt = cur.opt_field("projects") catch {
-                std.json.Bad { .. } => { return out }
-            }
-            match (field_opt) {
-                .Some(c) => c
-                .None => { return out }
-            }
-        }
-        _ => { return out }
-    }
-    loop {
-        let elem = arr_cur.next_elem() catch {
-            std.json.Bad { .. } => { break }
-        }
-        match (elem) {
-            .None => { break }
-            .Some(item) => {
-                let name = (item.opt_str("name") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim().clone()
-                let path = (item.opt_str("path") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim().clone()
-                if (!path.is_empty()) {
-                    let label = if (name.is_empty()) { path.clone() } else { name }
-                    out.push((label, path))
-                }
-            }
-        }
-    }
-    out
+    result
 }
 
-fn tui_build_folder_picker(milo_home: str, cur_cwd: str) -> PickerState needs { std.sys.Fs, std.sys.Env } {
+fn tui_register_folder_locked(home: str, path: str, now_ms: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let records = ios_load_projects(home)?
+    for record in records {
+        if (mc_strip_trailing_slashes(record.path) == mc_strip_trailing_slashes(path)) { return .Ok(record.id.clone()) }
+    }
+    if (records.len() >= 50) { return .Err("The folder registry is full.") }
+    let name = ios_path_basename(path)
+    let id = ios_next_project_id(records.view_of(), name)
+    let file = ios_projects_file_path(home)
+    let raw = match (read_optional_regular_text(file, CLI_PROJECTS_MAX_BYTES)?) {
+        .Some(value) => value.trim().clone()
+        .None => "[]"
+    }
+    if (!raw.starts_with("[") || !raw.ends_with("]")) { return .Err("Invalid projects.json array.") }
+    let body = raw[1..raw.len() - 1].trim()
+    let separator = if (body.is_empty()) { "" } else { "," }
+    let encoded = "[${body}${separator}{\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"path\":${std.json.encode(path)},\"createdAt\":${now_ms}}]"
+    write_text_atomic(file, encoded)?
+    .Ok(id)
+}
+
+fn tui_session_folder(home: str, session: NativeSession) -> Result<str, str> needs { std.sys.Fs } {
+    let project = ""
+    for (key, raw) in session.extra_json_fields.entries() {
+        if (key == "project" && raw != "null") { project = decode_json_string_token(raw)? }
+    }
+    if (project.is_empty()) { return .Ok("") }
+    let records = ios_load_projects(home)?
+    for record in records {
+        if (record.id == project) { return .Ok(record.path.clone()) }
+    }
+    .Err("Session folder is missing from the folder registry: ${project}.")
+}
+
+fn tui_save_session_folder(home: str, dir: str, session: NativeSession, path: str, now_ms: u64) -> Result<NativeSession, str> needs { std.sys.Fs } {
+    let next = session.clone()
+    if (path.is_empty()) {
+        let _ = next.extra_json_fields.remove("project")
+    } else {
+        let project = tui_register_folder(home, path, now_ms)?
+        next.extra_json_fields.insert("project", std.json.encode(project))
+    }
+    session_save(dir, next)
+}
+
+fn tui_build_folder_picker(milo_home: str, cur_cwd: str) -> Result<PickerState, str> needs { std.sys.Fs, std.sys.Env } {
     let items: Vec<PickerItem> = []
     let seen: Vec<str> = []
+    items.push(PickerItem { id: "none", label: "Clear folder", detail: "", disabled: cur_cwd.is_empty(), active: false })
     if (!cur_cwd.trim().is_empty()) {
         tui_push_unique_folder(mut items, mut seen, cur_cwd, cur_cwd, "current", true)
     }
@@ -554,19 +556,13 @@ fn tui_build_folder_picker(milo_home: str, cur_cwd: str) -> PickerState needs { 
         tui_push_unique_folder(mut items, mut seen, h, h, "home", is_act)
     }
     if (!milo_home.trim().is_empty()) {
-        let proj_path = "${mc_strip_trailing_slashes(milo_home.trim())}/projects.json"
-        if (read_optional_regular_text(proj_path, CLI_PROJECTS_MAX_BYTES) is .Ok(.Some(raw))) {
-            let entries = tui_parse_project_entries(raw)
-            let ei: u64 = 0
-            while (ei < entries.len()) {
-                let (name, path) = entries[ei]
-                let is_act = !cur_cwd.trim().is_empty() && cur_cwd.trim() == path
-                tui_push_unique_folder(mut items, mut seen, path, name, path, is_act)
-                ei += 1
-            }
+        let records = ios_load_projects(milo_home)?
+        for record in records {
+            let active = !cur_cwd.trim().is_empty() && cur_cwd.trim() == record.path
+            tui_push_unique_folder(mut items, mut seen, record.path, record.name, record.path, active)
         }
     }
-    new_picker("Folder", items)
+    .Ok(new_picker("Folder", items))
 }
 
 fn tui_build_model_picker(milo_home: str, cur_provider: str, cur_model: str) -> PickerState needs { std.sys.Fs } {
@@ -575,34 +571,21 @@ fn tui_build_model_picker(milo_home: str, cur_provider: str, cur_model: str) -> 
     let cur_m = cur_model.trim()
     if (!milo_home.trim().is_empty()) {
         if (load_parsed_config_or_empty(milo_home) is .Ok(parsed)) {
-            let cfg_model = match (parsed.model) {
-                .Some(m) if !m.trim().is_empty() => m.trim().clone()
-                _ => cur_m.clone()
-            }
             for (prov_id, entry) in parsed.providers.entries() {
                 let display_name = match (entry.name) {
                     .Some(n) if !n.trim().is_empty() => n.trim().clone()
                     _ => prov_id.clone()
                 }
-                let model_for_row = if (prov_id == cur_p && !cur_m.is_empty()) {
-                    cur_m.clone()
-                } else {
-                    cfg_model.clone()
+                let active = if (prov_id == cur_p) { cur_m.clone() } else { "" }
+                let cursor = std.json.Cursor.new(format_ios_models_array_json(active, prov_id))
+                loop {
+                    let next = cursor.next_elem() catch { std.json.Bad { .. } => .None }
+                    let item = match (next) { .Some(v) => v, .None => { break } }
+                    let model = (item.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                    if (!model.is_empty()) {
+                        items.push(PickerItem { id: "${prov_id}\t${model}", label: model.clone(), detail: display_name.clone(), disabled: false, active: prov_id == cur_p && model == cur_m })
+                    }
                 }
-                let id_val = "${prov_id}\t${model_for_row}"
-                let is_act = prov_id == cur_p && (model_for_row == cur_m || cur_m.is_empty())
-                let detail = if (model_for_row.is_empty()) {
-                    display_name
-                } else {
-                    "${display_name} · ${model_for_row}"
-                }
-                items.push(PickerItem {
-                    id: id_val,
-                    label: prov_id.clone(),
-                    detail,
-                    disabled: false,
-                    active: is_act,
-                })
             }
         }
     }
@@ -695,6 +678,23 @@ fn tui_copy_to_clipboard(text: str) -> Result<(), str> needs { std.sys.Process, 
 }
 
 pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.os.Libc } {
+    let native: Option<NativeConfig> = match (native) {
+        .Some(config) if !config.use_sessions => {
+            let next = config.clone()
+            next.sessions_dir = match (resolve_native_sessions_dir()) {
+                .Ok(dir) => dir
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            next.milo_home = match (milo_home_dir()) {
+                .Ok(home) => home
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            next.tools.milo_home = next.milo_home.clone()
+            next.use_sessions = true
+            .Some(next)
+        }
+        _ => native.clone()
+    }
     provide { TermExitBridgeLive, TermWaitBridgeLive } {
         let enter_rc = std.os.term_enter(0, 1)
         if (enter_rc != 0) {
@@ -716,6 +716,7 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
             .None => ""
         }
         let state = new_tui_state(label, backend, cols, rows)
+        state.native_settings = native is .Some(_)
         if (native is .Some(config)) {
             state.provider = if (!config.provider_id.is_empty()) {
                 config.provider_id.clone()
@@ -729,13 +730,15 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
             }
             state.mode = permission_mode_value(config.permission_mode)
             state.cwd = config.tools.root.clone()
-            state.computer_use_enabled = has_any_computer_use_flag(config.tools)
+            state.computer_use_available = has_any_computer_use_flag(config.tools)
+            state.computer_use_enabled = state.computer_use_available
         }
         let no_color = match (std.sys.Env.var("NO_COLOR")) {
             .Some(v) => !v.is_empty()
             .None => false
         }
         state.use_color = !no_color
+        let initial_cwd = state.cwd.clone()
         let live_native = native.clone()
         let history: Vec<ChatMessage> = []
         let perm_store = new_permission_store()
@@ -798,6 +801,7 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
                                 scroll_to_bottom(mut state.viewport)
                                 state.pending_clear = false
                                 state.session_id = label.clone()
+                                state.cwd = initial_cwd.clone()
                             }
                             dirty = true
                         }
@@ -851,6 +855,11 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
                             if (native is .Some(config) && config.use_sessions) {
                                 match (session_load(config.sessions_dir, id)) {
                                     .Ok(session) => {
+                                        let saved_cwd = match (tui_session_folder(config.milo_home, session)) {
+                                            .Ok(path) => path
+                                            .Err(msg) => { push_item(mut state, .Error, msg); dirty = true; continue }
+                                        }
+                                        state.cwd = saved_cwd
                                         history = clone_chat_history(session.messages.view_of())
                                         state.session_id = session.id.clone()
                                         active_session = .Some(session)
@@ -925,16 +934,61 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
                                 .Some(config) => config.milo_home.clone()
                                 .None => ""
                             }
-                            state.picker_kind = .Folder
-                            state.picker = .Some(tui_build_folder_picker(milo_home, state.cwd))
+                            match (tui_build_folder_picker(milo_home, state.cwd)) {
+                                .Ok(picker) => {
+                                    state.picker_kind = .Folder
+                                    state.picker = .Some(picker)
+                                }
+                                .Err(msg) => { push_item(mut state, .Error, msg) }
+                            }
                             dirty = true
                         }
                         .SelectFolder { path } => {
-                            let resolved = tui_expand_home_dir(path)
-                            match (resolve_native_tool_config(.Some("read_file"), .Some(resolved.clone()))) {
-                                .Ok(validated) => {
-                                    state.cwd = validated.root.clone()
-                                    push_item(mut state, .Info, "Folder set to ${validated.root}.")
+                            let resolved = if (path == "none") { "" } else { tui_expand_home_dir(path) }
+                            let validation: Result<str, str> = if (resolved.is_empty()) { .Ok("") } else {
+                                match (resolve_native_tool_config(.Some("read_file"), .Some(resolved.clone()))) {
+                                    .Ok(validated) => .Ok(validated.root.clone())
+                                    .Err(msg) => .Err(msg)
+                                }
+                            }
+                            match (validation) {
+                                .Ok(folder) => {
+                                    if (live_native is .Some(config) && config.use_sessions) {
+                                        let custom_prompt = if (config.from_milo_config) {
+                                            match (load_parsed_config_or_empty(config.milo_home)) {
+                                                .Ok(parsed) => parsed.system_prompt.clone()
+                                                .Err(msg) => { push_item(mut state, .Error, "Could not load settings: ${msg}"); dirty = true; continue }
+                                            }
+                                        } else { config.system_prompt.clone() }
+                                        if (load_milo_system_prompt(custom_prompt, .Some(config.milo_home.clone()), .Some(folder.clone())) is .Err(msg)) {
+                                            push_item(mut state, .Error, "Could not load folder rules: ${msg}")
+                                            dirty = true
+                                            continue
+                                        }
+                                        let selected: Result<NativeSession, str> = match (active_session) {
+                                            .Some(session) => .Ok(session.clone())
+                                            .None => session_create(config.sessions_dir, .None, wall_now_ms())
+                                        }
+                                        match (selected) {
+                                            .Ok(session) => {
+                                                match (tui_save_session_folder(config.milo_home, config.sessions_dir, session, folder, wall_now_ms())) {
+                                                    .Ok(saved) => {
+                                                        if (state.cwd != folder) {
+                                                            perm_store = new_permission_store()
+                                                        }
+                                                        state.cwd = folder.clone()
+                                                        state.session_id = saved.id.clone()
+                                                        active_session = .Some(saved)
+                                                        push_item(mut state, .Info, if (folder.is_empty()) { "Folder cleared." } else { "Folder set to ${folder}." })
+                                                    }
+                                                    .Err(msg) => { push_item(mut state, .Error, "Could not save folder: ${msg}") }
+                                                }
+                                            }
+                                            .Err(msg) => { push_item(mut state, .Error, "Could not create Session: ${msg}") }
+                                        }
+                                    } else {
+                                        push_item(mut state, .Error, "Folder selection requires a configured native Session.")
+                                    }
                                 }
                                 .Err(msg) => {
                                     push_item(mut state, .Error, "Invalid folder \"${resolved}\": ${msg}")
@@ -969,7 +1023,7 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
                             } else if (key == "thinking") {
                                 state.show_thinking = !state.show_thinking
                                 state.status_note = if (state.show_thinking) { "Thinking expanded" } else { "Thinking collapsed" }
-                            } else if (key == "computer_use") {
+                            } else if (key == "computer_use" && state.computer_use_available) {
                                 state.computer_use_enabled = !state.computer_use_enabled
                                 state.status_note = if (state.computer_use_enabled) { "Computer Use: on" } else { "Computer Use: off" }
                             }
@@ -1008,10 +1062,63 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
                                     turn_cfg.permission_mode = pm
                                 }
                                 if (!state.cwd.is_empty()) {
-                                    turn_cfg.tools.root = state.cwd.clone()
+                                    match (resolve_native_tool_config(.Some("read_file"), .Some(state.cwd.clone()))) {
+                                        .Ok(_) => {}
+                                        .Err(msg) => {
+                                            push_item(mut state, .Error, "Session folder is unavailable: ${msg}")
+                                            tui_finish_turn(mut state)
+                                            dirty = true
+                                            continue
+                                        }
+                                    }
+                                }
+                                turn_cfg.tools.root = state.cwd.clone()
+                                let custom = if (turn_cfg.from_milo_config) {
+                                    match (load_parsed_config_or_empty(turn_cfg.milo_home)) {
+                                        .Ok(parsed) => parsed.system_prompt
+                                        .Err(msg) => {
+                                            push_item(mut state, .Error, "Could not load settings: $msg")
+                                            tui_finish_turn(mut state)
+                                            dirty = true
+                                            continue
+                                        }
+                                    }
+                                } else { config.system_prompt.clone() }
+                                match (load_milo_system_prompt(custom, .Some(turn_cfg.milo_home.clone()), .Some(state.cwd.clone()))) {
+                                    .Ok(prompt_text) => { turn_cfg.system_prompt = .Some(prompt_text) }
+                                    .Err(msg) => {
+                                        push_item(mut state, .Error, "Could not load folder rules: $msg")
+                                        tui_finish_turn(mut state)
+                                        dirty = true
+                                        continue
+                                    }
                                 }
                                 if (!state.computer_use_enabled) {
                                     turn_cfg.tools = apply_computer_enabled_override(turn_cfg.tools, .Some(false))
+                                }
+                                if (turn_cfg.use_sessions && active_session is .None && !state.cwd.is_empty()) {
+                                    match (session_create(turn_cfg.sessions_dir, .None, wall_now_ms())) {
+                                        .Ok(session) => {
+                                            match (tui_save_session_folder(turn_cfg.milo_home, turn_cfg.sessions_dir, session, state.cwd, wall_now_ms())) {
+                                                .Ok(saved) => {
+                                                    state.session_id = saved.id.clone()
+                                                    active_session = .Some(saved)
+                                                }
+                                                .Err(msg) => {
+                                                    push_item(mut state, .Error, "Could not save folder: ${msg}")
+                                                    tui_finish_turn(mut state)
+                                                    dirty = true
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                        .Err(msg) => {
+                                            push_item(mut state, .Error, "Could not create Session: ${msg}")
+                                            tui_finish_turn(mut state)
+                                            dirty = true
+                                            continue
+                                        }
+                                    }
                                 }
                                 run_native_turn(turn_cfg, prompt, mut history, mut state, mut input_pending, mut perm_store, mut active_session, mut mem_store, mem_path, mut mcp_reg)
                             } else {
