@@ -301,20 +301,3 @@ test "prunes empty and case-insensitive duplicate memories while keeping distinc
     assert memory_prune(mut store) == 0
     assert store.entries.len() == 2
 }
-
-test "extracts explicit memory candidates in English and Portuguese" {
-    assert extract_explicit_memory_candidate("Remember that we use pnpm for workspaces.") is .Some("we use pnpm for workspaces")
-    assert extract_explicit_memory_candidate("  remember: deploy target is staging!  ") is .Some("deploy target is staging")
-    assert extract_explicit_memory_candidate("Lembre que meu editor padrão é Neovim.") is .Some("meu editor padrão é Neovim")
-    assert extract_explicit_memory_candidate("lembra que o café fica no 3º andar") is .Some("o café fica no 3º andar")
-    assert extract_explicit_memory_candidate("Não esqueça que os testes rodam com blood test.") is .Some("os testes rodam com blood test")
-    assert extract_explicit_memory_candidate("não esqueça que usamos UTF-8") is .Some("usamos UTF-8")
-    assert extract_explicit_memory_candidate("nao esqueca que a porta e 3847") is .Some("a porta e 3847")
-
-    // Empty, too short, or non-directive messages return None.
-    assert extract_explicit_memory_candidate("") is .None
-    assert extract_explicit_memory_candidate("remember that   ") is .None
-    assert extract_explicit_memory_candidate("remember: ok") is .None
-    assert extract_explicit_memory_candidate("What is the weather today?") is .None
-    assert extract_explicit_memory_candidate("áéíóú") is .None
-}

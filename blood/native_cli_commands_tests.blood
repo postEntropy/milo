@@ -343,32 +343,3 @@ test "advertises export, devices, trim, and prune-memory in help_text and prunes
         assert reloaded.entries[1].id == "mem-3"
     }
 }
-
-test "advertises service in help_text and rejects unknown service subcommands" {
-    let help = help_text()
-    assert help.contains("service")
-
-    provide { std.sys.SystemProcess } {
-        match (cli_service_command(["restart"])) {
-            .Err(msg) => {
-                assert msg.contains("Unknown service subcommand")
-                assert msg.contains("status")
-            }
-            .Ok(_) => { assert false }
-        }
-        match (cli_service_command(["--bad"])) {
-            .Err(msg) => {
-                assert msg.contains("Unknown flag")
-                assert msg.contains("status")
-            }
-            .Ok(_) => { assert false }
-        }
-        match (cli_service_command(["status", "extra"])) {
-            .Err(msg) => {
-                assert msg.contains("Unexpected argument")
-                assert msg.contains("status")
-            }
-            .Ok(_) => { assert false }
-        }
-    }
-}

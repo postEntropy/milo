@@ -1222,28 +1222,3 @@ pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env,
         }
     }
 }
-
-// --- service ---
-
-pub fn cli_service_command(sub_args: [str]) -> Result<str, str> needs { std.sys.Process } {
-    if (sub_args.len() > 1) {
-        return .Err("Unexpected argument \"${sub_args[1]}\" for `service`. Valid subcommands: status.")
-    }
-    let sub = if (sub_args.len() == 0) { "status" } else { sub_args[0].trim() }
-    if (sub.starts_with("-")) {
-        return .Err("Unknown flag \"${sub}\" for `service`. Valid subcommands: status.")
-    }
-    if (sub != "status") {
-        return .Err("Unknown service subcommand \"${sub}\". Valid subcommands: status.")
-    }
-    match (run_systemctl_user(["is-active", SYSTEMD_USER_UNIT_NAME])) {
-        .Ok(code) => {
-            if (code == 0) {
-                .Ok("Service: ${SYSTEMD_USER_UNIT_NAME}\nStatus: active\n")
-            } else {
-                .Ok("Service: ${SYSTEMD_USER_UNIT_NAME}\nStatus: inactive (exit ${code})\n")
-            }
-        }
-        .Err(msg) => .Err("Failed to check ${SYSTEMD_USER_UNIT_NAME}: ${msg}")
-    }
-}
