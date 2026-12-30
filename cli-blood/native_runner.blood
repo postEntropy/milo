@@ -493,7 +493,7 @@ fn effective_system_prompt(base_prompt: Option<str>, mem_store: MemoryStore, use
     if (mem_store.entries.len() == 0) {
         return base_prompt.clone()
     }
-    let recalled = memory_recall(mem_store, user_prompt, DEFAULT_RECALL_LIMIT)
+    let recalled = memory_recall_hybrid(mem_store, user_prompt, .None, DEFAULT_RECALL_LIMIT)
     match (format_recalled_memories_block(recalled.view_of())) {
         .None => base_prompt.clone()
         .Some(block) => match (base_prompt) {
@@ -610,7 +610,7 @@ fn execute_single_tool_call(
     cfg: NativeToolConfig,
     call: ToolCall,
     mut budget: LoopBudget,
-) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     if (budget.total_tool_calls >= budget.max_tool_calls) {
         (
             ToolExecutionResult {

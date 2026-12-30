@@ -1,0 +1,178 @@
+namespace milo_blood
+
+test "computes scaled cosine similarity for identical, orthogonal, opposite, and empty vectors" {
+    let a: Vec<i64> = [10000, 0, 0]
+    let b: Vec<i64> = [10000, 0, 0]
+    let ortho: Vec<i64> = [0, 10000, 0]
+    let opp: Vec<i64> = [-10000, 0, 0]
+    let empty: Vec<i64> = []
+    let short: Vec<i64> = [10000, 0]
+    let diag: Vec<i64> = [10000, 10000, 0]
+
+    assert cosine_similarity_scaled(a.view_of(), b.view_of()) == 10000
+    assert cosine_similarity_scaled(a.view_of(), ortho.view_of()) == 0
+    assert cosine_similarity_scaled(a.view_of(), opp.view_of()) == 0
+    assert cosine_similarity_scaled(empty.view_of(), empty.view_of()) == 0
+    assert cosine_similarity_scaled(a.view_of(), short.view_of()) == 0
+
+    let diag_sim = cosine_similarity_scaled(a.view_of(), diag.view_of())
+    assert diag_sim >= 7060 && diag_sim <= 7080
+}
+
+test "hybrid recall boosts semantically matching embeddings over unrelated entries" {
+    let store = new_memory_store()
+    store.entries.push(MemoryEntry {
+        id: "mem-1",
+        text: "Prefers concise terminal output",
+        category: "preference",
+        tags: ["ui"],
+        embedding: [0, 10000, 0],
+        created_at: 100,
+        updated_at: 100,
+    })
+    store.entries.push(MemoryEntry {
+        id: "mem-2",
+        text: "Uses feline companion named Mochi",
+        category: "semantic",
+        tags: ["pet"],
+        embedding: [10000, 0, 0],
+        created_at: 100,
+        updated_at: 100,
+    })
+
+    // Query term "cat" does not appear lexically in either entry,
+    // so the embedding vector [9500, 500, 0] must rank mem-2 first.
+    let qv: Vec<i64> = [9500, 500, 0]
+    let hits = memory_recall_hybrid(store, "cat", .Some(qv), 2)
+    assert hits.len() == 2
+    assert hits[0].id == "mem-2"
+    assert hits[1].id == "mem-1"
+}
+
+test "decodes legacy memory JSON without embedding and round-trips entries with embeddings" {
+    let legacy = "{\"version\":1,\"nextSeq\":2,\"entries\":[{\"id\":\"mem-1\",\"text\":\"Legacy note\",\"category\":\"semantic\",\"tags\":[],\"createdAt\":1,\"updatedAt\":2}]}"
+    let .Ok(legacy_store) = decode_memory_store_json(legacy) else { assert false }
+    assert legacy_store.entries.len() == 1
+    assert legacy_store.entries[0].embedding.len() == 0
+
+    let emb: Vec<i64> = [1250, -5000, 10000]
+    legacy_store.entries[0].embedding = emb
+    let encoded = encode_memory_store_json(legacy_store)
+    assert encoded.contains("\"embedding\":[1250,-5000,10000]")
+
+    let .Ok(roundtrip) = decode_memory_store_json(encoded) else { assert false }
+    assert roundtrip.entries.len() == 1
+    assert roundtrip.entries[0].embedding.len() == 3
+    assert roundtrip.entries[0].embedding[0] == 1250
+    assert roundtrip.entries[0].embedding[1] == -5000
+    assert roundtrip.entries[0].embedding[2] == 10000
+}
+
+test "extracts explicit deterministic memory candidates when derive is enabled" {
+    let c1 = derive_memory_candidates("Remember that the staging API runs on port 8081")
+    assert c1.len() == 1
+    let (t1, cat1) = c1[0]
+    assert t1 == "the staging API runs on port 8081"
+    assert cat1 == "semantic"
+
+    let c2 = derive_memory_candidates("I prefer dark mode in the editor")
+    assert c2.len() == 1
+    let (_, cat2) = c2[0]
+    assert cat2 == "preference"
+
+    let c3 = derive_memory_candidates("What is the weather?")
+    assert c3.len() == 0
+}
+
+test "parses memory.derive boolean in JSON and YAML config" {
+    let yaml_cfg = "provider: openai\nmemory:\n  derive: true\n"
+    let .Ok(parsed_y) = parse_milo_config(yaml_cfg) else { assert false }
+    assert parsed_y.memory_derive is .Some(true)
+
+    let json_cfg = "{\"provider\":\"openai\",\"memory\":{\"derive\":false}}"
+    let .Ok(parsed_j) = parse_milo_config(json_cfg) else { assert false }
+    assert parsed_j.memory_derive is .Some(false)
+}
+
+test "records, loads, clears, and summarizes turn analytics traces" {
+    provide { std.sys.MemFs } {
+        let home = "/m21-home"
+        let t1 = TurnTrace {
+            id: "tr-1",
+            session_id: "sess-a",
+            provider: "openai",
+            model: "gpt-4.1",
+            started_at: 1000,
+            duration_ms: 200,
+            input_tokens: 120,
+            output_tokens: 40,
+            tool_calls: 2,
+            status: "ok",
+        }
+        let t2 = TurnTrace {
+            id: "tr-2",
+            session_id: "sess-b",
+            provider: "anthropic",
+            model: "claude-sonnet",
+            started_at: 2000,
+            duration_ms: 400,
+            input_tokens: 300,
+            output_tokens: 100,
+            tool_calls: 1,
+            status: "error",
+        }
+        let t3 = TurnTrace {
+            id: "tr-3",
+            session_id: "sess-c",
+            provider: "openai",
+            model: "gpt-4.1",
+            started_at: 3000,
+            duration_ms: 300,
+            input_tokens: 180,
+            output_tokens: 60,
+            tool_calls: 0,
+            status: "ok",
+        }
+
+        let encoded = encode_turn_trace_json(t1)
+        let .Ok(decoded) = decode_turn_trace_json(encoded) else { assert false }
+        assert decoded.id == "tr-1"
+        assert decoded.input_tokens == 120
+        assert decoded.status == "ok"
+
+        assert analytics_record_turn(home, t1) is .Ok(())
+        assert analytics_record_turn(home, t2) is .Ok(())
+        assert analytics_record_turn(home, t3) is .Ok(())
+
+        let .Ok(loaded) = analytics_load(home) else { assert false }
+        assert loaded.len() == 3
+
+        let sum = analytics_summary(loaded.view_of())
+        assert sum.total_turns == 3
+        assert sum.ok_turns == 2
+        assert sum.error_turns == 1
+        assert sum.total_input_tokens == 600
+        assert sum.total_output_tokens == 200
+        assert sum.total_tool_calls == 3
+        assert sum.avg_duration_ms == 300
+        assert sum.by_model.len() == 2
+        assert sum.by_model[0].model == "gpt-4.1"
+        assert sum.by_model[0].turns == 2
+        assert sum.by_model[0].input_tokens == 300
+        assert sum.by_model[0].output_tokens == 100
+        assert sum.by_model[1].model == "claude-sonnet"
+        assert sum.by_model[1].turns == 1
+        assert sum.recent.len() == 3
+        assert sum.recent[0].id == "tr-3"
+        assert sum.recent[2].id == "tr-1"
+
+        let json = format_analytics_summary_json(sum)
+        assert json.contains("\"totalTurns\":3")
+        assert json.contains("\"byModel\"")
+        assert json.contains("\"recent\"")
+
+        assert analytics_clear(home) is .Ok(())
+        let .Ok(cleared) = analytics_load(home) else { assert false }
+        assert cleared.len() == 0
+    }
+}
