@@ -68,6 +68,8 @@ pub struct NativeToolSpec {
 }
 
 pub struct NativeToolConfig {
+    session_id: str
+    sessions_dir: str
     root: str
     allow_read_file: bool
     allow_list_dir: bool
@@ -126,8 +128,20 @@ pub struct ToolExecutionResult {
     is_error: bool
 }
 
+fn has_any_computer_use_flag(tools: NativeToolConfig) -> bool {
+    tools.allow_computer_status ||
+        tools.allow_computer_screenshot ||
+        tools.allow_computer_list ||
+        tools.allow_computer_open ||
+        tools.allow_computer_snapshot ||
+        tools.allow_computer_act ||
+        tools.allow_computer_run
+}
+
 pub fn empty_native_tool_config() -> NativeToolConfig {
     NativeToolConfig {
+        session_id: "",
+        sessions_dir: "",
         root: "",
         allow_read_file: false,
         allow_list_dir: false,
@@ -666,6 +680,8 @@ pub fn resolve_native_tool_config(
     }
     if (!needs_fs_root) {
         return .Ok(NativeToolConfig {
+            session_id: "",
+            sessions_dir: "",
             root: "",
             allow_read_file: false,
             allow_list_dir: false,
@@ -777,6 +793,8 @@ pub fn resolve_native_tool_config(
     }
 
     .Ok(NativeToolConfig {
+        session_id: "",
+        sessions_dir: "",
         root,
         allow_read_file,
         allow_list_dir,
@@ -1596,22 +1614,22 @@ pub fn execute_native_tool(
         if (!cfg.allow_computer_open) {
             return ToolExecutionResult { content: "Tool \"computer_open\" is not authorized.", is_error: true }
         }
-        exec_computer_open(cfg.milo_home, raw_args, wall_now_ms())
+        exec_computer_open(cfg.milo_home, cfg.session_id, raw_args, wall_now_ms())
     } else if (name == "computer_snapshot") {
         if (!cfg.allow_computer_snapshot) {
             return ToolExecutionResult { content: "Tool \"computer_snapshot\" is not authorized.", is_error: true }
         }
-        exec_computer_snapshot(cfg.milo_home, raw_args, wall_now_ms())
+        exec_computer_snapshot(cfg.milo_home, cfg.session_id, raw_args, wall_now_ms())
     } else if (name == "computer_act") {
         if (!cfg.allow_computer_act) {
             return ToolExecutionResult { content: "Tool \"computer_act\" is not authorized.", is_error: true }
         }
-        exec_computer_act(cfg.milo_home, raw_args, wall_now_ms())
+        exec_computer_act(cfg.milo_home, cfg.session_id, raw_args, wall_now_ms())
     } else if (name == "computer_run") {
         if (!cfg.allow_computer_run) {
             return ToolExecutionResult { content: "Tool \"computer_run\" is not authorized.", is_error: true }
         }
-        exec_computer_run(cfg.milo_home, raw_args, wall_now_ms())
+        exec_computer_run(cfg.milo_home, cfg.session_id, raw_args, wall_now_ms())
     } else if (name == "task_lists") {
         if (!cfg.allow_task_lists) {
             return ToolExecutionResult { content: "Tool \"task_lists\" is not authorized.", is_error: true }

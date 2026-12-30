@@ -593,35 +593,42 @@ pub fn ws_extract_screenshot_filename(output: str) -> Option<str> {
     .None
 }
 
-fn ws_screenshot_attachment_for_tool(
-    milo_home: str,
-    tool_name: str,
-    result_text: str,
-    is_error: bool,
-) -> Option<WsFrameAttachment> needs { std.sys.Fs } {
+// Screenshots belong only to the next provider request, never to Session history.
+fn screenshot_image_for_tool(milo_home: str, tool_name: str, output: str, is_error: bool) -> Result<Option<(EphemeralImage, WsFrameAttachment)>, str> needs { std.sys.Fs } {
     if (is_error || (tool_name != "computer_screenshot" && tool_name != "computer_open" && tool_name != "computer_snapshot" && tool_name != "computer_act" && tool_name != "computer_run")) {
-        return .None
+        return .Ok(.None)
     }
-    let filename = ws_extract_screenshot_filename(result_text)?
-    let size: u64 = 0
-    if (!milo_home.trim().is_empty()) {
-        let shot_path = "${ios_screenshots_dir(milo_home)}/${filename}"
-        let st = std.sys.Fs.lstat(shot_path) catch {
-            std.sys.IoError { .. } => { return .None }
-        }
-        if (st.kind is .File && st.len <= IOS_UPLOAD_MAX_BYTES) {
-            size = st.len
-        } else {
-            return .None
-        }
+    let filename = match (ws_extract_screenshot_filename(output)) {
+        .Some(name) => name
+        .None => { return .Ok(.None) }
     }
-    .Some(WsFrameAttachment {
+    if (milo_home.trim().is_empty()) { return .Err("Cannot load screenshot: Milo home is not configured.") }
+    let path = "${ios_screenshots_dir(milo_home)}/${filename}"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, IOS_UPLOAD_MAX_BYTES) catch {
+        err => { return .Err("Cannot load screenshot ${filename}: ${format_fs_error(err)}.") }
+    }
+    if (bytes.len() == 0) { return .Err("Cannot load screenshot ${filename}: the file is empty.") }
+    let img = EphemeralImage {
+        label: "Screenshot from ${tool_name} (${filename}):",
+        mime_type: "image/png",
+        base64_data: base64_encode(bytes.view_of()),
+    }
+    let att = WsFrameAttachment {
         id: filename.clone(),
         name: filename,
-        mime_type: "image/png",
-        size,
+        mime_type: img.mime_type.clone(),
+        size: bytes.len(),
         image: true,
-    })
+    }
+    .Ok(.Some((img, att)))
+}
+
+fn collect_turn_screenshot(home: str, name: str, mut res: ToolExecutionResult, mut images: Vec<EphemeralImage>) needs { std.sys.Fs } {
+    match (screenshot_image_for_tool(home, name, res.content, res.is_error)) {
+        .Ok(.Some((img, _))) => { images.push(img) }
+        .Ok(.None) => {}
+        .Err(msg) => { res.content = "${res.content}\n${msg}"; res.is_error = true }
+    }
 }
 
 pub fn ws_turn_end_json(turn_id: str, status: str) -> str {
@@ -1601,21 +1608,6 @@ fn ws_run_agent_turn(
                 result_text = tool_res.content
                 result_is_error = tool_res.is_error
             }
-            results.push(ToolResult {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                content: result_text.clone(),
-                is_error: result_is_error,
-            })
-            history[results_idx] = tool_message(results.clone())
-            match (save_active_session(config.sessions_dir, session, history.view_of())) {
-                .Ok(saved) => { session = saved }
-                .Err(msg) => {
-                    let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
-                    let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
-                    return (session, pool, mcp_reg, false)
-                }
-            }
             let tool_images: Vec<WsFrameAttachment> = []
             if (call.name == "view_image" && !result_is_error && !config.tools.root.trim().is_empty()) {
                 let raw_path = (parse_json_str_field(call.raw_args, "path") ?? "").trim()
@@ -1645,23 +1637,32 @@ fn ws_run_agent_turn(
                     }
                 }
             }
-            if (ws_screenshot_attachment_for_tool(eff_home, call.name, result_text, result_is_error) is .Some(att)) {
-                if (!eff_home.trim().is_empty()) {
-                    let shot_path = "${ios_screenshots_dir(eff_home)}/${att.id}"
-                    let shot_bytes = std.sys.Fs.read_regular_bounded_nofollow(shot_path, IOS_UPLOAD_MAX_BYTES) catch {
-                        std.sys.IoError { .. } => std.bytes.Bytes.new()
-                    }
-                    if (shot_bytes.len() > 0) {
-                        let b64 = base64_encode(shot_bytes.view_of())
-                        pending_images.push(EphemeralImage {
-                            label: "Screenshot from ${call.name} (${att.name}):",
-                            mime_type: att.mime_type.clone(),
-                            base64_data: b64,
-                        })
-                    }
+            match (screenshot_image_for_tool(eff_home, call.name, result_text, result_is_error)) {
+                .Ok(.Some((img, att))) => {
+                    pending_images.push(img)
+                    turn_attachments.push(att.clone())
+                    tool_images.push(att)
                 }
-                turn_attachments.push(att.clone())
-                tool_images.push(att)
+                .Ok(.None) => {}
+                .Err(msg) => {
+                    result_text = "${result_text}\n${msg}"
+                    result_is_error = true
+                }
+            }
+            results.push(ToolResult {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                content: result_text.clone(),
+                is_error: result_is_error,
+            })
+            history[results_idx] = tool_message(results.clone())
+            match (save_active_session(config.sessions_dir, session, history.view_of())) {
+                .Ok(saved) => { session = saved }
+                .Err(msg) => {
+                    let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
+                    let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
+                    return (session, pool, mcp_reg, false)
+                }
             }
             if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_tool_end_event_json(
                 call.id,

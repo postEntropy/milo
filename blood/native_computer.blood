@@ -6,7 +6,6 @@ pub const COMPUTER_RUN_MAX_STEPS_MIN: i64 = 1
 pub const COMPUTER_RUN_MAX_STEPS_MAX: i64 = 30
 pub const COMPUTER_DELTA_TITLE_MAX_BYTES: u64 = 80
 pub const COMPUTER_DEFAULT_SCROLL_AMOUNT: i64 = 3
-pub const COMPUTER_STATE_FILENAME: str = "computer-state.json"
 
 pub struct ComputerWindow {
     window_id: str
@@ -95,7 +94,7 @@ pub fn computer_tool_specs(
         specs.push(NativeToolSpec {
             kind: .ComputerOpen,
             name: "computer_open",
-            description: "Bind one exact desktop window or launch an app and return its screenshot.",
+            description: "Bind one exact desktop window or launch an app and capture its desktop region; other windows may be visible.",
             parameters_json: "{\"type\":\"object\",\"properties\":{\"windowId\":{\"type\":\"string\",\"description\":\"Exact windowId from computer_list.\"},\"pid\":{\"type\":\"integer\",\"description\":\"Process id matching windowId.\"},\"app\":{\"type\":\"string\",\"description\":\"App name or executable to bind or launch.\"},\"launch\":{\"type\":\"boolean\",\"description\":\"Launch even if another window exists.\"}},\"additionalProperties\":false}",
         })
     }
@@ -103,7 +102,7 @@ pub fn computer_tool_specs(
         specs.push(NativeToolSpec {
             kind: .ComputerSnapshot,
             name: "computer_snapshot",
-            description: "Capture a fresh screenshot of the bound window (or a cropped zoom region).",
+            description: "Capture the bound window’s desktop region (or a cropped zoom region); other windows may be visible.",
             parameters_json: "{\"type\":\"object\",\"properties\":{\"include_screenshot\":{\"type\":\"boolean\",\"description\":\"Include screenshot (default true).\"},\"window_id\":{\"type\":\"string\",\"description\":\"Target windowId.\"},\"since\":{\"type\":\"boolean\",\"description\":\"Report title and geometry changes since the previous snapshot of this window.\"},\"zoom\":{\"type\":\"object\",\"properties\":{\"x1\":{\"type\":\"number\"},\"y1\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"}},\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"],\"additionalProperties\":false,\"description\":\"Window-local pixel crop.\"}},\"additionalProperties\":false}",
         })
     }
@@ -111,7 +110,7 @@ pub fn computer_tool_specs(
         specs.push(NativeToolSpec {
             kind: .ComputerAct,
             name: "computer_act",
-            description: "Act on the bound desktop window (click, type, press, scroll, menu) or a batch of steps and return a refreshed screenshot.",
+            description: "Act on the bound desktop window or a batch of steps. Coordinate clicks require the current capture_id from a screenshot.",
             parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"type\",\"press\",\"scroll\",\"menu\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"capture_id\":{\"type\":\"string\"},\"from_zoom\":{\"type\":\"boolean\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"text\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"modifiers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]},\"amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"window_id\":{\"type\":\"string\"},\"include_screenshot\":{\"type\":\"boolean\"},\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"additionalProperties\":false}",
         })
     }
@@ -440,30 +439,30 @@ pub fn filter_computer_apps(apps: [ComputerApp], query: str) -> Vec<ComputerApp>
 
 // --- State persistence ---
 
-priv fn computer_state_path(milo_home: str) -> str {
-    "${milo_home}/${COMPUTER_STATE_FILENAME}"
+priv fn computer_state_path(milo_home: str, session_id: str) -> str {
+    "${milo_home}/computer-state-${session_id}.json"
 }
 
-pub fn save_computer_state(milo_home: str, st: ComputerBoundState) -> Result<(), str> needs { std.sys.Fs } {
-    if (milo_home.trim().is_empty()) {
-        return .Err("MILO_HOME is not configured.")
+pub fn save_computer_state(milo_home: str, session_id: str, st: ComputerBoundState) -> Result<(), str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty() || !is_valid_session_id(session_id)) {
+        return .Err("A valid Session and MILO_HOME are required for Computer Use.")
     }
     std.sys.Fs.make_dir_all(milo_home) catch {
         err => { return .Err("Failed to create MILO_HOME directory: ${format_fs_error(err)}.") }
     }
     let json = "{\"windowId\":${std.json.encode(st.window_id)},\"pid\":${st.pid},\"appName\":${std.json.encode(st.app_name)},\"title\":${std.json.encode(st.title)},\"x\":${st.x},\"y\":${st.y},\"width\":${st.width},\"height\":${st.height},\"captureId\":${std.json.encode(st.capture_id)},\"capturedAtMs\":${st.captured_at_ms},\"hasZoom\":${if (st.has_zoom) { "true" } else { "false" }},\"zoomX1\":${st.zoom_x1},\"zoomY1\":${st.zoom_y1},\"zoomX2\":${st.zoom_x2},\"zoomY2\":${st.zoom_y2}}"
     let bytes = std.bytes.of_str(json)
-    std.sys.Fs.write_atomic(computer_state_path(milo_home), bytes.view_of()) catch {
+    std.sys.Fs.write_atomic(computer_state_path(milo_home, session_id), bytes.view_of()) catch {
         err => { return .Err("Failed to save computer state: ${format_fs_error(err)}.") }
     }
     .Ok(())
 }
 
-pub fn load_computer_state(milo_home: str) -> Option<ComputerBoundState> needs { std.sys.Fs } {
-    if (milo_home.trim().is_empty()) {
+pub fn load_computer_state(milo_home: str, session_id: str) -> Option<ComputerBoundState> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty() || !is_valid_session_id(session_id)) {
         return .None
     }
-    let raw = std.sys.Fs.read_text(computer_state_path(milo_home)) catch {
+    let raw = std.sys.Fs.read_text(computer_state_path(milo_home, session_id)) catch {
         std.sys.IoError { .. } => { return .None }
         std.Malformed { .. } => { return .None }
     }
@@ -580,6 +579,7 @@ priv fn discover_desktop_apps() -> Vec<ComputerApp> needs { std.sys.Env, std.sys
 
 priv fn capture_region_screenshot(
     milo_home: str,
+    session_id: str,
     now_ms: u64,
     x: i64,
     y: i64,
@@ -608,7 +608,7 @@ priv fn capture_region_screenshot(
     }
     let w = if (width < 1) { 1 } else { width }
     let h = if (height < 1) { 1 } else { height }
-    let filename = "shot-${now_ms}.png"
+    let filename = "shot-${session_id}-${now_ms}.png"
     let out_path = "${dir}/${filename}"
     let cmd = if (use_grim) {
         let c = std.sys.command("grim")
@@ -776,6 +776,7 @@ priv fn resolve_open_window(
 
 priv fn capture_and_format_window(
     milo_home: str,
+    session_id: str,
     win: ComputerWindow,
     now_ms: u64,
     include_screenshot: bool,
@@ -786,7 +787,9 @@ priv fn capture_and_format_window(
     zy2: i64,
     delta_note: str,
 ) -> Result<ToolExecutionResult, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
-    let capture_id = "cap-${now_ms}"
+    let prior_ms = match (load_computer_state(milo_home, session_id)) { .Some(prev) => prev.captured_at_ms, .None => 0 }
+    let capture_ms = if (now_ms <= prior_ms) { prior_ms + 1 } else { now_ms }
+    let capture_id = "cap-${capture_ms}"
     let st = ComputerBoundState {
         window_id: win.window_id.clone(),
         pid: win.pid,
@@ -797,31 +800,34 @@ priv fn capture_and_format_window(
         width: win.width,
         height: win.height,
         capture_id: capture_id.clone(),
-        captured_at_ms: now_ms,
+        captured_at_ms: capture_ms,
         has_zoom,
         zoom_x1: zx1,
         zoom_y1: zy1,
         zoom_x2: zx2,
         zoom_y2: zy2,
     }
-    save_computer_state(milo_home, st)?
+    st.capture_id = ""
+    save_computer_state(milo_home, session_id, st.clone())?
     let title_s = if (win.title.trim().is_empty()) { "(untitled)" } else { win.title.clone() }
     let delta_line = if (delta_note.is_empty()) { "" } else { "\n${delta_note}" }
     if (!include_screenshot) {
-        let text = "${COMPUTER_UNTRUSTED_HEADER}\nWindow: \"${title_s}\" (${win.app_name}, pid ${win.pid}, windowId ${win.window_id})\nCapture: ${capture_id} · bounds=${win.width}x${win.height}@(${win.x},${win.y})${delta_line}\nInput note: native Blood backend uses Hyprland/grim/wtype (no AT-SPI tree; use screenshot coordinates)."
+        let text = "${COMPUTER_UNTRUSTED_HEADER}\nWindow: \"${title_s}\" (${win.app_name}, pid ${win.pid}, windowId ${win.window_id})\nWindow bounds (no screenshot): ${win.width}x${win.height}@(${win.x},${win.y})${delta_line}\nInput note: native Blood backend uses Hyprland/grim/wtype (no AT-SPI tree; use screenshot coordinates)."
         return .Ok(ToolExecutionResult { content: text, is_error: false })
     }
     let rx = if (has_zoom) { win.x + zx1 } else { win.x }
     let ry = if (has_zoom) { win.y + zy1 } else { win.y }
     let rw = if (has_zoom) { zx2 - zx1 } else { win.width }
     let rh = if (has_zoom) { zy2 - zy1 } else { win.height }
-    let (filename, cw, ch) = capture_region_screenshot(milo_home, now_ms, rx, ry, rw, rh)?
+    let (filename, cw, ch) = capture_region_screenshot(milo_home, session_id, capture_ms, rx, ry, rw, rh)?
+    st.capture_id = capture_id.clone()
+    save_computer_state(milo_home, session_id, st)?
     let zoom_note = if (has_zoom) {
         "\nZoomed region (${zx1},${zy1})-(${zx2},${zy2}). Use from_zoom: true with coordinates from this cropped image."
     } else {
         ""
     }
-    let text = "${COMPUTER_UNTRUSTED_HEADER}\nWindow: \"${title_s}\" (${win.app_name}, pid ${win.pid}, windowId ${win.window_id})\nCapture: ${capture_id} · screenshot ${cw}x${ch} (${filename}) attached automatically${zoom_note}${delta_line}\nInput note: native Blood backend uses Hyprland/grim/wtype (no AT-SPI tree; use screenshot coordinates)."
+    let text = "${COMPUTER_UNTRUSTED_HEADER}\nWindow: \"${title_s}\" (${win.app_name}, pid ${win.pid}, windowId ${win.window_id})\nCapture: ${capture_id} · desktop region ${cw}x${ch} (other windows may be visible) (${filename}) attached automatically${zoom_note}${delta_line}\nInput note: native Blood backend uses Hyprland/grim/wtype (no AT-SPI tree; use screenshot coordinates)."
     .Ok(ToolExecutionResult { content: text, is_error: false })
 }
 
@@ -876,7 +882,8 @@ pub fn exec_computer_list(raw_args: str) -> ToolExecutionResult needs { std.sys.
     ToolExecutionResult { content: out, is_error: false }
 }
 
-pub fn exec_computer_open(milo_home: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub fn exec_computer_open(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if (!is_valid_session_id(session_id)) { return ToolExecutionResult { content: "A valid Session is required for Computer Use.", is_error: true } }
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     match (check_tool_object_args(args_text)) {
         .Ok(_) => {}
@@ -942,13 +949,14 @@ pub fn exec_computer_open(milo_home: str, raw_args: str, now_ms: u64) -> ToolExe
             }
         }
     }
-    match (capture_and_format_window(milo_home, target_win, now_ms, true, false, 0, 0, 0, 0, "")) {
+    match (capture_and_format_window(milo_home, session_id, target_win, now_ms, true, false, 0, 0, 0, 0, "")) {
         .Ok(res) => res
         .Err(err) => ToolExecutionResult { content: err, is_error: true }
     }
 }
 
-pub fn exec_computer_snapshot(milo_home: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub fn exec_computer_snapshot(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if (!is_valid_session_id(session_id)) { return ToolExecutionResult { content: "A valid Session is required for Computer Use.", is_error: true } }
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     match (check_tool_object_args(args_text)) {
         .Ok(_) => {}
@@ -958,7 +966,7 @@ pub fn exec_computer_snapshot(milo_home: str, raw_args: str, now_ms: u64) -> Too
     let include_screenshot = (cur.opt_bool("include_screenshot") catch { std.json.Bad { .. } => .None }).unwrap_or(true)
     let since = (cur.opt_bool("since") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
     let requested_wid = (cur.opt_str("window_id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-    let prior_bound = load_computer_state(milo_home)
+    let prior_bound = load_computer_state(milo_home, session_id)
     let had_prior_bound = prior_bound is .Some(_)
     let bound = match (prior_bound) {
         .Some(st) => st
@@ -1030,7 +1038,7 @@ pub fn exec_computer_snapshot(milo_home: str, raw_args: str, now_ms: u64) -> Too
     } else {
         ""
     }
-    match (capture_and_format_window(milo_home, win, now_ms, include_screenshot, has_zoom, zx1, zy1, zx2, zy2, delta_note)) {
+    match (capture_and_format_window(milo_home, session_id, win, now_ms, include_screenshot, has_zoom, zx1, zy1, zx2, zy2, delta_note)) {
         .Ok(res) => res
         .Err(err) => ToolExecutionResult { content: err, is_error: true }
     }
@@ -1074,6 +1082,12 @@ priv fn run_wtype_press(key: str, modifiers: [str]) -> Result<str, str> needs { 
     .Ok("Pressed key \"${mapped_key}\" via wtype.")
 }
 
+pub fn computer_click_capture_valid(bound: ComputerBoundState, win: ComputerWindow, capture_id: str) -> bool {
+    !capture_id.trim().is_empty() && !bound.capture_id.is_empty() && capture_id.trim() == bound.capture_id
+        && win.window_id == bound.window_id && win.pid == bound.pid && win.x == bound.x && win.y == bound.y
+        && win.width == bound.width && win.height == bound.height
+}
+
 priv fn run_single_computer_action(
     win: ComputerWindow,
     bound: ComputerBoundState,
@@ -1087,7 +1101,7 @@ priv fn run_single_computer_action(
         return .Err("Refused: menu navigation requires AT-SPI accessibility (unavailable in native Hyprland backend).")
     }
     let cap_id = (step.opt_str("capture_id") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
-    if (!cap_id.is_empty() && !bound.capture_id.is_empty() && cap_id != bound.capture_id) {
+    if (action == "click" && !computer_click_capture_valid(bound, win, cap_id)) {
         return .Err("Refused: capture_id \"${cap_id}\" is stale (current is \"${bound.capture_id}\"). Call computer_snapshot first.")
     }
     focus_hypr_window(win.window_id)?
@@ -1222,13 +1236,14 @@ priv fn run_single_computer_action(
     .Err("Unknown computer_act action \"${action}\". Valid actions: click, type, press, scroll, menu.")
 }
 
-pub fn exec_computer_act(milo_home: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub fn exec_computer_act(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if (!is_valid_session_id(session_id)) { return ToolExecutionResult { content: "A valid Session is required for Computer Use.", is_error: true } }
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     match (check_tool_object_args(args_text)) {
         .Ok(_) => {}
         .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
     }
-    let bound = match (load_computer_state(milo_home)) {
+    let bound = match (load_computer_state(milo_home, session_id)) {
         .Some(st) => st
         .None => {
             return ToolExecutionResult {
@@ -1315,7 +1330,7 @@ pub fn exec_computer_act(milo_home: str, raw_args: str, now_ms: u64) -> ToolExec
         }
         .Err(_) => win
     }
-    match (capture_and_format_window(milo_home, refreshed_win, now_ms, include_screenshot, false, 0, 0, 0, 0, "")) {
+    match (capture_and_format_window(milo_home, session_id, refreshed_win, now_ms, include_screenshot, false, 0, 0, 0, 0, "")) {
         .Ok(obs) => ToolExecutionResult {
             content: "Action: ${if (had_error) { "refused" } else { "executed" }}\n${summary_lines}\n\n${obs.content}",
             is_error: had_error,
@@ -1327,16 +1342,17 @@ pub fn exec_computer_act(milo_home: str, raw_args: str, now_ms: u64) -> ToolExec
     }
 }
 
-pub fn exec_computer_run(milo_home: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub fn exec_computer_run(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if (!is_valid_session_id(session_id)) { return ToolExecutionResult { content: "A valid Session is required for Computer Use.", is_error: true } }
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     let validated = match (validate_computer_run_args(args_text)) {
         .Ok(v) => v
         .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
     }
     let state_res = if (validated.has_selector) {
-        exec_computer_open(milo_home, args_text, now_ms)
+        exec_computer_open(milo_home, session_id, args_text, now_ms)
     } else {
-        exec_computer_snapshot(milo_home, "{}", now_ms)
+        exec_computer_snapshot(milo_home, session_id, "{}", now_ms)
     }
     if (state_res.is_error) {
         return state_res

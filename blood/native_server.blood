@@ -2688,6 +2688,7 @@ priv fn run_server_round(
     extra_allow_origin: Option<str>,
     messages: [ChatMessage],
     tool_specs: [NativeToolSpec],
+    images: [EphemeralImage],
     move pool: NativeHttpPool,
     listener: view std.os.Fd,
     client_fd: view std.os.Fd,
@@ -2698,7 +2699,8 @@ priv fn run_server_round(
     mut shutdown_requested: bool,
     mut ctrl_state: TurnControlState,
 ) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc } {
-    let body = build_request_body_with_tools(config, messages, tool_specs)
+    let base_body = build_request_body_with_tools(config, messages, tool_specs)
+    let body = append_ephemeral_images_to_body(config, base_body, images)
     let endpoint = provider_endpoint(config)
     match (parse_http_url(endpoint)) {
         .Ok(url) if native_http_supports_scheme(url.is_https) => {
@@ -2992,12 +2994,15 @@ priv fn handle_post_session_message(
     history.push(user_message(prompt))
 
     let live_config = config.clone()
+    live_config.tools.session_id = session_id.clone()
+    live_config.tools.sessions_dir = config.sessions_dir.clone()
     let _ = refresh_live_chatgpt_oauth(mut live_config, wall_now_ms())
 
     let turn_system_prompt = effective_system_prompt(live_config, live_config.system_prompt, mem_store, prompt)
     let tool_specs = active_native_tool_specs(live_config.tools)
     append_mcp_tool_specs(mut tool_specs, mcp_reg.tools.view_of())
     let budget = loop_budget_for_config(live_config)
+    let pending_images: Vec<EphemeralImage> = []
     let perm_store = get_session_perm_store(session_perms, session_id)
     let ctrl_state = new_turn_control_state(session_id)
     let wrote_any_text = false
@@ -3019,6 +3024,7 @@ priv fn handle_post_session_message(
             extra_allow_origin,
             req_messages.view_of(),
             tool_specs.view_of(),
+            pending_images.view_of(),
             move pool,
             listener,
             client_fd,
@@ -3029,6 +3035,7 @@ priv fn handle_post_session_message(
             mut shutdown_requested,
             mut ctrl_state,
         )
+        pending_images = []
         pool = next_pool
         wrote_any_text = round.wrote_text
 
@@ -3276,6 +3283,7 @@ priv fn handle_post_session_message(
                 }
                 return pool
             }
+            collect_turn_screenshot(config.milo_home, call.name, mut res, mut pending_images)
             if (limited) {
                 hit_limit = true
             }

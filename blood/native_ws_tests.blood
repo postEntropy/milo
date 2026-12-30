@@ -174,6 +174,8 @@ test "formats Milo Protocol v21 refusal, ready, send-result, and event frames" {
     assert found_shot == "shot-123456.png"
     let .Some(found_legacy) = ws_extract_screenshot_filename("Captured screenshot to /tmp/screenshots/shot-999.png") else { assert false; return }
     assert found_legacy == "shot-999.png"
+    let .Some(scoped_shot) = ws_extract_screenshot_filename("desktop region (shot-calm-otter-1-123.png)") else { assert false; return }
+    assert scoped_shot == "shot-calm-otter-1-123.png"
     assert ws_extract_screenshot_filename("shot-../evil.png") is .None
 
     let perm = ws_permission_frame_json("p1", "bash", "Run ls", 9999, .Some("shell:/work:ls"))

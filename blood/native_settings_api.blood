@@ -546,25 +546,8 @@ pub fn persist_settings_to_config(
     parsed.max_steps = .Some(state.max_steps)
     parsed.compaction = .Some(state.compaction)
     parsed.memory_derive = .Some(state.memory_derive)
-    let comp_enabled = config.tools.allow_computer_list
-        || config.tools.allow_computer_open
-        || config.tools.allow_computer_snapshot
-        || config.tools.allow_computer_act
-        || config.tools.allow_computer_screenshot
-        || config.tools.allow_computer_status
-    let comp_block = "computer:\n  enabled: ${if (comp_enabled) { "true" } else { "false" }}"
-    let replaced_comp = false
-    let bi: u64 = 0
-    while (bi < parsed.extra_yaml_blocks.len()) {
-        if (parsed.extra_yaml_blocks[bi].trim().starts_with("computer:")) {
-            parsed.extra_yaml_blocks[bi] = comp_block.clone()
-            replaced_comp = true
-        }
-        bi += 1
-    }
-    if (!replaced_comp) {
-        parsed.extra_yaml_blocks.push(comp_block)
-    }
+    let comp_enabled = has_any_computer_use_flag(config.tools)
+    set_parsed_computer_enabled(mut parsed, comp_enabled)?
     save_parsed_config(milo_home, parsed)
 }
 
