@@ -38,6 +38,7 @@ paired runs with a warmup discarded and medians of the remaining samples.
 24. [x] Native Browser CDP, Computer Use, Crew & GenUI (`browser_*`, `computer_*`, `crew`, `/api/crew`, `/api/browser/status`, XSS-safe `genui` blocks)
 25. [x] Device Pairing, Authenticated LAN Bind, TLS status & `milo-blood.service` installer (`--allow-lan`, SHA-256 `devices.json`, `pair`/`devices`/`service` CLI, Web & Devices Settings)
 26. [x] Native WebSocket `/ws` (RFC 6455) + Milo Protocol v21 for iOS app (`POST /pair/claim`, `GET /ws`, `hello`/`ready`/`send`/`turn-*`/`permission`/`cancel`) + Blood terminal & Web UI hints
+27. [x] CLI subcommand parity & UX (`chat`, `web`, `model`, `history`, `skills`, `routines`, `mcp`, `chatgpt`, `accounts`, `google`, `projects`, `log`, `completions`; native TUI by default + Web UI `?t=` bearer auth)
 
 ## Headline deltas (Node baseline vs Blood)
 
