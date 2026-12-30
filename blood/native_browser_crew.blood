@@ -413,6 +413,10 @@ fn fetch_cdp_status_summary(cdp_base: str) -> Result<str, str> needs { std.sys.P
     .Ok(mut_out)
 }
 
+pub fn format_cdp_disconnected_message(base: str, err: str) -> str {
+    "Browser CDP disconnected (${base}): ${err} Start Chromium with --remote-debugging-port=9222 (or set MILO_BROWSER_CDP_URL to your loopback CDP endpoint)."
+}
+
 pub fn exec_browser_status(cdp_base: str) -> ToolExecutionResult needs { std.sys.Process } {
     let base = match (validate_cdp_loopback_url(cdp_base)) {
         .Ok(b) => b
@@ -421,7 +425,7 @@ pub fn exec_browser_status(cdp_base: str) -> ToolExecutionResult needs { std.sys
     match (fetch_cdp_status_summary(base)) {
         .Ok(summary) => ToolExecutionResult { content: summary, is_error: false }
         .Err(err) => ToolExecutionResult {
-            content: "Browser CDP disconnected (${base}): ${err}",
+            content: format_cdp_disconnected_message(base, err),
             is_error: false,
         }
     }
@@ -433,7 +437,7 @@ pub fn browser_status_json(cdp_base: str) -> str needs { std.sys.Process } {
             match (fetch_cdp_status_summary(base)) {
                 .Ok(summary) => "{\"connected\":true,\"cdpUrl\":${std.json.encode(base)},\"summary\":${std.json.encode(summary)}}"
                 .Err(err) => {
-                    let msg = "Disconnected: ${err}"
+                    let msg = format_cdp_disconnected_message(base, err)
                     "{\"connected\":false,\"cdpUrl\":${std.json.encode(base)},\"summary\":${std.json.encode(msg)}}"
                 }
             }
@@ -489,7 +493,7 @@ pub fn exec_browser_snapshot(cdp_base: str, target_id: str) -> ToolExecutionResu
     }
     let (status, body) = match (cdp_curl_request("GET", "${base}/json/list", BROWSER_CDP_TIMEOUT_SEC)) {
         .Ok(res) => res
-        .Err(err) => { return ToolExecutionResult { content: "Browser CDP disconnected (${base}): ${err}", is_error: true } }
+        .Err(err) => { return ToolExecutionResult { content: format_cdp_disconnected_message(base, err), is_error: true } }
     }
     if (status < 200 || status >= 300) {
         return ToolExecutionResult { content: "CDP /json/list returned HTTP ${status}.", is_error: true }
@@ -542,6 +546,12 @@ pub fn exec_browser_act(cdp_base: str, args: BrowserActArgs) -> ToolExecutionRes
     let act = args.action.trim()
     let target_id = args.target_id
     let url = args.url
+    if (act.is_empty()) {
+        return ToolExecutionResult {
+            content: "Browser action must not be empty. Valid actions: activate, close, navigate.",
+            is_error: true,
+        }
+    }
     if (act == "activate") {
         let tid = match (validate_cdp_target_id(target_id)) {
             .Ok(id) => id

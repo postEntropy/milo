@@ -27,6 +27,10 @@ pub enum TuiAction {
 pub struct TuiState {
     session_id: str
     backend: str
+    provider: str
+    model: str
+    effort: str
+    mode: str
     cols: u64
     rows: u64
     items: Vec<TranscriptItem>
@@ -52,6 +56,10 @@ pub fn new_tui_state(session_id: str, backend: str, cols: u64, rows: u64) -> Tui
     TuiState {
         session_id: session_id.clone(),
         backend: backend.clone(),
+        provider: "",
+        model: "",
+        effort: "",
+        mode: "ask",
         cols: safe_cols,
         rows: safe_rows,
         items: [],
@@ -425,16 +433,93 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             if (trimmed == "/status") {
                 let sid = if (state.session_id.is_empty()) { "(new)" } else { state.session_id.clone() }
                 let backend = if (state.backend.is_empty()) { "(native)" } else { state.backend.clone() }
+                let prov = if (state.provider.is_empty()) { "(native)" } else { state.provider.clone() }
+                let model = if (state.model.is_empty()) { "(unset)" } else { state.model.clone() }
+                let effort = if (state.effort.is_empty()) { "(default)" } else { state.effort.clone() }
+                let mode = if (state.mode.is_empty()) { "ask" } else { state.mode.clone() }
                 state.items.push(TranscriptItem {
                     kind: .Info,
-                    text: "Session: ${sid} · Backend: ${backend} · Status: ${if (state.busy) { "running" } else { "idle" }}",
+                    text: "Session: ${sid} · Backend: ${backend} · Provider: ${prov} · Model: ${model} · Effort: ${effort} · Mode: ${mode} · Status: ${if (state.busy) { "running" } else { "idle" }}",
                 })
+                return .Redraw
+            }
+            if (trimmed == "/model" || trimmed.starts_with("/model ")) {
+                let arg = if (trimmed.len() > 6) { trimmed[6..trimmed.len()].trim() } else { "" }
+                if (arg.is_empty()) {
+                    let prov = if (state.provider.is_empty()) { "(native)" } else { state.provider.clone() }
+                    let model = if (state.model.is_empty()) { "(unset)" } else { state.model.clone() }
+                    state.items.push(TranscriptItem {
+                        kind: .Info,
+                        text: "Model: ${model} · Provider: ${prov}. Use /model <name> to change it.",
+                    })
+                } else {
+                    state.model = arg.clone()
+                    state.items.push(TranscriptItem {
+                        kind: .Info,
+                        text: "Model set to ${arg}.",
+                    })
+                }
+                return .Redraw
+            }
+            if (trimmed == "/effort" || trimmed.starts_with("/effort ")) {
+                let arg = if (trimmed.len() > 7) { trimmed[7..trimmed.len()].trim() } else { "" }
+                if (arg.is_empty()) {
+                    let cur = if (state.effort.is_empty()) { "(default)" } else { state.effort.clone() }
+                    state.items.push(TranscriptItem {
+                        kind: .Info,
+                        text: "Reasoning effort: ${cur}. Valid values: low, medium, high.",
+                    })
+                } else if (arg == "low" || arg == "medium" || arg == "high") {
+                    state.effort = arg.clone()
+                    state.items.push(TranscriptItem {
+                        kind: .Info,
+                        text: "Reasoning effort set to ${arg}.",
+                    })
+                } else {
+                    state.items.push(TranscriptItem {
+                        kind: .Error,
+                        text: "Invalid reasoning effort \"${arg}\". Valid values: low, medium, high.",
+                    })
+                }
+                return .Redraw
+            }
+            if (trimmed == "/mode" || trimmed.starts_with("/mode ")) {
+                let arg = if (trimmed.len() > 5) { trimmed[5..trimmed.len()].trim() } else { "" }
+                if (arg.is_empty()) {
+                    let cur = if (state.mode.is_empty()) { "ask" } else { state.mode.clone() }
+                    let label = match (parse_permission_mode(cur)) {
+                        .Ok(pm) => permission_mode_label(pm)
+                        .Err(_) => cur.clone()
+                    }
+                    state.items.push(TranscriptItem {
+                        kind: .Info,
+                        text: "Permission mode: ${label} (${cur}). Valid values: ask, auto, yolo.",
+                    })
+                } else {
+                    match (parse_permission_mode(arg)) {
+                        .Ok(pm) => {
+                            let val = permission_mode_value(pm)
+                            let label = permission_mode_label(pm)
+                            state.mode = val.clone()
+                            state.items.push(TranscriptItem {
+                                kind: .Info,
+                                text: "Permission mode set to ${label} (${val}).",
+                            })
+                        }
+                        .Err(msg) => {
+                            state.items.push(TranscriptItem {
+                                kind: .Error,
+                                text: msg,
+                            })
+                        }
+                    }
+                }
                 return .Redraw
             }
             if (trimmed == "/help") {
                 state.items.push(TranscriptItem {
                     kind: .Info,
-                    text: "Commands: /help, /status, /sessions, /new, /clear, /exit (or /quit). Keys: arrows edit/history, PageUp/PageDown scroll, Ctrl+A/E/U/K/W, Ctrl+C interrupt or exit, Ctrl+D exit.",
+                    text: "Commands: /help, /status, /model [name], /effort [low|medium|high], /mode [ask|auto|yolo], /sessions, /new, /clear, /exit (or /quit). Keys: arrows edit/history, PageUp/PageDown scroll, Ctrl+A/E/U/K/W, Ctrl+C interrupt or exit, Ctrl+D exit.",
                 })
                 return .Redraw
             }

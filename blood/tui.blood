@@ -448,6 +448,15 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
             .None => ""
         }
         let state = new_tui_state(label, backend, cols, rows)
+        if (native is .Some(config)) {
+            state.provider = provider_name(config.provider)
+            state.model = config.model.clone()
+            state.effort = match (config.reasoning_effort) {
+                .Some(e) => e.clone()
+                .None => ""
+            }
+            state.mode = permission_mode_value(config.permission_mode)
+        }
         let no_color = match (std.sys.Env.var("NO_COLOR")) {
             .Some(v) => !v.is_empty()
             .None => false
@@ -595,7 +604,17 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
                         }
                         .SendPrompt { prompt } => {
                             if (native is .Some(config)) {
-                                run_native_turn(config, prompt, mut history, mut state, mut input_pending, mut perm_store, mut active_session, mut mem_store, mem_path, mut mcp_reg)
+                                let turn_cfg = config.clone()
+                                if (!state.model.is_empty()) {
+                                    turn_cfg.model = state.model.clone()
+                                }
+                                if (!state.effort.is_empty()) {
+                                    turn_cfg.reasoning_effort = .Some(state.effort.clone())
+                                }
+                                if (parse_permission_mode(state.mode) is .Ok(pm)) {
+                                    turn_cfg.permission_mode = pm
+                                }
+                                run_native_turn(turn_cfg, prompt, mut history, mut state, mut input_pending, mut perm_store, mut active_session, mut mem_store, mem_path, mut mcp_reg)
                             } else {
                                 core_child = run_persistent_turn(
                                     backend, prompt, mut state, mut input_pending,
