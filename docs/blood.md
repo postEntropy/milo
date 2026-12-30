@@ -705,6 +705,71 @@ xychart-beta
   line "Blood" [3.78, 3.87, 4.00, 4.27, 4.47]
 ```
 
+### Strategic comparisons
+
+#### End-to-end elapsed time across all 6 workloads
+
+```mermaid
+xychart-beta
+  title "Total Elapsed Time (ms) — lower is better"
+  x-axis "Workload" ["50t", "18t-big", "10x3t", "200t", "40t-huge", "25x5t"]
+  y-axis "ms" 0 --> 7500
+  bar "Node" [1808.73, 1643.48, 1089.29, 7132.42, 4786.28, 2357.16]
+  bar "Blood" [129.79, 96.62, 57.78, 556.35, 172.08, 199.08]
+```
+
+#### Compute cost (CPU time) on heavy workloads
+
+```mermaid
+xychart-beta
+  title "Total CPU Time (ms) — lower is better"
+  x-axis "Workload" ["multi_turn_200", "huge_context_40_turns", "heavy_tools_25x5"]
+  y-axis "ms" 0 --> 7500
+  bar "Node" [7040.00, 4880.00, 2540.00]
+  bar "Blood" [250.00, 70.00, 60.00]
+```
+
+#### Tail latency ceiling (worst-case single turn)
+
+```mermaid
+xychart-beta
+  title "Worst-Case Turn Latency (ms) — lower is better"
+  x-axis "Workload" ["multi_turn_200", "huge_context_40_turns", "heavy_tools_25x5"]
+  y-axis "ms" 0 --> 620
+  bar "Node max" [564.26, 527.71, 589.08]
+  bar "Blood max" [3.89, 5.01, 10.10]
+```
+
+#### Wire traffic and persisted Session size (heavy workloads)
+
+```mermaid
+xychart-beta
+  title "Total Request Bytes Sent Over Wire (MiB)"
+  x-axis "Workload" ["multi_turn_200", "huge_context_40_turns", "heavy_tools_25x5"]
+  y-axis "MiB" 0 --> 45
+  bar "Node" [38.84, 42.73, 17.70]
+  bar "Blood" [21.01, 9.30, 4.24]
+```
+
+```mermaid
+xychart-beta
+  title "Final Session File Size on Disk (KiB)"
+  x-axis "Workload" ["multi_turn_200", "huge_context_40_turns", "heavy_tools_25x5"]
+  y-axis "KiB" 0 --> 2000
+  bar "Node" [259.3, 1888.1, 101.9]
+  bar "Blood" [219.3, 237.9, 56.3]
+```
+
+#### Overall Blood efficiency multipliers (Node ÷ Blood)
+
+```mermaid
+xychart-beta
+  title "Efficiency Gain Multipliers (x better) — higher is better"
+  x-axis "Metric" ["200t wall", "200t CPU", "200t RSS", "40t wall", "40t CPU", "40t RSS", "25x5 wall", "25x5 CPU", "25x5 RSS"]
+  y-axis "Multiplier (x)" 0 --> 75
+  bar [12.8, 28.2, 36.0, 27.8, 69.7, 34.5, 11.8, 42.3, 43.0]
+```
+
 **Observations & caveats.**
 - In `huge_context_40_turns`, Blood triggered automatic compaction `7` times and
   plateaued at `6.34 MiB` RSS from turn 20 through turn 40 (`237.9 KiB` on disk,
