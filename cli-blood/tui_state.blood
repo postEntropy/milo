@@ -786,10 +786,10 @@ pub fn render_frame(state: TuiState) -> str {
 
     let out = "\x1b[?25l\x1b[H"
 
-    // Row 1: header (compact Milo mark + status dot + session id)
+    // Row 1: header (compact Milo Blood mark + status dot + session id)
     let dot_color = if (state.busy) { fg_warning() } else { fg_success() }
-    let header_left_plain = "● ▀▄ MILO"
-    let left_w = char_count(header_left_plain)
+    let header_left_plain = "● 🩸 MILO BLOOD"
+    let left_w = char_count(header_left_plain) + 1
     let right_text = if (cols > left_w + 6) {
         truncate_chars(display_text(state.session_id), cols - left_w - 6)
     } else {
@@ -800,12 +800,12 @@ pub fn render_frame(state: TuiState) -> str {
     out.push(" ")
     out.push(dot_color)
     out.push("● ")
-    out.push(fg_logo_top())
-    out.push("▀")
-    out.push(fg_logo_bot())
-    out.push("▄ ")
+    push_ansi_reset(mut out)
+    out.push("🩸 ")
     out.push(fg_logo_top())
     out.push("\x1b[1mMILO")
+    out.push(fg_secondary())
+    out.push(" BLOOD")
     push_ansi_reset(mut out)
     if (right_w > 0) {
         let gap = if (cols > 2 + left_w + right_w) { cols - 2 - left_w - right_w } else { 1 }

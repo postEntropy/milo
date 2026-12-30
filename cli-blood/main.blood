@@ -13,7 +13,7 @@ priv fn native_environment(
     cwd_override: Option<str>,
     enable_sessions_if_explicit: bool,
     force_native: bool,
-) -> NativeConfigResult needs { std.sys.Env, std.sys.Fs } {
+) -> NativeConfigResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let tools_env = std.sys.Env.var("MILO_NATIVE_TOOLS")
     let raw_root_env = std.sys.Env.var("MILO_NATIVE_ROOT")
     let pwd_env = std.sys.Env.var("PWD")
@@ -47,6 +47,13 @@ priv fn native_environment(
                         }
                         .Err(message) => { return .Error { message } }
                     }
+                    match (milo_home_dir()) {
+                        .Ok(h) => {
+                            next.milo_home = h.clone()
+                            next.tools.milo_home = h
+                        }
+                        .Err(message) => { return .Error { message } }
+                    }
                 }
                 .Enabled { config: next }
             }
@@ -58,7 +65,7 @@ priv fn native_environment(
         return .Disabled
     }
 
-    match (load_milo_config(provider_override, model_override)) {
+    match (load_milo_config_with_oauth_refresh(provider_override, model_override, wall_now_ms())) {
         .Err { message } => .Error { message }
         .Ok { config, system_prompt, .. } => {
             let tools = match (resolve_native_tool_config(tools_env, effective_root)) {
@@ -66,6 +73,8 @@ priv fn native_environment(
                 .Err(message) => { return .Error { message } }
             }
             tools.allow_memory = true
+            tools.allow_read_skill = true
+            tools.allow_todo = true
             let home_dir = match (milo_home_dir()) {
                 .Ok(h) => h
                 .Err(message) => { return .Error { message } }
@@ -137,9 +146,106 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
             }
             0
         }
+        .GatewayHelp => {
+            std.sys.Stdio.write_out("${gateway_help_text()}\n") catch {
+                std.sys.IoError { .. } => { return 1 }
+            }
+            0
+        }
+        .Pair => {
+            let home_dir = match (milo_home_dir()) {
+                .Ok(h) => h
+                .Err(message) => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1
+                }
+            }
+            match (pairing_open(home_dir, wall_now_ms())) {
+                .Ok(open) => {
+                    std.sys.Stdio.write_out("Pairing code: ${open.code}\nExpires at (epoch ms): ${open.expires_at}\n") catch {
+                        std.sys.IoError { .. } => { return 1 }
+                    }
+                    0
+                }
+                .Err(message) => {
+                    std.sys.Stdio.eprintln(message)
+                    1
+                }
+            }
+        }
+        .Devices => {
+            let home_dir = match (milo_home_dir()) {
+                .Ok(h) => h
+                .Err(message) => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1
+                }
+            }
+            let devices = devices_load(home_dir)
+            if (devices.len() == 0) {
+                std.sys.Stdio.write_out("No paired devices.\n") catch {
+                    std.sys.IoError { .. } => { return 1 }
+                }
+            } else {
+                let i: u64 = 0
+                while (i < devices.len()) {
+                    let d = devices[i]
+                    std.sys.Stdio.write_out("${d.id}\t${d.name}\t${d.platform}\t${d.created_at}\n") catch {
+                        std.sys.IoError { .. } => { return 1 }
+                    }
+                    i += 1
+                }
+            }
+            0
+        }
+        .ServiceHelp => {
+            std.sys.Stdio.write_out("${service_help_text()}\n") catch {
+                std.sys.IoError { .. } => { return 1 }
+            }
+            0
+        }
+        .Service { options } => {
+            let cwd = match (options.cwd) {
+                .Some(c) => {
+                    let ct = c.trim()
+                    if (ct.is_empty()) { "." } else { ct }
+                }
+                .None => match (std.sys.Env.var("PWD")) {
+                    .Some(p) => {
+                        let pt = p.trim()
+                        if (pt.is_empty()) { "." } else { pt }
+                    }
+                    .None => "."
+                }
+            }
+            run_service_command(options.action, options.port, cwd, options.no_systemctl)
+        }
+        .Gateway { options } => {
+            match (native_environment(.None, .None, .None, true, true)) {
+                .Enabled { config } => {
+                    run_gateway_loop(config, options)
+                }
+                .Error { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    1
+                }
+                .Disabled => {
+                    std.sys.Stdio.eprintln("Failed to initialize native configuration for `gateway`.")
+                    1
+                }
+            }
+        }
         .Serve { options } => {
             match (native_environment(options.provider, options.model, options.cwd, true, true)) {
                 .Enabled { config } => {
+                    if (is_non_loopback_host(options.host)) {
+                        let has_static = resolve_static_web_token(config.milo_home) is .Some(_)
+                        let has_devices = devices_load(config.milo_home).len() > 0
+                        if (!has_static && !has_devices) {
+                            std.sys.Stdio.eprintln("Refusing to bind non-loopback host \"${options.host}\" without authentication. Set MILO_WEB_TOKEN or pair a device first with `milo-blood pair`.")
+                            return 1
+                        }
+                    }
                     match (resolve_serve_permission_mode(options)) {
                         .Ok(mode) => {
                             let next = config

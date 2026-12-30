@@ -17,12 +17,21 @@ pub struct RunOptions {
 pub struct ServeOptions {
     host: str
     port: u16
+    allow_lan: bool
+    host_explicit: bool
     allow_origin: Option<str>
     cwd: Option<str>
     provider: Option<str>
     model: Option<str>
     mode: Option<str>
     yolo: bool
+}
+
+pub struct ServiceOptions {
+    action: str
+    port: u16
+    cwd: Option<str>
+    no_systemctl: bool
 }
 
 pub enum Command {
@@ -32,6 +41,12 @@ pub enum Command {
     Run { options: RunOptions }
     ServeHelp
     Serve { options: ServeOptions }
+    GatewayHelp
+    Gateway { options: GatewayRunOptions }
+    Pair
+    Devices
+    ServiceHelp
+    Service { options: ServiceOptions }
     Error { message: str }
 }
 
@@ -59,7 +74,7 @@ priv fn should_launch_tui(args: [str], stdin_tty: bool, stdout_tty: bool) -> boo
 
 pub fn help_text() -> str {
     """
-    Milo (Blood CLI client) · 0.1.0
+    🩸 Milo Blood · 0.1.0 (native Blood runtime)
 
     Usage:
       milo-blood                          Open interactive chat (when attached to a TTY)
@@ -67,6 +82,12 @@ pub fn help_text() -> str {
       milo-blood run --help               Show options for `run`
       milo-blood serve [options]          Start the native HTTP/SSE API server
       milo-blood serve --help             Show options for `serve`
+      milo-blood gateway [telegram|discord]  Run the native chat gateway loop
+      milo-blood gateway --help           Show options for `gateway`
+      milo-blood pair                     Open a 6-digit device pairing code
+      milo-blood devices                  List paired devices
+      milo-blood service <action>         Manage the milo-blood.service systemd user unit
+      milo-blood service --help           Show options for `service`
       milo-blood --help, -h               Show this help
       milo-blood --version, -v            Show the version
 
@@ -127,8 +148,9 @@ pub fn serve_help_text() -> str {
       milo-blood serve [options]
 
     Options:
-      --host <addr>           Loopback bind address: 127.0.0.1 | localhost | ::1 (default: 127.0.0.1)
+      --host <addr>           Bind address (loopback by default; 0.0.0.0 or :: with --allow-lan)
       --port <port>           TCP port, or 0 for an ephemeral port (default: 3847)
+      --allow-lan             Allow binding to non-loopback addresses (requires MILO_WEB_TOKEN or a paired device)
       --allow-origin <origin> Allow one extra loopback http:// origin for CORS
       --provider <id>         Use a configured provider
       --model <id>            Override the model (-m also accepted)
@@ -148,9 +170,12 @@ pub fn serve_help_text() -> str {
     """
 }
 
-fn is_allowed_serve_host(host: str) -> bool {
+fn is_allowed_serve_host(host: str, allow_lan: bool) -> bool {
     let lower = ascii_lower_str(host)
-    lower == "127.0.0.1" || lower == "localhost" || lower == "::1"
+    if (lower == "127.0.0.1" || lower == "localhost" || lower == "::1") {
+        return true
+    }
+    allow_lan && (lower == "0.0.0.0" || lower == "::")
 }
 
 fn parse_serve_port(raw: str) -> Result<u16, str> {
@@ -178,6 +203,8 @@ fn empty_serve_options() -> ServeOptions {
     ServeOptions {
         host: default_serve_host(),
         port: default_serve_port(),
+        allow_lan: false,
+        host_explicit: false,
         allow_origin: .None,
         cwd: .None,
         provider: .None,
@@ -196,16 +223,14 @@ fn parse_serve_args(args: [str]) -> Command {
             return .ServeHelp
         } else if (arg == "--yolo") {
             opts.yolo = true
+        } else if (arg == "--allow-lan") {
+            opts.allow_lan = true
         } else if (arg == "--host") {
             match (take_value(args, i, arg)) {
                 .Ok(v) => {
                     let trimmed = v.trim()
-                    if (!is_allowed_serve_host(trimmed)) {
-                        return .Error {
-                            message: "Refusing non-loopback --host \"${trimmed}\". Only loopback hosts are allowed: 127.0.0.1, localhost, ::1.",
-                        }
-                    }
                     opts.host = ascii_lower_str(trimmed)
+                    opts.host_explicit = true
                     i += 1
                 }
                 .Err(e) => { return .Error { message: e } }
@@ -274,14 +299,22 @@ fn parse_serve_args(args: [str]) -> Command {
             }
         } else if (arg.starts_with("-")) {
             return .Error {
-                message: "Unknown flag \"${arg}\". Valid flags: --host, --port, --allow-origin, --provider, --model (-m), --cwd, --mode, --yolo, --help (-h).",
+                message: "Unknown flag \"${arg}\". Valid flags: --host, --port, --allow-lan, --allow-origin, --provider, --model (-m), --cwd, --mode, --yolo, --help (-h).",
             }
         } else {
             return .Error {
-                message: "Unexpected argument \"${arg}\" for `serve`. Valid flags: --host, --port, --allow-origin, --provider, --model (-m), --cwd, --mode, --yolo, --help (-h).",
+                message: "Unexpected argument \"${arg}\" for `serve`. Valid flags: --host, --port, --allow-lan, --allow-origin, --provider, --model (-m), --cwd, --mode, --yolo, --help (-h).",
             }
         }
         i += 1
+    }
+    if (opts.allow_lan && !opts.host_explicit) {
+        opts.host = "0.0.0.0"
+    }
+    if (!is_allowed_serve_host(opts.host, opts.allow_lan)) {
+        return .Error {
+            message: "Refusing non-loopback --host \"${opts.host}\". Use --allow-lan to bind to 0.0.0.0 or ::, or choose 127.0.0.1, localhost, ::1.",
+        }
     }
     .Serve { options: opts }
 }
@@ -317,6 +350,130 @@ fn take_value(args: [str], i: u64, flag: str) -> Result<str, str> {
     .Ok(args[i + 1].clone())
 }
 
+pub fn gateway_help_text() -> str {
+    """
+    Usage:
+      milo-blood gateway [telegram|discord] [options]
+
+    Options:
+      --help, -h              Show this help
+
+    Environment:
+      MILO_HOME             Override the Milo home directory (default: ~/.milo)
+      TELEGRAM_BOT_TOKEN    Telegram bot token (optional override for auth.json)
+      DISCORD_BOT_TOKEN     Discord bot token (optional override for auth.json)
+    """
+}
+
+fn parse_gateway_args(args: [str]) -> Command {
+    let target = "all"
+    let i: u64 = 1
+    while (i < args.len()) {
+        let arg = args[i]
+        if (arg == "--help" || arg == "-h") {
+            return .GatewayHelp
+        } else if (arg == "telegram" || arg == "discord") {
+            target = arg.clone()
+        } else if (arg.starts_with("-")) {
+            return .Error {
+                message: "Unknown flag \"${arg}\". Valid flags: --help (-h).",
+            }
+        } else {
+            return .Error {
+                message: "Unknown gateway \"${arg}\". Valid gateways: telegram, discord.",
+            }
+        }
+        i += 1
+    }
+    .Gateway {
+        options: GatewayRunOptions {
+            target,
+            interval_ms: 2000,
+        },
+    }
+}
+
+pub fn service_help_text() -> str {
+    """
+    Usage:
+      milo-blood service <install|uninstall|start|stop|status> [options]
+
+    Options:
+      --port <port>           Port for the installed unit (default: 3847)
+      --cwd <dir>             Working directory for the installed unit
+      --no-systemctl          Write or remove the unit file without calling systemctl
+      --help, -h              Show this help
+    """
+}
+
+fn is_valid_service_action(action: str) -> bool {
+    action == "install" || action == "uninstall" || action == "start" || action == "stop" || action == "status"
+}
+
+fn parse_service_args(args: [str]) -> Command {
+    let action: Option<str> = .None
+    let port = default_serve_port()
+    let cwd: Option<str> = .None
+    let no_systemctl = false
+    let i: u64 = 1
+    while (i < args.len()) {
+        let arg = args[i]
+        if (arg == "--help" || arg == "-h" || arg == "help") {
+            return .ServiceHelp
+        } else if (arg == "--no-systemctl") {
+            no_systemctl = true
+        } else if (arg == "--port") {
+            match (take_value(args, i, arg)) {
+                .Ok(v) => {
+                    match (parse_serve_port(v)) {
+                        .Ok(p) => {
+                            port = p
+                            i += 1
+                        }
+                        .Err(e) => { return .Error { message: e } }
+                    }
+                }
+                .Err(e) => { return .Error { message: e } }
+            }
+        } else if (arg == "--cwd") {
+            match (take_value(args, i, arg)) {
+                .Ok(v) => {
+                    cwd = .Some(v)
+                    i += 1
+                }
+                .Err(e) => { return .Error { message: e } }
+            }
+        } else if (arg.starts_with("-")) {
+            return .Error {
+                message: "Unknown flag \"${arg}\". Valid flags: --port, --cwd, --no-systemctl, --help (-h).",
+            }
+        } else if (action is .None) {
+            if (!is_valid_service_action(arg)) {
+                return .Error {
+                    message: "Unknown service action \"${arg}\". Valid actions: install, uninstall, start, stop, status.",
+                }
+            }
+            action = .Some(arg.clone())
+        } else {
+            return .Error {
+                message: "Unexpected argument \"${arg}\" for `service`. Valid actions: install, uninstall, start, stop, status.",
+            }
+        }
+        i += 1
+    }
+    match (action) {
+        .Some(a) => .Service {
+            options: ServiceOptions {
+                action: a,
+                port,
+                cwd,
+                no_systemctl,
+            },
+        }
+        .None => .ServiceHelp
+    }
+}
+
 pub fn parse_args(args: [str]) -> Command {
     if (args.len() == 0) {
         return .Help
@@ -331,9 +488,21 @@ pub fn parse_args(args: [str]) -> Command {
     if (first == "serve") {
         return parse_serve_args(args)
     }
+    if (first == "gateway") {
+        return parse_gateway_args(args)
+    }
+    if (first == "pair") {
+        return .Pair
+    }
+    if (first == "devices") {
+        return .Devices
+    }
+    if (first == "service") {
+        return parse_service_args(args)
+    }
     if (first != "run") {
         return .Error {
-            message: "Unknown command \"${first}\". Valid commands: run, serve, version, --help, --version.",
+            message: "Unknown command \"${first}\". Valid commands: run, serve, gateway, pair, devices, service, version, --help, --version.",
         }
     }
 

@@ -1,0 +1,184 @@
+namespace milo_blood
+
+test "parses telegram getUpdates and skips bot and empty messages" {
+    let raw = "{\"ok\":true,\"result\":[{\"update_id\":10,\"message\":{\"message_id\":1,\"from\":{\"id\":42,\"is_bot\":false,\"first_name\":\"Ana\"},\"chat\":{\"id\":1001,\"type\":\"private\"},\"text\":\"Hello Milo\"}},{\"update_id\":11,\"message\":{\"message_id\":2,\"from\":{\"id\":99,\"is_bot\":true,\"username\":\"other_bot\"},\"chat\":{\"id\":-500,\"type\":\"group\"},\"text\":\"Ignore me\"}},{\"update_id\":12,\"message\":{\"message_id\":3,\"from\":{\"id\":43,\"is_bot\":false,\"username\":\"bob\"},\"chat\":{\"id\":-500,\"type\":\"supergroup\"},\"text\":\"   \"}},{\"update_id\":13,\"message\":{\"message_id\":4,\"from\":{\"id\":44,\"is_bot\":false,\"username\":\"carol\"},\"chat\":{\"id\":-500,\"type\":\"supergroup\"},\"text\":\"Group ping\"}}]}"
+    let .Ok(msgs) = telegram_parse_updates(raw) else { assert false }
+    assert msgs.len() == 2
+    assert msgs[0].gateway == "telegram"
+    assert msgs[0].update_id == 10
+    assert msgs[0].chat_id == "1001"
+    assert msgs[0].user_id == "42"
+    assert msgs[0].sender_name == "Ana"
+    assert msgs[0].text == "Hello Milo"
+    assert msgs[0].is_private
+    assert msgs[1].update_id == 13
+    assert msgs[1].chat_id == "-500"
+    assert msgs[1].sender_name == "carol"
+    assert !msgs[1].is_private
+}
+
+test "parses discord messages and filters out bot authors" {
+    let raw = "[{\"id\":\"123456\",\"channel_id\":\"98765\",\"content\":\"Hey bot\",\"author\":{\"id\":\"111\",\"username\":\"dev\",\"bot\":false}},{\"id\":\"123457\",\"channel_id\":\"98765\",\"content\":\"Self echo\",\"author\":{\"id\":\"222\",\"username\":\"milo\",\"bot\":true}},{\"id\":\"123458\",\"channel_id\":\"98765\",\"content\":\"\",\"author\":{\"id\":\"111\",\"username\":\"dev\",\"bot\":false}}]"
+    let .Ok(msgs) = discord_parse_messages(raw) else { assert false }
+    assert msgs.len() == 1
+    assert msgs[0].gateway == "discord"
+    assert msgs[0].message_id == "123456"
+    assert msgs[0].chat_id == "98765"
+    assert msgs[0].sender_name == "dev"
+    assert msgs[0].text == "Hey bot"
+    assert !msgs[0].is_bot
+}
+
+test "chunks telegram and discord replies at platform limits" {
+    let short_chunks = chunk_gateway_message("Hello world", TELEGRAM_MAX_MESSAGE_LEN)
+    assert short_chunks.len() == 1
+    assert short_chunks[0] == "Hello world"
+
+    let tg_long = ""
+    let i: u64 = 0
+    while (i < 450) {
+        tg_long.push("0123456789\n")
+        i += 1
+    }
+    let tg_chunks = chunk_gateway_message(tg_long, TELEGRAM_MAX_MESSAGE_LEN)
+    assert tg_chunks.len() >= 2
+    let k: u64 = 0
+    while (k < tg_chunks.len()) {
+        assert tg_chunks[k].len() <= TELEGRAM_MAX_MESSAGE_LEN
+        k += 1
+    }
+
+    let dc_long = ""
+    let j: u64 = 0
+    while (j < 250) {
+        dc_long.push("abcdefghij ")
+        j += 1
+    }
+    let dc_chunks = chunk_gateway_message(dc_long, DISCORD_MAX_MESSAGE_LEN)
+    assert dc_chunks.len() >= 2
+    let m: u64 = 0
+    while (m < dc_chunks.len()) {
+        assert dc_chunks[m].len() <= DISCORD_MAX_MESSAGE_LEN
+        m += 1
+    }
+}
+
+test "handles gateway slash commands for help status and clear" {
+    let help_out = gateway_handle_command("/help", "tg-abcdef-12", 4)
+    assert help_out.handled
+    assert !help_out.rotate_session
+    assert help_out.reply.contains("/clear")
+
+    let status_out = gateway_handle_command("/status", "tg-abcdef-12", 4)
+    assert status_out.handled
+    assert !status_out.rotate_session
+    assert status_out.reply.contains("tg-abcdef-12")
+    assert status_out.reply.contains("4")
+
+    let clear_out = gateway_handle_command("/clear", "tg-abcdef-12", 4)
+    assert clear_out.handled
+    assert clear_out.rotate_session
+    assert clear_out.reply.contains("Session")
+
+    let normal_out = gateway_handle_command("summarize today", "tg-abcdef-12", 4)
+    assert !normal_out.handled
+}
+
+test "generates valid scoped session ids and rotates bindings" {
+    let tg_id = gateway_session_id("telegram", "1001")
+    let dc_id = gateway_session_id("discord", "98765")
+    assert is_valid_session_id(tg_id)
+    assert is_valid_session_id(dc_id)
+    assert tg_id != dc_id
+    assert tg_id == gateway_session_id("telegram", "1001")
+
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-gw-bind"
+        let sessions_dir = "${home}/sessions/native"
+        let .Ok(first_sid) = gateway_resolve_or_rotate_session(sessions_dir, "telegram", "1001", false, 1000) else { assert false }
+        assert first_sid == tg_id
+        let .Ok(same_sid) = gateway_resolve_or_rotate_session(sessions_dir, "telegram", "1001", false, 1001) else { assert false }
+        assert same_sid == first_sid
+        let .Ok(rotated_sid) = gateway_resolve_or_rotate_session(sessions_dir, "telegram", "1001", true, 1002) else { assert false }
+        assert rotated_sid != first_sid
+        assert is_valid_session_id(rotated_sid)
+        let .Ok(after_sid) = gateway_resolve_or_rotate_session(sessions_dir, "telegram", "1001", false, 1003) else { assert false }
+        assert after_sid == rotated_sid
+    }
+}
+
+test "saves and removes gateway tokens atomically without leaking in status json" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-gw-auth"
+        std.sys.Fs.make_dir_all(home) catch { _ => { assert false } }
+        std.sys.write_text("${home}/auth.json", "{\"providers\":{\"openai\":\"sk-keep\"}}") catch { _ => { assert false } }
+
+        let .Ok(_) = save_gateway_token(home, "telegram", "tg-secret-token-xyz") else { assert false }
+        let .Ok(_) = save_gateway_token(home, "discord", "dc-secret-token-abc") else { assert false }
+
+        let .Ok((tg, dc)) = load_gateway_tokens_from_auth(home) else { assert false }
+        assert tg is .Some("tg-secret-token-xyz")
+        assert dc is .Some("dc-secret-token-abc")
+
+        let tg_status = GatewayStatus {
+            configured: true,
+            enabled: true,
+            last_poll_at: 1700000000000,
+            messages_handled: 3,
+            last_error: "",
+        }
+        let dc_status = default_gateway_status()
+        let status_json = format_gateways_status_json(tg_status, dc_status)
+        assert status_json.contains("\"configured\":true")
+        assert status_json.contains("\"messagesHandled\":3")
+        assert !status_json.contains("tg-secret-token-xyz")
+        assert !status_json.contains("dc-secret-token-abc")
+
+        let .Ok(removed) = remove_gateway_token(home, "telegram") else { assert false }
+        assert removed
+        let .Ok((tg2, dc2)) = load_gateway_tokens_from_auth(home) else { assert false }
+        assert tg2 is .None
+        assert dc2 is .Some("dc-secret-token-abc")
+
+        let raw_after = match (mc_read_optional_file("${home}/auth.json", 65536)) {
+            .Ok(.Some(text)) => text
+            _ => ""
+        }
+        assert raw_after.contains("sk-keep")
+        assert !raw_after.contains("tg-secret-token-xyz")
+    }
+}
+
+test "restricts mutating tools in shared gateway chats" {
+    let base = empty_native_tool_config()
+    base.allow_read_file = true
+    base.allow_write_file = true
+    base.allow_edit_file = true
+    base.allow_apply_patch = true
+    base.allow_shell_command = true
+
+    let priv_cfg = gateway_tool_config(base, true)
+    assert priv_cfg.allow_write_file
+    assert priv_cfg.allow_shell_command
+
+    let shared_cfg = gateway_tool_config(base, false)
+    assert shared_cfg.allow_read_file
+    assert !shared_cfg.allow_write_file
+    assert !shared_cfg.allow_edit_file
+    assert !shared_cfg.allow_apply_patch
+    assert !shared_cfg.allow_shell_command
+}
+
+test "parses gateway cli arguments and rejects unknown gateway" {
+    assert parse_args(["gateway", "--help"]) is .GatewayHelp
+    let tg_cmd = parse_args(["gateway", "telegram"])
+    match (tg_cmd) {
+        .Gateway { options } => { assert options.target == "telegram" }
+        _ => { assert false }
+    }
+    let bad_cmd = parse_args(["gateway", "slack"])
+    match (bad_cmd) {
+        .Error { message } => { assert message.contains("telegram, discord") }
+        _ => { assert false }
+    }
+}
