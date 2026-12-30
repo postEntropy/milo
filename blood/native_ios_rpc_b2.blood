@@ -1836,26 +1836,13 @@ pub fn ios_control_trigger(
 pub fn ios_fire_trigger(
     milo_home: str,
     id: str,
-    now_ms: u64,
+    _now_ms: u64,
 ) -> Result<(u64, str), str> needs { std.sys.Fs } {
     let triggers = ios_load_triggers(milo_home)?
     let i: u64 = 0
     while (i < triggers.len()) {
         if (triggers[i].id == id) {
-            let run_id = "run-${now_ms}"
-            triggers[i].has_last_fired = true
-            triggers[i].last_fired_at = now_ms
-            triggers[i].runs.push(IosTriggerRun {
-                id: run_id.clone(),
-                started_at: now_ms,
-                finished_at: now_ms,
-                event_key: "manual:${now_ms}",
-                event_summary: "Manual trigger fire",
-                result: "ok",
-                report: "Triggered manually.",
-            })
-            ios_save_triggers(milo_home, triggers.view_of())?
-            return .Ok((200, "{\"ok\":true,\"runId\":${std.json.encode(run_id)}}"))
+            return .Ok((501, "{\"ok\":false,\"error\":\"Trigger execution is not yet supported in the native Blood daemon.\"}"))
         }
         i += 1
     }

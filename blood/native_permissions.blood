@@ -87,9 +87,9 @@ pub fn permission_mode_value(mode: PermissionMode) -> str {
 }
 
 pub fn classify_tool_risk(tool: str) -> ToolRisk {
-    if (tool == "read_file" || tool == "list_dir" || tool == "glob" || tool == "grep" || tool == "git" || tool == "remember" || tool == "recall" || tool == "fetch_url" || tool == "web_search" || tool == "view_image" || tool == "read_skill" || tool == "todo" || tool == "gmail_search" || tool == "gmail_read" || tool == "drive_search" || tool == "drive_read" || tool == "browser_status" || tool == "browser_snapshot" || tool == "computer_status") {
+    if (tool == "read_file" || tool == "list_dir" || tool == "glob" || tool == "grep" || tool == "git" || tool == "remember" || tool == "recall" || tool == "fetch_url" || tool == "web_search" || tool == "view_image" || tool == "read_skill" || tool == "todo" || tool == "gmail_search" || tool == "gmail_read" || tool == "drive_search" || tool == "drive_read" || tool == "browser_status" || tool == "browser_snapshot" || tool == "computer_status" || tool == "computer_list" || tool == "computer_snapshot" || tool == "search_history" || tool == "instructions" || tool == "providers" || tool == "settings") {
         .ReadOnly
-    } else if (tool == "write_file" || tool == "edit_file" || tool == "apply_patch" || tool == "gmail_modify" || tool == "gmail_draft" || tool == "mail_labels" || tool == "browser_open" || tool == "browser_act" || tool == "computer_screenshot" || tool == "crew") {
+    } else if (tool == "write_file" || tool == "edit_file" || tool == "apply_patch" || tool == "gmail_modify" || tool == "gmail_draft" || tool == "mail_labels" || tool == "browser_open" || tool == "browser_act" || tool == "computer_screenshot" || tool == "computer_open" || tool == "computer_act" || tool == "computer_run" || tool == "task_lists" || tool == "memories" || tool == "sessions" || tool == "format" || tool == "git_commit" || tool == "routine" || tool == "crew") {
         .Write
     } else {
         .Shell
@@ -366,6 +366,16 @@ pub fn tool_start_says(tool: str) -> str {
         "Capturing screen…"
     } else if (tool == "computer_status") {
         "Checking desktop capture…"
+    } else if (tool == "computer_list") {
+        "Listing desktop windows…"
+    } else if (tool == "computer_open") {
+        "Opening desktop window…"
+    } else if (tool == "computer_snapshot") {
+        "Capturing window…"
+    } else if (tool == "computer_act") {
+        "Interacting with window…"
+    } else if (tool == "computer_run") {
+        "Running desktop task…"
     } else if (tool == "shell_command") {
         "Running command…"
     } else if (tool == "read_file") {
@@ -436,6 +446,29 @@ pub fn summarize_permission_request(tool: str, args_json: str) -> str {
     if (tool == "computer_status") {
         return "Check desktop capture capabilities"
     }
+    if (tool == "computer_list") {
+        return "List open desktop windows and apps"
+    }
+    if (tool == "computer_open") {
+        let app = (parse_json_str_field(args_json, "app") ?? "").trim()
+        let wid = (parse_json_str_field(args_json, "windowId") ?? "").trim()
+        if (!app.is_empty()) { return "Open or bind desktop app \"${app}\"" }
+        if (!wid.is_empty()) { return "Bind desktop window ${wid}" }
+        return "Open or bind a desktop window"
+    }
+    if (tool == "computer_snapshot") {
+        return "Capture a snapshot of the bound desktop window"
+    }
+    if (tool == "computer_act") {
+        let action = (parse_json_str_field(args_json, "action") ?? "").trim()
+        if (!action.is_empty()) { return "Desktop action: ${action}" }
+        return "Perform desktop window action"
+    }
+    if (tool == "computer_run") {
+        let goal = (parse_json_str_field(args_json, "goal") ?? "").trim()
+        if (!goal.is_empty()) { return "Run desktop goal: ${perm_preview(goal, 120)}" }
+        return "Run desktop task"
+    }
     if (tool == "shell_command") {
         let cmd = parse_json_str_field(args_json, "command") ?? ""
         let cwd = parse_json_str_field(args_json, "cwd") ?? ""
@@ -497,7 +530,12 @@ pub fn summarize_permission_request(tool: str, args_json: str) -> str {
         if (body.trim().is_empty()) {
             return "Send email to ${to}: ${subject}"
         }
-        return "Send email to ${to}: ${subject}\nBody:\n${perm_preview(body, PERMISSION_SUMMARY_PREVIEW)}"
+        let max_body: u64 = 4000
+        let total = char_count(body)
+        if (total <= max_body) {
+            return "Send email to ${to}: ${subject}\nBody:\n${body}"
+        }
+        return "Send email to ${to}: ${subject}\nBody (truncated — showing ${max_body} of ${total} chars):\n${perm_preview(body, max_body)}"
     }
     if (tool == "gmail_modify") {
         let id = (parse_json_str_field(args_json, "id") ?? "").trim()

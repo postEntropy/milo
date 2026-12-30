@@ -712,14 +712,18 @@ pub fn format_ios_computer_status_json() -> str needs { std.sys.Env, std.sys.Pro
     let res = exec_computer_status()
     let display = std.sys.Env.var("DISPLAY").unwrap_or("")
     let wayland = std.sys.Env.var("WAYLAND_DISPLAY").unwrap_or("")
+    let has_hyprctl = has_command_in_path("hyprctl")
     let has_grim = has_command_in_path("grim")
     let has_scrot = has_command_in_path("scrot")
+    let has_wtype = has_command_in_path("wtype")
     let has_xdotool = has_command_in_path("xdotool")
     let has_ydotool = has_command_in_path("ydotool")
     let can_shot = (!wayland.is_empty() && has_grim) || (!display.is_empty() && has_scrot)
     let available_s = if (can_shot) { "true" } else { "false" }
     let summary = if (can_shot) {
-        if (!wayland.is_empty()) { "Wayland desktop ready" } else { "X11 desktop ready" }
+        if (!wayland.is_empty() && has_hyprctl) { "Wayland/Hyprland desktop ready" }
+        else if (!wayland.is_empty()) { "Wayland desktop ready" }
+        else { "X11 desktop ready" }
     } else if (wayland.is_empty() && display.is_empty()) {
         "Headless environment"
     } else {
@@ -728,7 +732,8 @@ pub fn format_ios_computer_status_json() -> str needs { std.sys.Env, std.sys.Pro
     let limitations: Vec<str> = []
     if (!has_grim && !wayland.is_empty()) { limitations.push("grim is not installed for Wayland screenshots") }
     if (!has_scrot && !display.is_empty()) { limitations.push("scrot is not installed for X11 screenshots") }
-    if (!has_xdotool && !has_ydotool) { limitations.push("neither xdotool nor ydotool is available for input injection") }
+    if (!has_wtype && !has_xdotool && !has_ydotool) { limitations.push("no keyboard/pointer input injector (wtype, xdotool, ydotool) is installed") }
+    else if (!has_ydotool && !has_xdotool) { limitations.push("pointer click/scroll requires ydotool (keyboard input uses wtype)") }
     let lim_json = "["
     let li: u64 = 0
     while (li < limitations.len()) {
@@ -835,7 +840,7 @@ pub fn format_ios_profiles_json(milo_home: str) -> str needs { std.sys.Fs } {
 
 // --- 5. Setup Jobs (job-start, job-status) ---
 
-pub fn ios_job_start(milo_home: str, kind: str, now_ms: u64) -> Result<str, str> needs { std.sys.Fs } {
+pub fn ios_job_start(milo_home: str, kind: str, _now_ms: u64) -> Result<str, str> needs { std.sys.Fs } {
     let clean_kind = kind.trim()
     if (clean_kind.is_empty()) {
         return .Err("Setup job kind is required.")
@@ -843,19 +848,7 @@ pub fn ios_job_start(milo_home: str, kind: str, now_ms: u64) -> Result<str, str>
     if (milo_home.trim().is_empty()) {
         return .Err("Milo home directory is not configured.")
     }
-    let base = mc_strip_trailing_slashes(milo_home.trim())
-    let dir = "${base}/setup-jobs"
-    std.sys.Fs.make_dir_all(dir) catch {
-        err => { return .Err("Failed to create setup-jobs directory: ${format_fs_error(err)}.") }
-    }
-    let job_id = "job-${now_ms}"
-    let msg = "Setup job \"${clean_kind}\" is not automated in the native daemon HTTP API. Run the corresponding setup command from a terminal."
-    let payload = "{\"id\":${std.json.encode(job_id)},\"kind\":${std.json.encode(clean_kind)},\"status\":\"failed\",\"lines\":[${std.json.encode(msg)}],\"error\":${std.json.encode(msg)}}\n"
-    let file_path = "${dir}/${job_id}.json"
-    std.sys.Fs.write_atomic(file_path, std.bytes.of_str(payload).view_of()) catch {
-        err => { return .Err("Failed to write setup job status: ${format_fs_error(err)}.") }
-    }
-    .Ok(job_id)
+    .Err("Setup job \"${clean_kind}\" is not yet supported in the native Blood daemon. Run the corresponding setup command from a terminal.")
 }
 
 pub fn ios_job_status_json(milo_home: str, raw_id: str) -> Result<(u64, str), str> needs { std.sys.Fs } {

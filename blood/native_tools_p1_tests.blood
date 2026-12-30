@@ -1,0 +1,73 @@
+namespace milo_blood
+
+test "resolves all 10 p1 tools in all and readonly sets with correct risk classes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work") catch { _ => { assert false } }
+        let .Ok(all_cfg) = resolve_native_tool_config(.Some("all"), .Some("/work")) else { assert false }
+        assert all_cfg.allow_task_lists
+        assert all_cfg.allow_memories
+        assert all_cfg.allow_sessions
+        assert all_cfg.allow_search_history
+        assert all_cfg.allow_instructions
+        assert all_cfg.allow_providers
+        assert all_cfg.allow_settings
+        assert all_cfg.allow_format
+        assert all_cfg.allow_git_commit
+        assert all_cfg.allow_routine
+
+        let .Ok(ro_cfg) = resolve_native_tool_config(.Some("readonly"), .Some("/work")) else { assert false }
+        assert ro_cfg.allow_search_history
+        assert ro_cfg.allow_instructions
+        assert ro_cfg.allow_providers
+        assert ro_cfg.allow_settings
+        assert !ro_cfg.allow_format
+        assert !ro_cfg.allow_git_commit
+        assert !ro_cfg.allow_routine
+    }
+
+    assert classify_tool_risk("search_history") is .ReadOnly
+    assert classify_tool_risk("instructions") is .ReadOnly
+    assert classify_tool_risk("providers") is .ReadOnly
+    assert classify_tool_risk("settings") is .ReadOnly
+    assert classify_tool_risk("task_lists") is .Write
+    assert classify_tool_risk("memories") is .Write
+    assert classify_tool_risk("sessions") is .Write
+    assert classify_tool_risk("format") is .Write
+    assert classify_tool_risk("git_commit") is .Write
+    assert classify_tool_risk("routine") is .Write
+}
+
+test "exercises task_lists, sessions, search_history, providers, and settings tools" {
+    provide { std.sys.MemFs } {
+        let home = "/mem-p1"
+        std.sys.Fs.make_dir_all("${home}/sessions") catch { _ => { assert false } }
+
+        let cr = exec_task_lists_tool(home, "{\"action\":\"create\",\"title\":\"Release\"}", 1000)
+        assert !cr.is_error
+        assert cr.content.contains("Release")
+
+        let s_create = exec_sessions_tool(home, "{\"action\":\"create\"}", 1000)
+        assert !s_create.is_error
+        let s_list = exec_sessions_tool(home, "{\"action\":\"list\"}", 1000)
+        assert !s_list.is_error
+        assert s_list.content.contains("messages)")
+
+        let cfg = empty_native_tool_config()
+        cfg.milo_home = home.clone()
+        cfg.allow_computer_list = true
+        let set_res = exec_settings_tool(cfg)
+        assert !set_res.is_error
+        assert set_res.content.contains("Computer Use tools enabled: true")
+
+        let prov_res = exec_providers_tool(home)
+        assert !prov_res.is_error
+        assert prov_res.content.contains("Active:")
+    }
+}
+
+test "emits model family briefing for gpt, claude, and gemini" {
+    assert model_family_section("gpt-6.1-terra").contains("batch") || model_family_section("gpt-6.1-terra").contains("Batch")
+    assert model_family_section("claude-4-sonnet").contains("observed output")
+    assert model_family_section("gemini-2.5-pro").contains("Lead directly")
+    assert model_family_section("custom-local-model").is_empty()
+}

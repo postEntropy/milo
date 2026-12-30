@@ -1785,10 +1785,40 @@ fn apply_tool_flag(tools: NativeToolConfig, name: str, enabled: bool) -> Result<
         next.allow_computer_status = enabled
     } else if (name == "computer_screenshot") {
         next.allow_computer_screenshot = enabled
+    } else if (name == "computer_list") {
+        next.allow_computer_list = enabled
+    } else if (name == "computer_open") {
+        next.allow_computer_open = enabled
+    } else if (name == "computer_snapshot") {
+        next.allow_computer_snapshot = enabled
+    } else if (name == "computer_act") {
+        next.allow_computer_act = enabled
+    } else if (name == "computer_run") {
+        next.allow_computer_run = enabled
+    } else if (name == "task_lists") {
+        next.allow_task_lists = enabled
+    } else if (name == "memories") {
+        next.allow_memories = enabled
+    } else if (name == "sessions") {
+        next.allow_sessions = enabled
+    } else if (name == "search_history") {
+        next.allow_search_history = enabled
+    } else if (name == "instructions") {
+        next.allow_instructions = enabled
+    } else if (name == "providers") {
+        next.allow_providers = enabled
+    } else if (name == "settings") {
+        next.allow_settings = enabled
+    } else if (name == "format") {
+        next.allow_format = enabled
+    } else if (name == "git_commit") {
+        next.allow_git_commit = enabled
+    } else if (name == "routine") {
+        next.allow_routine = enabled
     } else if (name == "crew") {
         next.allow_crew = enabled
     } else {
-        return .Err("Unknown tool \"${name}\". Valid tools: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, browser_status, browser_open, browser_snapshot, browser_act, computer_status, computer_screenshot, crew.")
+        return .Err("Unknown tool \"${name}\". Valid tools: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, browser_status, browser_open, browser_snapshot, browser_act, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, crew.")
     }
     .Ok(next)
 }
@@ -3695,7 +3725,9 @@ fn handle_http_route(
                             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -3790,7 +3822,9 @@ fn handle_http_route(
                             }
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -3828,7 +3862,9 @@ fn handle_http_route(
                             }
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -3866,7 +3902,9 @@ fn handle_http_route(
                             }
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -3940,7 +3978,9 @@ fn handle_http_route(
                             let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -4281,7 +4321,9 @@ fn handle_http_route(
                             }
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -4454,7 +4496,9 @@ fn handle_http_route(
                             }
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -5071,7 +5115,7 @@ fn handle_http_route(
         .PostIosProjectAction => {
             match (ios_project_action(config.milo_home, req.body)) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5135,7 +5179,7 @@ fn handle_http_route(
             }
             match (ios_project_tree_json(config.milo_home, id)) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5168,7 +5212,7 @@ fn handle_http_route(
             }
             match (ios_project_folder_create(config.milo_home, IosProjectFolderCreate { id, parent_rel: parent, name })) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5208,7 +5252,7 @@ fn handle_http_route(
             }
             match (ios_project_file_json(config.milo_home, id, rel_path, offset, limit)) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5227,7 +5271,7 @@ fn handle_http_route(
             }
             match (ios_project_diff_json(config.milo_home, id)) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5246,7 +5290,7 @@ fn handle_http_route(
             }
             match (ios_project_rules_json(config.milo_home, id)) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5265,7 +5309,7 @@ fn handle_http_route(
             }
             match (ios_project_track_json(config.milo_home, id)) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5294,7 +5338,7 @@ fn handle_http_route(
         .PostIosCrewUpdate => {
             match (ios_crew_update_bot(config.milo_home, req.body, wall_now_ms())) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5320,7 +5364,7 @@ fn handle_http_route(
             }
             match (ios_crew_rename_bot(config.milo_home, id, name, wall_now_ms())) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5332,7 +5376,7 @@ fn handle_http_route(
         .PostIosCrewAvatar => {
             match (ios_crew_avatar_bot(config.milo_home, req.body, wall_now_ms())) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5354,7 +5398,7 @@ fn handle_http_route(
                     if (crew_find(store, id) is .None) {
                         let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "No bot has that id.", allow_origin))
                     } else {
-                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"requested\":true}", allow_origin, ""))
+                        let _ = server_send_all(client_fd, format_http_response(501, "Not Implemented", "application/json; charset=utf-8", "{\"requested\":false,\"error\":\"Stopping a running Crew bot is not yet supported in the native Blood daemon.\"}", allow_origin, ""))
                     }
                 }
                 .Err(msg) => {
@@ -5380,7 +5424,7 @@ fn handle_http_route(
             }
             match (ios_crew_guide_bot(config.milo_home, id, text, wall_now_ms())) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5399,7 +5443,7 @@ fn handle_http_route(
             }
             match (ios_crew_keep_bot(config.milo_home, id, wall_now_ms())) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5418,7 +5462,7 @@ fn handle_http_route(
             }
             match (ios_crew_remove_bot(config.milo_home, id)) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5462,7 +5506,7 @@ fn handle_http_route(
             }
             match (ios_control_trigger(config.milo_home, id, action)) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5481,7 +5525,7 @@ fn handle_http_route(
             }
             match (ios_fire_trigger(config.milo_home, id, wall_now_ms())) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -5500,7 +5544,7 @@ fn handle_http_route(
             }
             match (ios_remove_trigger(config.milo_home, id)) {
                 .Ok((code, body)) => {
-                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -6376,7 +6420,9 @@ fn handle_http_route(
                             let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -6399,7 +6445,9 @@ fn handle_http_route(
                             let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -6418,7 +6466,9 @@ fn handle_http_route(
                             let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -6475,7 +6525,9 @@ fn handle_http_route(
                             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -6547,7 +6599,9 @@ fn handle_http_route(
                             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -6592,7 +6646,9 @@ fn handle_http_route(
                             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }
@@ -6611,7 +6667,9 @@ fn handle_http_route(
                             let _ = server_send_all(client_fd, format_http_response(status, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
                         }
                     }
                 }

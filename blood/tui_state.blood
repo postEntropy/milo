@@ -411,7 +411,7 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             if (trimmed == "/exit" || trimmed == "/quit") {
                 return .Exit
             }
-            if (trimmed == "/clear") {
+            if (trimmed == "/clear" || trimmed == "/new") {
                 state.items.clear()
                 state.session_id = ""
                 state.pending_clear = true
@@ -422,10 +422,19 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             if (trimmed == "/sessions") {
                 return .ListSessions
             }
+            if (trimmed == "/status") {
+                let sid = if (state.session_id.is_empty()) { "(new)" } else { state.session_id.clone() }
+                let backend = if (state.backend.is_empty()) { "(native)" } else { state.backend.clone() }
+                state.items.push(TranscriptItem {
+                    kind: .Info,
+                    text: "Session: ${sid} · Backend: ${backend} · Status: ${if (state.busy) { "running" } else { "idle" }}",
+                })
+                return .Redraw
+            }
             if (trimmed == "/help") {
                 state.items.push(TranscriptItem {
                     kind: .Info,
-                    text: "Commands: /help, /sessions, /clear, /exit (or /quit). Keys: arrows edit/history, PageUp/PageDown scroll, Ctrl+A/E/U/K/W, Ctrl+C interrupt or exit, Ctrl+D exit.",
+                    text: "Commands: /help, /status, /sessions, /new, /clear, /exit (or /quit). Keys: arrows edit/history, PageUp/PageDown scroll, Ctrl+A/E/U/K/W, Ctrl+C interrupt or exit, Ctrl+D exit.",
                 })
                 return .Redraw
             }

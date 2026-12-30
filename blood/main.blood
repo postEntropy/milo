@@ -14,10 +14,19 @@ priv fn native_environment(
     enable_sessions_if_explicit: bool,
     force_native: bool,
 ) -> NativeConfigResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let tools_env = std.sys.Env.var("MILO_NATIVE_TOOLS")
+    let raw_tools_env = std.sys.Env.var("MILO_NATIVE_TOOLS")
+    let tools_env: Option<str> = match (raw_tools_env) {
+        .Some(v) if !v.trim().is_empty() => .Some(v.clone())
+        _ => if (force_native) { .Some("all") } else { raw_tools_env }
+    }
     let raw_root_env = std.sys.Env.var("MILO_NATIVE_ROOT")
     let pwd_env = std.sys.Env.var("PWD")
-    let effective_root = resolve_effective_root_env(raw_root_env, cwd_override, pwd_env)
+    let home_env = std.sys.Env.var("HOME")
+    let root_fallback: Option<str> = match (pwd_env) {
+        .Some(p) if !p.trim().is_empty() => .Some(p.clone())
+        _ => home_env
+    }
+    let effective_root = resolve_effective_root_env(raw_root_env, cwd_override, root_fallback)
 
     let provider_env = std.sys.Env.var("MILO_NATIVE_PROVIDER")
     let has_provider_env = match (provider_env) {

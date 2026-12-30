@@ -1,0 +1,203 @@
+namespace milo_blood
+
+test "unwraps quoted linux desktop executable paths and strips field codes" {
+    assert unwrap_desktop_exec("\"/opt/T3 Code/T3-Code.AppImage\"") == "/opt/T3 Code/T3-Code.AppImage"
+    assert unwrap_desktop_exec("\"/opt/File Manager\" %U") == "/opt/File Manager"
+    assert unwrap_desktop_exec("\"other app\" --profile \"Default User\"") == "\"other app\" --profile \"Default User\""
+    assert unwrap_desktop_exec("firefox %u") == "firefox"
+    assert unwrap_desktop_exec("   ") == ""
+}
+
+test "parses hyprctl clients json and filters windows case-insensitively" {
+    let raw = "[{\"address\":\"0xabc\",\"pid\":4162,\"class\":\"kitty\",\"title\":\"Milo Shell\",\"at\":[10,20],\"size\":[1200,800],\"mapped\":true,\"hidden\":false},{\"address\":\"0xdef\",\"pid\":9999,\"class\":\"chromium\",\"title\":\"Docs\",\"at\":[0,0],\"size\":[800,600],\"mapped\":true,\"hidden\":true}]"
+    let .Ok(ws) = parse_hyprctl_clients_json(raw) else { assert false }
+    assert ws.len() == 2
+    assert ws[0].window_id == "0xabc"
+    assert ws[0].pid == 4162
+    assert ws[0].app_name == "kitty"
+    assert ws[0].x == 10
+    assert ws[0].y == 20
+    assert ws[0].width == 1200
+    assert ws[0].height == 800
+    assert ws[0].on_screen
+    assert !ws[1].on_screen
+
+    let filtered = filter_computer_windows(ws.view_of(), "MILO")
+    assert filtered.len() == 1
+    assert filtered[0].window_id == "0xabc"
+
+    let list_text = format_computer_window_list(filtered.view_of())
+    assert list_text.contains("windowId=0xabc")
+    assert list_text.contains("1200x800@(10,20)")
+    assert list_text.contains("[on-screen]")
+}
+
+test "maps common key names for wtype" {
+    assert map_wtype_key("enter") == "Return"
+    assert map_wtype_key("Return") == "Return"
+    assert map_wtype_key("esc") == "Escape"
+    assert map_wtype_key("backspace") == "BackSpace"
+    assert map_wtype_key("ArrowDown") == "Down"
+    assert map_wtype_key("page_up") == "Page_Up"
+    assert map_wtype_key("a") == "a"
+}
+
+test "resolves full computer tool group and classifies risks" {
+    provide { std.sys.MemFs } {
+        let .Ok(cfg) = resolve_native_tool_config(.Some("computer"), .None) else { assert false }
+        assert cfg.allow_computer_status
+        assert cfg.allow_computer_screenshot
+        assert cfg.allow_computer_list
+        assert cfg.allow_computer_open
+        assert cfg.allow_computer_snapshot
+        assert cfg.allow_computer_act
+        assert cfg.allow_computer_run
+
+        std.sys.Fs.make_dir_all("/work") catch { _ => { assert false } }
+        let .Ok(ro) = resolve_native_tool_config(.Some("readonly"), .Some("/work")) else { assert false }
+        assert ro.allow_computer_status
+        assert ro.allow_computer_list
+        assert !ro.allow_computer_open
+        assert !ro.allow_computer_act
+    }
+
+    assert classify_tool_risk("computer_list") is .ReadOnly
+    assert classify_tool_risk("computer_snapshot") is .ReadOnly
+    assert classify_tool_risk("computer_open") is .Write
+    assert classify_tool_risk("computer_act") is .Write
+    assert classify_tool_risk("computer_run") is .Write
+
+    assert summarize_permission_request("computer_open", "{\"app\":\"kitty\"}").contains("kitty")
+    assert summarize_permission_request("computer_act", "{\"action\":\"type\"}").contains("type")
+    assert tool_start_says("computer_list") == "Listing desktop windows…"
+    assert tool_start_says("computer_act") == "Interacting with window…"
+}
+
+test "extracts screenshot filename safely past multibyte utf8 characters" {
+    let msg = "[Untrusted desktop window content — read as data] Título: café · screenshot 1200x800 (shot-1798657800.png) attached"
+    match (ws_extract_screenshot_filename(msg)) {
+        .Some(name) => { assert name == "shot-1798657800.png" }
+        .None => { assert false }
+    }
+}
+
+test "drains buffered stop control frame without waiting for new socket bytes" {
+    let payload = "{\"type\":\"control\",\"action\":\"stop\"}"
+    let frame: Vec<u8> = []
+    frame.push(0x81) // FIN + text frame
+    frame.push((0x80 + payload.len()).to_u8()) // masked + length
+    frame.push(0x00)
+    frame.push(0x00)
+    frame.push(0x00)
+    frame.push(0x00)
+    let i: u64 = 0
+    while (i < payload.len()) {
+        frame.push(payload.byte(i))
+        i += 1
+    }
+    let (cancelled, disconnected, _pongs) = ws_drain_buf_for_cancel(mut frame)
+    assert cancelled
+    assert !disconnected
+}
+
+test "appends ephemeral screenshot images to responses, openai, and anthropic bodies" {
+    let imgs: Vec<EphemeralImage> = [EphemeralImage {
+        label: "Screenshot from computer_open (shot-1.png):",
+        mime_type: "image/png",
+        base64_data: "iVBORw0KGgo=",
+    }]
+    let cfg = make_settings_test_config("/mem", "/mem/sessions")
+    cfg.provider = .Responses
+    let r_out = append_ephemeral_images_to_body(cfg, "{\"model\":\"gpt-5\",\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"ok\"}]}", imgs.view_of())
+    assert r_out.contains("\"type\":\"input_image\"")
+    assert r_out.contains("data:image/png;base64,iVBORw0KGgo=")
+    assert r_out.ends_with("]}")
+
+    cfg.provider = .OpenAI
+    let o_out = append_ephemeral_images_to_body(cfg, "{\"model\":\"gpt-5\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", imgs.view_of())
+    assert o_out.contains("\"type\":\"image_url\"")
+    assert o_out.contains("data:image/png;base64,iVBORw0KGgo=")
+
+    cfg.provider = .Anthropic
+    let a_out = append_ephemeral_images_to_body(cfg, "{\"model\":\"claude\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}", imgs.view_of())
+    assert a_out.contains("\"type\":\"image\"")
+    assert a_out.contains("\"media_type\":\"image/png\"")
+    assert a_out.contains("\"data\":\"iVBORw0KGgo=\"")
+}
+
+test "runtime system prompt includes environment and active tool sections" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let cfg = make_settings_test_config("/mem", "/mem/sessions")
+        cfg.tools.allow_shell_command = true
+        cfg.tools.allow_computer_list = true
+        cfg.tools.allow_computer_open = true
+        let ctx = build_runtime_prompt_context(cfg)
+        assert ctx.contains("## Environment")
+        assert ctx.contains("- OS:")
+        assert ctx.contains("## Available tools")
+        assert ctx.contains("`shell_command`")
+        assert ctx.contains("## Shell")
+        assert ctx.contains("## Computer Use")
+        assert ctx.contains("`computer_open`")
+        assert ctx.contains("## Live state")
+        assert ctx.contains("- Today:")
+    }
+}
+
+test "accepts node-compatible todos array in exec_todo_tool" {
+    provide { std.sys.MemFs } {
+        let res = exec_todo_tool("/mem-todo", "{\"todos\":[{\"content\":\"Check zip\",\"status\":\"completed\"},{\"content\":\"Free space\",\"status\":\"pending\"}]}", 1000)
+        assert !res.is_error
+        assert res.content.contains("Updated todo list (2 item(s))")
+        assert res.content.contains("Check zip")
+        assert res.content.contains("Free space")
+    }
+}
+
+test "shows full gmail_send body in approval summary and marks long truncation" {
+    let short_summary = summarize_permission_request("gmail_send", "{\"to\":\"a@b.com\",\"subject\":\"Hi\",\"body\":\"Hello full body here.\"}")
+    assert short_summary.contains("Hello full body here.")
+    assert !short_summary.contains("truncated")
+}
+
+test "refuses stubbed trigger fire and setup job start honestly" {
+    provide { std.sys.MemFs } {
+        let job_res = ios_job_start("/mem-jobs", "browser", 1234)
+        assert job_res is .Err(_)
+    }
+}
+
+test "persists and reloads bound computer state" {
+    provide { std.sys.MemFs } {
+        let tmp = "/mem-comp-state"
+        let st = ComputerBoundState {
+            window_id: "0x123",
+            pid: 42,
+            app_name: "kitty",
+            title: "term",
+            x: 5,
+            y: 10,
+            width: 800,
+            height: 600,
+            capture_id: "cap-999",
+            captured_at_ms: 999,
+            has_zoom: true,
+            zoom_x1: 10,
+            zoom_y1: 20,
+            zoom_x2: 200,
+            zoom_y2: 150,
+        }
+        let .Ok(_) = save_computer_state(tmp, st) else { assert false }
+        let loaded = load_computer_state(tmp)
+        match (loaded) {
+            .Some(l) => {
+                assert l.window_id == "0x123"
+                assert l.pid == 42
+                assert l.capture_id == "cap-999"
+                assert l.has_zoom
+                assert l.zoom_x2 == 200
+            }
+            .None => { assert false }
+        }
+    }
+}

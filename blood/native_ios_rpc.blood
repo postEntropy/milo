@@ -950,7 +950,7 @@ pub fn format_ios_overview_json(
     state: ServerSettingsState,
     mem_store: MemoryStore,
     version: str,
-) -> str needs { std.sys.Env, std.sys.Fs } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let parsed = match (load_parsed_config_or_empty(config.milo_home)) {
         .Ok(p) => p
         .Err(_) => empty_milo_parsed_config()
@@ -977,14 +977,23 @@ pub fn format_ios_overview_json(
         "${mc_strip_trailing_slashes(config.milo_home)}/memory.json"
     }
 
+    let computer_enabled = config.tools.allow_computer_list
+        || config.tools.allow_computer_open
+        || config.tools.allow_computer_snapshot
+        || config.tools.allow_computer_act
+        || config.tools.allow_computer_screenshot
+        || config.tools.allow_computer_status
+    let computer_status_json = format_ios_computer_status_json()
     let out = "{"
     out.push("\"auth\":${auth_json}")
     out.push(",\"chatgpt\":${chatgpt_json}")
     out.push(",\"providerAccounts\":${provider_accounts_json}")
+    out.push(",\"computer\":${computer_status_json}")
     out.push(",\"config\":{")
     out.push("\"providers\":${providers_cfg_json}")
     out.push(",\"reasoningEffort\":${std.json.encode(state.reasoning_effort)}")
     out.push(",\"permissions\":{\"mode\":${std.json.encode(mode_s)}}")
+    out.push(",\"computer\":{\"enabled\":${if (computer_enabled) { "true" } else { "false" }}}")
     out.push(",\"web\":{\"enabled\":true,\"host\":${std.json.encode(state.host)},\"port\":${state.port}}")
     out.push("}")
     out.push(",\"presets\":${presets_json}")
@@ -1202,6 +1211,21 @@ pub fn parse_ios_save_config_patch(
         }) is .Some(mode_raw)) {
             let mode = parse_permission_mode(mode_raw)?
             config.permission_mode = mode
+        }
+    }
+    if ((patch_cur.opt_field("computer") catch {
+        std.json.Bad { .. } => { return .Err("Field \"computer\" must be a JSON object.") }
+    }) is .Some(comp_c)) {
+        if ((comp_c.opt_bool("enabled") catch {
+            std.json.Bad { .. } => { return .Err("Field \"computer.enabled\" must be a boolean.") }
+        }) is .Some(enabled)) {
+            config.tools.allow_computer_status = enabled
+            config.tools.allow_computer_screenshot = enabled
+            config.tools.allow_computer_list = enabled
+            config.tools.allow_computer_open = enabled
+            config.tools.allow_computer_snapshot = enabled
+            config.tools.allow_computer_act = enabled
+            config.tools.allow_computer_run = enabled
         }
     }
     .Ok(())

@@ -545,6 +545,25 @@ pub fn persist_settings_to_config(
     parsed.max_steps = .Some(state.max_steps)
     parsed.compaction = .Some(state.compaction)
     parsed.memory_derive = .Some(state.memory_derive)
+    let comp_enabled = config.tools.allow_computer_list
+        || config.tools.allow_computer_open
+        || config.tools.allow_computer_snapshot
+        || config.tools.allow_computer_act
+        || config.tools.allow_computer_screenshot
+        || config.tools.allow_computer_status
+    let comp_block = "computer:\n  enabled: ${if (comp_enabled) { "true" } else { "false" }}"
+    let replaced_comp = false
+    let bi: u64 = 0
+    while (bi < parsed.extra_yaml_blocks.len()) {
+        if (parsed.extra_yaml_blocks[bi].trim().starts_with("computer:")) {
+            parsed.extra_yaml_blocks[bi] = comp_block.clone()
+            replaced_comp = true
+        }
+        bi += 1
+    }
+    if (!replaced_comp) {
+        parsed.extra_yaml_blocks.push(comp_block)
+    }
     save_parsed_config(milo_home, parsed)
 }
 
@@ -1819,6 +1838,21 @@ pub fn format_settings_json_full(
     push_tool_item_json(mut out, "browser_act", config.tools.allow_browser_act, false, has_root, false)
     push_tool_item_json(mut out, "computer_status", config.tools.allow_computer_status, false, has_root, false)
     push_tool_item_json(mut out, "computer_screenshot", config.tools.allow_computer_screenshot, false, has_root, false)
+    push_tool_item_json(mut out, "computer_list", config.tools.allow_computer_list, false, has_root, false)
+    push_tool_item_json(mut out, "computer_open", config.tools.allow_computer_open, false, has_root, false)
+    push_tool_item_json(mut out, "computer_snapshot", config.tools.allow_computer_snapshot, false, has_root, false)
+    push_tool_item_json(mut out, "computer_act", config.tools.allow_computer_act, false, has_root, false)
+    push_tool_item_json(mut out, "computer_run", config.tools.allow_computer_run, false, has_root, false)
+    push_tool_item_json(mut out, "task_lists", config.tools.allow_task_lists, false, has_root, false)
+    push_tool_item_json(mut out, "memories", config.tools.allow_memories, false, has_root, false)
+    push_tool_item_json(mut out, "sessions", config.tools.allow_sessions, false, has_root, false)
+    push_tool_item_json(mut out, "search_history", config.tools.allow_search_history, false, has_root, false)
+    push_tool_item_json(mut out, "instructions", config.tools.allow_instructions, false, has_root, false)
+    push_tool_item_json(mut out, "providers", config.tools.allow_providers, false, has_root, false)
+    push_tool_item_json(mut out, "settings", config.tools.allow_settings, false, has_root, false)
+    push_tool_item_json(mut out, "format", config.tools.allow_format, true, has_root, false)
+    push_tool_item_json(mut out, "git_commit", config.tools.allow_git_commit, true, has_root, false)
+    push_tool_item_json(mut out, "routine", config.tools.allow_routine, false, has_root, false)
     push_tool_item_json(mut out, "crew", config.tools.allow_crew, false, has_root, false)
     out.push("]}")
 

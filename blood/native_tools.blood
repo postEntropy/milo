@@ -38,6 +38,21 @@ pub enum NativeToolKind {
     BrowserAct
     ComputerStatus
     ComputerScreenshot
+    ComputerList
+    ComputerOpen
+    ComputerSnapshot
+    ComputerAct
+    ComputerRun
+    TaskLists
+    Memories
+    Sessions
+    SearchHistory
+    Instructions
+    Providers
+    Settings
+    Format
+    GitCommit
+    Routine
     Crew
     Mcp
 }
@@ -80,6 +95,21 @@ pub struct NativeToolConfig {
     allow_browser_act: bool
     allow_computer_status: bool
     allow_computer_screenshot: bool
+    allow_computer_list: bool
+    allow_computer_open: bool
+    allow_computer_snapshot: bool
+    allow_computer_act: bool
+    allow_computer_run: bool
+    allow_task_lists: bool
+    allow_memories: bool
+    allow_sessions: bool
+    allow_search_history: bool
+    allow_instructions: bool
+    allow_providers: bool
+    allow_settings: bool
+    allow_format: bool
+    allow_git_commit: bool
+    allow_routine: bool
     allow_crew: bool
     sandbox_mode: SandboxMode
     milo_home: str
@@ -122,6 +152,21 @@ pub fn empty_native_tool_config() -> NativeToolConfig {
         allow_browser_act: false,
         allow_computer_status: false,
         allow_computer_screenshot: false,
+        allow_computer_list: false,
+        allow_computer_open: false,
+        allow_computer_snapshot: false,
+        allow_computer_act: false,
+        allow_computer_run: false,
+        allow_task_lists: false,
+        allow_memories: false,
+        allow_sessions: false,
+        allow_search_history: false,
+        allow_instructions: false,
+        allow_providers: false,
+        allow_settings: false,
+        allow_format: false,
+        allow_git_commit: false,
+        allow_routine: false,
         allow_crew: false,
         sandbox_mode: .Off,
         milo_home: "",
@@ -243,12 +288,39 @@ pub fn active_native_tool_specs(cfg: NativeToolConfig) -> Vec<NativeToolSpec> {
         cfg.allow_browser_open,
         cfg.allow_browser_snapshot,
         cfg.allow_browser_act,
-        cfg.allow_computer_status,
-        cfg.allow_computer_screenshot,
+        false,
+        false,
         cfg.allow_crew,
     )
     for bc in bc_specs {
         specs.push(bc.clone())
+    }
+    let comp_specs = computer_tool_specs(
+        cfg.allow_computer_status,
+        cfg.allow_computer_screenshot,
+        cfg.allow_computer_list,
+        cfg.allow_computer_open,
+        cfg.allow_computer_snapshot,
+        cfg.allow_computer_act,
+        cfg.allow_computer_run,
+    )
+    for cs in comp_specs {
+        specs.push(cs.clone())
+    }
+    let p1_specs = p1_tool_specs(
+        cfg.allow_task_lists,
+        cfg.allow_memories,
+        cfg.allow_sessions,
+        cfg.allow_search_history,
+        cfg.allow_instructions,
+        cfg.allow_providers,
+        cfg.allow_settings,
+        cfg.allow_format,
+        cfg.allow_git_commit,
+        cfg.allow_routine,
+    )
+    for ps in p1_specs {
+        specs.push(ps.clone())
     }
     specs
 }
@@ -348,6 +420,21 @@ pub fn resolve_native_tool_config(
     let allow_browser_act = false
     let allow_computer_status = false
     let allow_computer_screenshot = false
+    let allow_computer_list = false
+    let allow_computer_open = false
+    let allow_computer_snapshot = false
+    let allow_computer_act = false
+    let allow_computer_run = false
+    let allow_task_lists = false
+    let allow_memories = false
+    let allow_sessions = false
+    let allow_search_history = false
+    let allow_instructions = false
+    let allow_providers = false
+    let allow_settings = false
+    let allow_format = false
+    let allow_git_commit = false
+    let allow_routine = false
     let allow_crew = false
     let entries = raw_tools.split(",")
     for raw_entry in entries {
@@ -413,6 +500,36 @@ pub fn resolve_native_tool_config(
             allow_computer_status = true
         } else if (name == "computer_screenshot") {
             allow_computer_screenshot = true
+        } else if (name == "computer_list") {
+            allow_computer_list = true
+        } else if (name == "computer_open") {
+            allow_computer_open = true
+        } else if (name == "computer_snapshot") {
+            allow_computer_snapshot = true
+        } else if (name == "computer_act") {
+            allow_computer_act = true
+        } else if (name == "computer_run") {
+            allow_computer_run = true
+        } else if (name == "task_lists") {
+            allow_task_lists = true
+        } else if (name == "memories") {
+            allow_memories = true
+        } else if (name == "sessions") {
+            allow_sessions = true
+        } else if (name == "search_history") {
+            allow_search_history = true
+        } else if (name == "instructions") {
+            allow_instructions = true
+        } else if (name == "providers") {
+            allow_providers = true
+        } else if (name == "settings") {
+            allow_settings = true
+        } else if (name == "format") {
+            allow_format = true
+        } else if (name == "git_commit") {
+            allow_git_commit = true
+        } else if (name == "routine") {
+            allow_routine = true
         } else if (name == "crew") {
             allow_crew = true
         } else if (name == "browser") {
@@ -423,6 +540,11 @@ pub fn resolve_native_tool_config(
         } else if (name == "computer") {
             allow_computer_status = true
             allow_computer_screenshot = true
+            allow_computer_list = true
+            allow_computer_open = true
+            allow_computer_snapshot = true
+            allow_computer_act = true
+            allow_computer_run = true
         } else if (name == "google") {
             allow_gmail_search = true
             allow_gmail_read = true
@@ -449,6 +571,11 @@ pub fn resolve_native_tool_config(
             allow_browser_status = true
             allow_browser_snapshot = true
             allow_computer_status = true
+            allow_computer_list = true
+            allow_search_history = true
+            allow_instructions = true
+            allow_providers = true
+            allow_settings = true
         } else if (name == "all") {
             allow_read_file = true
             allow_list_dir = true
@@ -479,15 +606,30 @@ pub fn resolve_native_tool_config(
             allow_browser_act = true
             allow_computer_status = true
             allow_computer_screenshot = true
+            allow_computer_list = true
+            allow_computer_open = true
+            allow_computer_snapshot = true
+            allow_computer_act = true
+            allow_computer_run = true
+            allow_task_lists = true
+            allow_memories = true
+            allow_sessions = true
+            allow_search_history = true
+            allow_instructions = true
+            allow_providers = true
+            allow_settings = true
+            allow_format = true
+            allow_git_commit = true
+            allow_routine = true
             allow_crew = true
         } else {
-            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, google, browser_status, browser_open, browser_snapshot, browser_act, browser, computer_status, computer_screenshot, computer, crew, readonly, all.")
+            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, google, browser_status, browser_open, browser_snapshot, browser_act, browser, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, computer, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, crew, readonly, all.")
         }
     }
 
     let allow_any_google = allow_gmail_search || allow_gmail_read || allow_gmail_modify || allow_gmail_draft || allow_gmail_send || allow_mail_labels || allow_drive_search || allow_drive_read
-    let allow_any_browser_crew = allow_browser_status || allow_browser_open || allow_browser_snapshot || allow_browser_act || allow_computer_status || allow_computer_screenshot || allow_crew
-    let needs_fs_root = allow_read_file || allow_list_dir || allow_glob || allow_grep || allow_git || allow_write_file || allow_edit_file || allow_apply_patch || allow_shell_command || allow_view_image
+    let allow_any_browser_crew = allow_browser_status || allow_browser_open || allow_browser_snapshot || allow_browser_act || allow_computer_status || allow_computer_screenshot || allow_computer_list || allow_computer_open || allow_computer_snapshot || allow_computer_act || allow_computer_run || allow_task_lists || allow_memories || allow_sessions || allow_search_history || allow_instructions || allow_providers || allow_settings || allow_routine || allow_crew
+    let needs_fs_root = allow_read_file || allow_list_dir || allow_glob || allow_grep || allow_git || allow_write_file || allow_edit_file || allow_apply_patch || allow_shell_command || allow_view_image || allow_format || allow_git_commit
     if (!needs_fs_root && !allow_memory && !allow_fetch_url && !allow_web_search && !allow_read_skill && !allow_todo && !allow_any_google && !allow_any_browser_crew) {
         return .Ok(empty_native_tool_config())
     }
@@ -523,6 +665,21 @@ pub fn resolve_native_tool_config(
             allow_browser_act,
             allow_computer_status,
             allow_computer_screenshot,
+            allow_computer_list,
+            allow_computer_open,
+            allow_computer_snapshot,
+            allow_computer_act,
+            allow_computer_run,
+            allow_task_lists,
+            allow_memories,
+            allow_sessions,
+            allow_search_history,
+            allow_instructions,
+            allow_providers,
+            allow_settings,
+            allow_format,
+            allow_git_commit,
+            allow_routine,
             allow_crew,
             sandbox_mode: .Off,
             milo_home: "",
@@ -616,6 +773,21 @@ pub fn resolve_native_tool_config(
         allow_browser_act,
         allow_computer_status,
         allow_computer_screenshot,
+        allow_computer_list,
+        allow_computer_open,
+        allow_computer_snapshot,
+        allow_computer_act,
+        allow_computer_run,
+        allow_task_lists,
+        allow_memories,
+        allow_sessions,
+        allow_search_history,
+        allow_instructions,
+        allow_providers,
+        allow_settings,
+        allow_format,
+        allow_git_commit,
+        allow_routine,
         allow_crew,
         sandbox_mode: .Off,
         milo_home: "",
@@ -1153,6 +1325,36 @@ pub fn check_native_tool_enabled(cfg: NativeToolConfig, name: str) -> Option<str
         if (!cfg.allow_computer_status) { .Some("Tool \"computer_status\" is not authorized.") } else { .None }
     } else if (name == "computer_screenshot") {
         if (!cfg.allow_computer_screenshot) { .Some("Tool \"computer_screenshot\" is not authorized.") } else { .None }
+    } else if (name == "computer_list") {
+        if (!cfg.allow_computer_list) { .Some("Tool \"computer_list\" is not authorized.") } else { .None }
+    } else if (name == "computer_open") {
+        if (!cfg.allow_computer_open) { .Some("Tool \"computer_open\" is not authorized.") } else { .None }
+    } else if (name == "computer_snapshot") {
+        if (!cfg.allow_computer_snapshot) { .Some("Tool \"computer_snapshot\" is not authorized.") } else { .None }
+    } else if (name == "computer_act") {
+        if (!cfg.allow_computer_act) { .Some("Tool \"computer_act\" is not authorized.") } else { .None }
+    } else if (name == "computer_run") {
+        if (!cfg.allow_computer_run) { .Some("Tool \"computer_run\" is not authorized.") } else { .None }
+    } else if (name == "task_lists") {
+        if (!cfg.allow_task_lists) { .Some("Tool \"task_lists\" is not authorized.") } else { .None }
+    } else if (name == "memories") {
+        if (!cfg.allow_memories) { .Some("Tool \"memories\" is not authorized.") } else { .None }
+    } else if (name == "sessions") {
+        if (!cfg.allow_sessions) { .Some("Tool \"sessions\" is not authorized.") } else { .None }
+    } else if (name == "search_history") {
+        if (!cfg.allow_search_history) { .Some("Tool \"search_history\" is not authorized.") } else { .None }
+    } else if (name == "instructions") {
+        if (!cfg.allow_instructions) { .Some("Tool \"instructions\" is not authorized.") } else { .None }
+    } else if (name == "providers") {
+        if (!cfg.allow_providers) { .Some("Tool \"providers\" is not authorized.") } else { .None }
+    } else if (name == "settings") {
+        if (!cfg.allow_settings) { .Some("Tool \"settings\" is not authorized.") } else { .None }
+    } else if (name == "format") {
+        if (!cfg.allow_format) { .Some("Tool \"format\" is not authorized.") } else { .None }
+    } else if (name == "git_commit") {
+        if (!cfg.allow_git_commit) { .Some("Tool \"git_commit\" is not authorized.") } else { .None }
+    } else if (name == "routine") {
+        if (!cfg.allow_routine) { .Some("Tool \"routine\" is not authorized.") } else { .None }
     } else if (name == "crew") {
         if (!cfg.allow_crew) { .Some("Tool \"crew\" is not authorized.") } else { .None }
     } else {
@@ -1342,6 +1544,81 @@ pub fn execute_native_tool(
             return ToolExecutionResult { content: "Tool \"computer_screenshot\" is not authorized.", is_error: true }
         }
         exec_computer_screenshot(cfg.milo_home, wall_now_ms())
+    } else if (name == "computer_list") {
+        if (!cfg.allow_computer_list) {
+            return ToolExecutionResult { content: "Tool \"computer_list\" is not authorized.", is_error: true }
+        }
+        exec_computer_list(raw_args)
+    } else if (name == "computer_open") {
+        if (!cfg.allow_computer_open) {
+            return ToolExecutionResult { content: "Tool \"computer_open\" is not authorized.", is_error: true }
+        }
+        exec_computer_open(cfg.milo_home, raw_args, wall_now_ms())
+    } else if (name == "computer_snapshot") {
+        if (!cfg.allow_computer_snapshot) {
+            return ToolExecutionResult { content: "Tool \"computer_snapshot\" is not authorized.", is_error: true }
+        }
+        exec_computer_snapshot(cfg.milo_home, raw_args, wall_now_ms())
+    } else if (name == "computer_act") {
+        if (!cfg.allow_computer_act) {
+            return ToolExecutionResult { content: "Tool \"computer_act\" is not authorized.", is_error: true }
+        }
+        exec_computer_act(cfg.milo_home, raw_args, wall_now_ms())
+    } else if (name == "computer_run") {
+        if (!cfg.allow_computer_run) {
+            return ToolExecutionResult { content: "Tool \"computer_run\" is not authorized.", is_error: true }
+        }
+        exec_computer_run(cfg.milo_home, raw_args, wall_now_ms())
+    } else if (name == "task_lists") {
+        if (!cfg.allow_task_lists) {
+            return ToolExecutionResult { content: "Tool \"task_lists\" is not authorized.", is_error: true }
+        }
+        exec_task_lists_tool(cfg.milo_home, raw_args, wall_now_ms())
+    } else if (name == "memories") {
+        if (!cfg.allow_memories) {
+            return ToolExecutionResult { content: "Tool \"memories\" is not authorized.", is_error: true }
+        }
+        exec_memories_tool(cfg.milo_home, raw_args, wall_now_ms())
+    } else if (name == "sessions") {
+        if (!cfg.allow_sessions) {
+            return ToolExecutionResult { content: "Tool \"sessions\" is not authorized.", is_error: true }
+        }
+        exec_sessions_tool(cfg.milo_home, raw_args, wall_now_ms())
+    } else if (name == "search_history") {
+        if (!cfg.allow_search_history) {
+            return ToolExecutionResult { content: "Tool \"search_history\" is not authorized.", is_error: true }
+        }
+        exec_search_history_tool(cfg.milo_home, raw_args)
+    } else if (name == "instructions") {
+        if (!cfg.allow_instructions) {
+            return ToolExecutionResult { content: "Tool \"instructions\" is not authorized.", is_error: true }
+        }
+        exec_instructions_tool(cfg.milo_home, cfg.root, raw_args)
+    } else if (name == "providers") {
+        if (!cfg.allow_providers) {
+            return ToolExecutionResult { content: "Tool \"providers\" is not authorized.", is_error: true }
+        }
+        exec_providers_tool(cfg.milo_home)
+    } else if (name == "settings") {
+        if (!cfg.allow_settings) {
+            return ToolExecutionResult { content: "Tool \"settings\" is not authorized.", is_error: true }
+        }
+        exec_settings_tool(cfg)
+    } else if (name == "format") {
+        if (!cfg.allow_format) {
+            return ToolExecutionResult { content: "Tool \"format\" is not authorized.", is_error: true }
+        }
+        exec_format_tool(cfg.root, raw_args)
+    } else if (name == "git_commit") {
+        if (!cfg.allow_git_commit) {
+            return ToolExecutionResult { content: "Tool \"git_commit\" is not authorized.", is_error: true }
+        }
+        exec_git_commit_tool(cfg.root, raw_args)
+    } else if (name == "routine") {
+        if (!cfg.allow_routine) {
+            return ToolExecutionResult { content: "Tool \"routine\" is not authorized.", is_error: true }
+        }
+        exec_routine_tool(cfg.milo_home, raw_args, wall_now_ms())
     } else if (name == "crew") {
         if (!cfg.allow_crew) {
             return ToolExecutionResult { content: "Tool \"crew\" is not authorized.", is_error: true }
