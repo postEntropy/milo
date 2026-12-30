@@ -265,3 +265,51 @@ test "mail_labels requires modify grant for mutating actions while list stays re
         assert create_ok.content.contains("News")
     }
 }
+
+test "google account argument resolution respects named accounts and defaults to default" {
+    assert google_arg_account_name("{}") == "default"
+    assert google_arg_account_name("{\"query\":\"is:unread\"}") == "default"
+    assert google_arg_account_name("{\"account\":\"\"}") == "default"
+    assert google_arg_account_name("{\"account\":\"   \"}") == "default"
+    assert google_arg_account_name("{\"account\":\"work\"}") == "work"
+    assert google_arg_account_name("{\"account\":\" personal \"}") == "personal"
+
+    provide { std.sys.MemFs } {
+        let home = "/milo-google-multi-acct-test"
+        std.sys.Fs.make_dir_all(home) catch { std.sys.IoError { .. } => { assert false } }
+        let auth_work = "{\"google\":{\"email\":\"me@example.com\",\"access\":\"modify\",\"accessToken\":\"t\",\"refreshToken\":\"r\"}}"
+        std.sys.write_text("${home}/auth.json", auth_work) catch { std.sys.IoError { .. } => { assert false } }
+        let missing_work = exec_mail_labels(home, "{\"action\":\"create\",\"name\":\"Work\",\"color\":\"sky\",\"account\":\"work\"}")
+        assert missing_work.is_error
+        assert missing_work.content.contains("modify")
+    }
+}
+
+test "routine_tool_config preserves authorized google tools when explicitly allowed" {
+    provide { std.sys.MemFs } {
+        let .Ok(base) = resolve_native_tool_config(.Some("google"), .None) else { assert false }
+        let allow: Vec<str> = ["gmail_search", "gmail_read", "mail_labels", "drive_search", "drive_read"]
+        let scoped = routine_tool_config(base, allow.view_of())
+        assert scoped.allow_gmail_search
+        assert scoped.allow_gmail_read
+        assert scoped.allow_mail_labels
+        assert scoped.allow_drive_search
+        assert scoped.allow_drive_read
+        assert !scoped.allow_gmail_modify
+        assert !scoped.allow_gmail_draft
+        assert !scoped.allow_gmail_send
+
+        let limited = empty_native_tool_config()
+        limited.allow_gmail_search = true
+        let allow_all: Vec<str> = ["gmail_search", "gmail_read", "gmail_modify", "gmail_draft", "gmail_send", "mail_labels", "drive_search", "drive_read"]
+        let capped = routine_tool_config(limited, allow_all.view_of())
+        assert capped.allow_gmail_search
+        assert !capped.allow_gmail_read
+        assert !capped.allow_gmail_modify
+        assert !capped.allow_gmail_draft
+        assert !capped.allow_gmail_send
+        assert !capped.allow_mail_labels
+        assert !capped.allow_drive_search
+        assert !capped.allow_drive_read
+    }
+}
