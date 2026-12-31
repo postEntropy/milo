@@ -25,7 +25,12 @@ pub struct WsFrame {
 pub enum WsClientFrame {
     Hello { version: i64, chat_id: Option<str> }
     Send { text: str, request_id: Option<str>, upload_ids: Vec<str>, intent: Option<str> }
-    Control { action: str, id: Option<str> }
+    Control { action: str, id: Option<str>, plan: Option<bool> }
+    JobKill { id: str }
+    Action { action_id: str, message_id: Option<str> }
+    PanelInput { browser_profile: Option<str> }
+    PanelActivate { key: str }
+    PanelClose { key: str }
     Command { text: str, request_id: Option<str> }
     Cancel
     NewSession { id: Option<str> }
@@ -827,6 +832,33 @@ pub fn ws_permission_result_json(perm_id: str, allowed: bool) -> str {
 }
 
 const WS_TOOL_RESULT_LIMIT: u64 = 4000
+const WS_PLAN_APPROVAL: str = "The plan is approved. Execute it."
+
+pub fn ws_plan_frame_json(plan: bool) -> str {
+    "{\"type\":\"plan\",\"plan\":${if (plan) { "true" } else { "false" }}}"
+}
+
+pub fn ws_sessions_changed_json() -> str {
+    "{\"type\":\"sessions-changed\"}"
+}
+
+pub fn ws_commands_catalog_json() -> str {
+    "[{\"name\":\"new\",\"hint\":\"start a new session\"},{\"name\":\"sessions\",\"hint\":\"list saved sessions\"}]"
+}
+
+fn ws_broadcast_text(primary_fd: i32, siblings: [WsClient], text: str) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (primary_fd >= 0) {
+        let _ = ws_raw_send_text(primary_fd, text)
+    }
+    let i: u64 = 0
+    while (i < siblings.len()) {
+        let sfd = siblings[i].raw_fd
+        if (sfd >= 0 && sfd != primary_fd) {
+            let _ = ws_raw_send_text(sfd, text)
+        }
+        i += 1
+    }
+}
 
 fn ws_find_tool_result(messages: [ChatMessage], assistant_idx: u64, call_id: str) -> Option<ToolResult> {
     if (call_id.is_empty()) {
@@ -907,7 +939,8 @@ fn ws_flush_assistant_parts(mut out: Vec<str>, mut pending_parts: Vec<str>) {
 /// Converts persisted Session messages into wire TranscriptMessage JSON objects,
 /// pairing assistant tool calls with subsequent tool results and grouping
 /// consecutive assistant steps into a single turn (matching src/gateways/web/transcript.ts).
-pub fn ws_wire_messages_list(messages: [ChatMessage]) -> Vec<str> {
+/// Emits persisted `reasoning` parts before text and tool parts inside each assistant step.
+pub fn ws_wire_messages_list_with_reasoning(messages: [ChatMessage], reasoning_map: Map<u64, str>) -> Vec<str> {
     let out: Vec<str> = []
     let pending_parts: Vec<str> = []
     let i: u64 = 0
@@ -919,6 +952,10 @@ pub fn ws_wire_messages_list(messages: [ChatMessage]) -> Vec<str> {
                 out.push("{\"role\":\"user\",\"parts\":[{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}]}")
             }
         } else if (msg.role == "assistant") {
+            let reasoning = (reasoning_map.get(i) ?? "").clone()
+            if (!reasoning.is_empty()) {
+                pending_parts.push("{\"kind\":\"reasoning\",\"text\":${std.json.encode(reasoning)}}")
+            }
             if (!msg.content.is_empty()) {
                 pending_parts.push("{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}")
             }
@@ -937,8 +974,16 @@ pub fn ws_wire_messages_list(messages: [ChatMessage]) -> Vec<str> {
     out
 }
 
-fn ws_wire_messages_json(messages: [ChatMessage]) -> str {
-    let items = ws_wire_messages_list(messages)
+pub fn ws_wire_messages_list(messages: [ChatMessage]) -> Vec<str> {
+    ws_wire_messages_list_with_reasoning(messages, Map.new<u64, str>())
+}
+
+pub fn ws_session_wire_messages_list(session: NativeSession) -> Vec<str> {
+    let rmap = session_reasoning_map(session)
+    ws_wire_messages_list_with_reasoning(session.messages.view_of(), rmap)
+}
+
+fn ws_encode_wire_messages_array(items: [str]) -> str {
     let out = "["
     let i: u64 = 0
     while (i < items.len()) {
@@ -952,7 +997,7 @@ fn ws_wire_messages_json(messages: [ChatMessage]) -> str {
     out
 }
 
-fn ws_ready_prefix_json(session_id: str, config: NativeConfig) -> str {
+fn ws_ready_prefix_json(session: NativeSession, config: NativeConfig) -> str {
     let pid = if (config.provider_id.trim().is_empty()) {
         provider_name(config.provider)
     } else {
@@ -966,12 +1011,14 @@ fn ws_ready_prefix_json(session_id: str, config: NativeConfig) -> str {
         .Some(eff) if !eff.trim().is_empty() => ",\"effort\":${std.json.encode(eff)}"
         _ => ""
     }
-    "{\"type\":\"ready\",\"version\":${WS_PROTOCOL_VERSION},\"runtime\":\"blood\",\"sessionId\":${std.json.encode(session_id)},\"thinking\":\"collapsed\",\"provider\":${std.json.encode(pid)},\"providerName\":${std.json.encode(pname)},\"model\":${std.json.encode(config.model)}${effort_part}"
+    let plan_flag = if (session_plan_mode(session)) { "true" } else { "false" }
+    "{\"type\":\"ready\",\"version\":${WS_PROTOCOL_VERSION},\"runtime\":\"blood\",\"sessionId\":${std.json.encode(session.id)},\"thinking\":\"collapsed\",\"plan\":${plan_flag},\"provider\":${std.json.encode(pid)},\"providerName\":${std.json.encode(pname)},\"model\":${std.json.encode(config.model)}${effort_part},\"jobs\":[],\"commands\":${ws_commands_catalog_json()}"
 }
 
 pub fn ws_ready_frame_json(session: NativeSession, config: NativeConfig) -> str {
-    let msgs_json = ws_wire_messages_json(session.messages.view_of())
-    "${ws_ready_prefix_json(session.id, config)},\"messages\":${msgs_json}}"
+    let items = ws_session_wire_messages_list(session)
+    let msgs_json = ws_encode_wire_messages_array(items.view_of())
+    "${ws_ready_prefix_json(session, config)},\"messages\":${msgs_json}}"
 }
 
 pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: u64) -> Vec<str> {
@@ -979,8 +1026,8 @@ pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: 
     if (full.len() <= max_bytes) {
         return [full]
     }
-    let encoded_msgs = ws_wire_messages_list(session.messages.view_of())
-    let prefix = "${ws_ready_prefix_json(session.id, config)},\"continues\":true,\"messages\":["
+    let encoded_msgs = ws_session_wire_messages_list(session)
+    let prefix = "${ws_ready_prefix_json(session, config)},\"continues\":true,\"messages\":["
     let history_prefix = "{\"type\":\"history\",\"messages\":["
     let out: Vec<str> = []
     let idx: u64 = 0
@@ -1123,7 +1170,81 @@ pub fn ws_parse_client_frame(raw_text: str) -> Result<WsClientFrame, str> {
         let id = cursor.opt_str("id") catch {
             std.json.Bad { .. } => { return .Err("Invalid \"id\" field.") }
         }
-        return .Ok(.Control { action, id })
+        let plan = cursor.opt_bool("plan") catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"plan\" field.") }
+        }
+        if (action == "plan" && !(plan is .Some(_))) {
+            return .Err("Missing or invalid \"plan\" boolean for plan control.")
+        }
+        return .Ok(.Control { action, id, plan })
+    }
+    if (ftype == "job-kill") {
+        let id = match (cursor.opt_str("id") catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"id\" field.") }
+        }) {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone()
+            _ => { return .Err("Missing \"id\" field.") }
+        }
+        return .Ok(.JobKill { id })
+    }
+    if (ftype == "action") {
+        let action_id = match (cursor.opt_str("actionId") catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"actionId\" field.") }
+        }) {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone()
+            _ => { return .Err("Missing \"actionId\" field.") }
+        }
+        let message_id = cursor.opt_str("messageId") catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"messageId\" field.") }
+        }
+        return .Ok(.Action { action_id, message_id })
+    }
+    if (ftype == "panel-input") {
+        let browser_profile = cursor.opt_str("browserProfile") catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"browserProfile\" field.") }
+        }
+        let input_opt = cursor.opt_field("input") catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"input\" field.") }
+        }
+        let input_cursor = match (input_opt) {
+            .Some(c) => c
+            .None => { return .Err("Missing \"input\" field.") }
+        }
+        let input_kind_val = input_cursor.kind() catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"input\" field.") }
+        }
+        match (input_kind_val) {
+            .Object => {}
+            _ => { return .Err("\"input\" must be a JSON object.") }
+        }
+        let kind_name = match (input_cursor.opt_str("kind") catch {
+            std.json.Bad { .. } => { return .Err("Invalid panel input \"kind\" field.") }
+        }) {
+            .Some(k) => k
+            .None => { return .Err("Missing panel input \"kind\" field.") }
+        }
+        if (kind_name != "click" && kind_name != "move" && kind_name != "scroll" && kind_name != "key" && kind_name != "type") {
+            return .Err("Unsupported panel input kind: ${kind_name}.")
+        }
+        return .Ok(.PanelInput { browser_profile })
+    }
+    if (ftype == "panel-activate") {
+        let key = match (cursor.opt_str("key") catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"key\" field.") }
+        }) {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone()
+            _ => { return .Err("Missing \"key\" field.") }
+        }
+        return .Ok(.PanelActivate { key })
+    }
+    if (ftype == "panel-close") {
+        let key = match (cursor.opt_str("key") catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"key\" field.") }
+        }) {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone()
+            _ => { return .Err("Missing \"key\" field.") }
+        }
+        return .Ok(.PanelClose { key })
     }
     if (ftype == "command") {
         let text = match (cursor.opt_str("text") catch {
@@ -1445,7 +1566,7 @@ fn ws_wait_for_approval(
                         let _ = ws_send_text(fd, ws_permission_result_json(perm_id, false))
                         return ("cancel", false)
                     }
-                    .Ok(.Control { action, id }) => {
+                    .Ok(.Control { action, id, .. }) => {
                         if (id is .Some(resp_id)) {
                             let trimmed_id = resp_id.trim()
                             if (!trimmed_id.is_empty() && trimmed_id != perm_id) {
@@ -1553,11 +1674,16 @@ fn ws_persist_partial_reply(
     mut session: NativeSession,
     mut history: Vec<ChatMessage>,
     reply_text: str,
+    reasoning_text: str,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if (reply_text.is_empty()) {
+    if (reply_text.is_empty() && reasoning_text.is_empty()) {
         return
     }
+    let msg_idx = history.len()
     history.push(assistant_message(reply_text, []))
+    if (!reasoning_text.is_empty()) {
+        session_set_message_reasoning(mut session, msg_idx, reasoning_text)
+    }
     match (save_active_session(config.sessions_dir, session, history.view_of())) {
         .Ok(saved) => { session = saved }
         .Err(msg) => {
@@ -1628,7 +1754,7 @@ fn ws_run_agent_turn(
         let body = append_ephemeral_images_to_body(live_config, base_body, pending_images.view_of())
         pending_images = []
         let endpoint = provider_endpoint(live_config)
-        let round: RoundOutcome = match (parse_http_url(endpoint)) {
+        let (round, round_reasoning): (RoundOutcome, str) = match (parse_http_url(endpoint)) {
             .Ok(url) if native_http_supports_scheme(url.is_https) => {
                 let stream = match (native_http_open_stream(
                     move pool,
@@ -1651,6 +1777,7 @@ fn ws_run_agent_turn(
                 let decoder = new_body_http_sse_decoder()
                 let pstate = new_provider_stream_state()
                 let reply_buf = ""
+                let reasoning_buf = ""
                 let tool_calls: Vec<ToolCall> = []
                 let cancelled = false
                 let disconnected = false
@@ -1692,6 +1819,7 @@ fn ws_run_agent_turn(
                                         for ev in evs {
                                             match (ev) {
                                                 .ReasoningDelta { delta } => {
+                                                    reasoning_buf.push(delta)
                                                     if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })))) {
                                                         cancelled = true
                                                         disconnected = true
@@ -1738,6 +1866,7 @@ fn ws_run_agent_turn(
                                     for ev in evs {
                                         match (ev) {
                                             .ReasoningDelta { delta } => {
+                                                reasoning_buf.push(delta)
                                                 if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })))) {
                                                     cancelled = true
                                                     disconnected = true
@@ -1779,7 +1908,7 @@ fn ws_run_agent_turn(
                 }
 
                 if (cancelled) {
-                    ws_persist_partial_reply(config, mut session, mut history, reply_buf)
+                    ws_persist_partial_reply(config, mut session, mut history, reply_buf, reasoning_buf)
                     if (!disconnected) {
                         let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
                         let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
@@ -1787,9 +1916,9 @@ fn ws_run_agent_turn(
                     return (session, pool, mcp_reg, disconnected)
                 }
                 if (transport_failed) {
-                    failed_round_outcome(transport_err, wrote_any_text || pstate.wrote_text)
+                    (failed_round_outcome(transport_err, wrote_any_text || pstate.wrote_text), reasoning_buf)
                 } else {
-                    finalize_native_http_outcome(final_status_code, decoder, mut pstate, reply_buf, mut tool_calls, wrote_any_text)
+                    (finalize_native_http_outcome(final_status_code, decoder, mut pstate, reply_buf, mut tool_calls, wrote_any_text), reasoning_buf)
                 }
             }
             _ => {
@@ -1798,21 +1927,21 @@ fn ws_run_agent_turn(
                         if (!r.reply_text.is_empty()) {
                             let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: r.reply_text.clone() })))
                         }
-                        r
+                        (r, "")
                     }
-                    .Err(msg) => failed_round_outcome(msg, false)
+                    .Err(msg) => (failed_round_outcome(msg, false), "")
                 }
             }
         }
 
         if (round.status is .Cancelled) {
-            ws_persist_partial_reply(config, mut session, mut history, round.reply_text)
+            ws_persist_partial_reply(config, mut session, mut history, round.reply_text, round_reasoning)
             let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
             let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
             return (session, pool, mcp_reg, false)
         }
         if (round.status is .Failed) {
-            ws_persist_partial_reply(config, mut session, mut history, round.reply_text)
+            ws_persist_partial_reply(config, mut session, mut history, round.reply_text, round_reasoning)
             let err = if (round.error_message.is_empty()) { "Agent turn failed." } else { round.error_message }
             let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: err })))
             let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
@@ -1820,8 +1949,12 @@ fn ws_run_agent_turn(
         }
 
         if (round.status is .Incomplete || round.tool_calls.len() == 0) {
-            if (!round.reply_text.is_empty()) {
+            if (!round.reply_text.is_empty() || !round_reasoning.is_empty()) {
+                let msg_idx = history.len()
                 history.push(assistant_message(round.reply_text, []))
+                if (!round_reasoning.is_empty()) {
+                    session_set_message_reasoning(mut session, msg_idx, round_reasoning)
+                }
             }
             match (save_active_session(config.sessions_dir, session, history.view_of())) {
                 .Ok(saved) => { session = saved }
@@ -1851,7 +1984,11 @@ fn ws_run_agent_turn(
         }
 
         let calls = normalize_tool_calls(round.tool_calls.view_of())
+        let msg_idx = history.len()
         history.push(assistant_message(round.reply_text, calls.clone()))
+        if (!round_reasoning.is_empty()) {
+            session_set_message_reasoning(mut session, msg_idx, round_reasoning)
+        }
         let results_idx = history.len()
         history.push(tool_message([]))
         match (save_active_session(config.sessions_dir, session, history.view_of())) {
@@ -2221,6 +2358,134 @@ fn ws_poll_and_drain_client(mut client: WsClient) -> Result<Vec<WsFrame>, str> n
     .Ok(ready)
 }
 
+fn ws_execute_prompt_turn(
+    config: NativeConfig,
+    move http_pool: NativeHttpPool,
+    mut mem_store: MemoryStore,
+    mem_path: str,
+    move mcp_reg: McpRegistry,
+    mut session_perms: Map<str, PermissionStore>,
+    mut bridge_session: BrowserBridgeSession,
+    mut client: WsClient,
+    trimmed: str,
+    request_id: Option<str>,
+    upload_ids: Vec<str>,
+    mut siblings: Vec<WsClient>,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> (bool, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    let pool = move http_pool
+    let reg = move mcp_reg
+    let rid = match (request_id) {
+        .Some(r) => r
+        .None => ""
+    }
+    if (trimmed.is_empty() && upload_ids.len() == 0) {
+        let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, "Message text must not be empty."))
+        return (true, pool, reg, false)
+    }
+    let sess = match (client.active_session) {
+        .Some(s) => s.clone()
+        .None => {
+            match (ws_resolve_or_create_session(config.sessions_dir, .None)) {
+                .Ok(s) => s
+                .Err(msg) => {
+                    let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, msg))
+                    return (true, pool, reg, false)
+                }
+            }
+        }
+    }
+    let eff_home = if (!config.milo_home.trim().is_empty()) { config.milo_home.clone() } else { config.tools.milo_home.clone() }
+    let prepared = match (ws_prepare_uploads(eff_home, trimmed, upload_ids.view_of())) {
+        .Ok(value) => value
+        .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, false) }
+    }
+    if (prepared.ids.len() > 0) {
+        sess = match (session_load(config.sessions_dir, sess.id)) {
+            .Ok(value) => value
+            .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, false) }
+        }
+        let allowed = match (session_upload_ids(sess)) {
+            .Ok(value) => value
+            .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, false) }
+        }
+        for id in prepared.ids {
+            if (!allowed.contains(id)) { allowed.push(id.clone()) }
+        }
+        set_session_upload_ids(mut sess, allowed.view_of())
+        sess = match (session_save(config.sessions_dir, sess)) {
+            .Ok(value) => value
+            .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, false) }
+        }
+    }
+    if (!rid.is_empty()) {
+        if (!ws_raw_send_text(client.raw_fd, ws_send_result_ok_json(rid, false))) {
+            return (false, pool, reg, false)
+        }
+    }
+    client.turn_seq += 1
+    let turn_id = "turn-${client.turn_seq}"
+    if (!ws_raw_send_text(client.raw_fd, ws_turn_start_json(turn_id, trimmed, request_id))) {
+        return (false, pool, reg, false)
+    }
+    let _ = ws_raw_send_text(client.raw_fd, ws_state_frame_json(true, 0))
+    ws_broadcast_text(client.raw_fd, siblings.view_of(), ws_sessions_changed_json())
+    let perm_store = get_session_perm_store(session_perms, sess.id)
+    let client_fd = std.os.from_raw(client.raw_fd)
+    let (next_sess, next_pool, next_reg, disconnected) = ws_run_agent_turn(
+        config,
+        move sess,
+        trimmed,
+        turn_id,
+        move pool,
+        mut mem_store,
+        mem_path,
+        move reg,
+        mut perm_store,
+        mut bridge_session,
+        client_fd,
+        mut client.rx_buf,
+        mut siblings,
+        sig_watcher,
+        mut shutdown_requested,
+        prepared.prompt,
+        prepared.images,
+    )
+    let _ = std.os.into_raw(move client_fd)
+    if (!disconnected) {
+        let _ = ws_raw_send_text(client.raw_fd, ws_state_frame_json(false, 0))
+    }
+    ws_broadcast_text(if (disconnected) { -1 } else { client.raw_fd }, siblings.view_of(), ws_sessions_changed_json())
+    session_perms.insert(next_sess.id.clone(), perm_store)
+    client.active_session = .Some(next_sess)
+    pool = next_pool
+    reg = next_reg
+    if (disconnected) {
+        return (false, pool, reg, true)
+    }
+    (true, pool, reg, true)
+}
+
+fn ws_dispatch_list_sessions_command(config: NativeConfig, raw_fd: i32) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    match (session_list(config.sessions_dir)) {
+        .Ok(list_res) => {
+            if (!ws_raw_send_text(raw_fd, ws_sessions_list_json(list_res.summaries.view_of()))) {
+                return false
+            }
+            let count = list_res.summaries.len()
+            let reply = if (count == 1) { "1 session available." } else { "${count} sessions available." }
+            if (!ws_raw_send_text(raw_fd, ws_command_result_json(reply, .None))) {
+                return false
+            }
+        }
+        .Err(msg) => {
+            let _ = ws_raw_send_text(raw_fd, ws_error_frame_json(msg))
+        }
+    }
+    true
+}
+
 fn ws_dispatch_client_text(
     config: NativeConfig,
     move http_pool: NativeHttpPool,
@@ -2234,14 +2499,15 @@ fn ws_dispatch_client_text(
     mut siblings: Vec<WsClient>,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> (bool, NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> (bool, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let pool = move http_pool
     let reg = move mcp_reg
+    let sessions_changed = false
     let parsed = match (ws_parse_client_frame(text)) {
         .Ok(cf) => cf
         .Err(msg) => {
             let ok = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
-            return (ok, pool, reg)
+            return (ok, pool, reg, false)
         }
     }
     match (parsed) {
@@ -2249,14 +2515,14 @@ fn ws_dispatch_client_text(
             if (version != WS_PROTOCOL_VERSION) {
                 let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(ws_protocol_refusal(version)))
                 ws_raw_send_close(client.raw_fd, 1002, "Protocol version mismatch.")
-                return (false, pool, reg)
+                return (false, pool, reg, false)
             }
             match (ws_resolve_or_create_session(config.sessions_dir, chat_id)) {
                 .Ok(s) => {
                     let sent = ws_send_ready_chunked(client.raw_fd, s, config)
                     client.active_session = .Some(s)
                     if (!sent) {
-                        return (false, pool, reg)
+                        return (false, pool, reg, false)
                     }
                 }
                 .Err(msg) => {
@@ -2268,7 +2534,7 @@ fn ws_dispatch_client_text(
             match (session_list(config.sessions_dir)) {
                 .Ok(list_res) => {
                     if (!ws_raw_send_text(client.raw_fd, ws_sessions_list_json(list_res.summaries.view_of()))) {
-                        return (false, pool, reg)
+                        return (false, pool, reg, false)
                     }
                 }
                 .Err(msg) => {
@@ -2281,8 +2547,9 @@ fn ws_dispatch_client_text(
                 .Ok(s) => {
                     let sent = ws_send_ready_chunked(client.raw_fd, s, config)
                     client.active_session = .Some(s)
+                    sessions_changed = true
                     if (!sent) {
-                        return (false, pool, reg)
+                        return (false, pool, reg, sessions_changed)
                     }
                 }
                 .Err(msg) => {
@@ -2296,7 +2563,7 @@ fn ws_dispatch_client_text(
                     let sent = ws_send_ready_chunked(client.raw_fd, s, config)
                     client.active_session = .Some(s)
                     if (!sent) {
-                        return (false, pool, reg)
+                        return (false, pool, reg, false)
                     }
                 }
                 .Err(msg) => {
@@ -2310,7 +2577,7 @@ fn ws_dispatch_client_text(
                 .None => ""
             }
             if (!ws_raw_send_text(client.raw_fd, ws_send_result_ok_json(rid, false))) {
-                return (false, pool, reg)
+                return (false, pool, reg, false)
             }
             let trimmed = cmd_text.trim()
             if (trimmed == "/new") {
@@ -2319,11 +2586,12 @@ fn ws_dispatch_client_text(
                         let sent = ws_send_ready_chunked(client.raw_fd, s, config)
                         let sid = s.id.clone()
                         client.active_session = .Some(s)
+                        sessions_changed = true
                         if (!sent) {
-                            return (false, pool, reg)
+                            return (false, pool, reg, sessions_changed)
                         }
                         if (!ws_raw_send_text(client.raw_fd, ws_command_result_json("Started a new session.", .Some(sid)))) {
-                            return (false, pool, reg)
+                            return (false, pool, reg, sessions_changed)
                         }
                     }
                     .Err(msg) => {
@@ -2331,119 +2599,132 @@ fn ws_dispatch_client_text(
                     }
                 }
             } else if (trimmed == "/sessions") {
-                match (session_list(config.sessions_dir)) {
-                    .Ok(list_res) => {
-                        if (!ws_raw_send_text(client.raw_fd, ws_sessions_list_json(list_res.summaries.view_of()))) {
-                            return (false, pool, reg)
-                        }
-                        let count = list_res.summaries.len()
-                        let reply = if (count == 1) { "1 session available." } else { "${count} sessions available." }
-                        if (!ws_raw_send_text(client.raw_fd, ws_command_result_json(reply, .None))) {
-                            return (false, pool, reg)
-                        }
-                    }
-                    .Err(msg) => {
-                        let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
-                    }
+                if (!ws_dispatch_list_sessions_command(config, client.raw_fd)) {
+                    return (false, pool, reg, false)
                 }
             } else {
                 let _ = ws_raw_send_text(client.raw_fd, ws_command_result_json("Unknown command: ${trimmed}", .None))
             }
         }
         .Send { text: prompt, request_id, upload_ids, intent: _ } => {
-            let rid = match (request_id) {
-                .Some(r) => r
-                .None => ""
-            }
-            let trimmed = prompt.trim()
-            if (trimmed.is_empty() && upload_ids.len() == 0) {
-                let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, "Message text must not be empty."))
-                return (true, pool, reg)
-            }
-            let sess = match (client.active_session) {
-                .Some(s) => s.clone()
-                .None => {
-                    match (ws_resolve_or_create_session(config.sessions_dir, .None)) {
-                        .Ok(s) => s
-                        .Err(msg) => {
-                            let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, msg))
-                            return (true, pool, reg)
-                        }
-                    }
-                }
-            }
-            let eff_home = if (!config.milo_home.trim().is_empty()) { config.milo_home.clone() } else { config.tools.milo_home.clone() }
-            let prepared = match (ws_prepare_uploads(eff_home, trimmed, upload_ids.view_of())) {
-                .Ok(value) => value
-                .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg) }
-            }
-            if (prepared.ids.len() > 0) {
-                sess = match (session_load(config.sessions_dir, sess.id)) {
-                    .Ok(value) => value
-                    .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg) }
-                }
-                let allowed = match (session_upload_ids(sess)) {
-                    .Ok(value) => value
-                    .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg) }
-                }
-                for id in prepared.ids {
-                    if (!allowed.contains(id)) { allowed.push(id.clone()) }
-                }
-                set_session_upload_ids(mut sess, allowed.view_of())
-                sess = match (session_save(config.sessions_dir, sess)) {
-                    .Ok(value) => value
-                    .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg) }
-                }
-            }
-            if (!ws_raw_send_text(client.raw_fd, ws_send_result_ok_json(rid, false))) {
-                return (false, pool, reg)
-            }
-            client.turn_seq += 1
-            let turn_id = "turn-${client.turn_seq}"
-            if (!ws_raw_send_text(client.raw_fd, ws_turn_start_json(turn_id, trimmed, request_id))) {
-                return (false, pool, reg)
-            }
-            let _ = ws_raw_send_text(client.raw_fd, ws_state_frame_json(true, 0))
-            let perm_store = get_session_perm_store(session_perms, sess.id)
-            let client_fd = std.os.from_raw(client.raw_fd)
-            let (next_sess, next_pool, next_reg, disconnected) = ws_run_agent_turn(
+            return ws_execute_prompt_turn(
                 config,
-                move sess,
-                trimmed,
-                turn_id,
                 move pool,
                 mut mem_store,
                 mem_path,
                 move reg,
-                mut perm_store,
+                mut session_perms,
                 mut bridge_session,
-                client_fd,
-                mut client.rx_buf,
+                mut client,
+                prompt.trim().clone(),
+                request_id,
+                upload_ids,
                 mut siblings,
                 sig_watcher,
                 mut shutdown_requested,
-                prepared.prompt,
-                prepared.images,
             )
-            let _ = std.os.into_raw(move client_fd)
-            if (!disconnected) {
-                let _ = ws_raw_send_text(client.raw_fd, ws_state_frame_json(false, 0))
-            }
-            session_perms.insert(next_sess.id.clone(), perm_store)
-            client.active_session = .Some(next_sess)
-            pool = next_pool
-            reg = next_reg
-            if (disconnected) {
-                return (false, pool, reg)
-            }
         }
         .Cancel => {}
-        .Control { .. } => {}
+        .Control { action, id: _, plan } => {
+            if (action == "stop") {
+                let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("Nothing is running to stop."))
+            } else if (action == "plan") {
+                let next_plan = match (plan) {
+                    .Some(v) => v
+                    .None => false
+                }
+                let sess = match (client.active_session) {
+                    .Some(s) => s.clone()
+                    .None => {
+                        match (ws_resolve_or_create_session(config.sessions_dir, .None)) {
+                            .Ok(s) => s
+                            .Err(msg) => {
+                                let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
+                                return (true, pool, reg, false)
+                            }
+                        }
+                    }
+                }
+                session_set_plan_mode(mut sess, next_plan)
+                match (session_save(config.sessions_dir, sess)) {
+                    .Ok(saved) => {
+                        client.active_session = .Some(saved)
+                        ws_broadcast_text(client.raw_fd, siblings.view_of(), ws_plan_frame_json(next_plan))
+                    }
+                    .Err(msg) => {
+                        let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
+                    }
+                }
+            } else if (action == "approve-plan") {
+                let sess = match (client.active_session) {
+                    .Some(s) => s.clone()
+                    .None => {
+                        let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("Plan mode is not on."))
+                        return (true, pool, reg, false)
+                    }
+                }
+                if (!session_plan_mode(sess)) {
+                    let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("Plan mode is not on."))
+                    return (true, pool, reg, false)
+                }
+                session_set_plan_mode(mut sess, false)
+                match (session_save(config.sessions_dir, sess)) {
+                    .Ok(saved) => {
+                        client.active_session = .Some(saved)
+                        ws_broadcast_text(client.raw_fd, siblings.view_of(), ws_plan_frame_json(false))
+                        return ws_execute_prompt_turn(
+                            config,
+                            move pool,
+                            mut mem_store,
+                            mem_path,
+                            move reg,
+                            mut session_perms,
+                            mut bridge_session,
+                            mut client,
+                            WS_PLAN_APPROVAL,
+                            .None,
+                            [],
+                            mut siblings,
+                            sig_watcher,
+                            mut shutdown_requested,
+                        )
+                    }
+                    .Err(msg) => {
+                        let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
+                    }
+                }
+            } else if (action == "allow" || action == "always" || action == "deny") {
+                let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("That permission is no longer waiting."))
+            } else {
+                let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("Unsupported control action: ${action}."))
+            }
+        }
+        .JobKill { id } => {
+            let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("No running job \"${id}\"."))
+        }
+        .Action { action_id, message_id: _ } => {
+            if (action_id.starts_with("sessions:")) {
+                if (!ws_dispatch_list_sessions_command(config, client.raw_fd)) {
+                    return (false, pool, reg, false)
+                }
+            } else {
+                let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("Unsupported action: ${action_id}."))
+            }
+        }
+        .PanelInput { browser_profile: _ } => {
+            let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("Live browser panel input is not available on this runtime."))
+        }
+        .PanelActivate { key } => {
+            let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("No open panel tab \"${key}\"."))
+        }
+        .PanelClose { key } => {
+            let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("No open panel tab \"${key}\"."))
+        }
         .Unknown { frame_type } => {
             let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("Unsupported frame type: ${frame_type}."))
         }
     }
-    (true, pool, reg)
+    (true, pool, reg, sessions_changed)
 }
 
 pub fn ws_service_all_clients(
@@ -2504,7 +2785,7 @@ pub fn ws_service_all_clients(
                                 sj += 1
                             }
                         }
-                        let (ok_open, next_pool, next_reg) = ws_dispatch_client_text(
+                        let (ok_open, next_pool, next_reg, sessions_changed) = ws_dispatch_client_text(
                             config,
                             move pool,
                             mut mem_store,
@@ -2524,6 +2805,16 @@ pub fn ws_service_all_clients(
                             let idx = sib_indices[sk]
                             ws_clients[idx] = siblings[sk].clone()
                             sk += 1
+                        }
+                        if (sessions_changed) {
+                            let changed_frame = ws_sessions_changed_json()
+                            let bj: u64 = 0
+                            while (bj < ws_clients.len()) {
+                                if (bj != i && ws_clients[bj].raw_fd >= 0) {
+                                    let _ = ws_raw_send_text(ws_clients[bj].raw_fd, changed_frame)
+                                }
+                                bj += 1
+                            }
                         }
                         pool = next_pool
                         reg = next_reg

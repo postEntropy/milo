@@ -2,6 +2,8 @@ namespace milo_blood
 
 const SESSION_RECORD_SUFFIX: str = ".json"
 const SESSION_PREVIEW_LIMIT: u64 = 80
+const SESSION_REASONING_META_KEY: str = "__milo_msg_reasoning"
+const SESSION_PLAN_MODE_KEY: str = "planMode"
 
 pub struct NativeSession {
     id: str
@@ -19,6 +21,97 @@ pub fn clone_extra_json_fields(src: Map<str, str>) -> Map<str, str> {
         out.insert(k.clone(), v.clone())
     }
     out
+}
+
+pub fn session_plan_mode(session: NativeSession) -> bool {
+    let raw = (session.extra_json_fields.get(SESSION_PLAN_MODE_KEY) ?? "").trim()
+    raw == "true"
+}
+
+pub fn session_set_plan_mode(mut session: NativeSession, enabled: bool) {
+    if (enabled) {
+        session.extra_json_fields.insert(SESSION_PLAN_MODE_KEY.clone(), "true")
+    } else {
+        let _ = session.extra_json_fields.remove(SESSION_PLAN_MODE_KEY)
+    }
+}
+
+fn parse_u64_decimal(raw: str) -> Option<u64> {
+    if (raw.is_empty()) {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < raw.len()) {
+        let b = raw.byte(i)
+        if (!is_ascii_digit(b)) {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+pub fn session_reasoning_map(session: NativeSession) -> Map<u64, str> {
+    let out = Map.new<u64, str>()
+    let raw = session.extra_json_fields.get(SESSION_REASONING_META_KEY) ?? ""
+    if (raw.is_empty()) {
+        return out
+    }
+    if (cg_extract_top_level_fields(raw) is .Ok(fields)) {
+        let i: u64 = 0
+        while (i < fields.len()) {
+            let (k, raw_v) = fields[i]
+            if (parse_u64_decimal(k) is .Some(idx)) {
+                let c = std.json.Cursor.new(raw_v)
+                let decoded = c.as_str() catch {
+                    std.json.Bad { .. } => ""
+                }
+                if (!decoded.is_empty()) {
+                    out.insert(idx, decoded)
+                }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn session_message_reasoning(session: NativeSession, index: u64) -> str {
+    let map = session_reasoning_map(session)
+    (map.get(index) ?? "").clone()
+}
+
+fn encode_reasoning_map(map: Map<u64, str>) -> str {
+    let out = "{"
+    let first = true
+    for (idx, text) in map.entries() {
+        if (text.is_empty()) {
+            continue
+        }
+        if (!first) {
+            out.push(",")
+        }
+        first = false
+        out.push("${std.json.encode("${idx}")}:${std.json.encode(text)}")
+    }
+    out.push("}")
+    out
+}
+
+pub fn session_set_message_reasoning(mut session: NativeSession, index: u64, reasoning: str) {
+    let map = session_reasoning_map(session)
+    if (reasoning.is_empty()) {
+        let _ = map.remove(index)
+    } else {
+        map.insert(index, reasoning.clone())
+    }
+    if (map.len() == 0) {
+        let _ = session.extra_json_fields.remove(SESSION_REASONING_META_KEY)
+    } else {
+        session.extra_json_fields.insert(SESSION_REASONING_META_KEY.clone(), encode_reasoning_map(map))
+    }
 }
 
 pub struct NativeSessionSummary {
@@ -259,6 +352,10 @@ pub fn session_summary_of(session: NativeSession) -> NativeSessionSummary {
 }
 
 fn push_encoded_message(mut out: str, msg: ChatMessage) {
+    push_encoded_message_with_reasoning(mut out, msg, "")
+}
+
+fn push_encoded_message_with_reasoning(mut out: str, msg: ChatMessage, reasoning: str) {
     out.push("{\"role\":${std.json.encode(msg.role)},\"content\":[")
     let emitted: u64 = 0
     if (msg.role == "tool") {
@@ -280,7 +377,14 @@ fn push_encoded_message(mut out: str, msg: ChatMessage) {
             j += 1
         }
     } else if (msg.role == "assistant") {
+        if (!reasoning.is_empty()) {
+            out.push("{\"type\":\"reasoning\",\"text\":${std.json.encode(reasoning)}}")
+            emitted += 1
+        }
         if (!msg.content.is_empty()) {
+            if (emitted > 0) {
+                out.push(",")
+            }
             out.push("{\"type\":\"text\",\"text\":${std.json.encode(msg.content)}}")
             emitted += 1
         }
@@ -310,18 +414,20 @@ pub fn encode_session_json(session: NativeSession) -> str {
     }
     out.push(",\"createdAt\":${session.created_at},\"updatedAt\":${session.updated_at},\"version\":${session.version}")
     for (k, v) in session.extra_json_fields.entries() {
-        if (k == "id" || k == "title" || k == "createdAt" || k == "updatedAt" || k == "version" || k == "messages") {
+        if (k == "id" || k == "title" || k == "createdAt" || k == "updatedAt" || k == "version" || k == "messages" || k == SESSION_REASONING_META_KEY) {
             continue
         }
         out.push(",${std.json.encode(k)}:${v}")
     }
+    let reasoning_map = session_reasoning_map(session)
     out.push(",\"messages\":[")
     let i: u64 = 0
     while (i < session.messages.len()) {
         if (i > 0) {
             out.push(",")
         }
-        push_encoded_message(mut out, session.messages[i])
+        let msg_reasoning = (reasoning_map.get(i) ?? "").clone()
+        push_encoded_message_with_reasoning(mut out, session.messages[i], msg_reasoning)
         i += 1
     }
     out.push("]}\n")
@@ -354,7 +460,7 @@ fn decode_args_raw(args_cursor: std.json.Cursor) -> Result<str, str> {
     }
 }
 
-fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
+fn decode_message_with_reasoning(msg_cursor: std.json.Cursor) -> Result<(ChatMessage, str), str> {
     let kind = msg_cursor.kind() catch {
         std.json.Bad { .. } => {
             return .Err("Message entry is not valid JSON.")
@@ -395,6 +501,7 @@ fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
     }
 
     let text = ""
+    let reasoning = ""
     let tool_calls: Vec<ToolCall> = []
     let tool_results: Vec<ToolResult> = []
 
@@ -406,21 +513,21 @@ fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
                 }
             }
             text.push(s)
-            return .Ok(ChatMessage {
+            return .Ok((ChatMessage {
                 role,
                 content: text,
                 tool_calls,
                 tool_results,
-            })
+            }, reasoning))
         }
         .Array => {}
         _ => {
-            return .Ok(ChatMessage {
+            return .Ok((ChatMessage {
                 role,
                 content: text,
                 tool_calls,
                 tool_results,
-            })
+            }, reasoning))
         }
     }
 
@@ -462,6 +569,15 @@ fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
             }
             if (chunk is .Some(s)) {
                 text.push(s)
+            }
+        } else if (part_type == "reasoning") {
+            let chunk = part.opt_str("text") catch {
+                std.json.Bad { .. } => {
+                    return .Err("Reasoning part has invalid text field.")
+                }
+            }
+            if (chunk is .Some(s)) {
+                reasoning.push(s)
             }
         } else if (part_type == "tool-call") {
             let id = match (part.opt_str("id") catch {
@@ -510,12 +626,12 @@ fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
         }
     }
 
-    .Ok(ChatMessage {
+    .Ok((ChatMessage {
         role,
         content: text,
         tool_calls,
         tool_results,
-    })
+    }, reasoning))
 }
 
 fn parse_fixed_digits(s: str, start: u64, count: u64) -> Option<u64> {
@@ -738,6 +854,7 @@ pub fn decode_session_json(raw: str) -> Result<NativeSession, str> {
     }
 
     let messages: Vec<ChatMessage> = []
+    let reasoning_map = Map.new<u64, str>()
     loop {
         let next = msgs_cursor.next_elem() catch {
             std.json.Bad { .. } => {
@@ -748,7 +865,11 @@ pub fn decode_session_json(raw: str) -> Result<NativeSession, str> {
             .Some(c) => c
             .None => { break }
         }
-        let msg = decode_message(mc)?
+        let msg_idx = messages.len()
+        let (msg, reasoning) = decode_message_with_reasoning(mc)?
+        if (!reasoning.is_empty()) {
+            reasoning_map.insert(msg_idx, reasoning)
+        }
         messages.push(msg)
     }
 
@@ -757,11 +878,14 @@ pub fn decode_session_json(raw: str) -> Result<NativeSession, str> {
         let fi: u64 = 0
         while (fi < top_fields.len()) {
             let (k, raw_v) = top_fields[fi]
-            if (k != "id" && k != "title" && k != "createdAt" && k != "updatedAt" && k != "version" && k != "messages") {
+            if (k != "id" && k != "title" && k != "createdAt" && k != "updatedAt" && k != "version" && k != "messages" && k != SESSION_REASONING_META_KEY) {
                 extra_json_fields.insert(k.clone(), raw_v.clone())
             }
             fi += 1
         }
+    }
+    if (reasoning_map.len() > 0) {
+        extra_json_fields.insert(SESSION_REASONING_META_KEY.clone(), encode_reasoning_map(reasoning_map))
     }
 
     .Ok(NativeSession {

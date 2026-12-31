@@ -368,3 +368,65 @@ test "rejects stale session save when disk version is newer" {
         assert on_disk.title is .Some("Newer")
     }
 }
+
+test "round-trips assistant reasoning before text and tool calls without leaking internal keys" {
+    provide { std.sys.MemFs } {
+        let dir = "/milo/sessions-reasoning"
+        let .Ok(created) = session_create(dir, .Some("wise-owl-7"), 1000) else { assert false }
+        let sess = NativeSession {
+            id: created.id.clone(),
+            title: .None,
+            created_at: 1000,
+            updated_at: 2000,
+            version: created.version,
+            messages: [
+                user_message("Explain the failure."),
+                assistant_message("Checking the logs.", [
+                    ToolCall { id: "c1", name: "read_file", raw_args: "{\"path\":\"app.log\"}" },
+                ]),
+                tool_message([
+                    ToolResult { id: "c1", name: "read_file", content: "ENOENT", is_error: true },
+                ]),
+                assistant_message("The file is missing.", []),
+            ],
+            extra_json_fields: Map.new<str, str>(),
+        }
+        session_set_message_reasoning(mut sess, 1, "First I should inspect app.log.")
+        session_set_message_reasoning(mut sess, 3, "ENOENT means the path does not exist.")
+        let encoded = encode_session_json(sess)
+        assert !encoded.contains("__milo_msg_reasoning")
+        let i_r1 = encoded.find("\"type\":\"reasoning\",\"text\":\"First I should inspect app.log.\"")?
+        let i_t1 = encoded.find("\"type\":\"text\",\"text\":\"Checking the logs.\"")?
+        let i_tc1 = encoded.find("\"type\":\"tool-call\",\"id\":\"c1\"")?
+        assert i_r1 < i_t1
+        assert i_t1 < i_tc1
+
+        let .Ok(saved) = session_save(dir, sess) else { assert false }
+        let .Ok(loaded) = session_load(dir, saved.id) else { assert false }
+        assert session_message_reasoning(loaded, 0) == ""
+        assert session_message_reasoning(loaded, 1) == "First I should inspect app.log."
+        assert session_message_reasoning(loaded, 3) == "ENOENT means the path does not exist."
+        assert !encode_session_json(loaded).contains("__milo_msg_reasoning")
+
+        // Legacy session JSON without reasoning loads cleanly with empty reasoning.
+        let legacy = "{\"id\":\"calm-fox-2\",\"createdAt\":1,\"updatedAt\":2,\"version\":1,\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}"
+        let .Ok(old_sess) = decode_session_json(legacy) else { assert false }
+        assert session_message_reasoning(old_sess, 0) == ""
+        assert !session_plan_mode(old_sess)
+
+        session_set_plan_mode(mut old_sess, true)
+        assert session_plan_mode(old_sess)
+        assert encode_session_json(old_sess).contains("\"planMode\":true")
+        session_set_plan_mode(mut old_sess, false)
+        assert !session_plan_mode(old_sess)
+        assert !encode_session_json(old_sess).contains("\"planMode\"")
+    }
+}
+
+test "decodes reasoning parts from existing TypeScript Milo Session JSON" {
+    let ts_json = "{\"id\":\"brave-fox-9\",\"createdAt\":100,\"updatedAt\":200,\"version\":3,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"step 1 \"},{\"type\":\"reasoning\",\"text\":\"step 2\"},{\"type\":\"text\",\"text\":\"Hi!\"}]}]}\n"
+    let .Ok(s) = decode_session_json(ts_json) else { assert false }
+    assert session_message_reasoning(s, 0) == ""
+    assert session_message_reasoning(s, 1) == "step 1 step 2"
+    assert s.messages[1].content == "Hi!"
+}
