@@ -1116,7 +1116,7 @@ fn ws_resolve_or_create_session(sessions_dir: str, requested_id: Option<str>) ->
     session_create(sessions_dir, .None, now_ms)
 }
 
-fn ws_agent_event_json(ev: ProviderEvent) -> str {
+pub fn ws_agent_event_json(ev: ProviderEvent) -> str {
     match (ev) {
         .TextDelta { delta } => "{\"type\":\"text-delta\",\"delta\":${std.json.encode(delta)}}"
         .ReasoningDelta { delta } => "{\"type\":\"reasoning-delta\",\"delta\":${std.json.encode(delta)}}"
@@ -1125,9 +1125,25 @@ fn ws_agent_event_json(ev: ProviderEvent) -> str {
         .ToolEnd { id, name, result, is_error } => "{\"type\":\"tool-end\",\"id\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"isError\":${if (is_error) { "true" } else { "false" }},\"drawFailure\":false,\"result\":${std.json.encode(result)}}"
         .Usage { input_tokens, output_tokens } => "{\"type\":\"usage\",\"inputTokens\":${input_tokens},\"outputTokens\":${output_tokens}}"
         .Done { finish_reason } => "{\"type\":\"done\",\"finishReason\":${std.json.encode(finish_reason)}}"
+        .Paused { message, pause_reason } => {
+            if (pause_reason.is_empty()) {
+                "{\"type\":\"done\",\"finishReason\":\"paused\",\"message\":${std.json.encode(message)}}"
+            } else {
+                "{\"type\":\"done\",\"finishReason\":\"paused\",\"message\":${std.json.encode(message)},\"pauseReason\":${std.json.encode(pause_reason)}}"
+            }
+        }
         .Error { message } => "{\"type\":\"error\",\"message\":${std.json.encode(message)}}"
-        _ => "{\"type\":\"other\"}"
     }
+}
+
+pub fn ws_command_result_json(reply: str, session_id: Option<str>) -> str {
+    let out = "{\"type\":\"command-result\",\"reply\":${std.json.encode(reply)}"
+    match (session_id) {
+        .Some(sid) => { out.push(",\"sessionId\":${std.json.encode(sid)}") }
+        .None => {}
+    }
+    out.push("}")
+    out
 }
 
 pub fn ws_drain_buf_for_cancel(mut rx_buf: Vec<u8>) -> (bool, bool, Vec<Vec<u8>>) {
@@ -2168,14 +2184,25 @@ fn ws_dispatch_client_text(
                 }
             }
         }
-        .Command { text: cmd_text, .. } => {
+        .Command { text: cmd_text, request_id } => {
+            let rid = match (request_id) {
+                .Some(r) => r
+                .None => ""
+            }
+            if (!ws_raw_send_text(client.raw_fd, ws_send_result_ok_json(rid, false))) {
+                return (false, pool, reg)
+            }
             let trimmed = cmd_text.trim()
             if (trimmed == "/new") {
                 match (session_create(config.sessions_dir, .None, wall_now_ms())) {
                     .Ok(s) => {
                         let sent = ws_send_ready_chunked(client.raw_fd, s, config)
+                        let sid = s.id.clone()
                         client.active_session = .Some(s)
                         if (!sent) {
+                            return (false, pool, reg)
+                        }
+                        if (!ws_raw_send_text(client.raw_fd, ws_command_result_json("Started a new session.", .Some(sid)))) {
                             return (false, pool, reg)
                         }
                     }
@@ -2189,13 +2216,18 @@ fn ws_dispatch_client_text(
                         if (!ws_raw_send_text(client.raw_fd, ws_sessions_list_json(list_res.summaries.view_of()))) {
                             return (false, pool, reg)
                         }
+                        let count = list_res.summaries.len()
+                        let reply = if (count == 1) { "1 session available." } else { "${count} sessions available." }
+                        if (!ws_raw_send_text(client.raw_fd, ws_command_result_json(reply, .None))) {
+                            return (false, pool, reg)
+                        }
                     }
                     .Err(msg) => {
                         let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
                     }
                 }
             } else {
-                let _ = ws_raw_send_text(client.raw_fd, "{\"type\":\"command-result\",\"reply\":${std.json.encode("Unknown command: ${trimmed}")}}")
+                let _ = ws_raw_send_text(client.raw_fd, ws_command_result_json("Unknown command: ${trimmed}", .None))
             }
         }
         .Send { text: prompt, request_id, upload_ids, intent: _ } => {
@@ -2204,7 +2236,7 @@ fn ws_dispatch_client_text(
                 .None => ""
             }
             let trimmed = prompt.trim()
-            if (trimmed.is_empty()) {
+            if (trimmed.is_empty() && upload_ids.len() == 0) {
                 let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, "Message text must not be empty."))
                 return (true, pool, reg)
             }

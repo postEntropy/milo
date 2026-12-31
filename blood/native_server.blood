@@ -183,6 +183,7 @@ pub enum ServerRoute {
     PostIosSetPalette
     PostIosSkills
     PostIosMemory
+    PostIosExtensionStatus
     PostIosUpdateStatus
     PostIosUpdateSummary
     PostIosOverview
@@ -198,6 +199,7 @@ pub enum ServerRoute {
     GetIosAttachment { id: str }
     GetIosToolPreview { id: str }
     GetIosPanel { id: str }
+    PostIosPanelTicket
     GetIosBrowserFrames
     PostIosAnalytics
     PostIosAnalyticsTurns
@@ -898,6 +900,12 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
+    if (path == "/api/extension-status") {
+        if (method == "POST") {
+            return .PostIosExtensionStatus
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
     if (path == "/api/update-status") {
         if (method == "POST") {
             return .PostIosUpdateStatus
@@ -987,6 +995,12 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
             }
             return .MethodNotAllowed { allowed: "GET, OPTIONS" }
         }
+    }
+    if (path == "/api/panel-ticket") {
+        if (method == "POST") {
+            return .PostIosPanelTicket
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
     if (path.starts_with("/panel/")) {
         let pnl_id = path[7..path.len()].clone()
@@ -3693,7 +3707,16 @@ priv fn handle_client_connection(
         || (route is .GetIosPanel { .. })
         || (route is .GetIosBrowserFrames)
         || (route is .PostIosUpload)
-    if (state.auth_required && (req.path.starts_with("/api/") || needs_query_or_bearer_auth)) {
+    let panel_ticket_ok = match (route) {
+        .GetIosPanel { id } => {
+            match (extract_query_param(req.target, "p")) {
+                .Ok(.Some(ticket)) => verify_panel_ticket(config.milo_home, id, ticket, wall_now_ms())
+                _ => false
+            }
+        }
+        _ => false
+    }
+    if (state.auth_required && (req.path.starts_with("/api/") || needs_query_or_bearer_auth) && !panel_ticket_ok) {
         let is_public = (route is .Health) || (route is .PostPairClaim) || (route is .OptionsPreflight) || (route is .PostWebhook { .. })
         if (!is_public) {
             let auth_hdr: Option<str> = try {
@@ -6300,7 +6323,8 @@ fn handle_http_route(
                 }
             }
             config = updated_cfg
-            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+            let body = "{\"ok\":true,\"model\":${std.json.encode(config.model)}}"
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }
         .PostIosSetEffort => {
@@ -6881,7 +6905,20 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .PostIosMemory => {
-            let body = format_ios_memory_page_json(mem_store)
+            let query = match (parse_ios_opt_str_field(req.body, "query")) {
+                .Ok(.Some(q)) => q
+                _ => ""
+            }
+            let offset = match (ios_parse_opt_u64_field(req.body, "offset")) {
+                .Ok(.Some(o)) => o
+                _ => 0
+            }
+            let body = format_memory_notes_page_json(mem_store, query, offset)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostIosExtensionStatus => {
+            let body = format_extension_status_json(bridge_status)
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }
@@ -6936,9 +6973,10 @@ fn handle_http_route(
                     return (http_pool, mcp_reg)
                 }
             }
-            match (ios_save_secret(config.milo_home, IosSecretWrite { group, id, value })) {
+            match (ios_save_secret(config.milo_home, IosSecretWrite { group: group.clone(), id: id.clone(), value: value.clone() })) {
                 .Ok(_) => {
-                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+                    let body = format_save_secret_response_json(group, id, value)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
                     let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
@@ -6962,8 +7000,9 @@ fn handle_http_route(
                 }
             }
             match (ios_remove_secret(config.milo_home, group, id)) {
-                .Ok(_) => {
-                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true}", allow_origin, ""))
+                .Ok(removed) => {
+                    let body = format_remove_secret_response_json(group, id, removed, config.milo_home)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
                     let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
@@ -7038,7 +7077,8 @@ fn handle_http_route(
                     if (chat_id_opt is .Some(cid) && !cid.trim().is_empty()) {
                         let _ = ios_bind_session(config.sessions_dir, cid, sid)
                     }
-                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                    let body = "{\"id\":${std.json.encode(sid)}}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
                     let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
@@ -7100,7 +7140,8 @@ fn handle_http_route(
                             if (chat_id_opt is .Some(cid) && !cid.trim().is_empty()) {
                                 let _ = ios_bind_session(config.sessions_dir, cid, new_id)
                             }
-                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                            let body = "{\"id\":${std.json.encode(new_id)}}"
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
                             let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
@@ -7188,17 +7229,19 @@ fn handle_http_route(
             }
             match (session_load(config.sessions_dir, id)) {
                 .Ok(session) => {
-                    let md = ios_format_session_markdown(session)
-                    let name = "${id}.md"
-                    let body = "{\"name\":${std.json.encode(name)},\"content\":${std.json.encode(md)}}"
-                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                    match (format_session_export_response_json(config.milo_home, session)) {
+                        .Ok(body) => {
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        }
+                    }
                 }
                 .Err(msg) => {
-                    if (msg.contains("not found")) {
-                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "null", allow_origin, ""))
-                    } else {
-                        let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
-                    }
+                    let status: u64 = if (msg.contains("not found")) { 404 } else { 500 }
+                    let reason = if (status == 404) { "Not Found" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
                 }
             }
             (http_pool, mcp_reg)
@@ -7289,6 +7332,39 @@ fn handle_http_route(
             }
             (http_pool, mcp_reg)
         }
+        .PostIosPanelTicket => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            if (!is_valid_upload_id(id)) {
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid panel id.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            match (ios_load_panel_html(config.milo_home, id)) {
+                .Ok(.Some(_)) => {
+                    match (issue_panel_ticket(config.milo_home, id, wall_now_ms())) {
+                        .Ok(ticket) => {
+                            let body = "{\"ticket\":${std.json.encode(ticket)}}"
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                        }
+                    }
+                }
+                .Ok(.None) => {
+                    let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "Panel not found.", allow_origin))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
         .GetIosBrowserFrames => {
             let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "No active browser screencast.", allow_origin))
             (http_pool, mcp_reg)
@@ -7296,6 +7372,10 @@ fn handle_http_route(
         .PostIosAnalytics => {
             let query = match (parse_ios_opt_str_field(req.body, "query")) {
                 .Ok(.Some(q)) => q
+                _ => ""
+            }
+            let event_filter = match (parse_ios_opt_str_field(req.body, "event")) {
+                .Ok(.Some(e)) => e
                 _ => ""
             }
             let days = match (ios_parse_opt_u64_field(req.body, "days")) {
@@ -7308,7 +7388,8 @@ fn handle_http_route(
             }
             match (analytics_load(config.milo_home)) {
                 .Ok(traces) => {
-                    let body = format_ios_analytics_report_json(traces.view_of(), query, days, offset, wall_now_ms())
+                    let scoped = filter_analytics_traces_by_event(traces.view_of(), event_filter)
+                    let body = format_ios_analytics_report_json(scoped.view_of(), query, days, offset, wall_now_ms())
                     let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -7322,6 +7403,10 @@ fn handle_http_route(
                 .Ok(.Some(q)) => q
                 _ => ""
             }
+            let event_filter = match (parse_ios_opt_str_field(req.body, "event")) {
+                .Ok(.Some(e)) => e
+                _ => ""
+            }
             let days = match (ios_parse_opt_u64_field(req.body, "days")) {
                 .Ok(.Some(d)) => d
                 _ => 0
@@ -7332,7 +7417,8 @@ fn handle_http_route(
             }
             match (analytics_load(config.milo_home)) {
                 .Ok(traces) => {
-                    let body = format_ios_analytics_turns_json(traces.view_of(), query, days, offset, wall_now_ms())
+                    let scoped = filter_analytics_traces_by_event(traces.view_of(), event_filter)
+                    let body = format_ios_analytics_turns_json(scoped.view_of(), query, days, offset, wall_now_ms())
                     let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -7914,9 +8000,23 @@ fn handle_http_route(
         .PostIosSaveProvider => {
             match (ios_normalize_save_provider_body(req.body)) {
                 .Ok(norm_body) => {
+                    let pid = match (parse_ios_opt_str_field(norm_body, "id")) {
+                        .Ok(.Some(v)) => v.trim().clone()
+                        _ => ""
+                    }
+                    let existed = if (!pid.is_empty()) {
+                        match (load_parsed_config_or_empty(config.milo_home)) {
+                            .Ok(parsed) => parsed.providers.contains_str(pid)
+                            .Err(_) => false
+                        }
+                    } else {
+                        false
+                    }
                     match (apply_provider_save(config.milo_home, norm_body, mut config, state.provider_id)) {
                         .Ok(_) => {
-                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{}", allow_origin, ""))
+                            let created_s = if (existed) { "false" } else { "true" }
+                            let body = "{\"id\":${std.json.encode(pid)},\"created\":${created_s}}"
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
                             let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
@@ -7962,7 +8062,7 @@ fn handle_http_route(
                 .Ok(kind) => {
                     match (ios_job_start(config.milo_home, kind, wall_now_ms())) {
                         .Ok(job_id) => {
-                            let body = "{\"jobId\":${std.json.encode(job_id)}}"
+                            let body = "{\"id\":${std.json.encode(job_id)},\"jobId\":${std.json.encode(job_id)}}"
                             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
@@ -8222,7 +8322,8 @@ pub fn search_session_history_json(sessions_dir: str, query: str, limit: u64) ->
                         out.push(",")
                     }
                     let snippet = collapse_whitespace_truncate(m.content, 240)
-                    out.push("{\"session\":${std.json.encode(sess.id)},\"at\":${sess.updated_at},\"kind\":${std.json.encode(m.role)},\"text\":${std.json.encode(snippet)}}")
+                    let at_iso = ios_format_iso8601_utc(sess.updated_at)
+                    out.push("{\"session\":${std.json.encode(sess.id)},\"at\":${std.json.encode(at_iso)},\"kind\":${std.json.encode(m.role)},\"text\":${std.json.encode(snippet)}}")
                     count += 1
                 }
                 mi += 1
@@ -9593,4 +9694,229 @@ pub fn server_handle_webhook(
         i += 1
     }
     .Ok((404, "{\"ok\":false,\"error\":${std.json.encode("No trigger ${tid}.")}}"))
+}
+
+// --- Web UI Contract Helpers ---
+
+pub fn format_extension_status_json(status: BrowserBridgeStatus) -> str {
+    let status_json = format_browser_bridge_status_json(status)
+    let out = "{\"status\":${status_json}"
+    match (status.state) {
+        .Connected { browser, extension_version } => {
+            if (!browser.is_empty()) {
+                out.push(",\"updateBrowser\":${std.json.encode(browser)}")
+            }
+            if (!extension_version.is_empty()) {
+                out.push(",\"installedVersion\":${std.json.encode(extension_version)}")
+            }
+        }
+        .Lent { browser, extension_version, .. } => {
+            if (!browser.is_empty()) {
+                out.push(",\"updateBrowser\":${std.json.encode(browser)}")
+            }
+            if (!extension_version.is_empty()) {
+                out.push(",\"installedVersion\":${std.json.encode(extension_version)}")
+            }
+        }
+        _ => {}
+    }
+    out.push("}")
+    out
+}
+
+pub fn format_memory_notes_page_json(store: MemoryStore, query: str, offset: u64) -> str {
+    let needle = ascii_lower_str(query.trim())
+    let matched: Vec<MemoryEntry> = []
+    let i: u64 = 0
+    while (i < store.entries.len()) {
+        let e = store.entries[i]
+        i += 1
+        if (!needle.is_empty()) {
+            let hay = ascii_lower_str("${e.text} ${e.category}")
+            if (!hay.contains(needle)) {
+                continue
+            }
+        }
+        matched.push(e.clone())
+    }
+    let total = matched.len()
+    let page_limit: u64 = 50
+    let start = if (offset < total) { offset } else { total }
+    let end = if (start + page_limit < total) { start + page_limit } else { total }
+    let has_more = end < total
+    let out = "{\"notes\":["
+    let j = start
+    while (j < end) {
+        if (j > start) {
+            out.push(",")
+        }
+        let e = matched[j]
+        out.push("{\"id\":${std.json.encode(e.id)}")
+        out.push(",\"text\":${std.json.encode(e.text)}")
+        out.push(",\"createdAt\":${e.created_at}")
+        out.push(",\"category\":${std.json.encode(e.category)}")
+        out.push(",\"projectId\":null,\"projectName\":null,\"validUntil\":null,\"conflictsWith\":null,\"source\":null}")
+        j += 1
+    }
+    out.push("],\"hasMore\":${if (has_more) { "true" } else { "false" }}}")
+    out
+}
+
+pub fn filter_analytics_traces_by_event(traces: [TurnTrace], event: str) -> Vec<TurnTrace> {
+    let ev = ascii_lower_str(event.trim())
+    let out: Vec<TurnTrace> = []
+    let i: u64 = 0
+    while (i < traces.len()) {
+        let t = traces[i]
+        i += 1
+        if (!ev.is_empty() && ev != "all") {
+            let st = ascii_lower_str(t.status.trim())
+            if (ev == "error" || ev == "errors" || ev == "failure" || ev == "failures") {
+                if (st == "ok") {
+                    continue
+                }
+            } else if (ev == "ok" || ev == "success") {
+                if (st != "ok") {
+                    continue
+                }
+            } else {
+                let hay = ascii_lower_str("${t.id} ${t.status} ${t.model} ${t.provider}")
+                if (!hay.contains(ev)) {
+                    continue
+                }
+            }
+        }
+        out.push(TurnTrace {
+            id: t.id.clone(),
+            session_id: t.session_id.clone(),
+            provider: t.provider.clone(),
+            model: t.model.clone(),
+            started_at: t.started_at,
+            duration_ms: t.duration_ms,
+            input_tokens: t.input_tokens,
+            output_tokens: t.output_tokens,
+            tool_calls: t.tool_calls,
+            status: t.status.clone(),
+        })
+    }
+    out
+}
+
+pub fn format_save_secret_response_json(group: str, id: str, value: str) -> str {
+    if (group == "gateways" && id == "web") {
+        let tok = value.trim()
+        return "{\"saved\":true,\"token\":${std.json.encode(tok)},\"source\":\"saved\",\"applyToClient\":true}"
+    }
+    "{\"saved\":true}"
+}
+
+pub fn format_remove_secret_response_json(group: str, id: str, _removed: bool, milo_home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if (group == "gateways" && id == "web") {
+        let env_tok = std.sys.Env.var("MILO_WEB_TOKEN").unwrap_or("")
+        if (!env_tok.trim().is_empty()) {
+            return "{\"removed\":true,\"token\":${std.json.encode(env_tok.trim())},\"source\":\"env\",\"applyToClient\":true}"
+        }
+        match (resolve_static_web_token(milo_home)) {
+            .Some(tok) => {
+                return "{\"removed\":true,\"token\":${std.json.encode(tok)},\"source\":\"file\",\"applyToClient\":true}"
+            }
+            .None => {
+                return "{\"removed\":true,\"token\":\"\",\"source\":\"none\",\"applyToClient\":true}"
+            }
+        }
+    }
+    "{\"removed\":true}"
+}
+
+pub fn panel_tickets_dir(milo_home: str) -> str {
+    let trimmed = milo_home.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    let base = strip_trailing_slashes_path(trimmed)
+    if (base == "/") {
+        "/panel-tickets"
+    } else {
+        "${base}/panel-tickets"
+    }
+}
+
+pub fn is_valid_panel_ticket(ticket: str) -> bool {
+    let t = ticket.trim()
+    if (t.len() < 16 || t.len() > 128) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < t.len()) {
+        let b = t.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || (b >= 'g' && b <= 'z') || (b >= 'G' && b <= 'Z') || b == '-' || b == '_'
+        if (!ok) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn issue_panel_ticket(milo_home: str, panel_id: str, now_ms: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if (milo_home.trim().is_empty()) {
+        return .Err("MILO_HOME is not configured.")
+    }
+    if (!is_valid_upload_id(panel_id)) {
+        return .Err("Invalid panel id.")
+    }
+    let ticket = server_generate_webhook_secret()?
+    let dir = panel_tickets_dir(milo_home)
+    std.sys.Fs.make_dir_all(dir) catch {
+        err => { return .Err("Could not create panel tickets directory: ${format_fs_error(err)}.") }
+    }
+    let expires_at = now_ms + 600000
+    let payload = "{\"panelId\":${std.json.encode(panel_id)},\"expiresAt\":${expires_at}}"
+    let path = "${dir}/${ticket}.json"
+    write_text_atomic(path, payload)?
+    .Ok(ticket)
+}
+
+pub fn verify_panel_ticket(milo_home: str, panel_id: str, ticket: str, now_ms: u64) -> bool needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty() || !is_valid_upload_id(panel_id) || !is_valid_panel_ticket(ticket)) {
+        return false
+    }
+    let path = "${panel_tickets_dir(milo_home)}/${ticket.trim()}.json"
+    let raw = match (read_optional_regular_text(path, 4096)) {
+        .Ok(.Some(s)) => s
+        _ => { return false }
+    }
+    let compacted = match (compact_json(raw)) {
+        .Ok(c) => c
+        .Err(_) => { return false }
+    }
+    let cur = std.json.Cursor.new(compacted)
+    let stored_id = match (cur.opt_str("panelId") catch { std.json.Bad { .. } => .None }) {
+        .Some(v) => v
+        .None => { return false }
+    }
+    let expires_at = match (cur.opt_u64("expiresAt") catch { std.json.Bad { .. } => .None }) {
+        .Some(v) => v
+        .None => { return false }
+    }
+    stored_id == panel_id && expires_at >= now_ms
+}
+
+pub fn format_session_export_response_json(milo_home: str, session: NativeSession) -> Result<str, str> needs { std.sys.Fs } {
+    let md = ios_format_session_markdown(session)
+    let name = "${session.id}.md"
+    let base = strip_trailing_slashes_path(milo_home.trim())
+    let dir = if (base.is_empty()) {
+        return .Err("MILO_HOME is not configured.")
+    } else if (base == "/") {
+        "/exports"
+    } else {
+        "${base}/exports"
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        err => { return .Err("Could not create exports directory: ${format_fs_error(err)}.") }
+    }
+    let path = "${dir}/${name}"
+    write_text_atomic(path, md)?
+    .Ok("{\"path\":${std.json.encode(path)},\"name\":${std.json.encode(name)},\"content\":${std.json.encode(md)}}")
 }

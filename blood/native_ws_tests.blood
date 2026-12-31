@@ -314,3 +314,19 @@ test "rejects RSV bits, reserved opcodes, and invalid control frames" {
     let cli_big_ping: Vec<u8> = [0x89, 0x80 | 126, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00]
     assert ws_decode_client_frame(cli_big_ping.view_of()) is .Err(_)
 }
+
+test "ws_agent_event_json encodes Paused as done with finishReason paused" {
+    let with_reason = ws_agent_event_json(.Paused { message: "Step limit hit.", pause_reason: "max_steps" })
+    assert with_reason == "{\"type\":\"done\",\"finishReason\":\"paused\",\"message\":\"Step limit hit.\",\"pauseReason\":\"max_steps\"}"
+
+    let no_reason = ws_agent_event_json(.Paused { message: "Stopped.", pause_reason: "" })
+    assert no_reason == "{\"type\":\"done\",\"finishReason\":\"paused\",\"message\":\"Stopped.\"}"
+}
+
+test "ws_command_result_json includes reply and optional sessionId" {
+    let r1 = ws_command_result_json("Started a new session.", .Some("sess-1"))
+    assert r1 == "{\"type\":\"command-result\",\"reply\":\"Started a new session.\",\"sessionId\":\"sess-1\"}"
+
+    let r2 = ws_command_result_json("2 sessions available.", .None)
+    assert r2 == "{\"type\":\"command-result\",\"reply\":\"2 sessions available.\"}"
+}
