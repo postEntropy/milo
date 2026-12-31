@@ -722,6 +722,13 @@ enum ServerFrame: Decodable {
                 allowed: try container.decode(Bool.self, forKey: .allowed)
             )
         case "turn-end":
+            let turnAttachments: [FrameAttachment]?
+            do {
+                turnAttachments = try container.decodeIfPresent([FrameAttachment].self, forKey: .attachments)
+            } catch {
+                NSLog("Milo Wire: failed to decode turn-end attachments: \(error)")
+                turnAttachments = nil
+            }
             self = .turnEnd(
                 id: try container.decode(String.self, forKey: .id),
                 status: try container.decode(String.self, forKey: .status),
@@ -729,7 +736,7 @@ enum ServerFrame: Decodable {
                 rawNoOutput: try container.decodeIfPresent(String.self, forKey: .rawNoOutput),
                 sources: try container.decodeIfPresent([TurnSource].self, forKey: .sources),
                 says: try container.decodeIfPresent(String.self, forKey: .says),
-                attachments: (try? container.decodeIfPresent([FrameAttachment].self, forKey: .attachments)) ?? nil
+                attachments: turnAttachments
             )
         case "command-result": self = .commandResult(try CommandResult(from: decoder))
         case "state":

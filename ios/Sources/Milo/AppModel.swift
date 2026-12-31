@@ -3221,9 +3221,7 @@ final class AppModel {
                 if let sources { messages[index].sources = sources }
                 if let says { messages[index].status = says }
                 if let attachments, !attachments.isEmpty {
-                    let existing = Set(messages[index].attachments.map(\.id))
-                    let fresh = attachments.filter { !existing.contains($0.id) }
-                    if !fresh.isEmpty { messages[index].attachments.append(contentsOf: fresh) }
+                    AppModel.appendUniqueAttachments(attachments, to: &messages[index])
                 }
                 saidWhy = messages[index].status != nil
                 answered = messages[index].prose
@@ -3267,13 +3265,12 @@ final class AppModel {
                       result.routine == nil,
                       let attachments = result.attachments,
                       !attachments.isEmpty,
-                      let lastAssistant = messages.lastIndex(where: { !$0.isUser }) {
-                // Attach media-only delivery frames to the preceding assistant message so
-                // attachments render inside the turn above its action toolbar rather than
-                // as a separate empty row underneath it.
-                let existing = Set(messages[lastAssistant].attachments.map(\.id))
-                let fresh = attachments.filter { !existing.contains($0.id) }
-                if !fresh.isEmpty { messages[lastAssistant].attachments.append(contentsOf: fresh) }
+                      let lastIndex = messages.indices.last,
+                      !messages[lastIndex].isUser {
+                // Attach media-only delivery frames only to the immediately preceding
+                // assistant message so they render inside that turn above its toolbar
+                // without ever attaching across a newer user message.
+                AppModel.appendUniqueAttachments(attachments, to: &messages[lastIndex])
             } else {
                 messages.append(
                     Message(
@@ -3429,6 +3426,13 @@ final class AppModel {
         defer { batchingFrames = false }
         for frame in batch {
             process(frame)
+        }
+    }
+
+    private static func appendUniqueAttachments(_ attachments: [FrameAttachment], to message: inout Message) {
+        var seen = Set(message.attachments.map(\.id))
+        for attachment in attachments where seen.insert(attachment.id).inserted {
+            message.attachments.append(attachment)
         }
     }
 

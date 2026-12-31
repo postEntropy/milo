@@ -75,6 +75,7 @@ struct MessageRow: View, Equatable {
     /// A whole-message quote is useful on an earlier answer; the latest one is already in context.
     var canQuoteMessage = true
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     nonisolated static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
         lhs.message == rhs.message
@@ -282,10 +283,10 @@ struct MessageRow: View, Equatable {
                     if foot, !drawingADraft {
                         if message.waitPhase == .thinking {
                             WaitLine(label: "Thinking", icon: "brain", dots: false)
-                                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .leading)))
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .leading)))
                         } else if message.waitPhase == .waitingResponse {
                             WaitLine(label: "Waiting for response", dots: true)
-                                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .leading)))
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .leading)))
                         }
                     }
                     if foot, let error = message.error {
@@ -337,7 +338,7 @@ struct MessageRow: View, Equatable {
                     // nothing here to quote, fork or ask again.
                     if foot, !message.streaming, !message.prose.isEmpty, message.routine == nil {
                         MessageToolbar(message: message, turn: turn, regenerate: regenerate, onQuote: onQuote, readOnly: readOnly, canQuoteMessage: canQuoteMessage)
-                            .transition(.opacity.combined(with: .offset(y: 4)))
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 4)))
                     }
                 }
                 // The buttons a command drew, under its cards or its words: the pages of
@@ -357,9 +358,9 @@ struct MessageRow: View, Equatable {
             // A piece of the answer appearing — a call, a to-do list, a widget — is what
             // animates here, told from the number of parts. Words growing inside a piece are
             // not: those fade in line by line where they are drawn.
-            .animation(SettlesIn.motion, value: message.parts.count)
-            .animation(.smooth(duration: 0.24), value: message.waitPhase)
-            .animation(.smooth(duration: 0.26), value: message.streaming)
+            .animation(reduceMotion ? nil : SettlesIn.motion, value: message.parts.count)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: message.waitPhase)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: message.streaming)
         }
     }
 

@@ -108,6 +108,7 @@ struct ChatView: View {
         /// where the send's own message sits inside it: what the room is measured from.
         var bare: CGFloat = 0
         var lastFollowedBare: CGFloat = 0
+        var followTaskId = UUID()
         var threadHeight: CGFloat = 0
         var viewportHeight: CGFloat = 0
         var sentTop: CGFloat?
@@ -1162,9 +1163,12 @@ struct ChatView: View {
                 // The room is measured off the last message, and the last message is the one
                 // session's; the next thread measures its own before the room means anything.
                 book.bare = 0
+                book.lastFollowedBare = 0
                 book.sentTop = nil
                 sent = nil
                 placed = true
+                followTask?.cancel()
+                followTask = nil
                 if room != 1 { room = 1 }
                 // A different thread: whether its reply is followed is left to the end this
                 // one opens at, read off the scroll as usual, rather than carried over from
@@ -1187,9 +1191,12 @@ struct ChatView: View {
             .onChange(of: model.switchingSession) { wasSwitching, switching in
                 guard wasSwitching, !switching else { return }
                 book.bare = 0
+                book.lastFollowedBare = 0
                 book.sentTop = nil
                 sent = nil
                 placed = true
+                followTask?.cancel()
+                followTask = nil
                 if room != 1 { room = 1 }
                 following = false
                 model.openedFromNotice = false
@@ -1316,9 +1323,13 @@ struct ChatView: View {
         guard following, !book.moving, (model.busy || settlingEnd), room <= 1, !model.messages.isEmpty else { return }
         guard book.bare > book.lastFollowedBare + 2 else { return }
         guard followTask == nil else { return }
+        let token = UUID()
+        book.followTaskId = token
         followTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(60))
-            defer { followTask = nil }
+            defer {
+                if book.followTaskId == token { followTask = nil }
+            }
             guard !Task.isCancelled, following, !book.moving, room <= 1, !model.messages.isEmpty else { return }
             book.lastFollowedBare = book.bare
             if reduceMotion {
@@ -1342,7 +1353,7 @@ struct ChatView: View {
         // A boxful is the most the room can ask for: the thread under the sent words is at
         // least as tall as where they begin, so a boxful less that is the ceiling.
         let next = min(book.threadHeight, max(1, sentTop + book.threadHeight - book.bare))
-        if abs(next - room) > 0.5 {
+        if abs(next - room) > 0.5 || (next <= 1 && room > 1) {
             // A measurement is not a motion: the room is opened at once, so the words below
             // it are laid out against the height it really has rather than at the end of an
             // animation. An animated room is a box whose size lags the state that decides it,
