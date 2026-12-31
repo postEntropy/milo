@@ -21,6 +21,7 @@ pub const BROWSER_EXT_MAX_ID_LENGTH: u64 = 128
 pub const BROWSER_EXT_WS_PATH: str = "/browser-ext/ws"
 pub const BROWSER_EXT_HELLO_TIMEOUT_MS: u64 = 10000
 pub const BROWSER_EXT_RPC_TIMEOUT_MS: u64 = 30000
+pub const BROWSER_EXT_STATE_MAX_BYTES: u64 = 16384
 pub const CREW_STORE_VERSION: u64 = 1
 pub const CREW_MAX_NAME_LEN: u64 = 120
 pub const CREW_MAX_HANDLE_LEN: u64 = 40
@@ -90,6 +91,13 @@ pub struct BrowserBridgeStatus {
     state: BrowserBridgeState
     protocol_version: u64
     mode: str
+}
+
+pub struct ExtensionBridgeState {
+    paused: bool
+    browser: str
+    extension_version: str
+    last_seen_at_ms: u64
 }
 
 pub enum BrowserExtClientMessage {
@@ -1153,13 +1161,144 @@ pub fn browser_bridge_paused_status() -> BrowserBridgeStatus {
     }
 }
 
+pub fn parse_env_paused_override(raw: Option<str>) -> Option<bool> {
+    match (raw) {
+        .None => .None
+        .Some(v) => {
+            let norm = wt_url_ascii_lower(v.trim())
+            if (norm == "1" || norm == "true" || norm == "yes") {
+                .Some(true)
+            } else if (norm == "0" || norm == "false" || norm == "no") {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub fn resolve_browser_bridge_paused_env() -> Option<bool> needs { std.sys.Env } {
+    parse_env_paused_override(std.sys.Env.var("MILO_BROWSER_BRIDGE_PAUSED"))
+}
+
+pub fn apply_extension_paused_env(persisted_paused: bool, env_override: Option<bool>) -> bool {
+    match (env_override) {
+        .Some(v) => v
+        .None => persisted_paused
+    }
+}
+
 pub fn resolve_browser_bridge_status() -> BrowserBridgeStatus needs { std.sys.Env } {
-    let paused_raw = wt_url_ascii_lower(std.sys.Env.var("MILO_BROWSER_BRIDGE_PAUSED").unwrap_or("").trim())
-    if (paused_raw == "1" || paused_raw == "true" || paused_raw == "yes") {
+    if (resolve_browser_bridge_paused_env().unwrap_or(false)) {
         browser_bridge_paused_status()
     } else {
         browser_bridge_default_status()
     }
+}
+
+pub fn default_extension_bridge_state() -> ExtensionBridgeState {
+    ExtensionBridgeState {
+        paused: false,
+        browser: "",
+        extension_version: "",
+        last_seen_at_ms: 0,
+    }
+}
+
+pub fn extension_state_path(milo_home: str) -> str {
+    let trimmed = milo_home.trim()
+    if (trimmed.is_empty()) {
+        return "browser/extension-state.json"
+    }
+    "${trimmed}/browser/extension-state.json"
+}
+
+pub fn encode_extension_bridge_state_json(state: ExtensionBridgeState) -> str {
+    let paused_str = if (state.paused) { "true" } else { "false" }
+    let out = "{\"paused\":${paused_str}"
+    if (!state.browser.is_empty()) {
+        out.push(",\"browser\":${std.json.encode(state.browser)}")
+    }
+    if (!state.extension_version.is_empty()) {
+        out.push(",\"extensionVersion\":${std.json.encode(state.extension_version)}")
+    }
+    if (state.last_seen_at_ms > 0) {
+        out.push(",\"lastSeenAtMs\":${state.last_seen_at_ms}")
+    }
+    out.push("}\n")
+    out
+}
+
+pub fn decode_extension_bridge_state_json(raw_json: str) -> Result<ExtensionBridgeState, str> {
+    if (raw_json.len() > BROWSER_EXT_STATE_MAX_BYTES) {
+        return .Err("Browser Bridge state exceeds the ${BROWSER_EXT_STATE_MAX_BYTES}-byte limit.")
+    }
+    let compacted = compact_json(raw_json.trim())?
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Invalid Browser Bridge state JSON.") }
+    }
+    if (!(kind is .Object)) {
+        return .Err("Browser Bridge state must be a JSON object.")
+    }
+    let paused = (cur.opt_bool("paused") catch {
+        std.json.Bad { .. } => { return .Err("Browser Bridge state field \"paused\" must be a boolean.") }
+    }).unwrap_or(false)
+    let browser = (cur.opt_str("browser") catch {
+        std.json.Bad { .. } => { return .Err("Browser Bridge state field \"browser\" must be a string.") }
+    }).unwrap_or("")
+    if (!browser.is_empty() && browser != "firefox" && browser != "chromium") {
+        return .Err("Browser Bridge state field \"browser\" must be \"firefox\" or \"chromium\".")
+    }
+    let extension_version = (cur.opt_str("extensionVersion") catch {
+        std.json.Bad { .. } => { return .Err("Browser Bridge state field \"extensionVersion\" must be a string.") }
+    }).unwrap_or("")
+    if (!extension_version.is_empty() && !is_valid_extension_version(extension_version)) {
+        return .Err("Browser Bridge state field \"extensionVersion\" is invalid.")
+    }
+    let last_seen_at_ms = (cur.opt_u64("lastSeenAtMs") catch {
+        std.json.Bad { .. } => { return .Err("Browser Bridge state field \"lastSeenAtMs\" must be a non-negative integer.") }
+    }).unwrap_or(0)
+    .Ok(ExtensionBridgeState {
+        paused,
+        browser,
+        extension_version,
+        last_seen_at_ms,
+    })
+}
+
+pub fn load_extension_bridge_state(milo_home: str) -> Result<ExtensionBridgeState, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Ok(default_extension_bridge_state())
+    }
+    let path = extension_state_path(milo_home)
+    let raw_opt = read_optional_regular_text(path, BROWSER_EXT_STATE_MAX_BYTES)?
+    let raw = match (raw_opt) {
+        .Some(text) => text
+        .None => { return .Ok(default_extension_bridge_state()) }
+    }
+    if (raw.trim().is_empty()) {
+        return .Ok(default_extension_bridge_state())
+    }
+    decode_extension_bridge_state_json(raw)
+}
+
+pub fn save_extension_bridge_state(milo_home: str, state: ExtensionBridgeState) -> Result<(), str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Err("MILO_HOME is required to save Browser Bridge state.")
+    }
+    if (!state.browser.is_empty() && state.browser != "firefox" && state.browser != "chromium") {
+        return .Err("Browser Bridge state field \"browser\" must be \"firefox\" or \"chromium\".")
+    }
+    if (!state.extension_version.is_empty() && !is_valid_extension_version(state.extension_version)) {
+        return .Err("Browser Bridge state field \"extensionVersion\" is invalid.")
+    }
+    let path = extension_state_path(milo_home)
+    let payload = encode_extension_bridge_state_json(state)
+    if (payload.len() > BROWSER_EXT_STATE_MAX_BYTES) {
+        return .Err("Serialized Browser Bridge state exceeds the ${BROWSER_EXT_STATE_MAX_BYTES}-byte limit.")
+    }
+    write_text_atomic(path, payload)
 }
 
 pub fn browser_bridge_state_name(state: BrowserBridgeState) -> str {
@@ -1528,6 +1667,58 @@ fn browser_bridge_close_candidate(mut session: BrowserBridgeSession, close_code:
 
 pub fn browser_bridge_session_set_paused(mut session: BrowserBridgeSession, paused: bool) {
     session.paused = paused
+}
+
+pub fn browser_bridge_session_new_from_disk(milo_home: str) -> BrowserBridgeSession needs { std.sys.Fs, std.sys.Env } {
+    let persisted_paused = match (load_extension_bridge_state(milo_home)) {
+        .Ok(st) => st.paused
+        // Fail closed to paused (isolated CDP fallback) on unreadable or corrupted state.
+        .Err(_) => true
+    }
+    let effective_paused = apply_extension_paused_env(persisted_paused, resolve_browser_bridge_paused_env())
+    browser_bridge_session_new(effective_paused)
+}
+
+pub fn browser_bridge_session_set_paused_persisted(
+    mut session: BrowserBridgeSession,
+    milo_home: str,
+    paused: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    session.paused = paused
+    let prev = load_extension_bridge_state(milo_home).unwrap_or(default_extension_bridge_state())
+    let browser = if (!session.browser.is_empty()) { session.browser.clone() } else { prev.browser.clone() }
+    let extension_version = if (!session.extension_version.is_empty()) {
+        session.extension_version.clone()
+    } else {
+        prev.extension_version.clone()
+    }
+    let last_seen_at_ms = if (session.connected_at_ms > 0) { session.connected_at_ms } else { prev.last_seen_at_ms }
+    save_extension_bridge_state(milo_home, ExtensionBridgeState {
+        paused,
+        browser,
+        extension_version,
+        last_seen_at_ms,
+    })
+}
+
+pub fn browser_bridge_session_persist_last_seen(
+    session: BrowserBridgeSession,
+    milo_home: str,
+    now_ms: u64,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let prev = load_extension_bridge_state(milo_home).unwrap_or(default_extension_bridge_state())
+    let browser = if (!session.browser.is_empty()) { session.browser.clone() } else { prev.browser.clone() }
+    let extension_version = if (!session.extension_version.is_empty()) {
+        session.extension_version.clone()
+    } else {
+        prev.extension_version.clone()
+    }
+    save_extension_bridge_state(milo_home, ExtensionBridgeState {
+        paused: session.paused,
+        browser,
+        extension_version,
+        last_seen_at_ms: now_ms,
+    })
 }
 
 fn browser_bridge_close_raw_fd(raw_fd: i32) needs { std.sys.Net } {
