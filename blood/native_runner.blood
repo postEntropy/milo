@@ -736,7 +736,17 @@ fn execute_memory_and_save(
         )
     }
     budget.total_tool_calls += 1
-    let (res, dirty) = execute_memory_tool(mut mem_store, name, raw_args, wall_now_ms())
+    if (check_native_tool_enabled(config.tools, name) is .Some(msg)) {
+        return (ToolExecutionResult { content: msg, is_error: true }, false)
+    }
+    if (name == "memories" && mem_path.is_empty()) {
+        return (ToolExecutionResult { content: "Memory store is not configured (missing MILO_HOME).", is_error: true }, false)
+    }
+    let (res, dirty) = if (name == "memories") {
+        execute_memories_live(mut mem_store, raw_args, wall_now_ms())
+    } else {
+        execute_memory_tool(mut mem_store, name, raw_args, wall_now_ms())
+    }
     if (dirty && name == "remember" && !res.is_error && mem_store.entries.len() > 0) {
         if (configured_embed_model(config) is .Some(embed_model)) {
             let last_idx = mem_store.entries.len() - 1
@@ -761,6 +771,14 @@ fn execute_memory_and_save(
         }
     }
     (res, false)
+}
+
+fn execute_live_or_regular_tool(config: NativeConfig, mut store: MemoryStore, path: str, call: ToolCall, mut budget: LoopBudget) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if (call.name == "memories") {
+        execute_memory_and_save(config, mut store, path, call.name, call.raw_args, mut budget)
+    } else {
+        execute_single_tool_call(config.tools, call, mut budget)
+    }
 }
 
 fn is_memory_tool_name(name: str) -> bool {
@@ -850,6 +868,11 @@ priv fn apply_oneshot_provider_events(
 ) -> Result<(), str> needs { std.sys.Stdio } {
     for ev in events {
         match (ev) {
+            .ReasoningDelta { delta } => {
+                emit_oneshot_event(.ReasoningDelta { delta: delta.clone() }, json_mode, mut wrote_any_text) catch {
+                    err => { return .Err(format_curl_io_error(err)) }
+                }
+            }
             .TextDelta { delta } => {
                 reply_buf.push(delta)
                 wrote_any_text = true
@@ -1026,11 +1049,13 @@ priv fn run_oneshot_round(
     config: NativeConfig,
     messages: [ChatMessage],
     tool_specs: [NativeToolSpec],
+    images: [EphemeralImage],
     move pool: NativeHttpPool,
     json_mode: bool,
     mut wrote_any_text: bool,
 ) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc } {
-    let body = build_request_body_with_tools(config, messages, tool_specs)
+    let base_body = build_request_body_with_tools(config, messages, tool_specs)
+    let body = append_ephemeral_images_to_body(config, base_body, images)
     let endpoint = provider_endpoint(config)
     match (parse_http_url(endpoint)) {
         .Ok(url) if native_http_supports_scheme(url.is_https) => {
@@ -1178,6 +1203,11 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
         active_session = .Some(session)
     }
 
+    let config = config.clone()
+    if (active_session is .Some(s)) {
+        config.tools.session_id = s.id.clone()
+        config.tools.sessions_dir = config.sessions_dir.clone()
+    }
     history.push(user_message(opts.prompt))
 
     let mem_path = if (!config.milo_home.is_empty()) {
@@ -1216,13 +1246,15 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
     let budget = loop_budget_for_config(config)
     let perm_store = new_permission_store()
     let wrote_any_text = false
+    let pending_images: Vec<EphemeralImage> = []
     let http_pool = new_native_http_pool()
     defer native_http_pool_close(move http_pool)
 
     loop {
         maybe_compact_history(mut history, turn_system_prompt)
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
-        let (round, next_pool) = run_oneshot_round(config, req_messages.view_of(), tool_specs.view_of(), move http_pool, opts.json, mut wrote_any_text)
+        let (round, next_pool) = run_oneshot_round(config, req_messages.view_of(), tool_specs.view_of(), pending_images.view_of(), move http_pool, opts.json, mut wrote_any_text)
+        pending_images = []
         http_pool = next_pool
         wrote_any_text = round.wrote_text
 
@@ -1330,7 +1362,7 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
                                 let decision = evaluate_permission(config.permission_mode, perm_store, call.name, call.raw_args, config.tools.root)
                                 match (decision) {
                                     .Allow => {
-                                        let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                        let (tool_res, lim) = execute_live_or_regular_tool(config, mut mem_store, mem_path, call, mut budget)
                                         if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                             did_side_effect = true
                                         }
@@ -1355,6 +1387,7 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
                     }
                 }
             }
+            collect_turn_screenshot(config.milo_home, call.name, mut res, mut pending_images)
             if (limited) {
                 hit_limit = true
             }
@@ -1415,14 +1448,16 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
     }
 }
 
-fn check_tui_cancel(mut input_pending: std.bytes.Bytes) -> bool needs { std.os.Libc, std.os.TermExitBridge } {
+fn check_tui_cancel(mut input_pending: std.bytes.Bytes, mut state: TuiState) -> bool needs { std.os.Libc, std.os.TermExitBridge } {
     let p = std.os.term_poll(0, std.os.POLLIN, 0)
     if (p > 0) {
         if (read_input_into(mut input_pending)) {
             let keys = decode_keys(mut input_pending, false)
             for k in keys {
-                if (k is .CtrlC) {
-                    return true
+                match (tui_handle_key(mut state, k)) {
+                    .AbortTurn => { return true }
+                    .Redraw => { write_raw_all(1, render_frame(state)) }
+                    _ => {}
                 }
             }
         }
@@ -1494,7 +1529,7 @@ priv fn run_tui_round_native_http(
         let (cols, rows) = query_winsize()
         let dirty = tui_resize(mut state, cols, rows)
 
-        if (check_tui_cancel(mut input_pending)) {
+        if (check_tui_cancel(mut input_pending, mut state)) {
             let next_pool = native_http_stream_abort(move stream)
             return (cancelled_round_outcome(), next_pool)
         }
@@ -1565,11 +1600,13 @@ fn run_tui_round(
     config: NativeConfig,
     messages: [ChatMessage],
     tool_specs: [NativeToolSpec],
+    images: [EphemeralImage],
     move pool: NativeHttpPool,
     mut state: TuiState,
     mut input_pending: std.bytes.Bytes,
 ) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc, std.os.TermExitBridge } {
-    let body = build_request_body_with_tools(config, messages, tool_specs)
+    let base_body = build_request_body_with_tools(config, messages, tool_specs)
+    let body = append_ephemeral_images_to_body(config, base_body, images)
     let endpoint = provider_endpoint(config)
     match (parse_http_url(endpoint)) {
         .Ok(url) if native_http_supports_scheme(url.is_https) => {
@@ -1599,7 +1636,7 @@ fn run_tui_round(
         let (cols, rows) = query_winsize()
         let dirty = tui_resize(mut state, cols, rows)
 
-        if (check_tui_cancel(mut input_pending)) {
+        if (check_tui_cancel(mut input_pending, mut state)) {
             cancelled = true
             break
         }
@@ -1766,6 +1803,9 @@ pub fn run_native_turn(
         }
     }
 
+    let config = config.clone()
+    if (active_session is .Some(s)) { config.tools.session_id = s.id.clone() }
+    config.tools.sessions_dir = config.sessions_dir.clone()
     let history_checkpoint = history.len()
     history.push(user_message(prompt))
     write_raw_all(1, render_frame(state))
@@ -1783,13 +1823,15 @@ pub fn run_native_turn(
     let tool_specs = active_native_tool_specs(live_config.tools)
     append_mcp_tool_specs(mut tool_specs, mcp_reg.tools.view_of())
     let budget = loop_budget_for_config(live_config)
+    let pending_images: Vec<EphemeralImage> = []
     let http_pool = new_native_http_pool()
     defer native_http_pool_close(move http_pool)
 
     loop {
         maybe_compact_history(mut history, turn_system_prompt)
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
-        let (round, next_pool) = run_tui_round(live_config, req_messages.view_of(), tool_specs.view_of(), move http_pool, mut state, mut input_pending)
+        let (round, next_pool) = run_tui_round(live_config, req_messages.view_of(), tool_specs.view_of(), pending_images.view_of(), move http_pool, mut state, mut input_pending)
+        pending_images = []
         http_pool = next_pool
         if (round.status is .Cancelled) {
             truncate_history_to(mut history, history_checkpoint)
@@ -1834,7 +1876,10 @@ pub fn run_native_turn(
                     .Err(msg) => { push_item(mut state, .Error, msg) }
                 }
             }
-            let _ = maybe_record_explicit_memory(mut mem_store, mem_path, prompt, wall_now_ms())
+            match (record_configured_explicit_memory(config.milo_home, mut mem_store, mem_path, prompt, wall_now_ms())) {
+                .Ok(_) => {}
+                .Err(msg) => { push_item(mut state, .Error, msg) }
+            }
             tui_finish_turn(mut state)
             write_raw_all(1, render_frame(state))
             return
@@ -1848,7 +1893,7 @@ pub fn run_native_turn(
         let hit_limit = false
         let i: u64 = 0
         while (i < calls.len()) {
-            if (check_tui_cancel(mut input_pending)) {
+            if (check_tui_cancel(mut input_pending, mut state)) {
                 truncate_history_to(mut history, history_checkpoint)
                 push_item(mut state, .Info, "Turn interrupted.")
                 tui_finish_turn(mut state)
@@ -1930,7 +1975,7 @@ pub fn run_native_turn(
                                 let decision = evaluate_permission(config.permission_mode, perm_store, call.name, call.raw_args, config.tools.root)
                                 match (decision) {
                                     .Allow => {
-                                        let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                        let (tool_res, lim) = execute_live_or_regular_tool(config, mut mem_store, mem_path, call, mut budget)
                                         if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                             did_side_effect = true
                                         }
@@ -1951,7 +1996,7 @@ pub fn run_native_turn(
                                             }
                                             .Choice { choice } => match (choice) {
                                                 .AllowOnce => {
-                                                    let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                                    let (tool_res, lim) = execute_live_or_regular_tool(config, mut mem_store, mem_path, call, mut budget)
                                                     if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                                         did_side_effect = true
                                                     }
@@ -1961,7 +2006,7 @@ pub fn run_native_turn(
                                                     if (scope_opt is .Some(scope)) {
                                                         remember_approval(mut perm_store, scope)
                                                     }
-                                                    let (tool_res, lim) = execute_single_tool_call(config.tools, call, mut budget)
+                                                    let (tool_res, lim) = execute_live_or_regular_tool(config, mut mem_store, mem_path, call, mut budget)
                                                     if (!tool_res.is_error && is_side_effecting_tool(call.name)) {
                                                         did_side_effect = true
                                                     }
@@ -1979,6 +2024,7 @@ pub fn run_native_turn(
                     }
                 }
             }
+            collect_turn_screenshot(config.milo_home, call.name, mut res, mut pending_images)
             if (limited) {
                 hit_limit = true
             }

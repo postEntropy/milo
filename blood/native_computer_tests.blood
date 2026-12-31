@@ -187,8 +187,20 @@ test "persists and reloads bound computer state" {
             zoom_x2: 200,
             zoom_y2: 150,
         }
-        let .Ok(_) = save_computer_state(tmp, st) else { assert false }
-        let loaded = load_computer_state(tmp)
+        let .Ok(windows) = parse_hyprctl_clients_json("[{\"address\":\"0x123\",\"pid\":42,\"class\":\"kitty\",\"title\":\"term\",\"at\":[5,10],\"size\":[800,600],\"mapped\":true}]") else { assert false }
+        let win = windows[0].clone()
+        assert computer_click_capture_valid(st, win, "cap-999")
+        assert !computer_click_capture_valid(st, win, "")
+        assert !computer_click_capture_valid(st, win, "cap-old")
+        win.pid = 43
+        assert !computer_click_capture_valid(st, win, "cap-999")
+        win.pid = 42
+        win.x = 6
+        assert !computer_click_capture_valid(st, win, "cap-999")
+        let .Ok(_) = save_computer_state(tmp, "calm-otter-1", st) else { assert false }
+        assert load_computer_state(tmp, "calm-otter-2") is .None
+        assert load_computer_state(tmp, "../other") is .None
+        let loaded = load_computer_state(tmp, "calm-otter-1")
         match (loaded) {
             .Some(l) => {
                 assert l.window_id == "0x123"
@@ -342,4 +354,40 @@ test "truncates long multibyte utf8 titles safely in snapshot deltas" {
     let truncated = comp_truncate_utf8(long_title, 20)
     assert truncated.ends_with("…")
     assert truncated.len() <= 24
+}
+
+test "computer settings accept quoted YAML keys and persist in JSON and YAML" {
+    let .Ok(yaml) = parse_milo_config("\"computer\":\n  'enabled': false\n  detail: kept\n") else { assert false }
+    assert parsed_computer_enabled(yaml) is .Ok(.Some(false))
+    let .Ok(_) = set_parsed_computer_enabled(mut yaml, true) else { assert false }
+    assert parsed_computer_enabled(yaml) is .Ok(.Some(true))
+    assert encode_milo_config_yaml(yaml).contains("detail: kept")
+    let .Ok(json) = parse_milo_config("{\"computer\":{\"enabled\":false,\"detail\":\"kept\"}}") else { assert false }
+    let .Ok(_) = set_parsed_computer_enabled(mut json, true) else { assert false }
+    let .Ok(roundtrip) = parse_milo_config(encode_milo_config_json(json)) else { assert false }
+    assert parsed_computer_enabled(roundtrip) is .Ok(.Some(true))
+    assert encode_milo_config_json(roundtrip).contains("kept")
+}
+
+
+test "screenshot delivery uses only fresh successful tool results" {
+    provide { std.sys.MemFs } {
+        let home = "/screenshot-delivery"
+        let dir = ios_screenshots_dir(home)
+        std.sys.Fs.make_dir_all(dir) catch { _ => { assert false } }
+        std.sys.write_text("${dir}/shot-123.png", "png bytes") catch { _ => { assert false } }
+        let .Ok(.Some((img, att))) = screenshot_image_for_tool(home, "computer_snapshot", "Captured desktop region (shot-123.png).", false) else { assert false; return }
+        assert att.name == "shot-123.png" && att.size == 9
+        assert img.base64_data == "cG5nIGJ5dGVz"
+        assert screenshot_image_for_tool(home, "computer_snapshot", "Captured desktop region (shot-missing.png).", false) is .Err(_)
+        assert screenshot_image_for_tool(home, "computer_snapshot", "shot-123.png", true) is .Ok(.None)
+        assert screenshot_image_for_tool(home, "other", "shot-123.png", false) is .Ok(.None)
+        let cfg = make_settings_test_config(home, "/sessions")
+        let history: Vec<ChatMessage> = [user_message("hello"), tool_message([ToolResult { id: "c", name: "computer_snapshot", content: "shot-123.png", is_error: false }])]
+        let body = build_request_body_with_tools(cfg, history.view_of(), [])
+        let with_image = append_ephemeral_images_to_body(cfg, body, [img])
+        assert with_image.contains("data:image/png;base64,")
+        assert !body.contains("data:image/png;base64,")
+        assert !encode_session_json(NativeSession { id: "rapid-otter-1", title: .None, created_at: 1, updated_at: 1, version: 1, messages: history, extra_json_fields: Map.new<str, str>() }).contains("data:image/png;base64,")
+    }
 }

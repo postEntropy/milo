@@ -1308,20 +1308,43 @@ pub fn gateway_handle_command(text: str, session_id: str, message_count: u64) ->
 }
 
 pub fn gateway_tool_config(base: NativeToolConfig, is_private: bool) -> NativeToolConfig {
-    let next = base.clone()
-    if (!is_private) {
-        next.allow_write_file = false
-        next.allow_edit_file = false
-        next.allow_apply_patch = false
-        next.allow_shell_command = false
-    }
+    if (is_private) { return base.clone() }
+    // Shared chats inherit only explicitly public, read-only capabilities.
+    let next = empty_native_tool_config()
+    next.root = base.root.clone()
+    next.sandbox_mode = base.sandbox_mode
+    next.allow_read_file = base.allow_read_file
+    next.allow_list_dir = base.allow_list_dir
+    next.allow_glob = base.allow_glob
+    next.allow_grep = base.allow_grep
+    next.allow_git = base.allow_git
+    next.allow_fetch_url = base.allow_fetch_url
+    next.allow_web_search = base.allow_web_search
+    next.allow_view_image = base.allow_view_image
+    next.allow_read_x_post = base.allow_read_x_post
+
     next
+}
+
+fn forward_ws_reasoning(events: [ProviderEvent], target: Option<(i32, str)>) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (target is .Some(pair)) {
+        let (fd, turn_id) = pair
+        for event in events {
+            if (event is .ReasoningDelta { .. }) {
+                if (!ws_raw_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(event)))) {
+                    return .Err("Client disconnected while streaming reasoning.")
+                }
+            }
+        }
+    }
+    .Ok(())
 }
 
 fn gateway_run_round_curl(
     config: NativeConfig,
     body: str,
-) -> Result<RoundOutcome, str> needs { std.sys.Process } {
+    ws_target: Option<(i32, str)>,
+) -> Result<RoundOutcome, str> needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let child = spawn_curl(config, body)?
     let decoder = new_http_sse_decoder()
     let pstate = new_provider_stream_state()
@@ -1348,6 +1371,10 @@ fn gateway_run_round_curl(
         }
         for sm in sse_msgs {
             let events = decode_provider_sse(config.provider, sm, mut pstate)
+            if (forward_ws_reasoning(events.view_of(), ws_target) is .Err(msg)) {
+                child.abort()
+                return .Err(msg)
+            }
             apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
             if (pstate.failed) {
                 child.abort()
@@ -1364,6 +1391,7 @@ fn gateway_run_round_curl(
     }
     for sm in tail_msgs {
         let events = decode_provider_sse(config.provider, sm, mut pstate)
+        forward_ws_reasoning(events.view_of(), ws_target)?
         apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
         if (pstate.failed) {
             return .Err("Provider stream failed.")
@@ -1442,6 +1470,8 @@ pub fn gateway_process_message(
 
     let gw_cfg = base_config.clone()
     gw_cfg.tools = gateway_tool_config(base_config.tools, msg.is_private)
+    if (active_session is .Some(s)) { gw_cfg.tools.session_id = s.id.clone() }
+    gw_cfg.tools.sessions_dir = base_config.sessions_dir.clone()
     let tool_specs = active_native_tool_specs(gw_cfg.tools)
 
     let history: Vec<ChatMessage> = match (active_session) {
@@ -1454,11 +1484,14 @@ pub fn gateway_process_message(
     defer native_http_pool_close(move pool)
     let perm_store = new_permission_store()
 
+    let pending_images: Vec<EphemeralImage> = []
     let step: u64 = 0
     while (step < GATEWAY_MAX_AGENT_STEPS) {
         step += 1
         let req_messages = with_system_prompt(gw_cfg.system_prompt, history.view_of())
-        let body = build_request_body_with_tools(gw_cfg, req_messages.view_of(), tool_specs.view_of())
+        let base_body = build_request_body_with_tools(gw_cfg, req_messages.view_of(), tool_specs.view_of())
+        let body = append_ephemeral_images_to_body(gw_cfg, base_body, pending_images.view_of())
+        pending_images = []
         let endpoint = provider_endpoint(gw_cfg)
         let round: RoundOutcome = match (parse_http_url(endpoint)) {
             .Ok(url) if native_http_supports_scheme(url.is_https) => {
@@ -1466,7 +1499,7 @@ pub fn gateway_process_message(
                 pool = next_pool
                 r
             }
-            _ => gateway_run_round_curl(gw_cfg, body)?
+            _ => gateway_run_round_curl(gw_cfg, body, .None)?
         }
         if (round.status is .Failed) {
             let err = if (round.error_message.is_empty()) { "Agent turn failed." } else { round.error_message }
@@ -1493,6 +1526,7 @@ pub fn gateway_process_message(
         while (ci < calls.len()) {
             let call = calls[ci]
             let exec_res = gateway_authorize_and_execute_tool(gw_cfg, perm_store, call)
+            collect_turn_screenshot(gw_cfg.milo_home, call.name, mut exec_res, mut pending_images)
             results.push(ToolResult {
                 id: call.id.clone(),
                 name: call.name.clone(),

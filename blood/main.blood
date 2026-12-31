@@ -7,6 +7,11 @@ fn is_milo_native_flag(v: Option<str>) -> bool {
     }
 }
 
+priv fn configured_computer_tools(home: str, tools: NativeToolConfig) -> Result<NativeToolConfig, str> needs { std.sys.Fs } {
+    let parsed = load_parsed_config_or_empty(home)?
+    .Ok(apply_computer_enabled_override(tools, parsed_computer_enabled(parsed)?))
+}
+
 priv fn native_environment(
     provider_override: Option<str>,
     model_override: Option<str>,
@@ -35,7 +40,6 @@ priv fn native_environment(
     }
 
     if (has_provider_env) {
-        let direct_root = resolve_effective_root_env(raw_root_env, cwd_override, .None)
         let base_res = resolve_native_config_with_tools(
             provider_env,
             std.sys.Env.var("MILO_NATIVE_BASE_URL"),
@@ -43,7 +47,7 @@ priv fn native_environment(
             std.sys.Env.var("MILO_NATIVE_API_KEY"),
             model_override,
             tools_env,
-            direct_root,
+            effective_root,
         )
         return match (base_res) {
             .Enabled { config } => {
@@ -61,6 +65,16 @@ priv fn native_environment(
                             next.milo_home = h.clone()
                             next.tools.milo_home = h
                         }
+                        .Err(message) => { return .Error { message } }
+                    }
+                }
+                if (has_any_computer_use_flag(next.tools)) {
+                    let home = match (milo_home_dir()) {
+                        .Ok(h) => h
+                        .Err(message) => { return .Error { message } }
+                    }
+                    match (configured_computer_tools(home, next.tools)) {
+                        .Ok(tools) => { next.tools = tools }
                         .Err(message) => { return .Error { message } }
                     }
                 }
@@ -90,15 +104,8 @@ priv fn native_environment(
                 .Err(message) => { return .Error { message } }
             }
             tools.milo_home = home_dir.clone()
-            match (load_parsed_config_or_empty(home_dir)) {
-                .Ok(parsed) => {
-                    match (parsed_computer_enabled(parsed)) {
-                        .Ok(comp_opt) => {
-                            tools = apply_computer_enabled_override(tools, comp_opt)
-                        }
-                        .Err(message) => { return .Error { message } }
-                    }
-                }
+            match (configured_computer_tools(home_dir, tools)) {
+                .Ok(scoped) => { tools = scoped }
                 .Err(message) => { return .Error { message } }
             }
             let workspace_root: Option<str> = if (!tools.root.is_empty()) {

@@ -157,12 +157,25 @@ test "restricts mutating tools in shared gateway chats" {
     base.allow_apply_patch = true
     base.allow_shell_command = true
 
+    base.allow_search_history = true
+    base.allow_computer_act = true
+    base.allow_format = true
+    base.allow_git_commit = true
+    base.allow_read_attachment = true
+    base.allow_bot_trigger = true
     let priv_cfg = gateway_tool_config(base, true)
+    assert priv_cfg.allow_bot_trigger
     assert priv_cfg.allow_write_file
     assert priv_cfg.allow_shell_command
 
     let shared_cfg = gateway_tool_config(base, false)
     assert shared_cfg.allow_read_file
+    assert !shared_cfg.allow_search_history
+    assert !shared_cfg.allow_computer_act
+    assert !shared_cfg.allow_format
+    assert !shared_cfg.allow_git_commit
+    assert !shared_cfg.allow_read_attachment
+    assert !shared_cfg.allow_bot_trigger
     assert !shared_cfg.allow_write_file
     assert !shared_cfg.allow_edit_file
     assert !shared_cfg.allow_apply_patch

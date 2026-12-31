@@ -1194,3 +1194,114 @@ test "renders thinking collapsed by default and toggles expansion with Ctrl+T" {
     assert tui_handle_key(mut st, .CtrlT) is .Redraw
     assert !st.show_thinking
 }
+
+test "rejects settings that external backends cannot apply" {
+    let st = new_tui_state("", "external", 80, 24)
+    st.native_settings = false
+    input_insert(mut st, "/model example")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.model == ""
+    assert st.items[0].kind is .Error
+    input_insert(mut st, "/folder /tmp")
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.cwd == ""
+    let picker = build_settings_picker(st)
+    assert picker.items[0].disabled
+    assert picker.items[1].disabled
+    assert picker.items[3].disabled
+}
+
+test "disables Computer Use when the tools are unavailable" {
+    let st = new_tui_state("", "", 80, 24)
+    let picker = build_settings_picker(st)
+    assert picker.items[3].disabled
+    st.computer_use_available = true
+    let available = build_settings_picker(st)
+    assert !available.items[3].disabled
+}
+
+test "handles thinking and scroll keys during a turn" {
+    let st = new_tui_state("", "", 80, 10)
+    st.busy = true
+    assert tui_handle_key(mut st, .CtrlT) is .Redraw
+    assert st.show_thinking
+    assert tui_handle_key(mut st, .MouseWheelUp) is .Redraw
+    assert tui_handle_key(mut st, .MouseWheelDown) is .Redraw
+    assert tui_handle_key(mut st, .CtrlC) is .AbortTurn
+}
+
+test "stores Session folders in the shared registry and clears them" {
+    provide { std.sys.MemFs } {
+        let home = "/milo"
+        let dir = "/milo/sessions"
+        let .Ok(created) = session_create(dir, .Some("calm-otter-7"), 100) else { assert false }
+        let .Ok(saved) = tui_save_session_folder(home, dir, created, "/work/a", 100) else { assert false }
+        assert encode_session_json(saved).contains("\"project\":")
+        assert !encode_session_json(saved).contains("miloFolder")
+        let .Ok(loaded) = session_load(dir, saved.id) else { assert false }
+        let .Ok(folder) = tui_session_folder(home, loaded) else { assert false }
+        assert folder == "/work/a"
+        let .Ok(cleared) = tui_save_session_folder(home, dir, loaded, "", 101) else { assert false }
+        let .Ok(empty) = tui_session_folder(home, cleared) else { assert false }
+        assert empty == ""
+        assert !encode_session_json(cleared).contains("\"project\":")
+        let .Ok(records) = ios_load_projects(home) else { assert false }
+        assert records.len() == 1
+        assert records[0].path == "/work/a"
+    }
+}
+
+test "selects each provider with a model from its catalog" {
+    provide { std.sys.MemFs } {
+        let .Ok(_) = ensure_private_dir("/milo") else { assert false }
+        let config = "{\"provider\":\"openai\",\"model\":\"gpt-5\",\"providers\":{\"openai\":{},\"anthropic\":{}}}"
+        let .Ok(_) = write_text_atomic("/milo/config.yml", config) else { assert false }
+        let picker = tui_build_model_picker("/milo", "openai", "gpt-5")
+        let found = false
+        for item in picker.items {
+            if (item.id == "anthropic\tclaude-sonnet-4-20250514") {
+                found = true
+                assert !item.disabled
+            }
+            assert item.id != "anthropic\tgpt-5"
+        }
+        assert found
+    }
+}
+
+
+test "accepts a provider and model for custom providers" {
+    let st = new_tui_state("", "", 80, 24)
+    input_insert(mut st, "/model custom my-model")
+    match (tui_handle_key(mut st, .Enter)) {
+        .SelectModel { provider, model } => { assert provider == "custom"; assert model == "my-model" }
+        _ => assert false
+    }
+}
+
+test "keeps other Session folders and project registry fields" {
+    provide { std.sys.MemFs } {
+        let home = "/milo"
+        let dir = "/milo/sessions"
+        let .Ok(_) = ensure_private_dir(home) else { assert false }
+        let .Ok(_) = write_text_atomic("/milo/projects.json", "[{\"id\":\"old\",\"name\":\"Old\",\"path\":\"/work/old\",\"checks\":[{\"name\":\"test\",\"command\":\"make\"}]}]") else { assert false }
+        let .Ok(first) = session_create(dir, .Some("calm-otter-1"), 100) else { assert false }
+        let .Ok(second) = session_create(dir, .Some("calm-otter-2"), 101) else { assert false }
+        let .Ok(a) = tui_save_session_folder(home, dir, first, "/work/old", 102) else { assert false }
+        let .Ok(b) = tui_save_session_folder(home, dir, second, "/work/new", 103) else { assert false }
+        let .Ok(a_path) = tui_session_folder(home, a) else { assert false }
+        let .Ok(b_path) = tui_session_folder(home, b) else { assert false }
+        assert a_path == "/work/old"
+        assert b_path == "/work/new"
+        let .Ok(.Some(raw)) = read_optional_regular_text("/milo/projects.json", CLI_PROJECTS_MAX_BYTES) else { assert false }
+        assert raw.contains("\"checks\":")
+    }
+}
+
+test "folder registration respects a registry lock held by another writer" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/projects.json.lock") catch { _ => { assert false } }
+        assert tui_register_folder("/home", "/work", 1) is .Err(_)
+        assert read_optional_regular_text("/home/projects.json", 4096) is .Ok(.None)
+    }
+}

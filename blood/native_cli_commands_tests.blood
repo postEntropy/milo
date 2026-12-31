@@ -331,11 +331,15 @@ test "advertises export, devices, trim, and prune-memory in help_text and prunes
             created_at: 300,
             updated_at: 300,
         })
+        store.entries.push(MemoryEntry {
+            id: "mem-4", text: "   ", category: "semantic", tags: [], embedding: [], created_at: 400, updated_at: 400,
+        })
         let path = memory_store_path(home)
         assert memory_save(path, store) is .Ok(())
+        assert memory_load(path) is .Err(_)
 
         let .Ok(pruned_msg) = cli_prune_memory_command(home, []) else { assert false }
-        assert pruned_msg.contains("Pruned 1 memory entry.")
+        assert pruned_msg.contains("Pruned 2 memory entries.")
 
         let .Ok(reloaded) = memory_load(path) else { assert false }
         assert reloaded.entries.len() == 2

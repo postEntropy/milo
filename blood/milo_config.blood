@@ -1934,13 +1934,16 @@ pub fn parsed_computer_enabled(parsed: MiloParsedConfig) -> Result<Option<bool>,
     let i: u64 = 0
     while (i < parsed.extra_yaml_blocks.len()) {
         let block = parsed.extra_yaml_blocks[i].trim()
-        if (block.starts_with("computer:")) {
+        let first = block.split("\n")[0]
+        let (block_key, _) = mc_yaml_split_kv(mc_yaml_strip_comment(first).trim(), 0)?
+        if (block_key == "computer") {
             let lines = block.split("\n")
             let li: u64 = 1
             while (li < lines.len()) {
                 let raw = mc_yaml_strip_comment(lines[li]).trim()
-                if (raw.starts_with("enabled:")) {
-                    let val = raw[8..raw.len()].trim()
+                if (raw.is_empty()) { li += 1; continue }
+                let (key, val) = mc_yaml_split_kv(raw, 0)?
+                if (key == "enabled") {
                     match (mc_parse_bool(val)) {
                         .Ok(b) => { return .Ok(.Some(b)) }
                         .Err(_) => {
@@ -2134,6 +2137,13 @@ pub fn resolve_milo_config_from_parsed(
             tools.sandbox_mode = mode
         }
     }
+    let reasoning_effort: Option<str> = match (parsed.reasoning_effort) {
+        .Some(raw) => match (validate_reasoning_effort(raw)) {
+            .Ok(effort) => .Some(effort)
+            .Err(msg) => { return .Err { message: msg } }
+        }
+        .None => .None
+    }
     let resolved_permission_mode: PermissionMode = match (parsed.permission_mode) {
         .Some(pm) => match (parse_permission_mode(pm)) {
             .Ok(mode) => mode
@@ -2148,7 +2158,7 @@ pub fn resolve_milo_config_from_parsed(
             provider_id: provider_id.clone(),
             base_url,
             model,
-            reasoning_effort: .None,
+            reasoning_effort,
             api_key,
             oauth: oauth_mode,
             chatgpt_account_id: .None,
@@ -2467,4 +2477,68 @@ pub fn load_milo_system_prompt(
         .None => ws_rules
     }
     .Ok(build_milo_system_prompt(custom_system_prompt, combined))
+}
+
+pub fn set_parsed_computer_enabled(mut parsed: MiloParsedConfig, enabled: bool) -> Result<(), str> {
+    let value = if (enabled) { "true" } else { "false" }
+    if (parsed.was_yaml) {
+        let i: u64 = 0
+        while (i < parsed.extra_yaml_blocks.len()) {
+            let block = parsed.extra_yaml_blocks[i]
+            let lines = block.split("\n")
+            let (key, _) = mc_yaml_split_kv(mc_yaml_strip_comment(lines[0]).trim(), 0)?
+            if (key == "computer") {
+                let out = lines[0].clone()
+                let found = false
+                let j: u64 = 1
+                while (j < lines.len()) {
+                    let raw = mc_yaml_strip_comment(lines[j]).trim()
+                    if (!raw.is_empty()) {
+                        let (child, _) = mc_yaml_split_kv(raw, 0)?
+                        if (child == "enabled") {
+                            out.push("\n  enabled: ${value}")
+                            found = true
+                            j += 1
+                            continue
+                        }
+                    }
+                    out.push("\n${lines[j]}")
+                    j += 1
+                }
+                if (!found) { out.push("\n  enabled: ${value}") }
+                parsed.extra_yaml_blocks[i] = out
+                return .Ok(())
+            }
+            i += 1
+        }
+        parsed.extra_yaml_blocks.push("computer:\n  enabled: ${value}")
+    } else {
+        let i: u64 = 0
+        while (i < parsed.extra_json_fields.len()) {
+            let (key, raw) = parsed.extra_json_fields[i].clone()
+            if (key == "computer") {
+                let r = McJsonReader { src: raw, pos: 0 }
+                if (!(mc_json_peek(mut r) is .Some('{'))) { return .Err("Invalid computer setting (expected an object).") }
+                r.pos += 1
+                let out = "{\"enabled\":${value}"
+                loop {
+                    if (mc_json_peek(mut r) is .Some('}')) { break }
+                    let child = mc_json_parse_string(mut r)?
+                    if (!(mc_json_peek(mut r) is .Some(':'))) { return .Err("Invalid computer setting.") }
+                    r.pos += 1
+                    mc_json_skip_ws(mut r)
+                    let start = r.pos
+                    mc_json_skip_value(mut r, 1)?
+                    if (child != "enabled") { out.push(",${std.json.encode(child)}:${r.src[start..r.pos]}") }
+                    if (mc_json_peek(mut r) is .Some(',')) { r.pos += 1 } else { break }
+                }
+                out.push("}")
+                parsed.extra_json_fields[i] = (key, out)
+                return .Ok(())
+            }
+            i += 1
+        }
+        parsed.extra_json_fields.push(("computer", "{\"enabled\":${value}}"))
+    }
+    .Ok(())
 }

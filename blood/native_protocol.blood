@@ -451,6 +451,9 @@ pub fn build_request_body_with_tools(
             if (config.max_tokens is .Some(mt) && mt > 0) {
                 out.push(",\"max_tokens\":${mt}")
             }
+            if (config.reasoning_effort is .Some(effort)) {
+                out.push(",\"reasoning_effort\":${std.json.encode(effort)}")
+            }
             push_openai_tools(mut out, tools)
             out.push(",\"messages\":[")
             let emitted: u64 = 0
@@ -518,7 +521,13 @@ pub fn build_request_body_with_tools(
                 .Some(mt) if mt > 0 => mt
                 _ => 4096
             }
-            let out = "{\"model\":${model_json},\"max_tokens\":${anthropic_max},\"stream\":true"
+            let thinking = ""
+            if (config.reasoning_effort is .Some(effort)) {
+                let budget: u64 = if (effort == "high") { 4096 } else if (effort == "medium") { 2048 } else { 1024 }
+                if (anthropic_max < budget + 1024) { anthropic_max = budget + 1024 }
+                thinking = ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":$budget}"
+            }
+            let out = "{\"model\":${model_json},\"max_tokens\":${anthropic_max},\"stream\":true$thinking"
             let system_parts: Vec<str> = []
             let si: u64 = 0
             while (si < messages.len()) {
@@ -626,6 +635,9 @@ pub fn build_request_body_with_tools(
             if (system_parts.len() > 0) {
                 let sys_text = std.text.join(system_parts, "\n\n")
                 out.push(",\"instructions\":${std.json.encode(sys_text)}")
+            }
+            if (config.reasoning_effort is .Some(effort)) {
+                out.push(",\"reasoning\":{\"effort\":${std.json.encode(effort)},\"summary\":\"auto\"}")
             }
             push_responses_tools(mut out, tools)
             out.push(",\"input\":[")

@@ -425,3 +425,19 @@ test "streams chunked SSE and reuses a loopback TCP socket across two POSTs" {
     std.sys.Net.close_quiet(move listener)
     }
 }
+
+test "reasoning effort follows each wire and is omitted when unset" {
+    let cfg = test_openai_config("https://example.invalid", .None)
+    let plain = build_request_body_with_tools(cfg, [], [])
+    assert !plain.contains("reasoning")
+    cfg.reasoning_effort = .Some("high")
+    assert build_request_body_with_tools(cfg, [], []).contains("\"reasoning_effort\":\"high\"")
+    cfg.provider = .Responses
+    assert build_request_body_with_tools(cfg, [], []).contains("\"reasoning\":{\"effort\":\"high\"")
+    cfg.provider = .Anthropic
+    let high = build_request_body_with_tools(cfg, [], [])
+    assert high.contains("\"budget_tokens\":4096")
+    assert high.contains("\"max_tokens\":5120")
+    cfg.reasoning_effort = .Some("low")
+    assert build_request_body_with_tools(cfg, [], []).contains("\"budget_tokens\":1024")
+}

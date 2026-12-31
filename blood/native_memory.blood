@@ -659,21 +659,28 @@ pub fn maybe_record_explicit_memory(
     mem_path: str,
     user_text: str,
     now_ms: u64,
-) -> bool needs { std.sys.Fs } {
+) -> Result<bool, str> needs { std.sys.Fs } {
     let fact = match (derive_explicit_memory(user_text)) {
         .Some(f) => f
-        .None => { return false }
+        .None => { return .Ok(false) }
     }
     match (memory_remember(mut store, fact, "semantic", [], now_ms)) {
         .Ok((_entry, created)) => {
             let _ = memory_prune(mut store)
-            if (created && !mem_path.trim().is_empty()) {
-                let _ = memory_save(mem_path, store)
+            if (!mem_path.trim().is_empty()) {
+                memory_save(mem_path, store)?
             }
-            created
+            .Ok(created)
         }
-        .Err(_) => false
+        .Err(err) => .Err(err)
     }
+}
+
+fn record_configured_explicit_memory(milo_home: str, mut store: MemoryStore, path: str, text: str, now_ms: u64) -> Result<bool, str> needs { std.sys.Fs } {
+    if (milo_home.is_empty()) { return .Ok(false) }
+    let config = load_parsed_config_or_empty(milo_home)?
+    if (!(config.memory_derive ?? false)) { return .Ok(false) }
+    maybe_record_explicit_memory(mut store, path, text, now_ms)
 }
 
 pub fn entry_comes_before_scored(
@@ -825,7 +832,7 @@ pub fn encode_memory_store_json(store: MemoryStore) -> str {
     out
 }
 
-fn decode_memory_entry_cursor(cursor: std.json.Cursor) -> Result<MemoryEntry, str> {
+fn decode_memory_entry_cursor(cursor: std.json.Cursor, allow_blank: bool) -> Result<MemoryEntry, str> {
     let k = cursor.kind() catch {
         std.json.Bad { .. } => { return .Err("Memory entry is not valid JSON.") }
     }
@@ -844,7 +851,7 @@ fn decode_memory_entry_cursor(cursor: std.json.Cursor) -> Result<MemoryEntry, st
     let text = match (cursor.opt_str("text") catch {
         std.json.Bad { .. } => { return .Err("Memory entry text must be a string.") }
     }) {
-        .Some(v) if !v.trim().is_empty() => v
+        .Some(v) if allow_blank || !v.trim().is_empty() => v
         _ => { return .Err("Memory entry is missing non-empty text.") }
     }
 
@@ -944,6 +951,10 @@ fn decode_memory_entry_cursor(cursor: std.json.Cursor) -> Result<MemoryEntry, st
 }
 
 pub fn decode_memory_store_json(raw: str) -> Result<MemoryStore, str> {
+    decode_memory_store_json_for_prune(raw, false)
+}
+
+fn decode_memory_store_json_for_prune(raw: str, allow_blank: bool) -> Result<MemoryStore, str> {
     let trimmed = raw.trim()
     if (trimmed.is_empty()) {
         return .Err("Memory store file is empty.")
@@ -993,7 +1004,7 @@ pub fn decode_memory_store_json(raw: str) -> Result<MemoryStore, str> {
             .Some(c) => c
             .None => { break }
         }
-        let entry = decode_memory_entry_cursor(ec)?
+        let entry = decode_memory_entry_cursor(ec, allow_blank)?
         entries.push(entry)
     }
 
@@ -1047,6 +1058,10 @@ fn ensure_memory_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
 }
 
 pub fn memory_load(path: str) -> Result<MemoryStore, str> needs { std.sys.Fs } {
+    memory_load_for_prune(path, false)
+}
+
+pub fn memory_load_for_prune(path: str, allow_blank: bool) -> Result<MemoryStore, str> needs { std.sys.Fs } {
     let trimmed = path.trim()
     if (trimmed.is_empty()) {
         return .Err("Memory store path must not be empty.")
@@ -1089,7 +1104,7 @@ pub fn memory_load(path: str) -> Result<MemoryStore, str> needs { std.sys.Fs } {
             return .Err("Memory store \"${trimmed}\" is not valid UTF-8.")
         }
     }
-    decode_memory_store_json(text)
+    decode_memory_store_json_for_prune(text, allow_blank)
 }
 
 pub fn memory_save(path: str, store: MemoryStore) -> Result<(), str> needs { std.sys.Fs } {

@@ -333,19 +333,48 @@ test "maybe_record_explicit_memory deduplicates and persists on MemFs" {
         let path = "/mem-derive/memory.json"
         let store = new_memory_store()
 
-        assert !maybe_record_explicit_memory(mut store, path, "just chatting here", 1000)
+        assert maybe_record_explicit_memory(mut store, path, "just chatting here", 1000) is .Ok(false)
         assert store.entries.len() == 0
 
-        assert maybe_record_explicit_memory(mut store, path, "Remember that the CI uses nightly.", 2000)
+        assert maybe_record_explicit_memory(mut store, path, "Remember that the CI uses nightly.", 2000) is .Ok(true)
         assert store.entries.len() == 1
         assert store.entries[0].text == "the CI uses nightly"
 
         // Second identical directive deduplicates without creating a new entry.
-        assert !maybe_record_explicit_memory(mut store, path, "remember that the CI uses nightly!", 3000)
+        assert maybe_record_explicit_memory(mut store, path, "remember that the CI uses nightly!", 3000) is .Ok(false)
         assert store.entries.len() == 1
 
         let .Ok(reloaded) = memory_load(path) else { assert false; return }
         assert reloaded.entries.len() == 1
         assert reloaded.entries[0].text == "the CI uses nightly"
+        assert reloaded.entries[0].updated_at == 3000
     }
+}
+
+
+test "reports derived memory save failures and honors the derivation setting" {
+    provide { std.sys.MemFs } {
+        let store = new_memory_store()
+        assert record_configured_explicit_memory("/missing", mut store, "/missing/memory.json", "Remember that coffee is hot", 1) is .Ok(false)
+        assert store.entries.len() == 0
+        std.sys.Fs.make_dir_all("/derive-config") catch { _ => { assert false } }
+        std.sys.write_text("/derive-config/config.yml", "memory:\n  derive: true\n") catch { _ => { assert false } }
+        assert record_configured_explicit_memory("/derive-config", mut store, "/derive-config/memory.json", "Remember that coffee is hot", 2) is .Ok(true)
+        std.sys.write_text("/derive-config/config.yml", "memory:\n  derive: false\n") catch { _ => { assert false } }
+        assert record_configured_explicit_memory("/derive-config", mut store, "/derive-config/memory.json", "Remember that tea is hot", 3) is .Ok(false)
+        assert store.entries.len() == 1
+        assert maybe_record_explicit_memory(mut store, "/", "Remember that coffee is hot", 4) is .Err(_)
+    }
+}
+
+test "memory management mutates the live store" {
+    let store = new_memory_store()
+    let .Ok((entry, _)) = memory_remember(mut store, "Use tabs", "preference", [], 1) else { assert false; return }
+    let args = "{\"action\":\"forget\",\"id\":${std.json.encode(entry.id)}}"
+    let (res, dirty) = execute_memories_live(mut store, args, 2)
+    assert !res.is_error
+    assert dirty
+    assert store.entries.len() == 0
+    let .Ok((_, _)) = memory_remember(mut store, "Use spaces", "preference", [], 3) else { assert false; return }
+    assert store.entries.len() == 1
 }

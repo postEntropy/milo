@@ -87,9 +87,45 @@ pub fn exec_bot_trigger_tool(milo_home: str, raw_args: str) -> ToolExecutionResu
     }
 }
 
-pub fn exec_read_attachment_tool(milo_home: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
-    if (milo_home.trim().is_empty()) {
-        return ToolExecutionResult { content: "Uploads directory is not configured (missing MILO_HOME).", is_error: true }
+// IDs are recorded on the Session only after the user attaches successfully loaded files.
+pub fn session_upload_ids(session: NativeSession) -> Result<Vec<str>, str> {
+    let ids: Vec<str> = []
+    let raw = session.extra_json_fields.get("miloUploadIds") catch { std.NotFound { .. } => { return .Ok(ids) } }
+    let cur = std.json.Cursor.new(raw)
+    if (!((cur.kind() catch { std.json.Bad { .. } => { return .Err("Invalid Session attachment list.") } }) is .Array)) { return .Err("Invalid Session attachment list.") }
+    loop {
+        let item = cur.next_elem() catch { std.json.Bad { .. } => { return .Err("Invalid Session attachment list.") } }
+        let c = match (item) { .Some(v) => v, .None => { break } }
+        let id = c.as_str() catch { std.json.Bad { .. } => { return .Err("Invalid Session attachment list.") } }
+        if (!is_valid_upload_id(id)) { return .Err("Invalid Session attachment list.") }
+        ids.push(id.clone())
+    }
+    .Ok(ids)
+}
+
+pub fn set_session_upload_ids(mut session: NativeSession, ids: [str]) {
+    let out = "["
+    let i: u64 = 0
+    while (i < ids.len()) {
+        if (i > 0) { out.push(",") }
+        out.push(std.json.encode(ids[i]))
+        i += 1
+    }
+    out.push("]")
+    session.extra_json_fields.insert("miloUploadIds", out)
+}
+
+pub fn exec_read_attachment_tool(milo_home: str, sessions_dir: str, session_id: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty() || sessions_dir.trim().is_empty() || !is_valid_session_id(session_id)) {
+        return ToolExecutionResult { content: "A valid Session is required to read attachments.", is_error: true }
+    }
+    let session = match (session_load(sessions_dir, session_id)) {
+        .Ok(s) => s
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let allowed = match (session_upload_ids(session)) {
+        .Ok(ids) => ids
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
     }
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     match (check_tool_object_args(args_text)) {
@@ -99,31 +135,18 @@ pub fn exec_read_attachment_tool(milo_home: str, raw_args: str) -> ToolExecution
     let cur = std.json.Cursor.new(args_text)
     let action = (cur.opt_str("action") catch { std.json.Bad { .. } => .None }).unwrap_or("list").trim().lower()
     let id = (cur.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
-    let dir = "${mc_strip_trailing_slashes(milo_home.trim())}/uploads"
-
     if (action == "list") {
-        let entries = std.sys.Fs.list(dir) catch {
-            err => {
-                if (err.kind is .NotFound) {
-                    return ToolExecutionResult { content: "No uploaded attachments.", is_error: false }
-                }
-                return ToolExecutionResult { content: "Failed to list uploads: ${format_fs_error(err)}.", is_error: true }
-            }
-        }
-        if (entries.len() == 0) {
-            return ToolExecutionResult { content: "No uploaded attachments.", is_error: false }
-        }
+        if (allowed.len() == 0) { return ToolExecutionResult { content: "No uploaded attachments.", is_error: false } }
         let lines: Vec<str> = []
-        for e in entries {
-            lines.push("- ${e.name}")
-        }
+        for entry in allowed { lines.push("- ${entry}") }
         return ToolExecutionResult { content: std.text.join(lines, "\n"), is_error: false }
     }
     if (action == "read") {
-        if (!is_valid_upload_id(id)) {
-            return ToolExecutionResult { content: "Invalid attachment id \"${id}\".", is_error: true }
-        }
-        let path = "${dir}/${id}"
+        if (!is_valid_upload_id(id)) { return ToolExecutionResult { content: "Invalid attachment id \"${id}\".", is_error: true } }
+        let authorized = false
+        for entry in allowed { if (entry == id) { authorized = true } }
+        if (!authorized) { return ToolExecutionResult { content: "Attachment is not part of this Session.", is_error: true } }
+        let path = "${mc_strip_trailing_slashes(milo_home.trim())}/uploads/${id}"
         let data = std.sys.Fs.read_regular_bounded_nofollow(path, NATIVE_MAX_FILE_BYTES) catch {
             err => { return ToolExecutionResult { content: "Failed to read attachment \"${id}\": ${format_fs_error(err)}.", is_error: true } }
         }
@@ -131,20 +154,12 @@ pub fn exec_read_attachment_tool(milo_home: str, raw_args: str) -> ToolExecution
         let limit: u64 = 40000
         if (text.len() > limit) {
             let end = limit
-            while (end > 0 && (text.byte(end) & 0xC0) == 0x80) {
-                end -= 1
-            }
-            return ToolExecutionResult {
-                content: "${text[0..end]}\n\n[Truncated at ${end} of ${text.len()} bytes.]",
-                is_error: false,
-            }
+            while (end > 0 && (text.byte(end) & 0xC0) == 0x80) { end -= 1 }
+            return ToolExecutionResult { content: "${text[0..end]}\n\n[Truncated at ${end} of ${text.len()} bytes.]", is_error: false }
         }
         return ToolExecutionResult { content: text, is_error: false }
     }
-    ToolExecutionResult {
-        content: "Invalid read_attachment action \"${action}\". Valid values: list, read.",
-        is_error: true,
-    }
+    ToolExecutionResult { content: "Invalid read_attachment action \"${action}\". Valid values: list, read.", is_error: true }
 }
 
 fn is_valid_x_handle(user: str) -> bool {
