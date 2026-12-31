@@ -569,3 +569,913 @@ pub fn exec_jobs_tool(
         }
     }
 }
+
+// --- Live concurrent process jobs (`std.sys.IoChild`) ---
+//
+// Blood's stdlib provides full-duplex non-blocking pipe handles (`std.sys.spawn_io` +
+// `std.sys.IoChild`) with process-group isolation (`own_group: true`) and linear handle
+// ownership, so running jobs are polled concurrently without zombies or leaked fds.
+// Note: Blood's stdlib does not currently expose POSIX PTY primitives (`openpty`/`forkpty`),
+// so interactive input uses full-duplex stdin/stdout/stderr pipes (with `\n` line endings).
+
+pub const JOBS_MAX_CONCURRENT: u64 = 8
+pub const JOBS_KEEP_FINISHED: u64 = 50
+pub const JOBS_MAX_LINES: u64 = 120
+pub const JOBS_MAX_LINE_BYTES: u64 = 400
+pub const JOBS_MAX_STDERR_BYTES: u64 = 4096
+pub const JOBS_DEFAULT_WAIT_TIMEOUT_MS: u64 = 30000
+pub const JOBS_MAX_WAIT_TIMEOUT_MS: u64 = 86400000
+pub const JOBS_DEFAULT_INPUT_WAIT_MS: u64 = 3000
+pub const JOBS_MAX_INPUT_WAIT_MS: u64 = 10000
+pub const JOBS_DEFAULT_IDLE_MS: u64 = 350
+pub const JOBS_POLL_SLICE_NS: u64 = 20000000
+const JOBS_MAX_DRAIN_READS_PER_TICK: u64 = 16
+const JOBS_MAX_EXIT_DRAIN_PASSES: u64 = 1024
+const JOBS_NS_PER_MS: u64 = 1000000
+
+@derive(Copy)
+pub enum LiveJobState {
+    Running
+    Done
+    Error
+    Killed
+}
+
+@derive(Copy)
+pub enum JobWaitMode {
+    All
+    Any
+}
+
+pub struct LiveJobSnapshot {
+    id: str
+    command: str
+    cwd: str
+    session_id: str
+    state: LiveJobState
+    pid: u32
+    exit_code: Option<u8>
+    signal: Option<u8>
+    started_at: u64
+    ended_at: Option<u64>
+    lines: Vec<str>
+    partial: str
+    stderr_tail: str
+    stdin_open: bool
+    output_truncated: bool
+}
+
+pub struct JobWaitOutcome {
+    settled: Vec<LiveJobSnapshot>
+    running: Vec<LiveJobSnapshot>
+    timed_out: bool
+}
+
+priv struct LiveJobHandle {
+    id: str
+    child: std.sys.IoChild
+}
+
+pub struct LiveJobManager {
+    jobs: Vec<LiveJobSnapshot>
+    handles: Vec<LiveJobHandle>
+    seq: u64
+    max_concurrent: u64
+    keep_finished: u64
+}
+
+pub fn live_job_state_label(state: LiveJobState) -> str {
+    match (state) {
+        .Running => "running"
+        .Done => "done"
+        .Error => "error"
+        .Killed => "killed"
+    }
+}
+
+pub fn is_live_job_terminal(state: LiveJobState) -> bool {
+    match (state) {
+        .Running => false
+        .Done | .Error | .Killed => true
+    }
+}
+
+pub fn parse_job_wait_mode(raw: str) -> Result<JobWaitMode, str> {
+    let lower = auto_ascii_lower(raw.trim())
+    if (lower == "all") {
+        .Ok(.All)
+    } else if (lower == "any") {
+        .Ok(.Any)
+    } else {
+        .Err("Invalid wait mode \"${raw.trim()}\". Valid values: all, any.")
+    }
+}
+
+fn truncate_utf8_tail_bytes(text: str, max_bytes: u64) -> str {
+    if (text.len() <= max_bytes) {
+        return text.clone()
+    }
+    if (max_bytes == 0) {
+        return ""
+    }
+    let start = text.len() - max_bytes
+    while (start < text.len() && (text.byte(start) & 0xC0) == 0x80) {
+        start += 1
+    }
+    text[start..text.len()].clone()
+}
+
+fn push_bounded_job_line(mut snap: LiveJobSnapshot, raw_line: str) {
+    if (raw_line.trim().is_empty()) {
+        return
+    }
+    let line = if (raw_line.len() > JOBS_MAX_LINE_BYTES) {
+        snap.output_truncated = true
+        ws_truncate_utf8_bytes(raw_line, JOBS_MAX_LINE_BYTES)
+    } else {
+        raw_line.clone()
+    }
+    snap.lines.push(line)
+    if (snap.lines.len() > JOBS_MAX_LINES) {
+        snap.output_truncated = true
+        let drop_count = snap.lines.len() - JOBS_MAX_LINES
+        let kept: Vec<str> = []
+        let i = drop_count
+        while (i < snap.lines.len()) {
+            kept.push(snap.lines[i].clone())
+            i += 1
+        }
+        snap.lines = kept
+    }
+}
+
+/// Appends raw stdout bytes to a job snapshot, normalizing `\r\n` and `\r` to newlines
+/// and keeping at most `JOBS_MAX_LINES` UTF-8-safe lines of up to `JOBS_MAX_LINE_BYTES` bytes.
+pub fn append_job_stdout_chunk(mut snap: LiveJobSnapshot, raw: [u8]) {
+    if (raw.len() == 0) {
+        return
+    }
+    let decoded = std.text.from_utf8_lossy(raw)
+    let normalized = decoded.replace("\r\n", "\n").replace("\r", "\n")
+    snap.partial.push(normalized)
+    loop {
+        let idx = snap.partial.find("\n") catch {
+            std.NotFound => { break }
+        }
+        let line = snap.partial[0..idx].clone()
+        let rest = snap.partial[(idx + 1)..snap.partial.len()].clone()
+        push_bounded_job_line(mut snap, line)
+        snap.partial = rest
+    }
+    while (snap.partial.len() >= JOBS_MAX_LINE_BYTES) {
+        let head = ws_truncate_utf8_bytes(snap.partial, JOBS_MAX_LINE_BYTES)
+        if (head.is_empty()) {
+            snap.partial = ""
+            break
+        }
+        let rest = snap.partial[head.len()..snap.partial.len()].clone()
+        snap.output_truncated = true
+        push_bounded_job_line(mut snap, head)
+        snap.partial = rest
+    }
+}
+
+/// Appends raw stderr bytes to a job snapshot, retaining a bounded UTF-8-safe tail.
+pub fn append_job_stderr_chunk(mut snap: LiveJobSnapshot, raw: [u8]) {
+    if (raw.len() == 0) {
+        return
+    }
+    let decoded = std.text.from_utf8_lossy(raw)
+    snap.stderr_tail.push(decoded)
+    if (snap.stderr_tail.len() > JOBS_MAX_STDERR_BYTES) {
+        snap.output_truncated = true
+        snap.stderr_tail = truncate_utf8_tail_bytes(snap.stderr_tail, JOBS_MAX_STDERR_BYTES)
+    }
+}
+
+/// Flushes any remaining non-empty partial stdout line into `snap.lines`.
+pub fn flush_job_output_partial(mut snap: LiveJobSnapshot) {
+    if (!snap.partial.trim().is_empty()) {
+        let last = snap.partial.clone()
+        snap.partial = ""
+        push_bounded_job_line(mut snap, last)
+    } else {
+        snap.partial = ""
+    }
+}
+
+pub fn format_live_job_summary(snap: LiveJobSnapshot, max_lines: u64) -> str {
+    let outcome = match (snap.state) {
+        .Running => {
+            if (snap.pid > 0) {
+                "running (pid ${snap.pid})"
+            } else {
+                "running"
+            }
+        }
+        .Done => {
+            match (snap.exit_code) {
+                .Some(code) => "done (exit ${code})"
+                .None => "done"
+            }
+        }
+        .Error => {
+            match (snap.exit_code) {
+                .Some(code) => "error (exit ${code})"
+                .None => match (snap.signal) {
+                    .Some(sig) => "error (signal ${sig})"
+                    .None => "error"
+                }
+            }
+        }
+        .Killed => {
+            match (snap.signal) {
+                .Some(sig) => "killed (signal ${sig})"
+                .None => "killed"
+            }
+        }
+    }
+    let parts: Vec<str> = [
+        "${snap.id} [${outcome}] ${snap.command}",
+    ]
+    if (max_lines > 0 && snap.lines.len() > 0) {
+        let start = if (snap.lines.len() > max_lines) { snap.lines.len() - max_lines } else { 0 }
+        let out_lines: Vec<str> = []
+        let i = start
+        while (i < snap.lines.len()) {
+            out_lines.push(snap.lines[i].clone())
+            i += 1
+        }
+        parts.push("Output:\n${std.text.join(out_lines, "\n")}")
+    }
+    if (snap.state is .Running && !snap.partial.trim().is_empty()) {
+        parts.push(snap.partial.clone())
+    }
+    if (!snap.stderr_tail.trim().is_empty()) {
+        parts.push("Stderr:\n${snap.stderr_tail.trim()}")
+    }
+    if (snap.output_truncated) {
+        parts.push("... [output truncated]")
+    }
+    std.text.join(parts, "\n")
+}
+
+pub fn live_jobs_new(max_concurrent: u64) -> LiveJobManager {
+    let cap = if (max_concurrent == 0) { 1 } else { max_concurrent }
+    LiveJobManager {
+        jobs: [],
+        handles: [],
+        seq: 0,
+        max_concurrent: cap,
+        keep_finished: JOBS_KEEP_FINISHED,
+    }
+}
+
+pub fn live_jobs_running_count(mgr: LiveJobManager) -> u64 {
+    mgr.handles.len()
+}
+
+fn find_live_job_index(mgr: LiveJobManager, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while (i < mgr.jobs.len()) {
+        if (mgr.jobs[i].id == id) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn live_job_visible_to_session(snap: LiveJobSnapshot, session_id: str) -> bool {
+    let scope = session_id.trim()
+    !scope.is_empty() && snap.session_id == scope
+}
+
+fn prune_finished_live_jobs(mut mgr: LiveJobManager) {
+    let finished_count: u64 = 0
+    let i: u64 = 0
+    while (i < mgr.jobs.len()) {
+        if (is_live_job_terminal(mgr.jobs[i].state)) {
+            finished_count += 1
+        }
+        i += 1
+    }
+    if (finished_count <= mgr.keep_finished) {
+        return
+    }
+    let to_drop = finished_count - mgr.keep_finished
+    let kept: Vec<LiveJobSnapshot> = []
+    let dropped: u64 = 0
+    let j: u64 = 0
+    while (j < mgr.jobs.len()) {
+        if (dropped < to_drop && is_live_job_terminal(mgr.jobs[j].state)) {
+            dropped += 1
+        } else {
+            kept.push(mgr.jobs[j].clone())
+        }
+        j += 1
+    }
+    mgr.jobs = kept
+}
+
+fn drain_child_pipes_once(mut child: std.sys.IoChild, mut snap: LiveJobSnapshot, timeout_ns: u64) -> bool {
+    let saw_output = false
+    let scratch = std.bytes.Bytes.new()
+    let reads: u64 = 0
+    while (reads < JOBS_MAX_DRAIN_READS_PER_TICK) {
+        scratch.clear()
+        let wait_ns = if (reads == 0) { timeout_ns } else { 0 }
+        let n = child.read_stdout_within(mut scratch, wait_ns) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if (n == 0) {
+            break
+        }
+        append_job_stdout_chunk(mut snap, scratch.view_of())
+        saw_output = true
+        reads += 1
+    }
+    let ereads: u64 = 0
+    while (ereads < JOBS_MAX_DRAIN_READS_PER_TICK) {
+        scratch.clear()
+        let en = child.read_stderr_within(mut scratch, 0) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if (en == 0) {
+            break
+        }
+        append_job_stderr_chunk(mut snap, scratch.view_of())
+        saw_output = true
+        ereads += 1
+    }
+    saw_output
+}
+
+fn clamp_wait_timeout_ms(timeout_ms: u64) -> u64 {
+    if (timeout_ms > JOBS_MAX_WAIT_TIMEOUT_MS) {
+        JOBS_MAX_WAIT_TIMEOUT_MS
+    } else {
+        timeout_ms
+    }
+}
+
+fn sleep_remaining_slice(iter_start_ns: u64, slice_ns: u64, deadline_ns: u64) needs { std.sys.Clock } {
+    let after_ns = std.sys.Clock.now()
+    if (after_ns >= deadline_ns) {
+        return
+    }
+    let elapsed_ns = after_ns - iter_start_ns
+    if (elapsed_ns >= slice_ns) {
+        return
+    }
+    let remaining_slice = slice_ns - elapsed_ns
+    let remaining_total = deadline_ns - after_ns
+    let wait_ns = if (remaining_slice < remaining_total) { remaining_slice } else { remaining_total }
+    let sleep_ms = (wait_ns + JOBS_NS_PER_MS - 1) / JOBS_NS_PER_MS
+    let bounded_ms = if (sleep_ms == 0) { 1 } else { sleep_ms }
+    std.sys.Clock.sleep(std.time.millis(bounded_ms.to_i64()))
+}
+
+fn apply_exit_to_snapshot(mut snap: LiveJobSnapshot, exit_status: std.sys.Exit, now_ms: u64) {
+    flush_job_output_partial(mut snap)
+    snap.pid = 0
+    snap.stdin_open = false
+    snap.ended_at = .Some(now_ms)
+    match (exit_status) {
+        .Code { code } => {
+            snap.exit_code = .Some(code)
+            snap.signal = .None
+            snap.state = if (code == 0) { .Done } else { .Error }
+        }
+        .Signal { number } => {
+            snap.exit_code = .None
+            snap.signal = .Some(number)
+            snap.state = .Error
+        }
+        .Unknown => {
+            snap.exit_code = .None
+            snap.signal = .None
+            snap.state = .Error
+        }
+    }
+}
+
+fn abort_child_into_snapshot(move child: std.sys.IoChild, mut snap: LiveJobSnapshot, now_ms: u64) needs { std.sys.Process } {
+    let _ = drain_child_pipes_once(mut child, mut snap, 0)
+    child.abort()
+    flush_job_output_partial(mut snap)
+    snap.pid = 0
+    snap.stdin_open = false
+    snap.ended_at = .Some(now_ms)
+    snap.state = .Killed
+}
+
+fn poll_all_live_jobs_with_slice(mut mgr: LiveJobManager, slice_ns: u64, watch_id: str, now_ms: u64) -> bool needs { std.sys.Process } {
+    let any_output = false
+    let drained: Vec<LiveJobHandle> = []
+    while (mgr.handles.len() > 0) {
+        let h = mgr.handles.pop() catch {
+            std.NotFound => { break }
+        }
+        drained.push(h)
+    }
+    let count = drained.len()
+    let per_job_wait: u64 = if (slice_ns == 0 || count == 0) {
+        0
+    } else if (count == 1) {
+        slice_ns
+    } else {
+        let fair = slice_ns / count
+        if (fair > 5000000) { 5000000 } else if (fair == 0) { 1000000 } else { fair }
+    }
+    while (drained.len() > 0) {
+        let h = drained.pop() catch {
+            std.NotFound => { break }
+        }
+        let LiveJobHandle { id: h_id, child: h_child } = move h
+        let idx_opt = find_live_job_index(mgr, h_id)
+        match (idx_opt) {
+            .None => {
+                // Defensive cleanup: never orphan an unindexed handle.
+                h_child.abort()
+            }
+            .Some(idx) => {
+                let snap = mgr.jobs[idx].clone()
+                if (drain_child_pipes_once(mut h_child, mut snap, per_job_wait)) {
+                    if (watch_id.is_empty() || h_id == watch_id) {
+                        any_output = true
+                    }
+                }
+                let exited: Option<std.sys.Exit> = h_child.try_wait() catch {
+                    err => {
+                        append_job_stderr_chunk(mut snap, std.bytes.of_str("Process wait error: ${format_io_error(snap.command, err)}").view_of())
+                        .Some(.Unknown)
+                    }
+                }
+                match (exited) {
+                    .Some(exit_status) => {
+                        let drain_passes: u64 = 0
+                        while (drain_passes < JOBS_MAX_EXIT_DRAIN_PASSES && drain_child_pipes_once(mut h_child, mut snap, 0)) {
+                            drain_passes += 1
+                        }
+                        if (drain_passes >= JOBS_MAX_EXIT_DRAIN_PASSES) {
+                            snap.output_truncated = true
+                        }
+                        if (drain_passes > 0 && (watch_id.is_empty() || h_id == watch_id)) {
+                            any_output = true
+                        }
+                        let final_status = h_child.close_exit() catch {
+                            std.sys.IoError { .. } => exit_status
+                        }
+                        apply_exit_to_snapshot(mut snap, final_status, now_ms)
+                        mgr.jobs[idx] = snap
+                    }
+                    .None => {
+                        mgr.jobs[idx] = snap
+                        mgr.handles.push(LiveJobHandle { id: h_id, child: h_child })
+                    }
+                }
+            }
+        }
+    }
+    // `drained` is empty after the loop; consume the empty linear Vec explicitly.
+    drained.drain_with { move h =>
+        let LiveJobHandle { id: _, child: stray } = move h
+        stray.abort()
+    }
+    any_output
+}
+
+/// Non-blocking poll of all running live jobs, draining ready stdout/stderr and reaping exited children.
+pub fn live_job_poll(mut mgr: LiveJobManager, now_ms: u64) needs { std.sys.Process } {
+    let _ = poll_all_live_jobs_with_slice(mut mgr, 0, "", now_ms)
+}
+
+/// Starts a background shell command with full-duplex stdin/stdout/stderr pipes and its own process group.
+pub fn live_job_start(
+    mut mgr: LiveJobManager,
+    command: str,
+    cwd: str,
+    session_id: str,
+    now_ms: u64,
+) -> Result<LiveJobSnapshot, str> needs { std.sys.Process } {
+    let scope = session_id.trim()
+    if (scope.is_empty()) {
+        return .Err("A valid Session is required to start a job.")
+    }
+    let clean_cmd = command.trim()
+    if (clean_cmd.is_empty()) {
+        return .Err("Job command is required.")
+    }
+    live_job_poll(mut mgr, now_ms)
+    if (mgr.handles.len() >= mgr.max_concurrent) {
+        return .Err("Already running ${mgr.max_concurrent} background job(s); stop one with job_kill first.")
+    }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", clean_cmd.clone()]
+    if (!cwd.trim().is_empty()) {
+        cmd.cwd = cwd.trim().clone()
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        err => {
+            return .Err("Could not start job: ${format_io_error("/bin/sh", err)}")
+        }
+    }
+    mgr.seq += 1
+    let id = "job_${mgr.seq}"
+    let pid = child.pid()
+    let snap = LiveJobSnapshot {
+        id: id.clone(),
+        command: clean_cmd.clone(),
+        cwd: cwd.trim().clone(),
+        session_id: scope.clone(),
+        state: .Running,
+        pid,
+        exit_code: .None,
+        signal: .None,
+        started_at: now_ms,
+        ended_at: .None,
+        lines: [],
+        partial: "",
+        stderr_tail: "",
+        stdin_open: true,
+        output_truncated: false,
+    }
+    mgr.jobs.push(snap.clone())
+    mgr.handles.push(LiveJobHandle { id, child })
+    prune_finished_live_jobs(mut mgr)
+    .Ok(snap)
+}
+
+/// Lists all live and retained finished jobs belonging to `session_id` (newest first).
+pub fn live_job_list(mut mgr: LiveJobManager, session_id: str, now_ms: u64) -> Vec<LiveJobSnapshot> needs { std.sys.Process } {
+    live_job_poll(mut mgr, now_ms)
+    let out: Vec<LiveJobSnapshot> = []
+    let scope = session_id.trim()
+    if (scope.is_empty()) {
+        return out
+    }
+    let i = mgr.jobs.len()
+    while (i > 0) {
+        i -= 1
+        if (live_job_visible_to_session(mgr.jobs[i], scope)) {
+            out.push(mgr.jobs[i].clone())
+        }
+    }
+    out
+}
+
+/// Returns the current snapshot of a single job scoped to `session_id`.
+pub fn live_job_status(
+    mut mgr: LiveJobManager,
+    id: str,
+    session_id: str,
+    now_ms: u64,
+) -> Result<LiveJobSnapshot, str> needs { std.sys.Process } {
+    let target = id.trim()
+    if (target.is_empty()) {
+        return .Err("Job id is required.")
+    }
+    let scope = session_id.trim()
+    if (scope.is_empty()) {
+        return .Err("A valid Session is required to inspect a job.")
+    }
+    live_job_poll(mut mgr, now_ms)
+    match (find_live_job_index(mgr, target)) {
+        .Some(idx) if live_job_visible_to_session(mgr.jobs[idx], scope) => .Ok(mgr.jobs[idx].clone())
+        _ => .Err("Job \"${target}\" not found.")
+    }
+}
+
+/// Closes the stdin pipe of a running job belonging to `session_id` to signal EOF.
+pub fn live_job_close_stdin(
+    mut mgr: LiveJobManager,
+    id: str,
+    session_id: str,
+) -> Result<(), str> needs { std.sys.Process } {
+    let target = id.trim()
+    if (target.is_empty()) {
+        return .Err("Job id is required.")
+    }
+    let scope = session_id.trim()
+    if (scope.is_empty()) {
+        return .Err("A valid Session is required to close job stdin.")
+    }
+    let idx = match (find_live_job_index(mgr, target)) {
+        .Some(i) if live_job_visible_to_session(mgr.jobs[i], scope) => i
+        _ => { return .Err("Job \"${target}\" not found.") }
+    }
+    if (is_live_job_terminal(mgr.jobs[idx].state)) {
+        return .Err("Job \"${target}\" is already ${live_job_state_label(mgr.jobs[idx].state)}.")
+    }
+    let i: u64 = 0
+    while (i < mgr.handles.len()) {
+        if (mgr.handles[i].id == target) {
+            mgr.handles[i].child.close_stdin()
+            mgr.jobs[idx].stdin_open = false
+            return .Ok(())
+        }
+        i += 1
+    }
+    .Err("Job \"${target}\" is no longer running.")
+}
+
+/// Writes input to a running job's stdin pipe and waits briefly for response output or exit.
+pub fn live_job_input(
+    mut mgr: LiveJobManager,
+    id: str,
+    session_id: str,
+    data: str,
+    append_newline: bool,
+    close_stdin_after: bool,
+    wait_ms: u64,
+    now_ms: u64,
+) -> Result<LiveJobSnapshot, str> needs { std.sys.Process, std.sys.Clock } {
+    let target = id.trim()
+    if (target.is_empty()) {
+        return .Err("Job id is required.")
+    }
+    let scope = session_id.trim()
+    if (scope.is_empty()) {
+        return .Err("A valid Session is required to send job input.")
+    }
+    live_job_poll(mut mgr, now_ms)
+    let idx = match (find_live_job_index(mgr, target)) {
+        .Some(i) if live_job_visible_to_session(mgr.jobs[i], scope) => i
+        _ => { return .Err("Job \"${target}\" not found.") }
+    }
+    if (is_live_job_terminal(mgr.jobs[idx].state)) {
+        return .Err("Job \"${target}\" is already ${live_job_state_label(mgr.jobs[idx].state)}.")
+    }
+    if (!mgr.jobs[idx].stdin_open) {
+        return .Err("Stdin for job \"${target}\" is closed.")
+    }
+    let payload = if (append_newline) { "${data}\n" } else { data.clone() }
+    let write_err = ""
+    let found_handle = false
+    let hi: u64 = 0
+    while (hi < mgr.handles.len()) {
+        if (mgr.handles[hi].id == target) {
+            found_handle = true
+            let bytes = std.bytes.of_str(payload)
+            mgr.handles[hi].child.write_all(bytes.view_of()) catch {
+                err => {
+                    if (err.kind is .BrokenPipe) {
+                        mgr.handles[hi].child.close_stdin()
+                        mgr.jobs[idx].stdin_open = false
+                        write_err = "Stdin for job \"${target}\" is closed."
+                    } else {
+                        write_err = "Could not send input to job \"${target}\": ${format_io_error(target, err)}"
+                    }
+                }
+            }
+            if (write_err.is_empty() && close_stdin_after) {
+                mgr.handles[hi].child.close_stdin()
+                mgr.jobs[idx].stdin_open = false
+            }
+            break
+        }
+        hi += 1
+    }
+    if (!found_handle) {
+        return .Err("Job \"${target}\" is no longer running.")
+    }
+    if (!write_err.is_empty()) {
+        live_job_poll(mut mgr, std.sys.Clock.now() / JOBS_NS_PER_MS)
+        return .Err(write_err)
+    }
+
+    let capped_wait = if (wait_ms > JOBS_MAX_INPUT_WAIT_MS) { JOBS_MAX_INPUT_WAIT_MS } else { wait_ms }
+    if (capped_wait > 0) {
+        let start_ns = std.sys.Clock.now()
+        let deadline_ns = start_ns + capped_wait * JOBS_NS_PER_MS
+        let idle_ns = JOBS_DEFAULT_IDLE_MS * JOBS_NS_PER_MS
+        let last_output_ns: Option<u64> = .None
+        loop {
+            let now_ns = std.sys.Clock.now()
+            if (now_ns >= deadline_ns) {
+                break
+            }
+            let remaining_ns = deadline_ns - now_ns
+            let slice_ns = if (remaining_ns < JOBS_POLL_SLICE_NS) { remaining_ns } else { JOBS_POLL_SLICE_NS }
+            let saw_out = poll_all_live_jobs_with_slice(mut mgr, slice_ns, target, now_ns / JOBS_NS_PER_MS)
+            if (saw_out) {
+                last_output_ns = .Some(std.sys.Clock.now())
+            }
+            match (find_live_job_index(mgr, target)) {
+                .Some(cur_idx) => {
+                    if (is_live_job_terminal(mgr.jobs[cur_idx].state)) {
+                        break
+                    }
+                }
+                .None => { break }
+            }
+            if (last_output_ns is .Some(last_ns) && std.sys.Clock.now() >= last_ns + idle_ns) {
+                break
+            }
+            if (!saw_out) {
+                sleep_remaining_slice(now_ns, slice_ns, deadline_ns)
+            }
+        }
+    }
+    match (find_live_job_index(mgr, target)) {
+        .Some(final_idx) => .Ok(mgr.jobs[final_idx].clone())
+        .None => .Err("Job \"${target}\" not found.")
+    }
+}
+
+/// Terminates a running job's process group and reaps it cleanly.
+pub fn live_job_kill(
+    mut mgr: LiveJobManager,
+    id: str,
+    session_id: str,
+    now_ms: u64,
+) -> Result<LiveJobSnapshot, str> needs { std.sys.Process } {
+    let target = id.trim()
+    if (target.is_empty()) {
+        return .Err("Job id is required.")
+    }
+    let scope = session_id.trim()
+    if (scope.is_empty()) {
+        return .Err("A valid Session is required to kill a job.")
+    }
+    live_job_poll(mut mgr, now_ms)
+    let idx = match (find_live_job_index(mgr, target)) {
+        .Some(i) if live_job_visible_to_session(mgr.jobs[i], scope) => i
+        _ => { return .Err("Job \"${target}\" not found.") }
+    }
+    if (is_live_job_terminal(mgr.jobs[idx].state)) {
+        return .Err("Job \"${target}\" is already ${live_job_state_label(mgr.jobs[idx].state)}.")
+    }
+    let drained: Vec<LiveJobHandle> = []
+    while (mgr.handles.len() > 0) {
+        let h = mgr.handles.pop() catch {
+            std.NotFound => { break }
+        }
+        drained.push(h)
+    }
+    let reaped = false
+    while (drained.len() > 0) {
+        let h = drained.pop() catch {
+            std.NotFound => { break }
+        }
+        let LiveJobHandle { id: h_id, child: h_child } = move h
+        if (h_id == target && !reaped) {
+            let snap = mgr.jobs[idx].clone()
+            abort_child_into_snapshot(move h_child, mut snap, now_ms)
+            mgr.jobs[idx] = snap
+            reaped = true
+        } else {
+            mgr.handles.push(LiveJobHandle { id: h_id, child: h_child })
+        }
+    }
+    drained.drain_with { move h =>
+        let LiveJobHandle { id: _, child: stray } = move h
+        stray.abort()
+    }
+    if (!reaped) {
+        return .Err("Job \"${target}\" is no longer running.")
+    }
+    .Ok(mgr.jobs[idx].clone())
+}
+
+fn collect_wait_snapshot(mgr: LiveJobManager, target_ids: [str], session_id: str) -> (Vec<LiveJobSnapshot>, Vec<LiveJobSnapshot>) {
+    let settled: Vec<LiveJobSnapshot> = []
+    let running: Vec<LiveJobSnapshot> = []
+    let i: u64 = 0
+    while (i < target_ids.len()) {
+        match (find_live_job_index(mgr, target_ids[i])) {
+            .Some(idx) if live_job_visible_to_session(mgr.jobs[idx], session_id) => {
+                let snap = mgr.jobs[idx].clone()
+                if (is_live_job_terminal(snap.state)) {
+                    settled.push(snap)
+                } else {
+                    running.push(snap)
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    (settled, running)
+}
+
+/// Waits for one or more jobs belonging to `session_id` to settle (`All` or `Any`)
+/// up to `timeout_ms`, polling all active jobs concurrently.
+pub fn live_job_wait(
+    mut mgr: LiveJobManager,
+    ids: [str],
+    session_id: str,
+    mode: JobWaitMode,
+    timeout_ms: u64,
+) -> Result<JobWaitOutcome, str> needs { std.sys.Process, std.sys.Clock } {
+    let scope = session_id.trim()
+    if (scope.is_empty()) {
+        return .Err("A valid Session is required to wait for jobs.")
+    }
+    live_job_poll(mut mgr, std.sys.Clock.now() / JOBS_NS_PER_MS)
+    let target_ids: Vec<str> = []
+    if (ids.len() > 0) {
+        let i: u64 = 0
+        while (i < ids.len()) {
+            let tid = ids[i].trim()
+            if (tid.is_empty()) {
+                return .Err("Job id cannot be empty.")
+            }
+            let seen = false
+            let k: u64 = 0
+            while (k < target_ids.len()) {
+                if (target_ids[k] == tid) {
+                    seen = true
+                    break
+                }
+                k += 1
+            }
+            if (!seen) {
+                match (find_live_job_index(mgr, tid)) {
+                    .Some(idx) if live_job_visible_to_session(mgr.jobs[idx], scope) => {
+                        target_ids.push(tid.clone())
+                    }
+                    _ => {
+                        return .Err("Job \"${tid}\" not found.")
+                    }
+                }
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while (i < mgr.jobs.len()) {
+            let j = mgr.jobs[i]
+            if (live_job_visible_to_session(j, scope) && !is_live_job_terminal(j.state)) {
+                target_ids.push(j.id.clone())
+            }
+            i += 1
+        }
+    }
+    if (target_ids.len() == 0) {
+        return .Ok(JobWaitOutcome { settled: [], running: [], timed_out: false })
+    }
+
+    let safe_timeout_ms = clamp_wait_timeout_ms(timeout_ms)
+    let deadline_ns = std.sys.Clock.now() + safe_timeout_ms * JOBS_NS_PER_MS
+    loop {
+        let (settled, running) = collect_wait_snapshot(mgr, target_ids.view_of(), scope)
+        let done = match (mode) {
+            .All => running.len() == 0
+            .Any => running.len() == 0 || settled.len() > 0
+        }
+        if (done) {
+            return .Ok(JobWaitOutcome { settled, running, timed_out: false })
+        }
+        let now_ns = std.sys.Clock.now()
+        if (safe_timeout_ms == 0 || now_ns >= deadline_ns) {
+            return .Ok(JobWaitOutcome { settled, running, timed_out: true })
+        }
+        let remaining_ns = deadline_ns - now_ns
+        let slice_ns = if (remaining_ns < JOBS_POLL_SLICE_NS) { remaining_ns } else { JOBS_POLL_SLICE_NS }
+        let saw_out = poll_all_live_jobs_with_slice(mut mgr, slice_ns, "", now_ns / JOBS_NS_PER_MS)
+        if (!saw_out) {
+            sleep_remaining_slice(now_ns, slice_ns, deadline_ns)
+        }
+    }
+}
+
+/// Stops and reaps every still-running job process group, releasing all pipe handles cleanly.
+pub fn live_job_close_all(move mgr: LiveJobManager, now_ms: u64) -> Vec<LiveJobSnapshot> needs { std.sys.Process } {
+    let LiveJobManager { jobs, handles, seq: _, max_concurrent: _, keep_finished: _ } = move mgr
+    handles.drain_with { move h =>
+        let LiveJobHandle { id: h_id, child: h_child } = move h
+        let idx_opt: Option<u64> = .None
+        let i: u64 = 0
+        while (i < jobs.len()) {
+            if (jobs[i].id == h_id) {
+                idx_opt = .Some(i)
+                break
+            }
+            i += 1
+        }
+        match (idx_opt) {
+            .Some(idx) => {
+                let snap = jobs[idx].clone()
+                abort_child_into_snapshot(move h_child, mut snap, now_ms)
+                jobs[idx] = snap
+            }
+            .None => {
+                h_child.abort()
+            }
+        }
+    }
+    jobs
+}
