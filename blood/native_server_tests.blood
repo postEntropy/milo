@@ -474,3 +474,20 @@ test "parses React web email draft and inbox contracts" {
         assert saved.contains("\"seenAt\":1700000000000")
     }
 }
+
+test "browser bridge rejects non-loopback peer IP even with spoofed Host header" {
+    assert is_loopback_socket_addr(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: 12345 })
+    assert !is_loopback_socket_addr(.V4 { ip: std.sys.Ipv4Addr.from_octets([192, 168, 1, 50]), port: 12345 })
+    assert !is_loopback_socket_addr(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 2]), port: 12345 })
+    assert is_loopback_socket_addr(.V6 { ip: std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), port: 12345 })
+    assert is_loopback_socket_addr(.V6 { ip: std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 127, 0, 0, 1]), port: 12345 })
+    assert !is_loopback_socket_addr(.V6 { ip: std.sys.Ipv6Addr.from_octets([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), port: 12345 })
+
+    // Spoofed Host: 127.0.0.1 must still be rejected when the peer IP is non-loopback.
+    assert check_browser_ext_peer_and_host(false, .Some("127.0.0.1:8787")) is .Err(_)
+    assert check_browser_ext_peer_and_host(false, .Some("localhost:8787")) is .Err(_)
+    assert check_browser_ext_peer_and_host(true, .None) is .Err(_)
+    assert check_browser_ext_peer_and_host(true, .Some("evil.example:8787")) is .Err(_)
+    assert check_browser_ext_peer_and_host(true, .Some("127.0.0.1:8787")) is .Ok(())
+    assert check_browser_ext_peer_and_host(true, .Some("[::1]:8787")) is .Ok(())
+}

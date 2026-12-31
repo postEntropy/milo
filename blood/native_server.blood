@@ -383,6 +383,62 @@ pub fn parse_http_request_head(head_text: str) -> Result<HttpRequest, HttpParseE
     })
 }
 
+pub fn is_loopback_socket_addr(addr: std.sys.SocketAddr) -> bool {
+    match (addr) {
+        .V4 { ip, .. } => {
+            let o = ip.octets()
+            o[0] == 127 && o[1] == 0 && o[2] == 0 && o[3] == 1
+        }
+        .V6 { ip, .. } => {
+            let b = ip.octets()
+            let is_v6_loopback = b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0
+                && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0
+                && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0
+                && b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] == 1
+            if (is_v6_loopback) {
+                return true
+            }
+            // IPv4-mapped IPv6 ::ffff:127.0.0.1
+            b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0
+                && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0
+                && b[8] == 0 && b[9] == 0 && b[10] == 0xFF && b[11] == 0xFF
+                && b[12] == 127 && b[13] == 0 && b[14] == 0 && b[15] == 1
+        }
+    }
+}
+
+pub fn peer_is_loopback_fd(client_fd: view std.os.Fd) -> bool needs { std.os.Libc } {
+    let raw = raw_fd_of(client_fd)
+    let peer = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let peer_len = std.os.SockLen { len: 128 }
+    let rc = std.os.Libc.getpeername(raw, mut peer, mut peer_len) catch {
+        std.os.Errno { .. } => { return false }
+    }
+    if (rc != 0) {
+        return false
+    }
+    let decoded = std.os.sockaddr_decode(peer, peer_len.len) catch {
+        std.os.Errno { .. } => { return false }
+    }
+    is_loopback_socket_addr(decoded)
+}
+
+pub fn check_browser_ext_peer_and_host(peer_is_loopback: bool, host_opt: Option<str>) -> Result<(), str> {
+    if (!peer_is_loopback) {
+        return .Err("Browser Bridge requires a loopback client address.")
+    }
+    match (host_opt) {
+        .None => .Err("Missing Host header.")
+        .Some(host) => {
+            if (!is_loopback_authority(host)) {
+                .Err("Browser Bridge requires a loopback Host header.")
+            } else {
+                .Ok(())
+            }
+        }
+    }
+}
+
 pub fn is_loopback_authority(value: str) -> bool {
     let trimmed = value.trim()
     if (trimmed.is_empty() || has_control_or_nul(trimmed) || has_whitespace(trimmed)) {
@@ -3435,14 +3491,13 @@ priv fn handle_client_connection(
     }
     let route = match_server_route(req.method, req.path)
     if (route is .BrowserExtWebSocket) {
-        let host = req.headers.get_str("host") catch {
-            std.NotFound { .. } => {
-                let _ = server_send_all(client_fd, format_json_error(403, "Forbidden", "Missing Host header.", .None))
-                return (http_pool, mcp_reg, .HttpDone)
-            }
+        let host_opt: Option<str> = try {
+            .Some(req.headers.get_str("host")?)
+        } catch {
+            std.NotFound { .. } => .None
         }
-        if (!is_loopback_authority(host)) {
-            let _ = server_send_all(client_fd, format_json_error(403, "Forbidden", "Browser Bridge requires a loopback Host header.", .None))
+        if (check_browser_ext_peer_and_host(peer_is_loopback_fd(client_fd), host_opt) is .Err(msg)) {
+            let _ = server_send_all(client_fd, format_json_error(403, "Forbidden", msg, .None))
             return (http_pool, mcp_reg, .HttpDone)
         }
         let origin_hdr: Option<str> = try {
@@ -7827,18 +7882,19 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
                         move mcp_reg,
                         mut session_perms,
                         move ws_clients,
+                        mut bridge_session,
                         sig_watcher,
                         mut shutdown_requested,
                     )
                     http_pool = next_pool
                     mcp_reg = next_mcp
                     ws_clients = next_clients
-                    let did_bridge_work = browser_bridge_service_session(mut bridge_session, now_ms)
+                    let did_bridge_work = browser_bridge_service_session(mut bridge_session, wall_now_ms())
                     if (shutdown_requested) {
                         break
                     }
                     if (!did_ws_work && !did_bridge_work) {
-                        let poll_ms: i32 = if (ws_clients.len() > 0 || bridge_session.raw_fd >= 0) { 25 } else { 200 }
+                        let poll_ms: i32 = if (ws_clients.len() > 0 || bridge_session.raw_fd >= 0 || bridge_session.cand_raw_fd >= 0) { 25 } else { 200 }
                         let _p = std.os.term_poll(listener_raw_fd, std.os.POLLIN, poll_ms)
                     }
                     continue
@@ -7882,7 +7938,7 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             }
             .BrowserExtWsUpgraded => {
                 let raw = std.os.into_raw(move client_fd)
-                browser_bridge_session_attach_fd(mut bridge_session, raw)
+                browser_bridge_session_attach_fd_at(mut bridge_session, raw, wall_now_ms())
             }
             .HttpDone => {
                 std.sys.Net.shutdown_write(client_fd) catch {
@@ -7905,6 +7961,7 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
                 move mcp_reg,
                 mut session_perms,
                 move ws_clients,
+                mut bridge_session,
                 sig_watcher,
                 mut shutdown_requested,
             )
@@ -7912,7 +7969,7 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             mcp_reg = next_mcp2
             ws_clients = next_clients2
         }
-        if (bridge_session.raw_fd >= 0 && !shutdown_requested) {
+        if ((bridge_session.raw_fd >= 0 || bridge_session.cand_raw_fd >= 0) && !shutdown_requested) {
             let _ = browser_bridge_service_session(mut bridge_session, wall_now_ms())
         }
         if (shutdown_requested) {

@@ -19,6 +19,8 @@ pub const BROWSER_EXT_MAX_REASON_LENGTH: u64 = 512
 pub const BROWSER_EXT_MAX_ERROR_LENGTH: u64 = 4096
 pub const BROWSER_EXT_MAX_ID_LENGTH: u64 = 128
 pub const BROWSER_EXT_WS_PATH: str = "/browser-ext/ws"
+pub const BROWSER_EXT_HELLO_TIMEOUT_MS: u64 = 10000
+pub const BROWSER_EXT_RPC_TIMEOUT_MS: u64 = 30000
 pub const CREW_STORE_VERSION: u64 = 1
 pub const CREW_MAX_NAME_LEN: u64 = 120
 pub const CREW_MAX_HANDLE_LEN: u64 = 40
@@ -122,6 +124,16 @@ pub struct BrowserBridgeSession {
     last_response_id: str
     last_response_ok: bool
     last_response_payload: str
+    last_nonce: str
+    frag_active: bool
+    frag_opcode: u8
+    frag_payload: Vec<u8>
+    cand_raw_fd: i32
+    cand_rx_buf: Vec<u8>
+    cand_frag_active: bool
+    cand_frag_opcode: u8
+    cand_frag_payload: Vec<u8>
+    cand_attached_at_ms: u64
 }
 
 pub struct BrowserActArgs {
@@ -1410,7 +1422,29 @@ pub fn browser_bridge_session_new(paused: bool) -> BrowserBridgeSession {
         last_response_id: "",
         last_response_ok: false,
         last_response_payload: "",
+        last_nonce: "",
+        frag_active: false,
+        frag_opcode: WS_OP_TEXT,
+        frag_payload: [],
+        cand_raw_fd: -1,
+        cand_rx_buf: [],
+        cand_frag_active: false,
+        cand_frag_opcode: WS_OP_TEXT,
+        cand_frag_payload: [],
+        cand_attached_at_ms: 0,
     }
+}
+
+pub fn browser_bridge_session_is_available(session: BrowserBridgeSession) -> bool {
+    !session.paused && session.raw_fd >= 0 && session.welcomed && !session.browser.is_empty()
+}
+
+pub fn should_route_browser_to_bridge(session: BrowserBridgeSession, is_private_interactive: bool) -> bool {
+    is_private_interactive && browser_bridge_session_is_available(session)
+}
+
+pub fn is_browser_bridge_tool_name(name: str) -> bool {
+    name == "browser_open" || name == "browser_snapshot" || name == "browser_act"
 }
 
 pub fn browser_bridge_session_status(session: BrowserBridgeSession) -> BrowserBridgeStatus {
@@ -1444,10 +1478,15 @@ pub fn browser_bridge_session_status(session: BrowserBridgeSession) -> BrowserBr
     }
 }
 
-fn browser_bridge_clear_lease(mut session: BrowserBridgeSession) {
+fn browser_bridge_reset_lease_fields(mut session: BrowserBridgeSession) {
     session.lease_tab_id = .None
     session.lease_url = ""
     session.lease_title = ""
+    session.last_nonce = ""
+}
+
+fn browser_bridge_clear_lease(mut session: BrowserBridgeSession) {
+    browser_bridge_reset_lease_fields(mut session)
     session.pending_ids = []
 }
 
@@ -1459,7 +1498,30 @@ fn browser_bridge_clear_state(mut session: BrowserBridgeSession) {
     session.extension_version = ""
     session.auto_attach = false
     session.connected_at_ms = 0
+    session.frag_active = false
+    session.frag_opcode = WS_OP_TEXT
+    session.frag_payload = []
     browser_bridge_clear_lease(mut session)
+}
+
+fn browser_bridge_clear_candidate(mut session: BrowserBridgeSession) {
+    session.cand_raw_fd = -1
+    session.cand_rx_buf = []
+    session.cand_frag_active = false
+    session.cand_frag_opcode = WS_OP_TEXT
+    session.cand_frag_payload = []
+    session.cand_attached_at_ms = 0
+}
+
+fn browser_bridge_close_candidate(mut session: BrowserBridgeSession, close_code: u16, reason: str) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let fd = session.cand_raw_fd
+    browser_bridge_clear_candidate(mut session)
+    if (fd >= 0) {
+        if (close_code > 0) {
+            ws_raw_send_close(fd, close_code, reason)
+        }
+        browser_bridge_close_raw_fd(fd)
+    }
 }
 
 pub fn browser_bridge_session_set_paused(mut session: BrowserBridgeSession, paused: bool) {
@@ -1474,16 +1536,35 @@ fn browser_bridge_close_raw_fd(raw_fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-pub fn browser_bridge_session_attach_fd(mut session: BrowserBridgeSession, raw_fd: i32) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
-    if (session.raw_fd >= 0 && session.raw_fd != raw_fd) {
-        ws_raw_send_close(session.raw_fd, 1000, "Replaced by a new connection")
-        browser_bridge_close_raw_fd(session.raw_fd)
+pub fn browser_bridge_session_attach_fd_at(mut session: BrowserBridgeSession, raw_fd: i32, now_ms: u64) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (raw_fd < 0) {
+        return
     }
-    browser_bridge_clear_state(mut session)
-    session.raw_fd = raw_fd
+    if (session.cand_raw_fd >= 0 && session.cand_raw_fd != raw_fd) {
+        ws_raw_send_close(session.cand_raw_fd, 1000, "Replaced by a new connection")
+        browser_bridge_close_raw_fd(session.cand_raw_fd)
+    }
+    browser_bridge_clear_candidate(mut session)
+    session.cand_raw_fd = raw_fd
+    session.cand_attached_at_ms = now_ms
+}
+
+pub fn browser_bridge_session_attach_fd(mut session: BrowserBridgeSession, raw_fd: i32) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    browser_bridge_session_attach_fd_at(mut session, raw_fd, wall_now_ms())
 }
 
 pub fn browser_bridge_session_detach(mut session: BrowserBridgeSession) needs { std.sys.Net } {
+    let fd = session.raw_fd
+    let cand_fd = session.cand_raw_fd
+    browser_bridge_clear_state(mut session)
+    browser_bridge_clear_candidate(mut session)
+    browser_bridge_close_raw_fd(fd)
+    if (cand_fd >= 0 && cand_fd != fd) {
+        browser_bridge_close_raw_fd(cand_fd)
+    }
+}
+
+fn browser_bridge_detach_active(mut session: BrowserBridgeSession) needs { std.sys.Net } {
     let fd = session.raw_fd
     browser_bridge_clear_state(mut session)
     browser_bridge_close_raw_fd(fd)
@@ -1561,8 +1642,16 @@ pub fn browser_bridge_session_handle_message(
                     session.lease_url = url.clone()
                     session.lease_title = title.clone()
                 }
-                _ => {
+                .Some(_) => {
+                    // Replacing an existing lent tab rejects old-tab RPCs so nothing leaks across tabs.
                     browser_bridge_clear_lease(mut session)
+                    session.lease_tab_id = .Some(tab_id)
+                    session.lease_url = url.clone()
+                    session.lease_title = title.clone()
+                }
+                .None => {
+                    // Registering the first lent tab must NOT wipe in-flight RPCs (e.g. browser_open/snapshot).
+                    browser_bridge_reset_lease_fields(mut session)
                     session.lease_tab_id = .Some(tab_id)
                     session.lease_url = url.clone()
                     session.lease_title = title.clone()
@@ -1615,45 +1704,588 @@ pub fn browser_bridge_session_handle_message(
     }
 }
 
-/// Non-blockingly polls and services the connected Browser Bridge extension socket.
-/// Returns `true` if any frames or disconnect events were processed.
-pub fn browser_bridge_service_session(
+/// Sends a request over the active extension bridge connection, waits for the
+/// correlated response ID up to `timeout_ms`, and fails closed on timeout or disconnect.
+pub fn browser_bridge_session_rpc(
     mut session: BrowserBridgeSession,
-    now_ms: u64,
-) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
-    if (session.raw_fd < 0) {
-        return false
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (session.paused) {
+        return .Err("Browser Bridge is paused.")
     }
-    let fd = session.raw_fd
+    if (!browser_bridge_session_is_available(session)) {
+        return .Err("No browser extension is connected.")
+    }
+    let (req_id, wire) = browser_bridge_session_queue_request(mut session, method, params_json)?
+    let send_fd = session.raw_fd
+    if (!ws_raw_send_text(send_fd, wire)) {
+        browser_bridge_detach_active(mut session)
+        return .Err("Browser extension disconnected while sending \"${method}\" request.")
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * SERVER_NS_PER_MS
+    loop {
+        if (session.last_response_id == req_id) {
+            let ok = session.last_response_ok
+            let payload = session.last_response_payload.clone()
+            session.last_response_id = ""
+            session.last_response_ok = false
+            session.last_response_payload = ""
+            if (ok) {
+                return .Ok(payload)
+            }
+            return .Err("Browser extension error: ${payload}")
+        }
+        if (session.raw_fd < 0 || session.raw_fd != send_fd) {
+            let _ = browser_bridge_consume_pending(mut session, req_id)
+            return .Err("Browser extension disconnected before responding to \"${method}\".")
+        }
+        if (session.paused) {
+            let _ = browser_bridge_consume_pending(mut session, req_id)
+            return .Err("Browser Bridge was paused before responding to \"${method}\".")
+        }
+        let cur = std.sys.Clock.now()
+        if (cur >= deadline_ns) {
+            let _ = browser_bridge_consume_pending(mut session, req_id)
+            return .Err("Browser extension request \"${method}\" timed out after ${timeout_ms}ms.")
+        }
+        let rem_ms = remaining_ms_ceil(cur, deadline_ns)
+        let wait_ms: i32 = if (rem_ms > 25) { 25 } else { rem_ms.to_i32() }
+        let _p = std.os.term_poll(send_fd, std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR, wait_ms)
+        let _ = browser_bridge_service_session(mut session, wall_now_ms())
+    }
+}
+
+fn parse_extension_ref(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("Element ref must not be empty (expected format like r1).")
+    }
+    if (has_control_or_nul(trimmed) || has_whitespace(trimmed)) {
+        return .Err("Invalid element ref \"${trimmed}\". Expected format like r1.")
+    }
+    let prefix = trimmed.byte(0)
+    if (trimmed.len() < 2 || (prefix != 'r' && prefix != 'e')) {
+        return .Err("Invalid element ref \"${trimmed}\". Expected format like r1.")
+    }
+    let first_digit = trimmed.byte(1)
+    if (first_digit < '1' || first_digit > '9') {
+        return .Err("Invalid element ref \"${trimmed}\". Expected a positive ref number like r1.")
+    }
+    let i: u64 = 2
+    while (i < trimmed.len()) {
+        let b = trimmed.byte(i)
+        if (b < '0' || b > '9') {
+            return .Err("Invalid element ref \"${trimmed}\". Expected format like r1.")
+        }
+        i += 1
+    }
+    .Ok(trimmed.clone())
+}
+
+fn map_bridge_scroll_direction(raw: str) -> str {
+    let s = wt_url_ascii_lower(raw.trim())
+    if (s == "up" || s == "down" || s == "top" || s == "bottom") {
+        return s
+    }
+    if (s.starts_with("-")) {
+        return "up"
+    }
+    "down"
+}
+
+/// Dispatches `browser_open`, `browser_snapshot`, or `browser_act` through the
+/// connected Browser Bridge extension using the extension's wire contract.
+/// Returns `.None` for unrelated tool names.
+pub fn browser_bridge_dispatch_tool(
+    mut session: BrowserBridgeSession,
+    name: str,
+    raw_args: str,
+    timeout_ms: u64,
+) -> Option<Result<str, str>> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (!is_browser_bridge_tool_name(name)) {
+        return .None
+    }
+    let trimmed = raw_args.trim()
+    let body = if (trimmed.is_empty()) { "{}" } else { trimmed }
+    if (check_tool_object_args(body) is .Err(err)) {
+        return .Some(.Err(err))
+    }
+    let cur = std.json.Cursor.new(body)
+    if (name == "browser_open") {
+        let url = (cur.opt_str("url") catch {
+            std.json.Bad { .. } => { return .Some(.Err("browser_open field \"url\" must be a string.")) }
+        }).unwrap_or("")
+        let valid_url = match (validate_browser_url(url)) {
+            .Ok(u) => u
+            .Err(err) => { return .Some(.Err(err)) }
+        }
+        let params = match (session.lease_tab_id) {
+            .Some(tid) => "{\"tabId\":${tid},\"url\":${std.json.encode(valid_url)},\"wait\":\"load\"}"
+            .None => "{\"url\":${std.json.encode(valid_url)},\"wait\":\"load\"}"
+        }
+        return .Some(browser_bridge_session_rpc(mut session, "navigate", params, timeout_ms))
+    }
+    if (name == "browser_snapshot") {
+        let nonce = "milo-snap-${session.next_req_id}-${wall_now_ms()}"
+        let params = match (session.lease_tab_id) {
+            .Some(tid) => "{\"tabId\":${tid},\"base\":0,\"nonce\":${std.json.encode(nonce)}}"
+            .None => "{\"base\":0,\"nonce\":${std.json.encode(nonce)}}"
+        }
+        let res = browser_bridge_session_rpc(mut session, "snapshot", params, timeout_ms)
+        if (res is .Ok(payload)) {
+            let pcur = std.json.Cursor.new(payload)
+            let returned_nonce = (pcur.opt_str("nonce") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+            session.last_nonce = if (!returned_nonce.is_empty()) { returned_nonce } else { nonce }
+        }
+        return .Some(res)
+    }
+    let action = (cur.opt_str("action") catch {
+        std.json.Bad { .. } => { return .Some(.Err("browser_act field \"action\" must be a string.")) }
+    }).unwrap_or("").trim()
+    let url = (cur.opt_str("url") catch {
+        std.json.Bad { .. } => { return .Some(.Err("browser_act field \"url\" must be a string.")) }
+    }).unwrap_or("")
+    let ref_primary = (cur.opt_str("ref") catch {
+        std.json.Bad { .. } => { return .Some(.Err("browser_act field \"ref\" must be a string.")) }
+    }).unwrap_or("")
+    let ref_alt = (cur.opt_str("ref_id") catch {
+        std.json.Bad { .. } => { return .Some(.Err("browser_act field \"ref_id\" must be a string.")) }
+    }).unwrap_or("")
+    let ref_id = if (!ref_primary.is_empty()) { ref_primary } else { ref_alt }
+    let val_primary = (cur.opt_str("value") catch {
+        std.json.Bad { .. } => { return .Some(.Err("browser_act field \"value\" must be a string.")) }
+    }).unwrap_or("")
+    let val_alt = (cur.opt_str("text") catch {
+        std.json.Bad { .. } => { return .Some(.Err("browser_act field \"text\" must be a string.")) }
+    }).unwrap_or("")
+    let val_key = (cur.opt_str("key") catch {
+        std.json.Bad { .. } => { return .Some(.Err("browser_act field \"key\" must be a string.")) }
+    }).unwrap_or("")
+    let value = if (!val_primary.is_empty()) { val_primary } else if (!val_alt.is_empty()) { val_alt } else { val_key }
+    let dir_raw = (cur.opt_str("direction") catch {
+        std.json.Bad { .. } => { return .Some(.Err("browser_act field \"direction\" must be a string.")) }
+    }).unwrap_or("")
+
+    if (action == "navigate") {
+        let valid_url = match (validate_browser_url(url)) {
+            .Ok(u) => u
+            .Err(err) => { return .Some(.Err(err)) }
+        }
+        let params = match (session.lease_tab_id) {
+            .Some(ltid) => "{\"tabId\":${ltid},\"url\":${std.json.encode(valid_url)},\"wait\":\"load\"}"
+            .None => "{\"url\":${std.json.encode(valid_url)},\"wait\":\"load\"}"
+        }
+        return .Some(browser_bridge_session_rpc(mut session, "navigate", params, timeout_ms))
+    }
+    if (action == "upload") {
+        return .Some(.Err("File upload is not supported in a lent browser tab. Upload the file directly in your browser tab or use Milo's isolated browser."))
+    }
+    if (action == "activate" || action == "close") {
+        return .Some(.Err("Browser action \"${action}\" is not supported over the Browser Bridge extension."))
+    }
+    let req_json = ""
+    if (action == "click" || action == "double_click" || action == "hover") {
+        let valid_ref = match (parse_extension_ref(ref_id)) {
+            .Ok(r) => r
+            .Err(err) => { return .Some(.Err(err)) }
+        }
+        req_json = "{\"action\":${std.json.encode(action)},\"ref\":${std.json.encode(valid_ref)}}"
+    } else if (action == "type" || action == "select") {
+        let valid_ref = match (parse_extension_ref(ref_id)) {
+            .Ok(r) => r
+            .Err(err) => { return .Some(.Err(err)) }
+        }
+        if (value.is_empty()) {
+            return .Some(.Err("Browser action \"${action}\" requires non-empty text/value."))
+        }
+        req_json = "{\"action\":${std.json.encode(action)},\"ref\":${std.json.encode(valid_ref)},\"text\":${std.json.encode(value)}}"
+    } else if (action == "press") {
+        if (value.trim().is_empty()) {
+            return .Some(.Err("Browser action \"press\" requires a non-empty key."))
+        }
+        if (!ref_id.trim().is_empty()) {
+            let valid_ref = match (parse_extension_ref(ref_id)) {
+                .Ok(r) => r
+                .Err(err) => { return .Some(.Err(err)) }
+            }
+            req_json = "{\"action\":\"press\",\"ref\":${std.json.encode(valid_ref)},\"key\":${std.json.encode(value)}}"
+        } else {
+            req_json = "{\"action\":\"press\",\"key\":${std.json.encode(value)}}"
+        }
+    } else if (action == "scroll") {
+        let dir = map_bridge_scroll_direction(if (!dir_raw.is_empty()) { dir_raw } else { value })
+        if (!ref_id.trim().is_empty()) {
+            let valid_ref = match (parse_extension_ref(ref_id)) {
+                .Ok(r) => r
+                .Err(err) => { return .Some(.Err(err)) }
+            }
+            req_json = "{\"action\":\"scroll\",\"ref\":${std.json.encode(valid_ref)},\"direction\":${std.json.encode(dir)}}"
+        } else {
+            req_json = "{\"action\":\"scroll\",\"direction\":${std.json.encode(dir)}}"
+        }
+    } else {
+        return .Some(.Err("Unknown or unsupported browser action \"${action}\" for Browser Bridge. Supported: navigate, click, double_click, type, press, hover, select, scroll."))
+    }
+    let tid = match (session.lease_tab_id) {
+        .Some(ltid) => ltid
+        .None => { return .Some(.Err("No browser tab is currently active. Call browser_open or browser_snapshot first.")) }
+    }
+    let params = "{\"tabId\":${tid},\"nonce\":${std.json.encode(session.last_nonce)},\"request\":${req_json}}"
+    .Some(browser_bridge_session_rpc(mut session, "act", params, timeout_ms))
+}
+
+fn browser_bridge_promote_candidate(
+    mut session: BrowserBridgeSession,
+    version: u64,
+    browser: str,
+    extension_version: str,
+    auto_attach: bool,
+    now_ms: u64,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (session.cand_attached_at_ms > 0 && now_ms >= session.cand_attached_at_ms && (now_ms - session.cand_attached_at_ms) >= BROWSER_EXT_HELLO_TIMEOUT_MS) {
+        return .Err("Handshake timed out.")
+    }
+    if (version != BROWSER_EXT_PROTOCOL_VERSION) {
+        let reason = "Protocol version mismatch: extension sent ${version}, Milo expects ${BROWSER_EXT_PROTOCOL_VERSION}."
+        if (encode_extension_server_message(.Revoked { reason: reason.clone() }) is .Ok(j)) {
+            let _ = ws_raw_send_text(session.cand_raw_fd, j)
+        }
+        return .Err(reason)
+    }
+    let new_fd = session.cand_raw_fd
+    let new_rx = session.cand_rx_buf.clone()
+    let new_frag_active = session.cand_frag_active
+    let new_frag_opcode = session.cand_frag_opcode
+    let new_frag_payload = session.cand_frag_payload.clone()
+    browser_bridge_clear_candidate(mut session)
+
+    let old_fd = session.raw_fd
+    if (old_fd >= 0 && old_fd != new_fd) {
+        ws_raw_send_close(old_fd, 1000, "Replaced by a new connection")
+        browser_bridge_close_raw_fd(old_fd)
+    }
+    browser_bridge_clear_state(mut session)
+    session.raw_fd = new_fd
+    session.rx_buf = new_rx
+    session.frag_active = new_frag_active
+    session.frag_opcode = new_frag_opcode
+    session.frag_payload = new_frag_payload
+    session.welcomed = true
+    session.browser = browser.clone()
+    session.extension_version = extension_version.clone()
+    session.auto_attach = auto_attach
+    session.connected_at_ms = now_ms
+    if (encode_extension_server_message(.Welcome { version: BROWSER_EXT_PROTOCOL_VERSION, session_active: false }) is .Ok(j)) {
+        if (!ws_raw_send_text(session.raw_fd, j)) {
+            browser_bridge_detach_active(mut session)
+            return .Err("Browser extension disconnected during welcome.")
+        }
+    }
+    .Ok(())
+}
+
+/// Attempts to decode and process all complete WebSocket frames currently buffered
+/// on either the candidate (`is_candidate = true`) or active connection.
+/// Returns `(did_work, closed_conn, promoted_candidate)`.
+fn browser_bridge_drain_frames(
+    mut session: BrowserBridgeSession,
+    is_candidate: bool,
+    now_ms: u64,
+) -> (bool, bool, bool) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let did_work = false
+    loop {
+        let fd = if (is_candidate) { session.cand_raw_fd } else { session.raw_fd }
+        if (fd < 0) {
+            return (did_work, true, false)
+        }
+        let decoded = if (is_candidate) {
+            ws_decode_client_frame_max(session.cand_rx_buf.view_of(), BROWSER_EXT_MAX_PAYLOAD_BYTES)
+        } else {
+            ws_decode_client_frame_max(session.rx_buf.view_of(), BROWSER_EXT_MAX_PAYLOAD_BYTES)
+        }
+        match (decoded) {
+            .Err(msg) => {
+                let close_code: u16 = if (msg.contains("exceeds maximum size")) { 1009 } else { 1002 }
+                if (is_candidate) {
+                    browser_bridge_close_candidate(mut session, close_code, msg)
+                } else {
+                    ws_raw_send_close(fd, close_code, msg)
+                    browser_bridge_detach_active(mut session)
+                }
+                return (true, true, false)
+            }
+            .Ok(.None) => {
+                return (did_work, false, false)
+            }
+            .Ok(.Some((frame, consumed))) => {
+                did_work = true
+                if (is_candidate) {
+                    ws_drop_prefix(mut session.cand_rx_buf, consumed)
+                } else {
+                    ws_drop_prefix(mut session.rx_buf, consumed)
+                }
+                if (frame.opcode == WS_OP_PING) {
+                    let pong = ws_encode_pong(frame.payload.view_of())
+                    if (!ws_raw_send_bytes(fd, pong.view_of())) {
+                        if (is_candidate) {
+                            browser_bridge_close_candidate(mut session, 0, "")
+                        } else {
+                            browser_bridge_detach_active(mut session)
+                        }
+                        return (true, true, false)
+                    }
+                    continue
+                }
+                if (frame.opcode == WS_OP_PONG) {
+                    continue
+                }
+                if (frame.opcode == WS_OP_CLOSE) {
+                    if (is_candidate) {
+                        browser_bridge_close_candidate(mut session, 1000, "")
+                    } else {
+                        ws_raw_send_close(fd, 1000, "")
+                        browser_bridge_detach_active(mut session)
+                    }
+                    return (true, true, false)
+                }
+                let assembled_payload: Vec<u8> = []
+                if (frame.opcode == WS_OP_CONT) {
+                    let active = if (is_candidate) { session.cand_frag_active } else { session.frag_active }
+                    if (!active) {
+                        let emsg = "Unexpected continuation frame."
+                        if (is_candidate) {
+                            browser_bridge_close_candidate(mut session, 1002, emsg)
+                        } else {
+                            ws_raw_send_close(fd, 1002, emsg)
+                            browser_bridge_detach_active(mut session)
+                        }
+                        return (true, true, false)
+                    }
+                    let cur_len = if (is_candidate) { session.cand_frag_payload.len() } else { session.frag_payload.len() }
+                    if (cur_len + frame.payload.len() > BROWSER_EXT_MAX_PAYLOAD_BYTES) {
+                        let emsg = "Message too big."
+                        if (is_candidate) {
+                            browser_bridge_close_candidate(mut session, 1009, emsg)
+                        } else {
+                            ws_raw_send_close(fd, 1009, emsg)
+                            browser_bridge_detach_active(mut session)
+                        }
+                        return (true, true, false)
+                    }
+                    if (is_candidate) {
+                        let bi: u64 = 0
+                        while (bi < frame.payload.len()) {
+                            session.cand_frag_payload.push(frame.payload[bi])
+                            bi += 1
+                        }
+                        if (!frame.fin) {
+                            continue
+                        }
+                        assembled_payload = session.cand_frag_payload.clone()
+                        session.cand_frag_active = false
+                        session.cand_frag_opcode = WS_OP_TEXT
+                        session.cand_frag_payload = []
+                    } else {
+                        let bi: u64 = 0
+                        while (bi < frame.payload.len()) {
+                            session.frag_payload.push(frame.payload[bi])
+                            bi += 1
+                        }
+                        if (!frame.fin) {
+                            continue
+                        }
+                        assembled_payload = session.frag_payload.clone()
+                        session.frag_active = false
+                        session.frag_opcode = WS_OP_TEXT
+                        session.frag_payload = []
+                    }
+                } else {
+                    let already_active = if (is_candidate) { session.cand_frag_active } else { session.frag_active }
+                    if (already_active) {
+                        let emsg = "Unexpected start of fragmented message."
+                        if (is_candidate) {
+                            browser_bridge_close_candidate(mut session, 1002, emsg)
+                        } else {
+                            ws_raw_send_close(fd, 1002, emsg)
+                            browser_bridge_detach_active(mut session)
+                        }
+                        return (true, true, false)
+                    }
+                    if (frame.opcode != WS_OP_TEXT) {
+                        let emsg = "Unsupported data frame opcode."
+                        if (is_candidate) {
+                            browser_bridge_close_candidate(mut session, 1003, emsg)
+                        } else {
+                            ws_raw_send_close(fd, 1003, emsg)
+                            browser_bridge_detach_active(mut session)
+                        }
+                        return (true, true, false)
+                    }
+                    if (!frame.fin) {
+                        if (frame.payload.len() > BROWSER_EXT_MAX_PAYLOAD_BYTES) {
+                            let emsg = "Message too big."
+                            if (is_candidate) {
+                                browser_bridge_close_candidate(mut session, 1009, emsg)
+                            } else {
+                                ws_raw_send_close(fd, 1009, emsg)
+                                browser_bridge_detach_active(mut session)
+                            }
+                            return (true, true, false)
+                        }
+                        if (is_candidate) {
+                            session.cand_frag_active = true
+                            session.cand_frag_opcode = frame.opcode
+                            session.cand_frag_payload = frame.payload
+                        } else {
+                            session.frag_active = true
+                            session.frag_opcode = frame.opcode
+                            session.frag_payload = frame.payload
+                        }
+                        continue
+                    }
+                    assembled_payload = frame.payload.clone()
+                }
+                let text = std.text.from_utf8(assembled_payload) catch {
+                    std.Malformed { .. } => {
+                        let emsg = "Invalid UTF-8 in text frame."
+                        if (is_candidate) {
+                            browser_bridge_close_candidate(mut session, 1007, emsg)
+                        } else {
+                            ws_raw_send_close(fd, 1007, emsg)
+                            browser_bridge_detach_active(mut session)
+                        }
+                        return (true, true, false)
+                    }
+                }
+                let parsed = match (parse_extension_message(text)) {
+                    .Ok(m) => m
+                    .Err(msg) => {
+                        let safe = bc_truncate_utf8(msg, 120)
+                        if (is_candidate) {
+                            browser_bridge_close_candidate(mut session, 1002, safe)
+                        } else {
+                            ws_raw_send_close(fd, 1002, safe)
+                            browser_bridge_detach_active(mut session)
+                        }
+                        return (true, true, false)
+                    }
+                }
+                if (is_candidate) {
+                    match (parsed) {
+                        .Hello { version, browser, extension_version, auto_attach } => {
+                            match (browser_bridge_promote_candidate(mut session, version, browser, extension_version, auto_attach, now_ms)) {
+                                .Ok(()) => { return (true, false, true) }
+                                .Err(reason) => {
+                                    let close_code: u16 = if (reason == "Handshake timed out.") { 1008 } else { 1002 }
+                                    let safe = bc_truncate_utf8(reason, 120)
+                                    browser_bridge_close_candidate(mut session, close_code, safe)
+                                    return (true, true, false)
+                                }
+                            }
+                        }
+                        _ => {
+                            if (encode_extension_server_message(.Revoked { reason: "Send hello before other messages." }) is .Ok(j)) {
+                                let _ = ws_raw_send_text(fd, j)
+                            }
+                            browser_bridge_close_candidate(mut session, 1002, "Expected hello handshake.")
+                            return (true, true, false)
+                        }
+                    }
+                }
+                let (replies, close_code) = browser_bridge_session_handle_message(mut session, parsed, now_ms)
+                for reply in replies {
+                    if (!ws_raw_send_text(fd, reply)) {
+                        browser_bridge_detach_active(mut session)
+                        return (true, true, false)
+                    }
+                }
+                match (close_code) {
+                    .Some(code) => {
+                        ws_raw_send_close(fd, code, "Unsupported protocol version")
+                        browser_bridge_detach_active(mut session)
+                        return (true, true, false)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+/// Non-blockingly polls and services one Browser Bridge connection (candidate or active).
+/// Attempts to decode complete frames already buffered before rejecting a full buffer with 1009.
+/// Returns `(did_work, promoted_candidate)`.
+fn browser_bridge_service_one(
+    mut session: BrowserBridgeSession,
+    is_candidate: bool,
+    now_ms: u64,
+) -> (bool, bool) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let fd = if (is_candidate) { session.cand_raw_fd } else { session.raw_fd }
+    if (fd < 0) {
+        return (false, false)
+    }
     let did_work = false
     let max_buf = BROWSER_EXT_MAX_PAYLOAD_BYTES + 14
     let p = std.os.term_poll(fd, std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR, 0)
     if (p < 0) {
-        browser_bridge_session_detach(mut session)
-        return true
+        if (is_candidate) {
+            browser_bridge_close_candidate(mut session, 0, "")
+        } else {
+            browser_bridge_detach_active(mut session)
+        }
+        return (true, false)
     }
     if (p > 0) {
         let reads: u64 = 0
         while (reads < 4) {
-            if (session.rx_buf.len() >= max_buf) {
-                ws_raw_send_close(fd, 1009, "Message too big.")
-                browser_bridge_session_detach(mut session)
-                return true
+            let buf_len = if (is_candidate) { session.cand_rx_buf.len() } else { session.rx_buf.len() }
+            if (buf_len >= max_buf) {
+                // Attempt to decode any complete frames already buffered before rejecting with 1009.
+                let (drained_work, closed_conn, promoted) = browser_bridge_drain_frames(mut session, is_candidate, now_ms)
+                if (drained_work) { did_work = true }
+                if (closed_conn || promoted) {
+                    return (did_work, promoted)
+                }
+                let after_len = if (is_candidate) { session.cand_rx_buf.len() } else { session.rx_buf.len() }
+                if (after_len >= max_buf) {
+                    if (is_candidate) {
+                        browser_bridge_close_candidate(mut session, 1009, "Message too big.")
+                    } else {
+                        ws_raw_send_close(fd, 1009, "Message too big.")
+                        browser_bridge_detach_active(mut session)
+                    }
+                    return (true, false)
+                }
+                buf_len = after_len
             }
-            let avail = max_buf - session.rx_buf.len()
+            let avail = max_buf - buf_len
             let want = if (avail > 16384) { 16384 } else { avail }
             match (ws_raw_recv_upto(fd, want)) {
                 .WouldBlock => { break }
                 .Closed => {
-                    browser_bridge_session_detach(mut session)
-                    return true
+                    if (is_candidate) {
+                        browser_bridge_close_candidate(mut session, 0, "")
+                    } else {
+                        browser_bridge_detach_active(mut session)
+                    }
+                    return (true, false)
                 }
                 .Data { bytes, len } => {
                     did_work = true
-                    let bi: u64 = 0
-                    while (bi < len) {
-                        session.rx_buf.push(bytes.byte(bi))
-                        bi += 1
+                    if (is_candidate) {
+                        let bi: u64 = 0
+                        while (bi < len) {
+                            session.cand_rx_buf.push(bytes.byte(bi))
+                            bi += 1
+                        }
+                    } else {
+                        let bi: u64 = 0
+                        while (bi < len) {
+                            session.rx_buf.push(bytes.byte(bi))
+                            bi += 1
+                        }
                     }
                     if (len < want) {
                         break
@@ -1663,61 +2295,34 @@ pub fn browser_bridge_service_session(
             reads += 1
         }
     }
+    let (drained_work, _closed_conn, promoted) = browser_bridge_drain_frames(mut session, is_candidate, now_ms)
+    if (drained_work) { did_work = true }
+    (did_work, promoted)
+}
 
-    loop {
-        match (ws_decode_client_frame_max(session.rx_buf.view_of(), BROWSER_EXT_MAX_PAYLOAD_BYTES)) {
-            .Err(msg) => {
-                ws_raw_send_close(fd, 1002, msg)
-                browser_bridge_session_detach(mut session)
-                return true
-            }
-            .Ok(.None) => { break }
-            .Ok(.Some((frame, consumed))) => {
-                did_work = true
-                ws_drop_prefix(mut session.rx_buf, consumed)
-                if (frame.opcode == WS_OP_PING) {
-                    let pong = ws_encode_pong(frame.payload.view_of())
-                    if (!ws_raw_send_bytes(fd, pong.view_of())) {
-                        browser_bridge_session_detach(mut session)
-                        return true
-                    }
-                    continue
-                }
-                if (frame.opcode == WS_OP_PONG) {
-                    continue
-                }
-                if (frame.opcode == WS_OP_CLOSE) {
-                    ws_raw_send_close(fd, 1000, "")
-                    browser_bridge_session_detach(mut session)
-                    return true
-                }
-                if (frame.opcode != WS_OP_TEXT || !frame.fin) {
-                    continue
-                }
-                let text = std.text.from_utf8(frame.payload) catch {
-                    std.Malformed { .. } => { continue }
-                }
-                let parsed = match (parse_extension_message(text)) {
-                    .Ok(m) => m
-                    .Err(_) => { continue }
-                }
-                let (replies, close_code) = browser_bridge_session_handle_message(mut session, parsed, now_ms)
-                for reply in replies {
-                    if (!ws_raw_send_text(fd, reply)) {
-                        browser_bridge_session_detach(mut session)
-                        return true
-                    }
-                }
-                match (close_code) {
-                    .Some(code) => {
-                        ws_raw_send_close(fd, code, "Unsupported protocol version")
-                        browser_bridge_session_detach(mut session)
-                        return true
-                    }
-                    .None => {}
-                }
+/// Non-blockingly polls and services the candidate (if any) and active Browser Bridge extension sockets.
+/// Returns `true` if any frames, timeouts, or disconnect events were processed.
+pub fn browser_bridge_service_session(
+    mut session: BrowserBridgeSession,
+    now_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let did_work = false
+    if (session.cand_raw_fd >= 0) {
+        if (session.cand_attached_at_ms > 0 && now_ms >= session.cand_attached_at_ms && (now_ms - session.cand_attached_at_ms) >= BROWSER_EXT_HELLO_TIMEOUT_MS) {
+            browser_bridge_close_candidate(mut session, 1008, "Handshake timed out.")
+            did_work = true
+        } else {
+            let (cw, promoted) = browser_bridge_service_one(mut session, true, now_ms)
+            if (cw) { did_work = true }
+            if (promoted && session.rx_buf.len() > 0) {
+                let (pw, _closed, _p2) = browser_bridge_drain_frames(mut session, false, now_ms)
+                if (pw) { did_work = true }
             }
         }
+    }
+    if (session.raw_fd >= 0) {
+        let (aw, _p) = browser_bridge_service_one(mut session, false, now_ms)
+        if (aw) { did_work = true }
     }
     did_work
 }
