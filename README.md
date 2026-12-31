@@ -45,7 +45,21 @@ Full paired tables and methodology: [docs/blood.md](docs/blood.md). Test suite: 
 - **Node runtime (legacy reference):** Node.js >= 22.13 (uses `node:sqlite`).
 - An API key for one provider (or a local Ollama).
 
-## Build and run (Blood)
+## Quick install (Blood)
+
+Clones or updates Milo in `~/.local/share/milo` (`/opt/milo` as root), compiles the native Blood
+binary, and links `milo` and `milo-blood` into `~/.local/bin` (`/usr/local/bin` as root):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install-blood.sh | bash
+```
+
+Requires `git` and the local Blood toolchain (`BLOOD_TOOLCHAIN=local`). Pass `--service` (or
+`MILO_SERVICE=1`) to install and start `milo-blood.service`, and `--branch <ref>` to track another
+branch. If `milo-blood.service` is already running, it is restarted automatically after the atomic
+binary swap.
+
+## Build from a local checkout (Blood)
 
 ```bash
 cd blood
