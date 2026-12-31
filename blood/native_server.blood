@@ -5201,7 +5201,7 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .CreateSession => {
-            if (is_ios_user_agent(req.headers)) {
+            if (is_ios_user_agent(req.headers) || configured_web_dist() is .Some(_) || req.body.trim().starts_with("{")) {
                 match (session_list(config.sessions_dir)) {
                     .Ok(list_res) => {
                         let body = format_ios_sessions_array_json(list_res.summaries.view_of())
