@@ -1353,3 +1353,91 @@ test "web rpc shape parity for routines, save-config, profiles, triggers, mcp, a
         assert ov.contains("\"google\":{\"kind\":\"connected\",\"email\":\"me@example.com\",\"access\":\"modify\"")
     }
 }
+
+test "routine update persists icon builds cron schedule and fails closed on invalid fields" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-rtn-update-parity"
+        std.sys.Fs.make_dir_all("${home}/routines")?
+        let routines: Vec<RoutineRecord> = [
+            RoutineRecord {
+                id: "rtn-1",
+                name: "Daily",
+                schedule: "0 8 * * *",
+                prompt: "Old prompt",
+                enabled: true,
+                allow_tools: [],
+                last_run_at: .None,
+                last_status: "",
+                last_summary: "",
+                created_at: 100,
+                updated_at: 100,
+            },
+        ]
+
+        // Update with icon, silent, target, at + weekday codes
+        let body_days = "{\"id\":\"rtn-1\",\"name\":\"Standup\",\"icon\":\"rocket\",\"prompt\":\"Run check\",\"silent\":true,\"target\":{\"gateway\":\"telegram\",\"chatId\":\"12345\"},\"at\":\"09:30\",\"days\":[\"fri\",\"mon\",\"wed\"]}"
+        let .Ok(u1) = ios_routine_update_with_home(home, routines.view_of(), "rtn-1", body_days, 200) else { assert false }
+        assert u1[0].name == "Standup"
+        assert u1[0].prompt == "Run check"
+        assert u1[0].schedule == "30 9 * * 1,3,5"
+        let json1 = format_ios_routines_array_json_with_home(u1.view_of(), home)
+        assert json1.contains("\"icon\":\"rocket\"")
+        assert json1.contains("\"when\":{\"kind\":\"at\",\"time\":\"09:30\",\"days\":[1,3,5]}")
+
+        // Update with dayOfMonth + month name and clear icon
+        let body_dom = "{\"id\":\"rtn-1\",\"icon\":\"\",\"target\":{\"gateway\":\"none\"},\"at\":\"08:00\",\"dayOfMonth\":[\"15\"],\"month\":[\"march\"]}"
+        let .Ok(u2) = ios_routine_update_with_home(home, u1.view_of(), "rtn-1", body_dom, 300) else { assert false }
+        assert u2[0].schedule == "0 8 15 3 *"
+        let json2 = format_ios_routines_array_json_with_home(u2.view_of(), home)
+        assert json2.contains("\"icon\":null")
+        assert json2.contains("\"dayOfMonth\":[15]")
+        assert json2.contains("\"month\":[3]")
+
+        // Fail closed on invalid icon, days, dayOfMonth, month, impossible date, conflicts, silent, target
+        assert ios_routine_update_with_home(home, routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"icon\":\"not-a-real-icon\"}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"at\":\"08:00\",\"days\":[\"funday\"]}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"at\":\"08:00\",\"dayOfMonth\":[\"32\"]}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"at\":\"08:00\",\"month\":[\"13\"]}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"at\":\"08:00\",\"dayOfMonth\":[\"30\"],\"month\":[\"feb\"]}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"at\":\"08:00\",\"days\":[\"mon\"],\"dayOfMonth\":[\"1\"]}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"days\":[\"mon\"]}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"every\":\"1h\",\"at\":\"08:00\"}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"every\":\"forever\"}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"silent\":\"yes\"}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"target\":{\"gateway\":\"slack\",\"chatId\":\"1\"}}", 400) is .Err(_)
+        assert ios_routine_update(routines.view_of(), "rtn-1", "{\"id\":\"rtn-1\",\"target\":{\"gateway\":\"telegram\",\"chatId\":\"\"}}", 400) is .Err(_)
+    }
+}
+
+test "crew options populates real mcp servers skills browser profiles google accounts and providers" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-crew-options-parity"
+        std.sys.Fs.make_dir_all("${home}/skills/git-helper")?
+        std.sys.Fs.make_dir_all("${home}/browser-profiles/work")?
+        std.sys.Fs.make_dir_all("${home}/browser-profiles/personal")?
+        std.sys.Fs.write_atomic(
+            "${home}/mcp.json",
+            std.bytes.of_str("{\"servers\":{\"github\":{\"command\":\"npx\",\"args\":[\"gh-mcp\"]},\"docs\":{\"command\":\"node\",\"args\":[\"docs.js\"]}}}").view_of(),
+        )?
+        std.sys.Fs.write_atomic(
+            "${home}/skills/git-helper/SKILL.md",
+            std.bytes.of_str("---\nname: git-helper\ndescription: Git workflows.\n---\n# Git Helper\n").view_of(),
+        )?
+        std.sys.Fs.write_atomic(
+            "${home}/auth.json",
+            std.bytes.of_str("{\"providers\":{\"openai\":\"sk-test-openai\",\"anthropic\":\"sk-test-anth\"},\"googleAccounts\":{\"work\":{\"email\":\"work@example.com\",\"access\":\"modify\",\"accessToken\":\"tok-1\",\"refreshToken\":\"ref-1\"},\"empty\":{\"email\":\"no-tok@example.com\",\"access\":\"read\"}}}").view_of(),
+        )?
+
+        let opts = ios_format_crew_options_json(home, "openai")
+        assert compact_json(opts) is .Ok(_)
+        assert opts.contains("\"mcpServers\":[\"docs\",\"github\"]")
+        assert opts.contains("\"skills\":[\"git-helper\"]")
+        assert opts.contains("\"browserProfiles\":[\"personal\",\"work\"]")
+        assert opts.contains("\"googleAccounts\":[{\"name\":\"work\",\"email\":\"work@example.com\",\"access\":\"modify\"}]")
+        assert !opts.contains("no-tok@example.com")
+        assert opts.contains("\"id\":\"openai\"")
+        assert opts.contains("\"gpt-5.4\"")
+        assert opts.contains("\"id\":\"anthropic\"")
+        assert opts.contains("\"claude-sonnet-4-20250514\"")
+    }
+}

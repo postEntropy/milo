@@ -1287,19 +1287,289 @@ pub fn ios_format_crew_list_full_json(milo_home: str, store: CrewStore) -> str n
     out
 }
 
+fn ios_b2_sort_dedup_strs(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while (i < items.len()) {
+        let val = items[i].trim()
+        i += 1
+        if (val.is_empty()) {
+            continue
+        }
+        let exists = false
+        let j: u64 = 0
+        while (j < out.len()) {
+            if (out[j] == val) {
+                exists = true
+                break
+            }
+            j += 1
+        }
+        if (exists) {
+            continue
+        }
+        let inserted = false
+        let pos: u64 = 0
+        while (pos < out.len()) {
+            if (val < out[pos]) {
+                out.push(out[out.len() - 1].clone())
+                let k = out.len() - 2
+                while (k > pos) {
+                    out[k] = out[k - 1].clone()
+                    k -= 1
+                }
+                out[pos] = val.clone()
+                inserted = true
+                break
+            }
+            pos += 1
+        }
+        if (!inserted) {
+            out.push(val.clone())
+        }
+    }
+    out
+}
+
+fn ios_b2_encode_str_array(items: [str]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (i > 0) {
+            out.push(",")
+        }
+        out.push(std.json.encode(items[i]))
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+fn ios_b2_load_browser_profile_names(milo_home: str) -> Vec<str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return []
+    }
+    let dir = "${mc_strip_trailing_slashes(milo_home.trim())}/browser-profiles"
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => { return [] }
+    }
+    let raw_names: Vec<str> = []
+    let i: u64 = 0
+    while (i < entries.len()) {
+        let name = entries[i].name.trim()
+        i += 1
+        if (name.is_empty() || name.starts_with(".")) {
+            continue
+        }
+        let full = "${dir}/${name}"
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { .. } => { continue }
+        }
+        if (st.kind is .Dir) {
+            raw_names.push(name.clone())
+        }
+    }
+    ios_b2_sort_dedup_strs(raw_names.view_of())
+}
+
+fn ios_b2_format_google_accounts_json(milo_home: str) -> str needs { std.sys.Fs } {
+    let raw = ios_load_auth_raw(milo_home)
+    if (raw.trim().is_empty()) {
+        return "[]"
+    }
+    let compacted = match (compact_json(raw)) {
+        .Ok(c) => c
+        .Err(_) => { return "[]" }
+    }
+    let top_fields = match (cg_extract_top_level_fields(compacted)) {
+        .Ok(f) => f
+        .Err(_) => { return "[]" }
+    }
+    let accts_raw = ""
+    let ti: u64 = 0
+    while (ti < top_fields.len()) {
+        let (tk, tv) = top_fields[ti]
+        if (tk == "googleAccounts") {
+            accts_raw = tv.clone()
+            break
+        }
+        ti += 1
+    }
+    if (accts_raw.is_empty() || !accts_raw.starts_with("{")) {
+        return "[]"
+    }
+    let acct_entries = match (cg_extract_top_level_fields(accts_raw)) {
+        .Ok(e) => e
+        .Err(_) => { return "[]" }
+    }
+    let out = "["
+    let first = true
+    let i: u64 = 0
+    while (i < acct_entries.len()) {
+        let (name, entry_raw) = acct_entries[i]
+        i += 1
+        if (!is_valid_google_account_name(name) || !entry_raw.starts_with("{")) {
+            continue
+        }
+        let cur = std.json.Cursor.new(entry_raw)
+        let access_tok = (cur.opt_str("accessToken") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+        let refresh_tok = (cur.opt_str("refreshToken") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+        if (access_tok.trim().is_empty() && refresh_tok.trim().is_empty()) {
+            continue
+        }
+        let email = (cur.opt_str("email") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim().clone()
+        let access_raw = (cur.opt_str("access") catch { std.json.Bad { .. } => .None }).unwrap_or("none")
+        let access = match (parse_google_access(access_raw)) {
+            .Ok(a) => a
+            .Err(_) => GoogleAccess.None
+        }
+        let access_str = match (access) {
+            .None => "none"
+            .Modify => "modify"
+            .Compose => "compose"
+            .Send => "send"
+        }
+        if (!first) {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"name\":${std.json.encode(name)}")
+        if (!email.is_empty()) {
+            out.push(",\"email\":${std.json.encode(email)}")
+        }
+        out.push(",\"access\":${std.json.encode(access_str)}}")
+    }
+    out.push("]")
+    out
+}
+
+fn ios_b2_format_crew_providers_json(milo_home: str, active_provider: str) -> str needs { std.sys.Fs } {
+    let parsed = match (load_parsed_config_or_empty(milo_home)) {
+        .Ok(p) => p
+        .Err(_) => empty_milo_parsed_config()
+    }
+    let (providers_keys, _, _, _) = ios_collect_auth_groups_from_home(milo_home, parsed)
+    let chatgpt_signed_in = match (load_chatgpt_auth_from_home(milo_home)) {
+        .Ok(st) => st.active is .Some(_)
+        .Err(_) => false
+    }
+    let seen = Set.new<str>()
+    let out = "["
+    let first = true
+
+    let pids = preset_ids()
+    let i: u64 = 0
+    while (i < pids.len()) {
+        let pid = pids[i]
+        i += 1
+        if (find_milo_preset(pid) is .Some(preset)) {
+            let configured = if (pid == "chatgpt") {
+                chatgpt_signed_in
+            } else if (preset.keyless) {
+                true
+            } else {
+                sa_map_get_str(providers_keys, pid) is .Some(_)
+            }
+            let is_active = !active_provider.trim().is_empty() && active_provider.trim() == pid
+            if (!configured && !is_active) {
+                continue
+            }
+            seen.insert(pid.clone())
+            let entry_opt = sa_map_get_provider(parsed.providers, pid)
+            let name = match (entry_opt) {
+                .Some(e) => match (e.name) {
+                    .Some(n) if !n.trim().is_empty() => n.clone()
+                    _ => preset.name.clone()
+                }
+                .None => preset.name.clone()
+            }
+            let models = ios_models_for_provider(pid)
+            let models_json = ios_b2_encode_str_array(models.view_of())
+            if (!first) {
+                out.push(",")
+            }
+            first = false
+            out.push("{\"id\":${std.json.encode(pid)},\"name\":${std.json.encode(name)},\"configured\":true,\"models\":${models_json}}")
+        }
+    }
+
+    for (pid, entry) in parsed.providers.entries() {
+        if (seen.contains(pid)) {
+            continue
+        }
+        let configured = entry.keyless || (sa_map_get_str(providers_keys, pid) is .Some(_))
+        let is_active = !active_provider.trim().is_empty() && active_provider.trim() == pid
+        if (!configured && !is_active) {
+            continue
+        }
+        seen.insert(pid.clone())
+        let name = match (entry.name) {
+            .Some(n) if !n.trim().is_empty() => n.clone()
+            _ => pid.clone()
+        }
+        let models = ios_models_for_provider(pid)
+        let models_json = ios_b2_encode_str_array(models.view_of())
+        if (!first) {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"id\":${std.json.encode(pid)},\"name\":${std.json.encode(name)},\"configured\":true,\"models\":${models_json}}")
+    }
+
+    let clean_active = active_provider.trim()
+    if (!clean_active.is_empty() && !seen.contains(clean_active)) {
+        let name = ios_provider_display_name(milo_home, clean_active)
+        let models = ios_models_for_provider(clean_active)
+        let models_json = ios_b2_encode_str_array(models.view_of())
+        if (!first) {
+            out.push(",")
+        }
+        out.push("{\"id\":${std.json.encode(clean_active)},\"name\":${std.json.encode(name)},\"configured\":true,\"models\":${models_json}}")
+    }
+
+    out.push("]")
+    out
+}
+
 pub fn ios_format_crew_options_json(milo_home: str, active_provider: str) -> str needs { std.sys.Fs } {
     let projects = match (ios_load_projects(milo_home)) {
         .Ok(list) => list
         .Err(_) => []
     }
     let projects_json = ios_format_projects_json(projects.view_of())
-    let skills_json = "[]"
-    let providers_json = "[{\"id\":${std.json.encode(active_provider)},\"name\":${std.json.encode(ios_provider_display_name(milo_home, active_provider))},\"configured\":true,\"models\":[]}]"
+
+    let mcp_names: Vec<str> = []
+    if (!milo_home.trim().is_empty()) {
+        if (read_mcp_config(milo_home) is .Ok(cfg)) {
+            let mi: u64 = 0
+            while (mi < cfg.servers.len()) {
+                mcp_names.push(cfg.servers[mi].name.clone())
+                mi += 1
+            }
+        }
+    }
+    let mcp_json = ios_b2_encode_str_array(ios_b2_sort_dedup_strs(mcp_names.view_of()).view_of())
+
+    let skill_names: Vec<str> = []
+    if (!milo_home.trim().is_empty()) {
+        let skills = scan_installed_skills(milo_home, "")
+        let si: u64 = 0
+        while (si < skills.len()) {
+            skill_names.push(skills[si].name.clone())
+            si += 1
+        }
+    }
+    let skills_json = ios_b2_encode_str_array(ios_b2_sort_dedup_strs(skill_names.view_of()).view_of())
+
+    let browser_profiles_json = ios_b2_encode_str_array(ios_b2_load_browser_profile_names(milo_home).view_of())
+    let google_accounts_json = ios_b2_format_google_accounts_json(milo_home)
+    let providers_json = ios_b2_format_crew_providers_json(milo_home, active_provider)
+
     let out = "{\"tools\":[\"read\",\"write\",\"edit\",\"grep\",\"find\",\"list\",\"bash\",\"git\",\"apply_patch\",\"web_search\",\"web_fetch\",\"browser_status\",\"browser_open\",\"browser_snapshot\",\"browser_act\"]"
-    out.push(",\"mcpServers\":[]")
+    out.push(",\"mcpServers\":${mcp_json}")
     out.push(",\"skills\":${skills_json}")
-    out.push(",\"browserProfiles\":[]")
-    out.push(",\"googleAccounts\":[]")
+    out.push(",\"browserProfiles\":${browser_profiles_json}")
+    out.push(",\"googleAccounts\":${google_accounts_json}")
     out.push(",\"projects\":${projects_json}")
     out.push(",\"providers\":${providers_json}")
     out.push(",\"reasoningEfforts\":[\"low\",\"medium\",\"high\"]")
