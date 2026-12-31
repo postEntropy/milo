@@ -830,9 +830,23 @@ test "batch 3 provider accounts, web token, computer status, browsers, profiles,
         let pr = format_ios_profiles_json(home)
         assert pr == "[]"
 
-        // Setup job start (honestly refused until native automation exists) / missing 404
-        let jres = ios_job_start(home, "browser-install", 5555)
-        assert jres is .Err(_)
+        // Setup job start validates supported kinds and persists honest status record
+        let .Ok(jid) = ios_job_start(home, "browser-install", 5555) else { assert false }
+        let .Ok((js, jbody)) = ios_job_status_json(home, jid) else { assert false }
+        assert js == 200
+        assert jbody.contains("\"kind\":\"browser-install\"")
+        assert jbody.contains("\"status\":\"error\"")
+        assert ios_job_start(home, "profile-copy", 5556) is .Ok(_)
+        assert ios_job_start(home, "mcp-check", 5557) is .Ok(_)
+        assert ios_job_start(home, "embed-provision", 5558) is .Ok(_)
+        match (ios_job_start(home, "unknown-job", 5559)) {
+            .Ok(_) => { assert false }
+            .Err(msg) => {
+                assert msg.contains("Unknown job kind")
+                assert !msg.contains("not yet supported")
+            }
+        }
+        assert ios_job_start(home, "", 5560) is .Err(_)
         let .Ok((jm, _)) = ios_job_status_json(home, "missing-job") else { assert false }
         assert jm == 404
 
