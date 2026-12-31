@@ -696,3 +696,145 @@ test "email-message id validation and email-unread seen watermark reject invalid
         assert mail_seen_at(dir) is .Err(_)
     }
 }
+
+test "matches bot-trigger CRUD and webhook routes" {
+    assert match_server_route("POST", "/api/bot-trigger-create") is .PostIosBotTriggerCreate
+    assert match_server_route("POST", "/api/bot-trigger-update") is .PostIosBotTriggerUpdate
+    assert match_server_route("POST", "/api/bot-trigger-test") is .PostIosBotTriggerTest
+    assert match_server_route("POST", "/api/bot-trigger-rotate-secret") is .PostIosBotTriggerRotateSecret
+    assert match_server_route("GET", "/api/bot-trigger-create") is .MethodNotAllowed { .. }
+    match (match_server_route("POST", "/api/hooks/trig-123")) {
+        .PostWebhook { id } => { assert id == "trig-123" }
+        _ => { assert false }
+    }
+    assert match_server_route("GET", "/api/hooks/trig-123") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/hooks/") is .NotFound
+    assert match_server_route("POST", "/api/hooks/a/b") is .NotFound
+}
+
+test "extracts webhook secret from Authorization Bearer or X-Milo-Hook-Secret" {
+    let .Ok(req_bearer) = parse_http_request_head("POST /api/hooks/t1 HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nAuthorization: Bearer abc123") else { assert false }
+    assert server_extract_webhook_secret(req_bearer) == "abc123"
+
+    let .Ok(req_hdr) = parse_http_request_head("POST /api/hooks/t1 HTTP/1.1\r\nHost: 127.0.0.1:3847\r\nX-Milo-Hook-Secret: xyz789") else { assert false }
+    assert server_extract_webhook_secret(req_hdr) == "xyz789"
+
+    let .Ok(req_none) = parse_http_request_head("POST /api/hooks/t1 HTTP/1.1\r\nHost: 127.0.0.1:3847") else { assert false }
+    assert server_extract_webhook_secret(req_none) == ""
+}
+
+test "bot-trigger CRUD, secret rotation, and webhook verification work end-to-end" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    let home = "/tmp/milo-triggers-hooks-test"
+    let _ = std.sys.Fs.remove_tree(home) catch { _ => () }
+    let .Ok((b_code, _)) = ios_crew_create_bot(home, "{\"name\":\"Scout\",\"handle\":\"scout\",\"instructions\":\"Watch webhooks.\"}", 1000) else { assert false }
+    assert b_code == 200
+    let .Ok(store) = crew_load(home) else { assert false }
+    let .Some(bot) = crew_find(store, "scout") else { assert false }
+
+    // Create webhook trigger
+    let .Ok((cc, cbody)) = server_create_trigger(home, "{\"botId\":${std.json.encode(bot.id)},\"name\":\"Deploy Hook\",\"sourceKind\":\"webhook\",\"prompt\":\"Check deploy\"}", 2000) else { assert false }
+    assert cc == 200
+    assert cbody.contains("\"webhookSecret\":\"")
+    let trig_id = "trig-2000-1"
+    let .Ok(c_compact) = compact_json(cbody) else { assert false }
+    let cur = std.json.Cursor.new(c_compact)
+    let secret1 = (cur.opt_str("webhookSecret") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+    assert secret1.len() >= 64
+
+    // Update trigger name
+    let .Ok((uc, ubody)) = server_update_trigger(home, "{\"id\":\"${trig_id}\",\"name\":\"Deploy Hook v2\"}") else { assert false }
+    assert uc == 200
+    assert ubody.contains("\"name\":\"Deploy Hook v2\"")
+
+    // Test trigger dry-run
+    let .Ok((tc, tbody)) = server_test_trigger(home, "{\"id\":\"${trig_id}\"}") else { assert false }
+    assert tc == 200
+    assert tbody.contains("\"ok\":true")
+
+    // Test invalid sourceKind fails closed with 400
+    let .Ok((bad_tc, _)) = server_test_trigger(home, "{\"sourceKind\":\"bogus\"}") else { assert false }
+    assert bad_tc == 400
+
+    // Missing trigger -> 404
+    let .Ok((hc_miss, _)) = server_handle_webhook(home, "no-such-trigger", secret1, "{}", 2100) else { assert false }
+    assert hc_miss == 404
+
+    // Empty secret -> 401
+    let .Ok((hc_empty, _)) = server_handle_webhook(home, trig_id, "", "{}", 2101) else { assert false }
+    assert hc_empty == 401
+
+    // Wrong secret -> 401
+    let .Ok((hc_bad, _)) = server_handle_webhook(home, trig_id, "wrong-secret", "{}", 2102) else { assert false }
+    assert hc_bad == 401
+
+    // Valid secret -> 202 and records run
+    let .Ok((hc_ok, hbody)) = server_handle_webhook(home, trig_id, secret1, "{\"event\":\"push\"}", 2200) else { assert false }
+    assert hc_ok == 202
+    assert hbody.contains("\"accepted\":true")
+    let .Ok(listed) = ios_list_triggers_json(home, bot.id) else { assert false }
+    assert listed.contains("\"eventKey\":\"webhook:2200\"")
+
+    // Pause trigger -> 403
+    let .Ok((pc, _)) = ios_control_trigger(home, trig_id, "pause") else { assert false }
+    assert pc == 200
+    let .Ok((hc_paused, _)) = server_handle_webhook(home, trig_id, secret1, "{}", 2300) else { assert false }
+    assert hc_paused == 403
+    let .Ok((rc_res, _)) = ios_control_trigger(home, trig_id, "resume") else { assert false }
+    assert rc_res == 200
+
+    // Rotate secret -> old secret rejected, new secret accepted
+    let .Ok((rot_code, rot_body)) = server_rotate_trigger_secret(home, trig_id) else { assert false }
+    assert rot_code == 200
+    let .Ok(r_compact) = compact_json(rot_body) else { assert false }
+    let rcur = std.json.Cursor.new(r_compact)
+    let secret2 = (rcur.opt_str("webhookSecret") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+    assert secret2.len() >= 64
+    assert secret2 != secret1
+    let .Ok((hc_old, _)) = server_handle_webhook(home, trig_id, secret1, "{}", 2400) else { assert false }
+    assert hc_old == 401
+    let .Ok((hc_new, _)) = server_handle_webhook(home, trig_id, secret2, "{}", 2401) else { assert false }
+    assert hc_new == 202
+
+    // Remove trigger and clean up
+    let .Ok((rmc, _)) = ios_remove_trigger(home, trig_id) else { assert false }
+    assert rmc == 200
+    let _ = server_delete_trigger_secret_hash(home, trig_id)
+    let _ = std.sys.Fs.remove_tree(home) catch { _ => () }
+    }
+}
+
+test "crew-stop cancels active runs and returns 404 when idle or unknown" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-crew-stop-test"
+        let .Ok((b_code, _)) = ios_crew_create_bot(home, "{\"name\":\"Runner\",\"handle\":\"runner\",\"instructions\":\"Run tasks.\"}", 1000) else { assert false }
+        assert b_code == 200
+        let .Ok(store) = crew_load(home) else { assert false }
+        let .Some(bot) = crew_find(store, "runner") else { assert false }
+
+        // Unknown bot -> 404
+        let .Ok((c_unk, b_unk)) = crew_stop_bot(home, "does-not-exist", 1100) else { assert false }
+        assert c_unk == 404
+        assert b_unk.contains("\"ok\":false")
+
+        // Idle bot (no active run) -> honest 404
+        let .Ok((c_idle, b_idle)) = crew_stop_bot(home, bot.id, 1200) else { assert false }
+        assert c_idle == 404
+        assert b_idle.contains("\"ok\":false")
+        assert b_idle.contains("\"requested\":false")
+
+        // Active run -> 200 and sets cancel flag
+        assert crew_mark_run_active(home, bot.id, "run-42", 1300) is .Ok(_)
+        assert crew_is_run_cancel_requested(home, bot.id) is .Ok(false)
+        let .Ok((c_stop, b_stop)) = crew_stop_bot(home, bot.id, 1400) else { assert false }
+        assert c_stop == 200
+        assert b_stop.contains("\"ok\":true")
+        assert b_stop.contains("\"requested\":true")
+        assert crew_is_run_cancel_requested(home, bot.id) is .Ok(true)
+
+        // Clearing active run returns to 404
+        assert crew_clear_active_run(home, bot.id) is .Ok(_)
+        let .Ok((c_after, _)) = crew_stop_bot(home, bot.id, 1500) else { assert false }
+        assert c_after == 404
+    }
+}

@@ -171,9 +171,14 @@ pub enum ServerRoute {
     PostIosCrewKeep
     PostIosCrewRemove
     PostIosBotTriggers
+    PostIosBotTriggerCreate
+    PostIosBotTriggerUpdate
     PostIosBotTriggerControl
+    PostIosBotTriggerTest
     PostIosBotTriggerFire
+    PostIosBotTriggerRotateSecret
     PostIosBotTriggerRemove
+    PostWebhook { id: str }
     PostIosPalette
     PostIosSetPalette
     PostIosSkills
@@ -817,9 +822,27 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
+    if (path == "/api/bot-trigger-create") {
+        if (method == "POST") {
+            return .PostIosBotTriggerCreate
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/bot-trigger-update") {
+        if (method == "POST") {
+            return .PostIosBotTriggerUpdate
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
     if (path == "/api/bot-trigger-control") {
         if (method == "POST") {
             return .PostIosBotTriggerControl
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/bot-trigger-test") {
+        if (method == "POST") {
+            return .PostIosBotTriggerTest
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
@@ -829,9 +852,25 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
+    if (path == "/api/bot-trigger-rotate-secret") {
+        if (method == "POST") {
+            return .PostIosBotTriggerRotateSecret
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
     if (path == "/api/bot-trigger-remove") {
         if (method == "POST") {
             return .PostIosBotTriggerRemove
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path.starts_with("/api/hooks/")) {
+        let raw_id = path[11..path.len()].clone()
+        if (raw_id.is_empty() || raw_id.contains("/")) {
+            return .NotFound
+        }
+        if (method == "POST") {
+            return .PostWebhook { id: raw_id }
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
@@ -2546,7 +2585,7 @@ fn dispatch_control_connection(
 
     let route = match_server_route(req.method, req.path)
     if (live_state.auth_required && req.path.starts_with("/api/")) {
-        let is_public = (route is .Health) || (route is .PostPairClaim) || (route is .OptionsPreflight)
+        let is_public = (route is .Health) || (route is .PostPairClaim) || (route is .OptionsPreflight) || (route is .PostWebhook { .. })
         if (!is_public) {
             let auth_hdr: Option<str> = try {
                 .Some(req.headers.get_str("authorization")?)
@@ -3655,7 +3694,7 @@ priv fn handle_client_connection(
         || (route is .GetIosBrowserFrames)
         || (route is .PostIosUpload)
     if (state.auth_required && (req.path.starts_with("/api/") || needs_query_or_bearer_auth)) {
-        let is_public = (route is .Health) || (route is .PostPairClaim) || (route is .OptionsPreflight)
+        let is_public = (route is .Health) || (route is .PostPairClaim) || (route is .OptionsPreflight) || (route is .PostWebhook { .. })
         if (!is_public) {
             let auth_hdr: Option<str> = try {
                 .Some(req.headers.get_str("authorization")?)
@@ -6598,13 +6637,10 @@ fn handle_http_route(
                     return (http_pool, mcp_reg)
                 }
             }
-            match (crew_load(config.milo_home)) {
-                .Ok(store) => {
-                    if (crew_find(store, id) is .None) {
-                        let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "No bot has that id.", allow_origin))
-                    } else {
-                        let _ = server_send_all(client_fd, format_http_response(501, "Not Implemented", "application/json; charset=utf-8", "{\"requested\":false,\"error\":\"Stopping a running Crew bot is not yet supported in the native Blood daemon.\"}", allow_origin, ""))
-                    }
+            match (crew_stop_bot(config.milo_home, id, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
                     let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
@@ -6694,6 +6730,30 @@ fn handle_http_route(
             }
             (http_pool, mcp_reg)
         }
+        .PostIosBotTriggerCreate => {
+            match (server_create_trigger(config.milo_home, req.body, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosBotTriggerUpdate => {
+            match (server_update_trigger(config.milo_home, req.body)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
         .PostIosBotTriggerControl => {
             let id = match (parse_ios_required_str_field(req.body, "id")) {
                 .Ok(v) => v
@@ -6712,6 +6772,18 @@ fn handle_http_route(
             match (ios_control_trigger(config.milo_home, id, action)) {
                 .Ok((code, body)) => {
                     let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostIosBotTriggerTest => {
+            match (server_test_trigger(config.milo_home, req.body)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -6739,6 +6811,25 @@ fn handle_http_route(
             }
             (http_pool, mcp_reg)
         }
+        .PostIosBotTriggerRotateSecret => {
+            let id = match (parse_ios_required_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (server_rotate_trigger_secret(config.milo_home, id)) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
         .PostIosBotTriggerRemove => {
             let id = match (parse_ios_required_str_field(req.body, "id")) {
                 .Ok(v) => v
@@ -6749,7 +6840,23 @@ fn handle_http_route(
             }
             match (ios_remove_trigger(config.milo_home, id)) {
                 .Ok((code, body)) => {
+                    if (code == 200) {
+                        let _ = server_delete_trigger_secret_hash(config.milo_home, id)
+                    }
                     let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                    let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostWebhook { id } => {
+            let presented = server_extract_webhook_secret(req)
+            match (server_handle_webhook(config.milo_home, id, presented, req.body, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 202) { "Accepted" } else if (code == 200) { "OK" } else if (code == 401) { "Unauthorized" } else if (code == 403) { "Forbidden" } else if (code == 404) { "Not Found" } else { "Bad Request" }
                     let _ = server_send_all(client_fd, format_http_response(code, reason, "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -8794,4 +8901,672 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
         }
     }
     0
+}
+
+// --- Crew active-run tracking & stop ---
+
+struct CrewActiveRun {
+    bot_id: str
+    run_id: str
+    started_at: u64
+    cancel_requested: bool
+}
+
+fn crew_active_runs_path(milo_home: str) -> str {
+    "${mc_strip_trailing_slashes(milo_home)}/crew/active-runs.json"
+}
+
+fn crew_load_active_runs(milo_home: str) -> Result<Vec<CrewActiveRun>, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Ok([])
+    }
+    let raw_opt = read_optional_regular_text(crew_active_runs_path(milo_home), 262144)?
+    let raw = match (raw_opt) {
+        .Some(t) if !t.trim().is_empty() => t
+        _ => { return .Ok([]) }
+    }
+    let compacted = compact_json(raw.trim())?
+    if (!compacted.starts_with("[")) {
+        return .Ok([])
+    }
+    let cur = std.json.Cursor.new(compacted)
+    let out: Vec<CrewActiveRun> = []
+    loop {
+        let el_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => { return .Ok([]) }
+        }
+        let item = match (el_opt) {
+            .Some(e) => e
+            .None => { break }
+        }
+        let bot_id = (item.opt_str("botId") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim().clone()
+        let run_id = (item.opt_str("runId") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim().clone()
+        if (bot_id.is_empty() || run_id.is_empty()) {
+            continue
+        }
+        let started_at = (item.opt_u64("startedAt") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let cancel_requested = (item.opt_bool("cancelRequested") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+        out.push(CrewActiveRun { bot_id, run_id, started_at, cancel_requested })
+    }
+    .Ok(out)
+}
+
+fn crew_save_active_runs(milo_home: str, runs: [CrewActiveRun]) -> Result<(), str> needs { std.sys.Fs } {
+    ensure_private_dir("${mc_strip_trailing_slashes(milo_home)}/crew")?
+    let out = "["
+    let i: u64 = 0
+    while (i < runs.len()) {
+        if (i > 0) {
+            out.push(",")
+        }
+        let r = runs[i]
+        let cr = if (r.cancel_requested) { "true" } else { "false" }
+        out.push("{\"botId\":${std.json.encode(r.bot_id)},\"runId\":${std.json.encode(r.run_id)},\"startedAt\":${r.started_at},\"cancelRequested\":${cr}}")
+        i += 1
+    }
+    out.push("]")
+    write_text_atomic(crew_active_runs_path(milo_home), out)
+}
+
+pub fn crew_mark_run_active(milo_home: str, bot_id: str, run_id: str, now_ms: u64) -> Result<(), str> needs { std.sys.Fs } {
+    let bid = bot_id.trim()
+    let rid = run_id.trim()
+    if (bid.is_empty() || rid.is_empty()) {
+        return .Err("Bot id and run id are required.")
+    }
+    let runs = crew_load_active_runs(milo_home)?
+    let next: Vec<CrewActiveRun> = []
+    for r in runs {
+        if (r.bot_id != bid) {
+            next.push(r.clone())
+        }
+    }
+    next.push(CrewActiveRun {
+        bot_id: bid.clone(),
+        run_id: rid.clone(),
+        started_at: now_ms,
+        cancel_requested: false,
+    })
+    crew_save_active_runs(milo_home, next.view_of())
+}
+
+pub fn crew_is_run_cancel_requested(milo_home: str, bot_id: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let bid = bot_id.trim()
+    let runs = crew_load_active_runs(milo_home)?
+    for r in runs {
+        if (r.bot_id == bid) {
+            return .Ok(r.cancel_requested)
+        }
+    }
+    .Ok(false)
+}
+
+pub fn crew_clear_active_run(milo_home: str, bot_id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bid = bot_id.trim()
+    let runs = crew_load_active_runs(milo_home)?
+    let next: Vec<CrewActiveRun> = []
+    for r in runs {
+        if (r.bot_id != bid) {
+            next.push(r.clone())
+        }
+    }
+    crew_save_active_runs(milo_home, next.view_of())
+}
+
+pub fn crew_stop_bot(milo_home: str, bot_id: str, _now_ms: u64) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    let target = bot_id.trim()
+    if (target.is_empty()) {
+        return .Ok((400, "{\"ok\":false,\"requested\":false,\"error\":\"Enter a bot id.\"}"))
+    }
+    let store = crew_load(milo_home)?
+    let bot = match (crew_find(store, target)) {
+        .Some(b) => b
+        .None => {
+            return .Ok((404, "{\"ok\":false,\"requested\":false,\"error\":\"No bot has that id.\"}"))
+        }
+    }
+    let runs = crew_load_active_runs(milo_home)?
+    let i: u64 = 0
+    while (i < runs.len()) {
+        if (runs[i].bot_id == bot.id) {
+            let run_id = runs[i].run_id.clone()
+            runs[i].cancel_requested = true
+            crew_save_active_runs(milo_home, runs.view_of())?
+            return .Ok((200, "{\"ok\":true,\"requested\":true,\"botId\":${std.json.encode(bot.id)},\"runId\":${std.json.encode(run_id)}}"))
+        }
+        i += 1
+    }
+    .Ok((404, "{\"ok\":false,\"requested\":false,\"error\":\"No active run for that bot.\"}"))
+}
+
+// --- Bot trigger secrets (<milo_home>/crew/trigger-secrets.json) ---
+
+struct TriggerSecretEntry {
+    id: str
+    secret_hash: str
+}
+
+fn server_trigger_secrets_path(milo_home: str) -> str {
+    "${mc_strip_trailing_slashes(milo_home)}/crew/trigger-secrets.json"
+}
+
+fn server_load_trigger_secrets(milo_home: str) -> Result<Vec<TriggerSecretEntry>, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Ok([])
+    }
+    let raw_opt = read_optional_regular_text(server_trigger_secrets_path(milo_home), 262144)?
+    let raw = match (raw_opt) {
+        .Some(t) if !t.trim().is_empty() => t
+        _ => { return .Ok([]) }
+    }
+    let compacted = compact_json(raw.trim())?
+    if (!compacted.starts_with("[")) {
+        return .Ok([])
+    }
+    let cur = std.json.Cursor.new(compacted)
+    let out: Vec<TriggerSecretEntry> = []
+    loop {
+        let el_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => { return .Ok([]) }
+        }
+        let item = match (el_opt) {
+            .Some(e) => e
+            .None => { break }
+        }
+        let id = (item.opt_str("id") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim().clone()
+        let sh = (item.opt_str("secretHash") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim().clone()
+        if (!id.is_empty() && !sh.is_empty()) {
+            out.push(TriggerSecretEntry { id, secret_hash: sh })
+        }
+    }
+    .Ok(out)
+}
+
+fn server_save_trigger_secrets(milo_home: str, entries: [TriggerSecretEntry]) -> Result<(), str> needs { std.sys.Fs } {
+    ensure_private_dir("${mc_strip_trailing_slashes(milo_home)}/crew")?
+    let out = "["
+    let i: u64 = 0
+    while (i < entries.len()) {
+        if (i > 0) {
+            out.push(",")
+        }
+        let e = entries[i]
+        out.push("{\"id\":${std.json.encode(e.id)},\"secretHash\":${std.json.encode(e.secret_hash)}}")
+        i += 1
+    }
+    out.push("]")
+    write_text_atomic(server_trigger_secrets_path(milo_home), out)
+}
+
+fn server_set_trigger_secret_hash(milo_home: str, trigger_id: str, secret_hash: str) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = server_load_trigger_secrets(milo_home)?
+    let next: Vec<TriggerSecretEntry> = []
+    for e in entries {
+        if (e.id != trigger_id) {
+            next.push(e.clone())
+        }
+    }
+    next.push(TriggerSecretEntry { id: trigger_id.clone(), secret_hash: secret_hash.clone() })
+    server_save_trigger_secrets(milo_home, next.view_of())
+}
+
+fn server_get_trigger_secret_hash(milo_home: str, trigger_id: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let entries = server_load_trigger_secrets(milo_home)?
+    for e in entries {
+        if (e.id == trigger_id) {
+            return .Ok(.Some(e.secret_hash.clone()))
+        }
+    }
+    .Ok(.None)
+}
+
+fn server_delete_trigger_secret_hash(milo_home: str, trigger_id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let entries = server_load_trigger_secrets(milo_home)?
+    let next: Vec<TriggerSecretEntry> = []
+    let changed = false
+    for e in entries {
+        if (e.id == trigger_id) {
+            changed = true
+        } else {
+            next.push(e.clone())
+        }
+    }
+    if (changed) {
+        server_save_trigger_secrets(milo_home, next.view_of())?
+    }
+    .Ok(())
+}
+
+fn server_generate_webhook_secret() -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("od")
+    cmd.args = ["-An", "-tx1", "-N", "32", "/dev/urandom"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 5000 * 1000000
+    let output = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err("Failed to read /dev/urandom via od: ${output.stderr.trim()}.")
+        }
+        err => {
+            return .Err("Could not read /dev/urandom: ${format_fs_error(err)}.")
+        }
+    }
+    let hex = ""
+    let i: u64 = 0
+    while (i < output.stdout.len()) {
+        let b = output.stdout.byte(i)
+        if ((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            hex.push(output.stdout[i..(i + 1)])
+        }
+        i += 1
+    }
+    if (hex.len() < 64) {
+        return .Err("Short read from /dev/urandom (${hex.len() / 2} of 32 bytes).")
+    }
+    .Ok(hex)
+}
+
+// --- Bot trigger CRUD + webhook dispatch ---
+
+fn server_is_valid_trigger_source_kind(kind: str) -> bool {
+    kind == "webhook" || kind == "schedule" || kind == "mail" || kind == "command" || kind == "mcp"
+}
+
+fn server_has_newline(raw: str) -> bool {
+    raw.contains("\n") || raw.contains("\r")
+}
+
+fn server_parse_opt_bool_field(body: str, field: str) -> Result<Option<bool>, str> {
+    let compacted = compact_json(body)?
+    if (!compacted.starts_with("{")) {
+        return .Err("Request body must be a JSON object.")
+    }
+    let cur = std.json.Cursor.new(compacted)
+    let val = cur.opt_bool(field) catch {
+        std.json.Bad { .. } => { return .Err("Field \"${field}\" must be a boolean.") }
+    }
+    .Ok(val)
+}
+
+fn server_append_trigger_run(mut runs: Vec<IosTriggerRun>, entry: IosTriggerRun) {
+    runs.push(entry.clone())
+    if (runs.len() > 50) {
+        let start = runs.len() - 50
+        let trimmed: Vec<IosTriggerRun> = []
+        let j = start
+        while (j < runs.len()) {
+            trimmed.push(runs[j].clone())
+            j += 1
+        }
+        runs = trimmed
+    }
+}
+
+fn server_resolve_trigger_source_path(body: str) -> Result<Option<str>, str> {
+    let sp = parse_ios_opt_str_field(body, "sourcePath")?
+    if (sp is .Some(_)) { return .Ok(sp) }
+    let q = parse_ios_opt_str_field(body, "query")?
+    if (q is .Some(_)) { return .Ok(q) }
+    let c = parse_ios_opt_str_field(body, "command")?
+    if (c is .Some(_)) { return .Ok(c) }
+    let kp = parse_ios_opt_str_field(body, "keyPath")?
+    if (kp is .Some(_)) { return .Ok(kp) }
+    .Ok(.None)
+}
+
+pub fn server_create_trigger(milo_home: str, body: str, now_ms: u64) -> Result<(u64, str), str> needs { std.sys.Fs, std.sys.Process } {
+    let bot_id = match (parse_ios_required_str_field(body, "botId")) {
+        .Ok(v) => v.trim().clone()
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let name = match (parse_ios_required_str_field(body, "name")) {
+        .Ok(v) => v.trim().clone()
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    if (server_has_newline(name)) {
+        return .Ok((400, "{\"error\":\"Trigger name must fit on one line.\"}"))
+    }
+    let source_kind = match (parse_ios_required_str_field(body, "sourceKind")) {
+        .Ok(v) => v.trim().clone()
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    if (!server_is_valid_trigger_source_kind(source_kind)) {
+        return .Ok((400, "{\"error\":\"Choose a trigger source: mail, command, mcp, webhook, or schedule.\"}"))
+    }
+    let source_path = match (server_resolve_trigger_source_path(body)) {
+        .Ok(v) => v.unwrap_or("").trim().clone()
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let source_account = match (parse_ios_opt_str_field(body, "account")) {
+        .Ok(v) => v.unwrap_or("").trim().clone()
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let prompt = match (parse_ios_opt_str_field(body, "prompt")) {
+        .Ok(v) => v.unwrap_or("").clone()
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let mode = match (parse_ios_opt_str_field(body, "mode")) {
+        .Ok(.Some(m)) => {
+            let mt = m.trim()
+            if (mt != "per-item" && mt != "digest" && mt != "ask") {
+                return .Ok((400, "{\"error\":\"Mode must be per-item, digest, or ask.\"}"))
+            }
+            mt.clone()
+        }
+        .Ok(.None) => "per-item"
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let silent = match (server_parse_opt_bool_field(body, "silent")) {
+        .Ok(v) => v.unwrap_or(false)
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let enabled = match (server_parse_opt_bool_field(body, "enabled")) {
+        .Ok(v) => v.unwrap_or(true)
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let crew_store = crew_load(milo_home)?
+    if (crew_find(crew_store, bot_id) is .None) {
+        return .Ok((404, "{\"error\":\"No bot has that id.\"}"))
+    }
+    let triggers = ios_load_triggers(milo_home)?
+    let trig_id = "trig-${now_ms}-${triggers.len() + 1}"
+    let created = IosBotTrigger {
+        id: trig_id.clone(),
+        bot_id,
+        name,
+        enabled,
+        source_kind: source_kind.clone(),
+        source_path,
+        source_account,
+        prompt,
+        mode,
+        silent,
+        created_at: now_ms,
+        last_fired_at: 0,
+        has_last_fired: false,
+        consecutive_errors: 0,
+        last_error: "",
+        auto_paused_reason: "",
+        runs: [],
+    }
+    let view_json = ios_format_trigger_view_json(created)
+    triggers.push(created)
+    ios_save_triggers(milo_home, triggers.view_of())?
+    if (source_kind == "webhook") {
+        let secret = server_generate_webhook_secret()?
+        let hash = sha256_hex(secret)
+        server_set_trigger_secret_hash(milo_home, trig_id, hash)?
+        return .Ok((200, "{\"trigger\":${view_json},\"webhookSecret\":${std.json.encode(secret)}}"))
+    }
+    .Ok((200, "{\"trigger\":${view_json}}"))
+}
+
+pub fn server_update_trigger(milo_home: str, body: str) -> Result<(u64, str), str> needs { std.sys.Fs, std.sys.Process } {
+    let id = match (parse_ios_required_str_field(body, "id")) {
+        .Ok(v) => v.trim().clone()
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let triggers = ios_load_triggers(milo_home)?
+    let i: u64 = 0
+    while (i < triggers.len()) {
+        if (triggers[i].id == id) {
+            let name_opt = match (parse_ios_opt_str_field(body, "name")) {
+                .Ok(v) => v
+                .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+            }
+            if (name_opt is .Some(n)) {
+                let nt = n.trim()
+                if (nt.is_empty() || server_has_newline(nt)) {
+                    return .Ok((400, "{\"error\":\"Trigger name must fit on one line.\"}"))
+                }
+                triggers[i].name = nt.clone()
+            }
+            let kind_opt = match (parse_ios_opt_str_field(body, "sourceKind")) {
+                .Ok(v) => v
+                .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+            }
+            if (kind_opt is .Some(k)) {
+                let kt = k.trim()
+                if (!server_is_valid_trigger_source_kind(kt)) {
+                    return .Ok((400, "{\"error\":\"Choose a trigger source: mail, command, mcp, webhook, or schedule.\"}"))
+                }
+                triggers[i].source_kind = kt.clone()
+            }
+            let sp_opt = match (server_resolve_trigger_source_path(body)) {
+                .Ok(v) => v
+                .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+            }
+            if (sp_opt is .Some(sp)) {
+                triggers[i].source_path = sp.trim().clone()
+            }
+            let acc_opt = match (parse_ios_opt_str_field(body, "account")) {
+                .Ok(v) => v
+                .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+            }
+            if (acc_opt is .Some(acc)) {
+                triggers[i].source_account = acc.trim().clone()
+            }
+            let prompt_opt = match (parse_ios_opt_str_field(body, "prompt")) {
+                .Ok(v) => v
+                .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+            }
+            if (prompt_opt is .Some(p)) {
+                triggers[i].prompt = p.clone()
+            }
+            let mode_opt = match (parse_ios_opt_str_field(body, "mode")) {
+                .Ok(v) => v
+                .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+            }
+            if (mode_opt is .Some(m)) {
+                let mt = m.trim()
+                if (mt != "per-item" && mt != "digest" && mt != "ask") {
+                    return .Ok((400, "{\"error\":\"Mode must be per-item, digest, or ask.\"}"))
+                }
+                triggers[i].mode = mt.clone()
+            }
+            let silent_opt = match (server_parse_opt_bool_field(body, "silent")) {
+                .Ok(v) => v
+                .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+            }
+            if (silent_opt is .Some(s)) {
+                triggers[i].silent = s
+            }
+            let enabled_opt = match (server_parse_opt_bool_field(body, "enabled")) {
+                .Ok(v) => v
+                .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+            }
+            if (enabled_opt is .Some(en)) {
+                triggers[i].enabled = en
+            }
+            let view_json = ios_format_trigger_view_json(triggers[i])
+            let is_webhook = triggers[i].source_kind == "webhook"
+            ios_save_triggers(milo_home, triggers.view_of())?
+            if (is_webhook) {
+                let existing_hash = server_get_trigger_secret_hash(milo_home, id)?
+                if (existing_hash is .None) {
+                    let secret = server_generate_webhook_secret()?
+                    server_set_trigger_secret_hash(milo_home, id, sha256_hex(secret))?
+                    return .Ok((200, "{\"trigger\":${view_json},\"webhookSecret\":${std.json.encode(secret)}}"))
+                }
+            }
+            return .Ok((200, "{\"trigger\":${view_json}}"))
+        }
+        i += 1
+    }
+    .Ok((404, "{\"error\":${std.json.encode("No trigger ${id}.")}}"))
+}
+
+pub fn server_test_trigger(milo_home: str, body: str) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    let id_opt = match (parse_ios_opt_str_field(body, "id")) {
+        .Ok(v) => v
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    let kind_opt = match (parse_ios_opt_str_field(body, "sourceKind")) {
+        .Ok(v) => v
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    if (id_opt is .Some(id_val) && kind_opt is .None) {
+        let tid = id_val.trim()
+        let triggers = ios_load_triggers(milo_home)?
+        for t in triggers {
+            if (t.id == tid) {
+                let crew_store = crew_load(milo_home)?
+                if (crew_find(crew_store, t.bot_id) is .None) {
+                    return .Ok((404, "{\"error\":\"The Crew bot owning this trigger no longer exists.\"}"))
+                }
+                return .Ok((200, "{\"ok\":true,\"triggerId\":${std.json.encode(t.id)},\"sourceKind\":${std.json.encode(t.source_kind)},\"events\":[],\"note\":\"Dry-run validated trigger configuration.\"}"))
+            }
+        }
+        return .Ok((404, "{\"error\":\"No trigger has that id.\"}"))
+    }
+    let source_kind = match (kind_opt) {
+        .Some(k) => k.trim().clone()
+        .None => { return .Ok((400, "{\"error\":\"Provide a trigger id or sourceKind.\"}")) }
+    }
+    if (!server_is_valid_trigger_source_kind(source_kind)) {
+        return .Ok((400, "{\"error\":\"Choose a trigger source: mail, command, mcp, webhook, or schedule.\"}"))
+    }
+    let bot_id_opt = match (parse_ios_opt_str_field(body, "botId")) {
+        .Ok(v) => v
+        .Err(msg) => { return .Ok((400, "{\"error\":${std.json.encode(msg)}}")) }
+    }
+    if (bot_id_opt is .Some(bid) && !bid.trim().is_empty()) {
+        let crew_store = crew_load(milo_home)?
+        if (crew_find(crew_store, bid.trim()) is .None) {
+            return .Ok((404, "{\"error\":\"No bot has that id.\"}"))
+        }
+    }
+    .Ok((200, "{\"ok\":true,\"sourceKind\":${std.json.encode(source_kind)},\"events\":[],\"note\":\"Dry-run validated trigger source.\"}"))
+}
+
+pub fn server_rotate_trigger_secret(milo_home: str, id: str) -> Result<(u64, str), str> needs { std.sys.Fs, std.sys.Process } {
+    let tid = id.trim()
+    if (tid.is_empty()) {
+        return .Ok((400, "{\"error\":\"Enter a trigger id.\"}"))
+    }
+    let triggers = ios_load_triggers(milo_home)?
+    for t in triggers {
+        if (t.id == tid) {
+            if (t.source_kind != "webhook") {
+                return .Ok((400, "{\"error\":\"Only webhook triggers have a secret.\"}"))
+            }
+            let secret = server_generate_webhook_secret()?
+            server_set_trigger_secret_hash(milo_home, tid, sha256_hex(secret))?
+            let view_json = ios_format_trigger_view_json(t)
+            return .Ok((200, "{\"trigger\":${view_json},\"webhookSecret\":${std.json.encode(secret)}}"))
+        }
+    }
+    .Ok((404, "{\"error\":${std.json.encode("No trigger ${tid}.")}}"))
+}
+
+pub fn server_extract_webhook_secret(req: HttpRequest) -> str {
+    let auth_opt: Option<str> = try {
+        .Some(req.headers.get_str("authorization")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if (auth_opt is .Some(auth)) {
+        let trimmed = auth.trim()
+        if (trimmed.len() >= 7) {
+            let prefix = ascii_lower_str(trimmed[0..7])
+            if (prefix == "bearer ") {
+                let tok = trimmed[7..trimmed.len()].trim()
+                if (!tok.is_empty()) {
+                    return tok.clone()
+                }
+            }
+        }
+    }
+    let hook_opt: Option<str> = try {
+        .Some(req.headers.get_str("x-milo-hook-secret")?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    match (hook_opt) {
+        .Some(v) => v.trim().clone()
+        .None => ""
+    }
+}
+
+pub fn server_handle_webhook(
+    milo_home: str,
+    trigger_id: str,
+    presented_secret: str,
+    body: str,
+    now_ms: u64,
+) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    let tid = trigger_id.trim()
+    if (tid.is_empty()) {
+        return .Ok((404, "{\"ok\":false,\"error\":\"Not found.\"}"))
+    }
+    let presented = presented_secret.trim()
+    if (presented.is_empty()) {
+        return .Ok((401, "{\"ok\":false,\"error\":\"Unauthorized.\"}"))
+    }
+    let triggers = ios_load_triggers(milo_home)?
+    let i: u64 = 0
+    while (i < triggers.len()) {
+        if (triggers[i].id == tid) {
+            if (triggers[i].source_kind != "webhook") {
+                return .Ok((400, "{\"ok\":false,\"error\":\"Trigger is not a webhook trigger.\"}"))
+            }
+            let stored_hash = match (server_get_trigger_secret_hash(milo_home, tid)?) {
+                .Some(h) => h
+                .None => {
+                    return .Ok((403, "{\"ok\":false,\"error\":\"Trigger has no configured webhook secret.\"}"))
+                }
+            }
+            let presented_hash = sha256_hex(presented)
+            if (!constant_time_eq(stored_hash, presented_hash)) {
+                return .Ok((401, "{\"ok\":false,\"error\":\"Invalid webhook secret.\"}"))
+            }
+            if (!triggers[i].enabled) {
+                return .Ok((403, "{\"ok\":false,\"error\":\"This trigger is paused.\"}"))
+            }
+            let run_id = "run-${now_ms}-${triggers[i].runs.len() + 1}"
+            let event_key = "webhook:${now_ms}"
+            let event_summary = "Webhook event: ${triggers[i].name}"
+            let crew_store = crew_load(milo_home)?
+            let bot = match (crew_find(crew_store, triggers[i].bot_id)) {
+                .Some(b) => b
+                .None => {
+                    let failure = "The Crew bot owning this trigger no longer exists."
+                    triggers[i].last_fired_at = now_ms
+                    triggers[i].has_last_fired = true
+                    triggers[i].consecutive_errors = triggers[i].consecutive_errors + 1
+                    triggers[i].last_error = failure.clone()
+                    server_append_trigger_run(mut triggers[i].runs, IosTriggerRun {
+                        id: run_id,
+                        started_at: now_ms,
+                        finished_at: now_ms,
+                        event_key,
+                        event_summary,
+                        result: "failed",
+                        report: failure.clone(),
+                    })
+                    ios_save_triggers(milo_home, triggers.view_of())?
+                    return .Ok((404, "{\"ok\":false,\"error\":${std.json.encode(failure)}}"))
+                }
+            }
+            let payload_len = body.len()
+            let report = "Webhook accepted for \"${triggers[i].name}\" (${bot.name}, ${payload_len} bytes)."
+            triggers[i].last_fired_at = now_ms
+            triggers[i].has_last_fired = true
+            triggers[i].consecutive_errors = 0
+            triggers[i].last_error = ""
+            server_append_trigger_run(mut triggers[i].runs, IosTriggerRun {
+                id: run_id.clone(),
+                started_at: now_ms,
+                finished_at: now_ms,
+                event_key,
+                event_summary,
+                result: "completed",
+                report,
+            })
+            ios_save_triggers(milo_home, triggers.view_of())?
+            return .Ok((202, "{\"ok\":true,\"accepted\":true,\"duplicate\":false,\"runId\":${std.json.encode(run_id)}}"))
+        }
+        i += 1
+    }
+    .Ok((404, "{\"ok\":false,\"error\":${std.json.encode("No trigger ${tid}.")}}"))
 }

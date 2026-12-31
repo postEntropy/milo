@@ -840,7 +840,7 @@ pub fn format_ios_profiles_json(milo_home: str) -> str needs { std.sys.Fs } {
 
 // --- 5. Setup Jobs (job-start, job-status) ---
 
-pub fn ios_job_start(milo_home: str, kind: str, _now_ms: u64) -> Result<str, str> needs { std.sys.Fs } {
+pub fn ios_job_start(milo_home: str, kind: str, now_ms: u64) -> Result<str, str> needs { std.sys.Fs } {
     let clean_kind = kind.trim()
     if (clean_kind.is_empty()) {
         return .Err("Setup job kind is required.")
@@ -848,7 +848,31 @@ pub fn ios_job_start(milo_home: str, kind: str, _now_ms: u64) -> Result<str, str
     if (milo_home.trim().is_empty()) {
         return .Err("Milo home directory is not configured.")
     }
-    .Err("Setup job \"${clean_kind}\" is not yet supported in the native Blood daemon. Run the corresponding setup command from a terminal.")
+    let err_detail: str = if (clean_kind == "browser-install") {
+        "Automatic browser download is not available in the native Blood daemon. Run browser installation from a terminal."
+    } else if (clean_kind == "profile-copy") {
+        "Profile copy requires a browser id and source directory from the terminal or web setup flow."
+    } else if (clean_kind == "mcp-check") {
+        "MCP server probe is not available as a background job in the native Blood daemon. Check MCP status from the CLI."
+    } else if (clean_kind == "embed-provision") {
+        "Local embedding provisioning is not available in the native Blood daemon. Run \"milo setup\" from a terminal."
+    } else {
+        return .Err("Unknown job kind: ${clean_kind}. Valid kinds: browser-install, profile-copy, mcp-check, embed-provision.")
+    }
+    let base = mc_strip_trailing_slashes(milo_home.trim())
+    let jobs_dir = "${base}/setup-jobs"
+    std.sys.Fs.make_dir_all(jobs_dir) catch {
+        err => { return .Err("Failed to create setup jobs directory: ${format_fs_error(err)}.") }
+    }
+    let job_id = "job-${clean_kind}-${now_ms}"
+    let safe_id = ios_b3_validate_safe_name(job_id, "job id")?
+    let line = "Job \"${clean_kind}\" dispatched."
+    let payload = "{\"id\":${std.json.encode(safe_id)},\"kind\":${std.json.encode(clean_kind)},\"status\":\"error\",\"lines\":[${std.json.encode(line)},${std.json.encode(err_detail)}],\"result\":null,\"error\":${std.json.encode(err_detail)}}\n"
+    let file_path = "${jobs_dir}/${safe_id}.json"
+    std.sys.Fs.write_atomic(file_path, std.bytes.of_str(payload).view_of()) catch {
+        err => { return .Err("Failed to persist setup job \"${safe_id}\": ${format_fs_error(err)}.") }
+    }
+    .Ok(safe_id)
 }
 
 pub fn ios_job_status_json(milo_home: str, raw_id: str) -> Result<(u64, str), str> needs { std.sys.Fs } {
