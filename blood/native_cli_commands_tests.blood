@@ -514,3 +514,140 @@ test "removes user-installed skills safely and rejects traversal names" {
         assert list_after.contains("No installed skills.")
     }
 }
+
+test "lists available built-in skills and marks installed ones" {
+    let .Some(help) = cli_subcommand_help("skills") else { assert false }
+    assert help.contains("available")
+    assert help.contains("find")
+    assert help.contains("add")
+
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-skills-avail"
+        let .Ok(avail0) = cli_skills_command(home, "", ["available"]) else { assert false }
+        assert avail0.contains("Ships with Milo:")
+        assert avail0.contains("skill-creator")
+        assert avail0.contains("release-notes")
+        assert avail0.contains("vercel-labs/agent-skills")
+        assert !avail0.contains("(installed)")
+
+        let .Ok(inst) = cli_skills_command(home, "", ["add", "skill-creator", "--yes"]) else { assert false }
+        assert inst.contains("Installed skill-creator")
+
+        let .Ok(avail1) = cli_skills_command(home, "", ["available"]) else { assert false }
+        assert avail1.contains("skill-creator")
+        assert avail1.contains("(installed)")
+
+        assert cli_skills_command(home, "", ["available", "extra"]) is .Err(_)
+    }
+}
+
+test "parses skills directory leaderboard filters matches and fails closed on live find" {
+    let html = """
+        <a href="/vercel-labs/agent-skills/react-best-practices">
+          <h3>React &amp; Next.js</h3>
+          <p>vercel-labs/agent-skills</p>
+          <span class="font-mono text-foreground">3.5M</span>
+        </a>
+        <a href="https://skills.sh/vercel-labs/agent-skills/react-best-practices">
+          <h3>Duplicate</h3>
+        </a>
+        <a href="/docs/intro/guide">
+          <h3>Docs Route</h3>
+        </a>
+        <a href="/acme/tools/git-helper">
+          <h3>Git <b>Helper</b></h3>
+          <p>acme/tools</p>
+          <span class="text-sm font-mono text-foreground">12K</span>
+        </a>
+        """
+    let entries = cli_parse_skills_leaderboard(html)
+    assert entries.len() == 2
+    assert entries[0].name == "React & Next.js"
+    assert entries[0].repo == "vercel-labs/agent-skills"
+    assert entries[0].source == "https://skills.sh/vercel-labs/agent-skills/react-best-practices"
+    assert entries[0].installs == "3.5M"
+    assert entries[1].name == "Git Helper"
+    assert entries[1].installs == "12K"
+
+    let all_out = cli_filter_and_format_skills_find(entries.view_of(), .None)
+    assert all_out.contains("Most installed in https://skills.sh:")
+    assert all_out.contains("vercel-labs/agent-skills/React & Next.js · 3.5M")
+    assert all_out.contains("acme/tools/Git Helper · 12K")
+
+    let matched = cli_filter_and_format_skills_find(entries.view_of(), .Some("GIT"))
+    assert matched.contains("matching \"GIT\"")
+    assert matched.contains("Git Helper")
+    assert !matched.contains("React & Next.js")
+
+    let none_out = cli_filter_and_format_skills_find(entries.view_of(), .Some("nonexistent"))
+    assert none_out.contains("Nothing matching \"nonexistent\" among the 2 most installed.")
+
+    let empty_out = cli_filter_and_format_skills_find([], .None)
+    assert empty_out.contains("No skills listed in https://skills.sh.")
+
+    provide { std.sys.MemFs } {
+        assert cli_skills_command("/cli-test-skills-find", "", ["find", "--bad"]) is .Err(_)
+        assert cli_skills_command("/cli-test-skills-find", "", ["find", "a", "b"]) is .Err(_)
+        match (cli_skills_command("/cli-test-skills-find", "", ["find", "react"])) {
+            .Err(msg) => { assert msg.contains("https://skills.sh") }
+            .Ok(_) => { assert false }
+        }
+    }
+}
+
+test "installs local and built-in skills safely and rejects unsafe or remote sources" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-skills-add"
+        let ws = "/ws-skills"
+        let src_dir = "${ws}/my-skill"
+        let no_desc_dir = "${ws}/no-desc"
+        std.sys.Fs.make_dir_all(src_dir) catch { std.sys.IoError { .. } => { assert false } }
+        std.sys.Fs.make_dir_all(no_desc_dir) catch { std.sys.IoError { .. } => { assert false } }
+        assert write_text_atomic("${src_dir}/SKILL.md", "---\nname: my-skill\ndescription: Local test skill\n---\nSteps\n") is .Ok(())
+        assert write_text_atomic("${no_desc_dir}/SKILL.md", "---\nname: no-desc\n---\nMissing description\n") is .Ok(())
+
+        // Argument validation
+        assert cli_skills_command(home, ws, ["add"]) is .Err(_)
+        assert cli_skills_command(home, ws, ["add", "--skill"]) is .Err(_)
+        assert cli_skills_command(home, ws, ["add", "--bogus"]) is .Err(_)
+        assert cli_skills_command(home, ws, ["add", "a", "b"]) is .Err(_)
+
+        // Unsafe / invalid local paths
+        assert cli_skills_command(home, ws, ["add", "../escape"]) is .Err(_)
+        assert cli_skills_command(home, ws, ["add", "~/secret"]) is .Err(_)
+        assert cli_skills_command(home, ws, ["add", "${ws}/missing"]) is .Err(_)
+        assert cli_skills_command(home, ws, ["add", no_desc_dir]) is .Err(_)
+        assert cli_skills_command(home, ws, ["add", src_dir.clone(), "--skill", "../bad"]) is .Err(_)
+        assert cli_skills_command(home, ws, ["add", src_dir.clone(), "--skill", ".hidden"]) is .Err(_)
+
+        // Built-in override rejected
+        assert cli_skills_command(home, ws, ["add", "release-notes", "--skill", "other"]) is .Err(_)
+
+        // Remote sources fail closed honestly
+        match (cli_skills_command(home, ws, ["add", "vercel-labs/agent-skills"])) {
+            .Err(msg) => { assert msg.contains("network fetching is not available") }
+            .Ok(_) => { assert false }
+        }
+        match (cli_skills_command(home, ws, ["add", "https://skills.sh/acme/repo/tool"])) {
+            .Err(msg) => { assert msg.contains("network fetching is not available") }
+            .Ok(_) => { assert false }
+        }
+
+        // Valid local directory install + replace + sidecar provenance
+        let .Ok(added) = cli_skills_command(home, ws, ["add", "my-skill", "-y"]) else { assert false }
+        assert added.contains("Installed my-skill")
+        let sidecar = std.sys.Fs.read_text("${home}/skills/my-skill/.milo.json")?
+        assert sidecar.contains("/ws-skills/my-skill")
+
+        let .Ok(replaced) = cli_skills_command(home, ws, ["add", "${src_dir}/SKILL.md", "--yes"]) else { assert false }
+        assert replaced.contains("Replaced my-skill")
+
+        let .Ok(renamed) = cli_skills_command(home, ws, ["add", src_dir, "--skill", "custom-name"]) else { assert false }
+        assert renamed.contains("Installed custom-name")
+        let renamed_md = std.sys.Fs.read_text("${home}/skills/custom-name/SKILL.md")?
+        assert renamed_md.contains("Local test skill")
+
+        let .Ok(list_out) = cli_skills_command(home, ws, ["list"]) else { assert false }
+        assert list_out.contains("my-skill")
+    }
+}

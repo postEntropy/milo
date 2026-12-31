@@ -69,9 +69,17 @@ fn cli_subcommand_help(name: str) -> Option<str> {
             """)
         "skills" => .Some("""
             Usage:
-              milo-blood skills [list]         List installed skills
-              milo-blood skills show <name>    Show the contents of a skill
-              milo-blood skills remove <name>  Delete a user-installed skill (rm also accepted)
+              milo-blood skills [list]                             List installed skills
+              milo-blood skills available                          List built-in and suggested skills
+              milo-blood skills find [query]                       List most-installed skills in the directory
+              milo-blood skills show <name>                        Show the contents of a skill
+              milo-blood skills add <source> [--skill <name>] [--yes]  Install a built-in or local skill
+              milo-blood skills remove <name>                      Delete a user-installed skill (rm also accepted)
+
+            Options:
+              --skill, -s <name>  Override the target skill name for a local install
+              --yes, -y           Skip confirmation prompt
+              --help, -h          Show this help
             """)
         "routines" => .Some("""
             Usage:
@@ -397,14 +405,127 @@ pub fn cli_history_command(sessions_dir: str, sub_args: [str]) -> Result<str, st
 
 // --- skills ---
 
+const CLI_SKILLS_DIRECTORY: str = "https://skills.sh"
+const CLI_MAX_SKILL_BYTES: u64 = 10485760
+const CLI_SKILL_SOURCE_FILE: str = ".milo.json"
+const CLI_SKILLS_FIND_LIMIT: u64 = 20
+
+struct CliBuiltinSkill {
+    name: str
+    description: str
+    markdown: str
+}
+
+struct CliPopularSkill {
+    name: str
+    repo: str
+    source: str
+    installs: str
+}
+
+struct CliSkillsAddFlags {
+    source: Option<str>
+    skill_name: Option<str>
+    yes: bool
+}
+
+fn cli_builtin_skills() -> Vec<CliBuiltinSkill> {
+    let sc_desc = "How to write a skill for Milo — the shape, the rule that the description decides everything, and where the file goes"
+    let sc_body = """
+        # Writing a skill
+
+        A skill is a procedure Milo loads on demand, and its `description` is the whole
+        mechanism: it is the only thing the model sees until it decides to load the body. So the
+        description has to say **when** to reach for the skill, not just what it contains.
+
+        ## Rules
+
+        - One skill, one job. If the description needs an "and", it is two skills.
+        - Write it in the words someone would actually ask in. It is matched by judgement, not by
+          keywords, but a word that never appears in the request is a word that never matches.
+        - Keep the body procedural: steps, commands, paths. Facts that live in the repository do
+          not belong here.
+        - Do not restate what a tool already gives you. The model can read a file; what it needs
+          is the part that is not in the files.
+
+        ## Shape
+
+            ---
+            name: my-skill
+            description: What this does and when to use it
+            ---
+
+            1. First, do this.
+            2. Then, that.
+
+        ## Where it goes
+
+        `~/.milo/skills/<name>/SKILL.md`. The body is re-read every time the skill is loaded, so
+        an edit lands without a restart.
+        """
+    let rn_desc = "Turn the commits since the last tag into release notes a person would read, grouped by what changed for the user"
+    let rn_body = """
+        # Release notes from git history
+
+        Turn the commits since the last tag into notes a person would read.
+
+        1. Find the range: `git describe --tags --abbrev=0` is the last tag, so the range is
+           `<tag>..HEAD`. If there is no tag, use the first commit.
+        2. Read the commits as prose, not as a list:
+           `git log --no-merges --pretty='%s%n%b' <range>`.
+        3. Group by what changed *for the user*: added, changed, fixed. A refactor nobody can see
+           does not get a line.
+        4. Put anything that breaks under its own heading, with what to do about it. A breaking
+           change buried in "changed" is a bug in the notes.
+        5. Name the version and the date at the top, and link the compare view.
+
+        Do not paste commit subjects. A subject describes a change to the code; a note describes
+        it to someone who has not read the diff.
+        """
+    [
+        CliBuiltinSkill {
+            name: "skill-creator",
+            description: sc_desc,
+            markdown: "---\nname: skill-creator\ndescription: ${sc_desc}\n---\n\n${sc_body.trim()}\n",
+        },
+        CliBuiltinSkill {
+            name: "release-notes",
+            description: rn_desc,
+            markdown: "---\nname: release-notes\ndescription: ${rn_desc}\n---\n\n${rn_body.trim()}\n",
+        },
+    ]
+}
+
+fn cli_find_builtin_skill(name: str) -> Option<CliBuiltinSkill> {
+    let list = cli_builtin_skills()
+    let i: u64 = 0
+    while (i < list.len()) {
+        if (list[i].name == name) {
+            return .Some(CliBuiltinSkill {
+                name: list[i].name.clone(),
+                description: list[i].description.clone(),
+                markdown: list[i].markdown.clone(),
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
 fn is_valid_skill_name(name: str) -> bool {
-    if (name.is_empty() || name == "." || name == ".." || has_control_or_nul(name)) {
+    if (name.is_empty() || name.contains("..") || has_control_or_nul(name)) {
         return false
     }
-    let i: u64 = 0
+    let first = name.byte(0)
+    let first_ok = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    if (!first_ok) {
+        return false
+    }
+    let i: u64 = 1
     while (i < name.len()) {
         let b = name.byte(i)
-        if (b == '/' || b == '\\') {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if (!ok) {
             return false
         }
         i += 1
@@ -412,10 +533,522 @@ fn is_valid_skill_name(name: str) -> bool {
     true
 }
 
+fn cli_is_skills_token_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+fn cli_is_skills_token(s: str) -> bool {
+    if (s.is_empty()) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < s.len()) {
+        if (!cli_is_skills_token_char(s.byte(i))) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn cli_is_repo_shorthand(source: str) -> bool {
+    let slash_pos: Option<u64> = .None
+    let i: u64 = 0
+    while (i < source.len()) {
+        let b = source.byte(i)
+        if (b == '/') {
+            if (slash_pos is .Some(_)) {
+                return false
+            }
+            slash_pos = .Some(i)
+        } else if (!cli_is_skills_token_char(b)) {
+            return false
+        }
+        i += 1
+    }
+    match (slash_pos) {
+        .Some(pos) => pos > 0 && pos + 1 < source.len()
+        .None => false
+    }
+}
+
+fn cli_looks_remote_skill_source(source: str) -> bool {
+    let lower = mc_ascii_lower(source)
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("git@") || source.contains("://") || cli_is_repo_shorthand(source)
+}
+
+fn cli_is_directory_route(owner: str) -> bool {
+    let lower = mc_ascii_lower(owner)
+    lower == "agent" || lower == "agents" || lower == "b" || lower == "docs"
+        || lower == "hot" || lower == "p" || lower == "site" || lower == "trending"
+}
+
+fn cli_decode_html_entities(text: str) -> str {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn cli_strip_html_tags(html: str) -> str {
+    let out = ""
+    let in_tag = false
+    let i: u64 = 0
+    while (i < html.len()) {
+        let b = html.byte(i)
+        if (b == '<') {
+            in_tag = true
+            out.push(" ")
+        } else if (b == '>') {
+            in_tag = false
+            out.push(" ")
+        } else if (!in_tag) {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let decoded = cli_decode_html_entities(out)
+    let collapsed = ""
+    let prev_space = true
+    let j: u64 = 0
+    while (j < decoded.len()) {
+        let b = decoded.byte(j)
+        if (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+            if (!prev_space) {
+                collapsed.push(" ")
+                prev_space = true
+            }
+        } else {
+            collapsed.push_byte(b)
+            prev_space = false
+        }
+        j += 1
+    }
+    collapsed.trim().clone()
+}
+
+fn cli_str_find_from(haystack: str, needle: str, start: u64) -> Option<u64> {
+    if (needle.is_empty()) {
+        return .Some(start)
+    }
+    if (start >= haystack.len() || needle.len() > haystack.len() - start) {
+        return .None
+    }
+    let limit = haystack.len() - needle.len()
+    let i = start
+    while (i <= limit) {
+        if (haystack[i..(i + needle.len())] == needle) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn cli_extract_tag_inner(body: str, open_prefix: str, close_tag: str) -> Option<str> {
+    let start = match (cli_str_find_from(body, open_prefix, 0)) {
+        .Some(p) => p
+        .None => { return .None }
+    }
+    let gt = match (cli_str_find_from(body, ">", start + open_prefix.len())) {
+        .Some(p) => p
+        .None => { return .None }
+    }
+    let end = match (cli_str_find_from(body, close_tag, gt + 1)) {
+        .Some(p) => p
+        .None => { return .None }
+    }
+    let cleaned = cli_strip_html_tags(body[(gt + 1)..end])
+    if (cleaned.is_empty()) { .None } else { .Some(cleaned) }
+}
+
+fn cli_extract_installs_span(body: str) -> str {
+    let pos: u64 = 0
+    loop {
+        let start = match (cli_str_find_from(body, "<span", pos)) {
+            .Some(p) => p
+            .None => { return "" }
+        }
+        let gt = match (cli_str_find_from(body, ">", start + 5)) {
+            .Some(p) => p
+            .None => { return "" }
+        }
+        let attrs = body[start..gt]
+        if (attrs.contains("font-mono") && attrs.contains("text-foreground")) {
+            let end = match (cli_str_find_from(body, "</span>", gt + 1)) {
+                .Some(p) => p
+                .None => { return "" }
+            }
+            return cli_strip_html_tags(body[(gt + 1)..end])
+        }
+        pos = gt + 1
+    }
+}
+
+fn cli_parse_skill_href(href: str) -> Option<(str, str, str)> {
+    let path = href.trim()
+    let lower = mc_ascii_lower(path)
+    if (lower.starts_with("https://skills.sh/")) {
+        path = path[17..path.len()].clone()
+    } else if (lower.starts_with("http://skills.sh/")) {
+        path = path[16..path.len()].clone()
+    } else if (lower.starts_with("https://www.skills.sh/")) {
+        path = path[21..path.len()].clone()
+    } else if (lower.starts_with("http://www.skills.sh/")) {
+        path = path[20..path.len()].clone()
+    }
+    if (!path.starts_with("/")) {
+        return .None
+    }
+    let rest = path[1..path.len()].clone()
+    let parts = rest.split("/")
+    if (parts.len() != 3) {
+        return .None
+    }
+    let owner = parts[0]
+    let repo = parts[1]
+    let slug = parts[2]
+    if (owner.is_empty() || repo.is_empty() || slug.is_empty()) {
+        return .None
+    }
+    if (!cli_is_skills_token(owner) || !cli_is_skills_token(repo) || !cli_is_skills_token(slug)) {
+        return .None
+    }
+    if (cli_is_directory_route(owner)) {
+        return .None
+    }
+    .Some((owner.clone(), repo.clone(), slug.clone()))
+}
+
+pub fn cli_parse_skills_leaderboard(html: str) -> Vec<CliPopularSkill> {
+    let found: Vec<CliPopularSkill> = []
+    let pos: u64 = 0
+    loop {
+        let a_start = match (cli_str_find_from(html, "<a", pos)) {
+            .Some(p) => p
+            .None => { break }
+        }
+        let a_gt = match (cli_str_find_from(html, ">", a_start + 2)) {
+            .Some(p) => p
+            .None => { break }
+        }
+        let a_end = match (cli_str_find_from(html, "</a>", a_gt + 1)) {
+            .Some(p) => p
+            .None => { break }
+        }
+        pos = a_end + 4
+        let attrs = html[a_start..a_gt]
+        let href_key = match (cli_str_find_from(attrs, "href=\"", 0)) {
+            .Some(p) => p + 6
+            .None => { continue }
+        }
+        let href_end = match (cli_str_find_from(attrs, "\"", href_key)) {
+            .Some(p) => p
+            .None => { continue }
+        }
+        let href = attrs[href_key..href_end]
+        let parsed = match (cli_parse_skill_href(href)) {
+            .Some(triple) => triple
+            .None => { continue }
+        }
+        let (owner, repo, slug) = parsed
+        let source = "${CLI_SKILLS_DIRECTORY}/${owner}/${repo}/${slug}"
+        let dup = false
+        let di: u64 = 0
+        while (di < found.len()) {
+            if (found[di].source == source) {
+                dup = true
+                break
+            }
+            di += 1
+        }
+        if (dup) {
+            continue
+        }
+        let body = html[(a_gt + 1)..a_end]
+        let name = cli_extract_tag_inner(body, "<h3", "</h3>").unwrap_or(slug.clone())
+        let repo_label = cli_extract_tag_inner(body, "<p", "</p>").unwrap_or("${owner}/${repo}")
+        let installs = cli_extract_installs_span(body)
+        found.push(CliPopularSkill {
+            name,
+            repo: repo_label,
+            source,
+            installs,
+        })
+    }
+    found
+}
+
+pub fn cli_filter_and_format_skills_find(entries: [CliPopularSkill], query: Option<str>) -> str {
+    let q_trimmed = match (query) {
+        .Some(q) if !q.trim().is_empty() => q.trim().clone()
+        _ => ""
+    }
+    let q_lower = mc_ascii_lower(q_trimmed)
+    let matches: Vec<CliPopularSkill> = []
+    let i: u64 = 0
+    while (i < entries.len()) {
+        let entry = entries[i]
+        if (q_lower.is_empty()) {
+            matches.push(CliPopularSkill {
+                name: entry.name.clone(),
+                repo: entry.repo.clone(),
+                source: entry.source.clone(),
+                installs: entry.installs.clone(),
+            })
+        } else {
+            let key = mc_ascii_lower("${entry.repo}/${entry.name}")
+            if (key.contains(q_lower)) {
+                matches.push(CliPopularSkill {
+                    name: entry.name.clone(),
+                    repo: entry.repo.clone(),
+                    source: entry.source.clone(),
+                    installs: entry.installs.clone(),
+                })
+            }
+        }
+        i += 1
+    }
+    if (matches.len() == 0) {
+        if (q_trimmed.is_empty()) {
+            return "No skills listed in ${CLI_SKILLS_DIRECTORY}.\n"
+        }
+        return "Nothing matching \"${q_trimmed}\" among the ${entries.len()} most installed.\n"
+    }
+    let out = if (q_trimmed.is_empty()) {
+        "Most installed in ${CLI_SKILLS_DIRECTORY}:\n"
+    } else {
+        "Most installed in ${CLI_SKILLS_DIRECTORY}, matching \"${q_trimmed}\":\n"
+    }
+    let shown: u64 = 0
+    while (shown < matches.len() && shown < CLI_SKILLS_FIND_LIMIT) {
+        let entry = matches[shown]
+        let installs_suffix = if (entry.installs.is_empty()) { "" } else { " · ${entry.installs}" }
+        out.push("  ${entry.repo}/${entry.name}${installs_suffix}\n")
+        out.push("    milo skills add ${entry.source}\n")
+        shown += 1
+    }
+    out
+}
+
+fn cli_parse_skills_add_args(args: [str]) -> Result<CliSkillsAddFlags, str> {
+    let source: Option<str> = .None
+    let skill_name: Option<str> = .None
+    let yes = false
+    let i: u64 = 1
+    while (i < args.len()) {
+        let tok = args[i]
+        if (tok == "--yes" || tok == "-y") {
+            yes = true
+        } else if (tok == "--skill" || tok == "-s") {
+            if (i + 1 >= args.len()) {
+                return .Err("--skill needs a name.")
+            }
+            let val = args[i + 1].trim().clone()
+            if (val.is_empty()) {
+                return .Err("--skill needs a name.")
+            }
+            skill_name = .Some(val)
+            i += 1
+        } else if (tok.starts_with("-")) {
+            return .Err("Unknown option ${tok} for `skills add`. Valid options: --skill (-s), --yes (-y).")
+        } else {
+            if (source is .Some(_)) {
+                return .Err("Unexpected argument \"${tok}\" for `skills add`. Usage: milo-blood skills add <source> [--skill <name>] [--yes].")
+            }
+            source = .Some(tok.trim().clone())
+        }
+        i += 1
+    }
+    .Ok(CliSkillsAddFlags { source, skill_name, yes })
+}
+
+fn cli_install_skill_files(milo_home: str, name: str, markdown: str, origin: str) -> Result<(str, bool), str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Err("Milo home directory is not configured.")
+    }
+    if (!is_valid_skill_name(name)) {
+        return .Err("\"${name}\" is not a usable skill name.")
+    }
+    let skills_root = cli_join_path(milo_home, "skills")
+    let root_exists = std.sys.Fs.exists(skills_root) catch {
+        err => { return .Err("Could not access skills directory: ${format_fs_error(err)}.") }
+    }
+    if (root_exists) {
+        let root_st = std.sys.Fs.lstat(skills_root) catch {
+            err => { return .Err("Could not inspect skills directory: ${format_fs_error(err)}.") }
+        }
+        if (root_st.kind is .Symlink || root_st.kind != .Dir) {
+            return .Err("Skills directory \"${skills_root}\" must be a regular directory (symlinks are not allowed).")
+        }
+    } else {
+        std.sys.Fs.make_dir_all(skills_root) catch {
+            err => { return .Err("Failed to create skills directory: ${format_fs_error(err)}.") }
+        }
+    }
+    let dest_dir = cli_join_path(skills_root, name)
+    let dest_exists = std.sys.Fs.exists(dest_dir) catch {
+        err => { return .Err("Could not access skill directory: ${format_fs_error(err)}.") }
+    }
+    if (dest_exists) {
+        let dst = std.sys.Fs.lstat(dest_dir) catch {
+            err => { return .Err("Could not inspect skill directory: ${format_fs_error(err)}.") }
+        }
+        if (dst.kind is .Symlink || dst.kind != .Dir) {
+            return .Err("Skill destination \"${name}\" must be a regular directory (symlinks are not allowed).")
+        }
+    } else {
+        std.sys.Fs.make_dir_all(dest_dir) catch {
+            err => { return .Err("Failed to create skill directory: ${format_fs_error(err)}.") }
+        }
+    }
+    let dest_file = cli_join_path(dest_dir, "SKILL.md")
+    let replaced = std.sys.Fs.exists(dest_file) catch {
+        err => { return .Err("Could not inspect SKILL.md: ${format_fs_error(err)}.") }
+    }
+    if (replaced) {
+        let fst = std.sys.Fs.lstat(dest_file) catch {
+            err => { return .Err("Could not inspect existing SKILL.md: ${format_fs_error(err)}.") }
+        }
+        if (fst.kind is .Symlink || !(fst.kind is .File)) {
+            return .Err("Existing SKILL.md for \"${name}\" must be a regular file (symlinks are not allowed).")
+        }
+    }
+    write_text_atomic(dest_file, markdown)?
+    let sidecar_path = cli_join_path(dest_dir, CLI_SKILL_SOURCE_FILE)
+    let sidecar_json = "{\"source\":${std.json.encode(origin)}}\n"
+    write_text_atomic(sidecar_path, sidecar_json)?
+    .Ok((dest_file, replaced))
+}
+
+fn cli_parent_dir(path: str) -> str {
+    let trimmed = strip_trailing_slashes_path(path.trim())
+    if (trimmed == "/" || trimmed.is_empty()) {
+        return ""
+    }
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0
+    while (i < trimmed.len()) {
+        if (trimmed.byte(i) == '/') {
+            last_slash = .Some(i)
+        }
+        i += 1
+    }
+    match (last_slash) {
+        .Some(pos) => if (pos == 0) { "/" } else { trimmed[0..pos].clone() }
+        .None => ""
+    }
+}
+
+fn cli_skills_available(milo_home: str, workspace_root: str) -> str needs { std.sys.Fs } {
+    let installed = scan_installed_skills(milo_home, workspace_root)
+    let builtins = cli_builtin_skills()
+    let out = "Ships with Milo:\n"
+    let i: u64 = 0
+    while (i < builtins.len()) {
+        let b = builtins[i]
+        let is_inst = false
+        let j: u64 = 0
+        while (j < installed.len()) {
+            if (installed[j].name == b.name) {
+                is_inst = true
+                break
+            }
+            j += 1
+        }
+        let suffix = if (is_inst) { "  (installed)" } else { "" }
+        out.push("  ${b.name} — ${b.description}${suffix}\n")
+        i += 1
+    }
+    out.push("\nSuggested, from the open ecosystem — not reviewed by Milo:\n")
+    out.push("  vercel-labs/agent-skills — the collection the skills CLI is built around\n")
+    out.push("    milo skills add vercel-labs/agent-skills\n")
+    out.push("\n`milo skills find` lists the most-installed in the directory; `milo skills add` takes any of its pages.\n")
+    out
+}
+
+fn cli_skills_add(milo_home: str, workspace_root: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let flags = cli_parse_skills_add_args(sub_args)?
+    let source = match (flags.source) {
+        .Some(s) if !s.is_empty() => s
+        _ => { return .Err("Usage: milo-blood skills add <source> [--skill <name>] [--yes].") }
+    }
+    if (has_control_or_nul(source)) {
+        return .Err("Skill source contains invalid control characters.")
+    }
+    // Check built-in skill name first (bare name without slashes or scheme).
+    if (!source.contains("/") && !source.contains("\\") && !source.contains(":") && !source.starts_with(".") && !source.starts_with("~")) {
+        if (cli_find_builtin_skill(source) is .Some(b)) {
+            if (flags.skill_name is .Some(ov) && ov != b.name) {
+                return .Err("Built-in skill \"${b.name}\" cannot be installed under a different name \"${ov}\".")
+            }
+            let (file, replaced) = cli_install_skill_files(milo_home, b.name, b.markdown, "builtin")?
+            let verb = if (replaced) { "Replaced" } else { "Installed" }
+            return .Ok("${verb} ${b.name} — ${file}\nRestart milo to pick it up.\n")
+        }
+    }
+    if (cli_looks_remote_skill_source(source)) {
+        return .Err("Cannot install remote skill \"${source}\": network fetching is not available in the native CLI. Use a local path, a built-in name (`milo-blood skills available`), or `milo skills add ${source}`.")
+    }
+    if (source.starts_with("~")) {
+        return .Err("Cannot expand \"~\" in skill path \"${source}\". Pass an absolute path or a path relative to the workspace.")
+    }
+    if (source.contains("..")) {
+        return .Err("Skill source path cannot contain \"..\".")
+    }
+    let resolved = if (source.starts_with("/") || workspace_root.trim().is_empty()) {
+        strip_trailing_slashes_path(source)
+    } else {
+        strip_trailing_slashes_path(cli_join_path(workspace_root, source))
+    }
+    let target_st = std.sys.Fs.lstat(resolved) catch {
+        err => { return .Err("No such path: ${source} (${format_fs_error(err)}).") }
+    }
+    if (target_st.kind is .Symlink) {
+        return .Err("Skill source must be a regular file or directory (symlinks are not allowed).")
+    }
+    let (skill_file, fallback_name) = if (target_st.kind == .Dir) {
+        (cli_join_path(resolved, "SKILL.md"), cli_project_basename(resolved))
+    } else if (target_st.kind is .File) {
+        let parent = cli_parent_dir(resolved)
+        let fb = cli_project_basename(parent)
+        (resolved.clone(), if (fb.is_empty() || fb == "/") { "skill" } else { fb })
+    } else {
+        return .Err("Skill source must be a regular file or directory.")
+    }
+    let file_st = std.sys.Fs.lstat(skill_file) catch {
+        err => { return .Err("No SKILL.md at ${resolved} (${format_fs_error(err)}).") }
+    }
+    if (file_st.kind is .Symlink || !(file_st.kind is .File)) {
+        return .Err("SKILL.md must be a regular file (symlinks are not allowed).")
+    }
+    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow(skill_file, CLI_MAX_SKILL_BYTES) catch {
+        err => { return .Err("Failed to read SKILL.md: ${format_fs_error(err)}.") }
+    }
+    let raw_text = std.text.from_utf8_lossy(raw_bytes)
+    let (parsed_name, parsed_desc) = parse_skill_frontmatter(raw_text, fallback_name)
+    if (parsed_desc.trim().is_empty()) {
+        return .Err("${resolved} has no description in its frontmatter, so it is not a skill.")
+    }
+    let install_name = match (flags.skill_name) {
+        .Some(ov) => ov.clone()
+        .None => parsed_name.clone()
+    }
+    if (!is_valid_skill_name(install_name)) {
+        return .Err("\"${install_name}\" is not a usable skill name.")
+    }
+    let (dest_file, replaced) = cli_install_skill_files(milo_home, install_name, raw_text, resolved)?
+    let verb = if (replaced) { "Replaced" } else { "Installed" }
+    .Ok("${verb} ${install_name} — ${dest_file}\nRestart milo to pick it up.\n")
+}
+
 pub fn cli_skills_command(milo_home: str, workspace_root: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
     let action = if (sub_args.len() == 0) { "list" } else { sub_args[0] }
     if (action.starts_with("-")) {
-        return .Err("Unknown flag \"${action}\" for `skills`. Valid actions: list, show, remove.")
+        return .Err("Unknown flag \"${action}\" for `skills`. Valid actions: list, available, find, show, add, remove.")
     }
     match (action) {
         "list" => {
@@ -436,6 +1069,22 @@ pub fn cli_skills_command(milo_home: str, workspace_root: str, sub_args: [str]) 
             }
             .Ok(out)
         }
+        "available" => {
+            if (sub_args.len() > 1) {
+                return .Err("Unexpected argument \"${sub_args[1]}\" for `skills available`.")
+            }
+            .Ok(cli_skills_available(milo_home, workspace_root))
+        }
+        "find" => {
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `skills find`.")
+            }
+            if (sub_args.len() == 2 && sub_args[1].starts_with("-")) {
+                return .Err("Unknown option ${sub_args[1]} for `skills find`. Usage: milo-blood skills find [query].")
+            }
+            .Err("Could not read ${CLI_SKILLS_DIRECTORY}: network directory lookup is not available in the native CLI. Run `milo skills find` to query the live directory.")
+        }
+        "add" => cli_skills_add(milo_home, workspace_root, sub_args)
         "show" => {
             if (sub_args.len() < 2) {
                 return .Err("Missing skill name for `skills show`. Usage: milo-blood skills show <name>.")
@@ -483,7 +1132,7 @@ pub fn cli_skills_command(milo_home: str, workspace_root: str, sub_args: [str]) 
             }
             .Ok("Removed skill \"${name}\".\n")
         }
-        _ => .Err("Unknown skills action \"${action}\". Valid actions: list, show, remove.")
+        _ => .Err("Unknown skills action \"${action}\". Valid actions: list, available, find, show, add, remove.")
     }
 }
 
