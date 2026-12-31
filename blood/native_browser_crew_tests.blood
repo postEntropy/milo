@@ -182,16 +182,16 @@ test "formats actionable CDP disconnect hint and rejects invalid browser open an
         assert bad_open.is_error
         assert bad_open.content.contains("http:// or https://")
 
-        let empty_act = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "   ", target_id: "", url: "" })
+        let empty_act = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "   ", target_id: "", url: "", ref_id: "", value: "" })
         assert empty_act.is_error
         assert empty_act.content.contains("must not be empty")
         assert empty_act.content.contains("activate, close, navigate")
 
-        let unknown_act = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "explode", target_id: "", url: "" })
+        let unknown_act = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "explode", target_id: "", url: "", ref_id: "", value: "" })
         assert unknown_act.is_error
         assert unknown_act.content.contains("Unknown browser action")
 
-        let bad_nav = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "navigate", target_id: "", url: "file:///etc/passwd" })
+        let bad_nav = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "navigate", target_id: "", url: "file:///etc/passwd", ref_id: "", value: "" })
         assert bad_nav.is_error
         assert bad_nav.content.contains("http:// and https://")
 
@@ -227,4 +227,268 @@ test "validates browser URLs and formats honest CDP snapshots without fake DOM r
         url: "https://example.com",
     })
     assert untitled.contains("Title: (untitled)")
+}
+
+test "parses DOM snapshots with stable e1..eN refs, metadata, and sensitive redaction" {
+    let html = "<!doctype html><html><head><title>Sign In &amp; Go</title><style>.x{color:red}</style><script>alert(1)</script></head><body><!-- secret comment --><h1>Welcome</h1><p>Please sign in.</p><a href=\"/docs\">Docs &amp; Help</a><input type=\"hidden\" name=\"csrf\" value=\"tok\"><input type=\"text\" placeholder=\"Email\" value=\"a@b.com\"><input type=\"password\" name=\"password\" value=\"hunter2\"><select name=\"role\"><option value=\"u\">User</option><option value=\"a\" selected>Admin</option></select><textarea placeholder=\"Bio\">Hello world</textarea><button disabled>Submit</button></body></html>"
+    let snap = parse_browser_dom_snapshot(html)
+    assert snap.title == "Sign In & Go"
+    assert snap.heading == "Welcome"
+    assert !snap.truncated
+    assert snap.elements.len() == 6
+
+    assert snap.elements[0].ref_id == "e1"
+    assert snap.elements[0].role == "link"
+    assert snap.elements[0].name == "Docs & Help"
+    assert snap.elements[0].href == "/docs"
+
+    assert snap.elements[1].ref_id == "e2"
+    assert snap.elements[1].role == "textbox"
+    assert snap.elements[1].name == "Email"
+    assert snap.elements[1].value == "a@b.com"
+    assert !snap.elements[1].sensitive
+
+    assert snap.elements[2].ref_id == "e3"
+    assert snap.elements[2].role == "textbox"
+    assert snap.elements[2].sensitive
+    assert snap.elements[2].value == "[redacted]"
+
+    assert snap.elements[3].ref_id == "e4"
+    assert snap.elements[3].role == "combobox"
+    assert snap.elements[3].value == "Admin"
+
+    assert snap.elements[4].ref_id == "e5"
+    assert snap.elements[4].role == "textbox"
+    assert snap.elements[4].name == "Bio"
+    assert snap.elements[4].value == "Hello world"
+
+    assert snap.elements[5].ref_id == "e6"
+    assert snap.elements[5].role == "button"
+    assert snap.elements[5].name == "Submit"
+    assert snap.elements[5].disabled
+
+    let rendered = format_browser_dom_snapshot(CdpTarget {
+        id: "tab-1",
+        target_type: "page",
+        title: "Fallback",
+        url: "https://example.com/login",
+    }, snap)
+    assert rendered.contains("Title: Sign In & Go")
+    assert rendered.contains("Heading: Welcome")
+    assert rendered.contains("e1  link")
+    assert rendered.contains("\"Docs & Help\"")
+    assert rendered.contains("value=\"a@b.com\"")
+    assert rendered.contains("[sensitive]")
+    assert rendered.contains("[disabled]")
+    assert !rendered.contains("hunter2")
+    assert !rendered.contains("alert(1)")
+    assert !rendered.contains("secret comment")
+    assert !rendered.contains(".x{color:red}")
+}
+
+test "handles multibyte UTF-8 truncation safely and bounds oversized DOM snapshots" {
+    let long_utf8 = "Título com acentuação — café, coração, ação, 日本語テスト — こんにちは世界 — résumé naïve façade — título longo demais para caber sem corte seguro em UTF-8!"
+    let html = "<html><head><title>${long_utf8}${long_utf8}</title></head><body><a href=\"/ok\">${long_utf8}</a></body></html>"
+    let snap = parse_browser_dom_snapshot(html)
+    assert snap.title.len() <= BROWSER_SNAPSHOT_TITLE_MAX_BYTES
+    assert !snap.title.contains("\u{FFFD}")
+    assert snap.elements.len() == 1
+    assert snap.elements[0].name.len() <= BROWSER_SNAPSHOT_NAME_MAX_BYTES
+    assert !snap.elements[0].name.contains("\u{FFFD}")
+
+    let formatted = format_browser_snapshot(CdpTarget {
+        id: "tab-u8",
+        target_type: "page",
+        title: "${long_utf8}${long_utf8}",
+        url: "https://example.com/utf8",
+    })
+    assert !formatted.contains("\u{FFFD}")
+
+    // Build > 120 interactive elements to verify bounding.
+    let many = "<html><body>"
+    let i: u64 = 0
+    while (i < 135) {
+        many.push("<button>B${i}</button>")
+        i += 1
+    }
+    many.push("</body></html>")
+    let many_snap = parse_browser_dom_snapshot(many)
+    assert many_snap.elements.len() == BROWSER_SNAPSHOT_MAX_ELEMENTS
+    assert many_snap.truncated
+    let many_text = format_browser_dom_snapshot(CdpTarget {
+        id: "tab-many",
+        target_type: "page",
+        title: "Many",
+        url: "https://example.com/many",
+    }, many_snap)
+    assert many_text.contains("truncated")
+}
+
+test "validates browser refs and action arguments honestly" {
+    let .Ok(r1) = parse_browser_ref("e1") else { assert false }
+    assert r1 == "e1"
+    let .Ok(r2) = parse_browser_ref(" e42 ") else { assert false }
+    assert r2 == "e42"
+
+    assert parse_browser_ref("") is .Err(_)
+    assert parse_browser_ref("e0") is .Err(_)
+    assert parse_browser_ref("e01") is .Err(_)
+    assert parse_browser_ref("r1") is .Err(_)
+    assert parse_browser_ref("E1") is .Err(_)
+    assert parse_browser_ref("e1x") is .Err(_)
+
+    let snap = parse_browser_dom_snapshot("<button>Save</button>")
+    let .Ok(el) = resolve_browser_dom_ref(snap, "e1") else { assert false }
+    assert el.name == "Save"
+    assert resolve_browser_dom_ref(snap, "e2") is .Err(_)
+
+    assert validate_browser_act_args(BrowserActArgs { action: "click", target_id: "", url: "", ref_id: "e1", value: "" }) is .Ok(_)
+    assert validate_browser_act_args(BrowserActArgs { action: "click", target_id: "", url: "", ref_id: "", value: "" }) is .Err(_)
+    assert validate_browser_act_args(BrowserActArgs { action: "type", target_id: "", url: "", ref_id: "e1", value: "" }) is .Err(_)
+    assert validate_browser_act_args(BrowserActArgs { action: "type", target_id: "", url: "", ref_id: "e1", value: "hello" }) is .Ok(_)
+    assert validate_browser_act_args(BrowserActArgs { action: "select", target_id: "", url: "", ref_id: "e1", value: "" }) is .Err(_)
+    assert validate_browser_act_args(BrowserActArgs { action: "press", target_id: "", url: "", ref_id: "", value: "" }) is .Err(_)
+    assert validate_browser_act_args(BrowserActArgs { action: "press", target_id: "", url: "", ref_id: "", value: "Enter" }) is .Ok(_)
+    assert validate_browser_act_args(BrowserActArgs { action: "scroll", target_id: "", url: "", ref_id: "", value: "" }) is .Ok(_)
+    assert validate_browser_act_args(BrowserActArgs { action: "scroll", target_id: "", url: "", ref_id: "bad", value: "" }) is .Err(_)
+
+    provide { std.sys.SystemProcess } {
+        let dom_res = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "click", target_id: "", url: "", ref_id: "e1", value: "" })
+        assert dom_res.is_error
+        assert dom_res.content.contains("CDP WebSocket")
+        assert dom_res.content.contains("Only argument syntax")
+        assert live_browser_html("https://example.com", "abc") is .Err(_)
+        assert live_browser_html("http://127.0.0.1:9222", "../bad") is .Err(_)
+    }
+}
+
+test "formats Browser Bridge status honestly and validates protocol messages" {
+    assert is_valid_extension_version("1.0.0")
+    assert is_valid_extension_version("0.2")
+    assert !is_valid_extension_version("")
+    assert !is_valid_extension_version("1.2.3.4.5")
+    assert !is_valid_extension_version("1.a.0")
+    assert !is_valid_extension_version("123456.0")
+
+    let disc = browser_bridge_default_status()
+    let disc_json = format_browser_bridge_status_json(disc)
+    assert disc_json.contains("\"state\":\"disconnected\"")
+    assert disc_json.contains("\"label\":\"Disconnected\"")
+    assert disc_json.contains("\"protocolVersion\":1")
+    assert disc_json.contains("\"mode\":\"isolated_cdp\"")
+
+    let paused = browser_bridge_paused_status()
+    let paused_json = format_browser_bridge_status_json(paused)
+    assert paused_json.contains("\"state\":\"paused\"")
+    assert paused_json.contains("\"label\":\"Paused\"")
+
+    let lent_json = format_browser_bridge_status_json(BrowserBridgeStatus {
+        state: .Lent { browser: "firefox", host: "example.com", extension_version: "1.2.0" },
+        protocol_version: BROWSER_EXT_PROTOCOL_VERSION,
+        mode: "extension_bridge",
+    })
+    assert lent_json.contains("\"state\":\"lent\"")
+    assert lent_json.contains("\"label\":\"Active · example.com\"")
+    assert lent_json.contains("\"host\":\"example.com\"")
+
+    assert parse_extension_message_summary("{\"type\":\"hello\",\"version\":1,\"browser\":\"chromium\",\"extensionVersion\":\"1.0.0\",\"autoAttach\":true}") is .Ok("hello:chromium:v1")
+    assert parse_extension_message_summary("{\"type\":\"hello\",\"version\":1,\"browser\":\"safari\"}") is .Err(_)
+    assert parse_extension_message_summary("{\"type\":\"hello\",\"version\":\"1\",\"browser\":\"firefox\"}") is .Err(_)
+    assert parse_extension_message_summary("{\"type\":\"lend\",\"tabId\":7,\"url\":\"https://example.com\",\"title\":\"Home\"}") is .Ok("lend:7")
+    assert parse_extension_message_summary("{\"type\":\"lend\",\"tabId\":7,\"url\":\"file:///etc/passwd\",\"title\":\"Bad\"}") is .Err(_)
+    assert parse_extension_message_summary("{\"type\":\"release\",\"tabId\":7,\"reason\":\"user_paused\"}") is .Ok("release:7:user_paused")
+    assert parse_extension_message_summary("{\"type\":\"response\",\"id\":\"req-1\",\"ok\":true,\"result\":{}}") is .Ok("response:req-1:ok")
+    assert parse_extension_message_summary("{\"type\":\"response\",\"id\":\"req-2\",\"ok\":false}") is .Err(_)
+    assert parse_extension_message_summary("{\"type\":\"response\",\"id\":\"req-2\",\"ok\":false,\"error\":\"boom\"}") is .Ok("response:req-2:err:boom")
+    assert parse_extension_message_summary("{\"type\":\"unknown\"}") is .Err(_)
+
+    provide { std.sys.SystemProcess } {
+        let status_json = browser_status_json_with_bridge("http://example.com:9222", browser_bridge_paused_status())
+        assert status_json.contains("\"connected\":false")
+        assert status_json.contains("\"mode\":\"isolated_cdp\"")
+        assert status_json.contains("\"state\":\"paused\"")
+    }
+}
+
+test "avoids splitting multibyte UTF-8 near ASCII HTML delimiters" {
+    let html = "<html><head><title>Café &amp; &éa</title></head><body><p>&éa <é> text</p><script>x</script></é><a href=\"/ok\">ação &lt;ok&gt;</a></body></html>"
+    let snap = parse_browser_dom_snapshot(html)
+    assert snap.title == "Café & &éa"
+    assert !snap.title.contains("\u{FFFD}")
+    assert !snap.text.contains("\u{FFFD}")
+    assert snap.elements.len() == 1
+    assert snap.elements[0].name == "ação <ok>"
+    assert !snap.elements[0].name.contains("\u{FFFD}")
+}
+
+test "extracts h1 heading without skipping nested interactive elements" {
+    let html = "<html><body><h1>Welcome <a href=\"/docs\">Docs</a> and <button>Start</button></h1></body></html>"
+    let snap = parse_browser_dom_snapshot(html)
+    assert snap.heading == "Welcome Docs and Start"
+    assert snap.elements.len() == 2
+    assert snap.elements[0].ref_id == "e1"
+    assert snap.elements[0].role == "link"
+    assert snap.elements[0].name == "Docs"
+    assert snap.elements[0].href == "/docs"
+    assert snap.elements[1].ref_id == "e2"
+    assert snap.elements[1].role == "button"
+    assert snap.elements[1].name == "Start"
+    assert !snap.text.contains("Welcome Docs and Start Welcome Docs and Start")
+}
+
+test "enforces strict 16 KiB total cap including header, URL, and truncation suffix" {
+    let huge_url = "https://example.com/"
+    let u: u64 = 0
+    while (u < 18000) {
+        huge_url.push("a")
+        u += 1
+    }
+
+    let empty_snap = parse_browser_dom_snapshot("<html><body><p>Hello</p></body></html>")
+    let out_empty = format_browser_dom_snapshot(CdpTarget {
+        id: "tab-empty",
+        target_type: "page",
+        title: "Empty",
+        url: huge_url.clone(),
+    }, empty_snap)
+    assert out_empty.len() <= BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES
+    assert out_empty.contains("No interactive DOM elements found.")
+    assert !out_empty.contains("\u{FFFD}")
+
+    let with_el_snap = parse_browser_dom_snapshot("<html><body><button>Click</button></body></html>")
+    let out_with_el = format_browser_dom_snapshot(CdpTarget {
+        id: "tab-el",
+        target_type: "page",
+        title: "WithEl",
+        url: huge_url,
+    }, with_el_snap)
+    assert out_with_el.len() <= BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES
+    assert out_with_el.contains("truncated")
+    assert !out_with_el.contains("\u{FFFD}")
+
+    // Many long elements hitting the output byte limit with a normal URL
+    let many_html = "<html><body>"
+    let i: u64 = 0
+    while (i < 120) {
+        many_html.push("<input type=\"text\" placeholder=\"Field_${i}_abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789\" value=\"Value_${i}_abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ\">")
+        i += 1
+    }
+    many_html.push("</body></html>")
+    let many_snap = parse_browser_dom_snapshot(many_html)
+    let out_many = format_browser_dom_snapshot(CdpTarget {
+        id: "tab-many-long",
+        target_type: "page",
+        title: "Many Long",
+        url: "https://example.com/list",
+    }, many_snap)
+    assert out_many.len() <= BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES
+    assert out_many.contains("truncated")
+}
+
+test "refuses non-loopback and non-HTTP CDP endpoints for DOM reads" {
+    provide { std.sys.SystemProcess } {
+        assert live_browser_html("http://example.com/", "abc") is .Err(_)
+        assert live_browser_html("http://192.168.1.10/", "abc") is .Err(_)
+        assert live_browser_html("file:///etc/passwd", "abc") is .Err(_)
+    }
 }
