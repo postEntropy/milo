@@ -11,6 +11,9 @@ pub const BROWSER_SNAPSHOT_TEXT_MAX_BYTES: u64 = 400
 pub const BROWSER_SNAPSHOT_TITLE_MAX_BYTES: u64 = 160
 pub const BROWSER_SNAPSHOT_HREF_MAX_BYTES: u64 = 200
 pub const BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES: u64 = 16384
+// Fits comfortably inside WS_MAX_FRAME_BYTES (1 MiB) including JSON-RPC envelope overhead.
+pub const BROWSER_SCREENSHOT_MAX_BASE64_BYTES: u64 = 1000000
+pub const BROWSER_SCREENSHOT_MAX_BYTES: u64 = 750000
 pub const BROWSER_EXT_PROTOCOL_VERSION: u64 = 1
 pub const BROWSER_EXT_MAX_PAYLOAD_BYTES: u64 = 8388608
 pub const BROWSER_EXT_MAX_URL_LENGTH: u64 = 8192
@@ -152,6 +155,28 @@ pub struct BrowserActArgs {
     value: str
 }
 
+pub struct BrowserScreenshotArgs {
+    target_id: str
+    format: str
+    quality: Option<u64>
+    capture_beyond_viewport: bool
+}
+
+pub struct BrowserScreenshotResult {
+    target_id: str
+    format: str
+    mime_type: str
+    data_base64: str
+    encoded_bytes: u64
+    decoded_bytes: u64
+}
+
+pub struct BrowserScreenshotToolSpec {
+    name: str
+    description: str
+    parameters_json: str
+}
+
 pub struct CrewBotInput {
     name: str
     handle: str
@@ -250,7 +275,13 @@ priv fn browser_crew_tool_specs(
     specs
 }
 
-// --- Browser CDP validation & helpers ---
+pub fn browser_screenshot_tool_spec() -> BrowserScreenshotToolSpec {
+    BrowserScreenshotToolSpec {
+        name: "browser_screenshot",
+        description: "Capture a screenshot of the active browser page via CDP Page.captureScreenshot and return base64 image data with metadata.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"target_id\":{\"type\":\"string\",\"description\":\"Optional CDP target ID (defaults to the first page target).\"},\"format\":{\"type\":\"string\",\"enum\":[\"png\",\"jpeg\"],\"description\":\"Image format: png (default) or jpeg.\"},\"quality\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100,\"description\":\"Compression quality (0-100, only for jpeg).\"},\"capture_beyond_viewport\":{\"type\":\"boolean\",\"description\":\"Capture beyond the visible viewport (default false).\"}},\"additionalProperties\":false}",
+    }
+}
 
 pub fn validate_cdp_loopback_url(raw: str) -> Result<str, str> {
     let trimmed = raw.trim()
@@ -1585,7 +1616,7 @@ pub fn should_route_browser_to_bridge(session: BrowserBridgeSession, is_private_
 }
 
 pub fn is_browser_bridge_tool_name(name: str) -> bool {
-    name == "browser_open" || name == "browser_snapshot" || name == "browser_act"
+    name == "browser_open" || name == "browser_snapshot" || name == "browser_act" || name == "browser_screenshot"
 }
 
 pub fn browser_bridge_session_status(session: BrowserBridgeSession) -> BrowserBridgeStatus {
@@ -2033,6 +2064,30 @@ pub fn browser_bridge_dispatch_tool(
             session.last_nonce = if (!returned_nonce.is_empty()) { returned_nonce } else { nonce }
         }
         return .Some(res)
+    }
+    if (name == "browser_screenshot") {
+        let fmt_raw = (cur.opt_str("format") catch {
+            std.json.Bad { .. } => { return .Some(.Err("browser_screenshot field \"format\" must be a string.")) }
+        }).unwrap_or("")
+        if (!fmt_raw.trim().is_empty()) {
+            match (validate_browser_screenshot_format(fmt_raw)) {
+                .Ok(_) => {}
+                .Err(err) => { return .Some(.Err(err)) }
+            }
+        }
+        let params = match (session.lease_tab_id) {
+            .Some(tid) => "{\"tabId\":${tid}}"
+            .None => "{}"
+        }
+        match (browser_bridge_session_rpc(mut session, "screenshot", params, timeout_ms)) {
+            .Ok(raw) => {
+                match (parse_extension_screenshot_response(raw)) {
+                    .Ok(shot) => { return .Some(.Ok(format_browser_screenshot_result_json(shot))) }
+                    .Err(err) => { return .Some(.Err(err)) }
+                }
+            }
+            .Err(err) => { return .Some(.Err(err)) }
+        }
     }
     let action = (cur.opt_str("action") catch {
         std.json.Bad { .. } => { return .Some(.Err("browser_act field \"action\" must be a string.")) }
@@ -3937,6 +3992,243 @@ pub fn exec_browser_act(cdp_base: str, args: BrowserActArgs) -> ToolExecutionRes
         }
     } else {
         cdp_exec_dom_action(base, act, args)
+    }
+}
+
+// --- Browser screenshot (CDP Page.captureScreenshot & Browser Bridge) ---
+
+pub fn validate_browser_screenshot_format(raw: str) -> Result<str, str> {
+    let fmt = wt_url_ascii_lower(raw.trim())
+    if (fmt.is_empty() || fmt == "png") {
+        return .Ok("png")
+    }
+    if (fmt == "jpeg") {
+        return .Ok("jpeg")
+    }
+    .Err("Unsupported screenshot format \"${raw.trim()}\". Valid formats: png, jpeg.")
+}
+
+pub fn validate_browser_screenshot_args(args: BrowserScreenshotArgs) -> Result<BrowserScreenshotArgs, str> {
+    let fmt = validate_browser_screenshot_format(args.format)?
+    let tid = args.target_id.trim()
+    let clean_tid = if (tid.is_empty()) {
+        ""
+    } else {
+        validate_cdp_target_id(tid)?
+    }
+    match (args.quality) {
+        .Some(q) => {
+            if (q > 100) {
+                return .Err("Screenshot quality must be between 0 and 100 (got ${q}).")
+            }
+            if (fmt == "png") {
+                return .Err("Screenshot quality is only supported for format \"jpeg\".")
+            }
+        }
+        .None => {}
+    }
+    .Ok(BrowserScreenshotArgs {
+        target_id: clean_tid,
+        format: fmt,
+        quality: args.quality,
+        capture_beyond_viewport: args.capture_beyond_viewport,
+    })
+}
+
+pub fn cdp_capture_screenshot_params(args: BrowserScreenshotArgs) -> Result<str, str> {
+    let clean = validate_browser_screenshot_args(args)?
+    let beyond = if (clean.capture_beyond_viewport) { "true" } else { "false" }
+    match (clean.quality) {
+        .Some(q) => .Ok("{\"format\":${std.json.encode(clean.format)},\"quality\":${q},\"captureBeyondViewport\":${beyond}}"),
+        .None => .Ok("{\"format\":${std.json.encode(clean.format)},\"captureBeyondViewport\":${beyond}}"),
+    }
+}
+
+pub fn cdp_capture_screenshot_json(id: u64, args: BrowserScreenshotArgs) -> Result<str, str> {
+    let params = cdp_capture_screenshot_params(args)?
+    .Ok(cdp_rpc_command_json(id, "Page.captureScreenshot", params))
+}
+
+fn bc_is_base64_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '+'
+        || b == '/'
+}
+
+pub fn validate_screenshot_base64(raw: str) -> Result<(str, u64), str> {
+    if (raw.is_empty()) {
+        return .Err("Screenshot response returned empty base64 data.")
+    }
+    let n = raw.len()
+    if (n > BROWSER_SCREENSHOT_MAX_BASE64_BYTES) {
+        return .Err("Screenshot base64 payload exceeds maximum allowed size (${n} > ${BROWSER_SCREENSHOT_MAX_BASE64_BYTES} bytes).")
+    }
+    if ((n % 4) != 0) {
+        return .Err("Screenshot payload is not valid base64 (length ${n} is not a multiple of 4).")
+    }
+    let pad: u64 = 0
+    if (raw.byte(n - 1) == '=') {
+        pad += 1
+        if (raw.byte(n - 2) == '=') {
+            pad += 1
+        }
+    }
+    let data_end = n - pad
+    let i: u64 = 0
+    while (i < data_end) {
+        if (!bc_is_base64_byte(raw.byte(i))) {
+            return .Err("Screenshot payload contains invalid base64 character at offset ${i}.")
+        }
+        i += 1
+    }
+    let decoded_bytes = (n / 4) * 3 - pad
+    if (decoded_bytes == 0) {
+        return .Err("Screenshot payload decoded to 0 bytes.")
+    }
+    if (decoded_bytes > BROWSER_SCREENSHOT_MAX_BYTES) {
+        return .Err("Screenshot decoded image exceeds maximum allowed size (${decoded_bytes} > ${BROWSER_SCREENSHOT_MAX_BYTES} bytes).")
+    }
+    .Ok((raw.clone(), decoded_bytes))
+}
+
+fn screenshot_mime_for_format(format: str) -> str {
+    if (format == "jpeg") { "image/jpeg" } else { "image/png" }
+}
+
+fn strip_screenshot_data_url_prefix(raw: str) -> str {
+    if (raw.starts_with("data:")) {
+        let marker = ";base64,"
+        let idx = raw.find(marker) catch { NotFound => { return raw.clone() } }
+        return raw[idx + marker.len()..raw.len()].clone()
+    }
+    raw.clone()
+}
+
+pub fn parse_cdp_screenshot_result_json(raw_result_json: str, target_id: str, format: str) -> Result<BrowserScreenshotResult, str> {
+    let clean_fmt = validate_browser_screenshot_format(format)?
+    let trimmed = raw_result_json.trim()
+    if (trimmed.is_empty()) {
+        return .Err("CDP Page.captureScreenshot returned an empty result.")
+    }
+    if (trimmed.len() > BROWSER_SCREENSHOT_MAX_BASE64_BYTES + 4096) {
+        return .Err("CDP Page.captureScreenshot response exceeds maximum allowed size.")
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let data_opt = cur.opt_str("data") catch {
+        std.json.Bad { .. } => { return .Err("Invalid CDP Page.captureScreenshot response: \"data\" must be a string.") }
+    }
+    let data = match (data_opt) {
+        .Some(d) => d
+        .None => { return .Err("CDP Page.captureScreenshot response is missing required \"data\" field.") }
+    }
+    let (clean_b64, decoded_bytes) = validate_screenshot_base64(data)?
+    .Ok(BrowserScreenshotResult {
+        target_id: target_id.clone(),
+        format: clean_fmt.clone(),
+        mime_type: screenshot_mime_for_format(clean_fmt),
+        encoded_bytes: clean_b64.len(),
+        decoded_bytes,
+        data_base64: clean_b64,
+    })
+}
+
+pub fn parse_extension_screenshot_response(raw: str) -> Result<BrowserScreenshotResult, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("The lent tab returned no screenshot data.")
+    }
+    if (trimmed.len() > BROWSER_SCREENSHOT_MAX_BASE64_BYTES + 4096) {
+        return .Err("Browser Bridge screenshot response exceeds maximum allowed size.")
+    }
+    let candidate = if (trimmed.starts_with("{")) {
+        let cur = std.json.Cursor.new(trimmed)
+        let data_opt = cur.opt_str("data") catch {
+            std.json.Bad { .. } => { return .Err("Invalid Browser Bridge screenshot response: \"data\" must be a string.") }
+        }
+        match (data_opt) {
+            .Some(d) => d
+            .None => { return .Err("The lent tab returned no screenshot data.") }
+        }
+    } else if (trimmed.starts_with("\"")) {
+        let wrapped = "{\"data\":${trimmed}}"
+        let cur = std.json.Cursor.new(wrapped)
+        let data_opt = cur.opt_str("data") catch {
+            std.json.Bad { .. } => { return .Err("Invalid Browser Bridge screenshot string payload.") }
+        }
+        match (data_opt) {
+            .Some(d) => d
+            .None => { return .Err("The lent tab returned no screenshot data.") }
+        }
+    } else {
+        trimmed.clone()
+    }
+    let stripped = strip_screenshot_data_url_prefix(candidate)
+    let (clean_b64, decoded_bytes) = validate_screenshot_base64(stripped)?
+    let fmt = if (clean_b64.starts_with("iVBORw0KGgo")) { "png" } else { "jpeg" }
+    .Ok(BrowserScreenshotResult {
+        target_id: "",
+        format: fmt.clone(),
+        mime_type: screenshot_mime_for_format(fmt),
+        encoded_bytes: clean_b64.len(),
+        decoded_bytes,
+        data_base64: clean_b64,
+    })
+}
+
+pub fn format_browser_screenshot_result_json(res: BrowserScreenshotResult) -> str {
+    "{\"targetId\":${std.json.encode(res.target_id)},\"format\":${std.json.encode(res.format)},\"mimeType\":${std.json.encode(res.mime_type)},\"encodedBytes\":${res.encoded_bytes},\"decodedBytes\":${res.decoded_bytes},\"data\":${std.json.encode(res.data_base64)}}"
+}
+
+pub fn cdp_ws_capture_screenshot(
+    mut client: CdpWsClient,
+    target_id: str,
+    args: BrowserScreenshotArgs,
+    timeout_ms: u64,
+) -> Result<BrowserScreenshotResult, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let clean = validate_browser_screenshot_args(args)?
+    let params = cdp_capture_screenshot_params(clean.clone())?
+    let res_raw = cdp_ws_call(mut client, "Page.captureScreenshot", params, timeout_ms)?
+    parse_cdp_screenshot_result_json(res_raw, target_id, clean.format)
+}
+
+pub fn exec_browser_screenshot(
+    cdp_base: str,
+    args: BrowserScreenshotArgs,
+) -> ToolExecutionResult needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let base = match (validate_cdp_loopback_url(cdp_base)) {
+        .Ok(b) => b
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let clean = match (validate_browser_screenshot_args(args)) {
+        .Ok(a) => a
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let target = match (resolve_cdp_target(base, clean.target_id)) {
+        .Ok(t) => t
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let ws_url = match (cdp_ws_endpoint_for_target(base, target.id)) {
+        .Ok(u) => u
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let timeout_ms = BROWSER_CDP_TIMEOUT_SEC * 1000
+    let client = match (cdp_ws_connect(ws_url.raw, timeout_ms)) {
+        .Ok(c) => c
+        .Err(err) => { return ToolExecutionResult { content: "Failed to connect to CDP WebSocket (${ws_url.raw}): ${err}", is_error: true } }
+    }
+    let res = cdp_ws_capture_screenshot(mut client, target.id, clean, timeout_ms)
+    cdp_ws_close(move client)
+    match (res) {
+        .Ok(shot) => ToolExecutionResult {
+            content: format_browser_screenshot_result_json(shot),
+            is_error: false,
+        }
+        .Err(err) => ToolExecutionResult {
+            content: "Could not take the screenshot: ${err}",
+            is_error: true,
+        }
     }
 }
 
