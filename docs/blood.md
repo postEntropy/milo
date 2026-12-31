@@ -716,3 +716,26 @@ Both paths ran against a fresh temporary `$MILO_HOME` and workspace with `memory
   completed every turn and verified exact tool-call counts (`30` in `10x3`, `125`
   in `25x5`). No live provider or paid model was involved.
 
+## Milestone / Parity update (PRs #20–#32)
+
+Recent parity work merged on `main` (PRs #20–#32), plus the remaining two Email HTTP routes wired on `feat/email-unread-msg-routes`:
+
+- **PR #20** (`c42b9c73`): `protocol: guard anthropic thinking and preserve rustfmt edition and git identity`
+- **PR #21** (`c520fb11`): `browser: add loopback cdp websocket client and wire live dom actions`
+- **PR #22** (`800b6df0`): `browser: add extension bridge websocket server and protocol`
+- **PR #23** (`af22ab7b`): `jobs: add concurrent full-duplex process job manager`
+- **PR #24** (`f7d52194`): `tools: add send_file and xss-safe panel tools`
+- **PR #25** (`85178be0`): `email: add email-body, email-sort and email-assist api routes`
+- **PR #26** (`13650b83`): `cli: add setup, spotlight, import, projects crud and skills remove`
+- **PR #27** (`2de4c10e`): `compaction: add optional llm summary helpers with secret redaction`
+- **PR #28** (`0775a7e5`): `computer: add at-spi doaction and scoped menu navigation`
+- **PR #29** (`9dc5ffc0`): `ios: implement real ios_fire_trigger validation and run recording`
+- **PR #30** (`7b4e46a9`): `email: add email-unread and email-message helpers with id validation`
+- **PR #31** (`3d969d9c`): `browser: persist extension-state.json atomically with strict parsing`
+- **PR #32** (`2bddf850`): `server: wire send_file/panel toggles and add missing web route aliases`
+- **Follow-up (`feat/email-unread-msg-routes`, uncommitted)**: Wired `POST /api/email-unread` and `POST /api/email-message` in `blood/native_server.blood` with route-matching, `405`, and invalid-input tests in `blood/native_server_tests.blood`.
+
+Validation (from `blood/`):
+- `BLOOD_TOOLCHAIN=local blood check`: `ok: check`
+- `BLOOD_DB=/tmp/final-email-routes.db BLOOD_TOOLCHAIN=local blood test`: `ok listed=0 picked=385 executed=385 passed=385 failed=0 skipped=0 refused=0`
+

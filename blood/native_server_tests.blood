@@ -146,10 +146,16 @@ test "routes Web UI and API endpoints and rejects invalid methods and paths" {
     assert match_server_route("POST", "/api/memory/forget") is .PostMemoryForget
     assert match_server_route("POST", "/api/email-status") is .PostEmailStatus
     assert match_server_route("GET", "/api/email-status") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/email-unread") is .PostEmailUnread
+    assert match_server_route("GET", "/api/email-unread") is .MethodNotAllowed { .. }
+    assert match_server_route("PUT", "/api/email-unread") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/email-seen") is .PostEmailSeen
     assert match_server_route("GET", "/api/email-seen") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/email-body") is .PostEmailBody
     assert match_server_route("GET", "/api/email-body") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/email-message") is .PostEmailMessage
+    assert match_server_route("GET", "/api/email-message") is .MethodNotAllowed { .. }
+    assert match_server_route("DELETE", "/api/email-message") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/email-sort") is .PostEmailSort
     assert match_server_route("GET", "/api/email-sort") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/email-assist") is .PostEmailAssist
@@ -667,5 +673,26 @@ test "handles clear-session, context-budget, history-search, and routine-icon cl
             }
             _ => { assert false }
         }
+    }
+}
+
+test "email-message id validation and email-unread seen watermark reject invalid inputs" {
+    assert parse_ios_opt_str_field("not-json", "id") is .Err(_)
+    assert parse_ios_opt_str_field("{\"id\":42}", "id") is .Err(_)
+    assert parse_ios_opt_str_field("{}", "id") is .Ok(.None)
+    assert parse_ios_opt_str_field("{\"id\":\"\"}", "id") is .Ok(.Some(""))
+    assert !is_valid_google_id("")
+    assert !is_valid_google_id("../etc/passwd")
+    assert !is_valid_google_id("abc?format=raw")
+    assert is_valid_google_id("18c9f0a2b_d-3")
+
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/milo-email-routes"
+        // Missing mail-seen.json defaults to watermark 0.
+        assert mail_seen_at(dir) is .Ok(0)
+        // Malformed mail-seen.json returns an error.
+        std.sys.Fs.make_dir_all(dir) catch { _ => { assert false } }
+        assert write_text_atomic("${dir}/mail-seen.json", "{bad-json") is .Ok(_)
+        assert mail_seen_at(dir) is .Err(_)
     }
 }
