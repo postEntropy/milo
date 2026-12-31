@@ -547,6 +547,83 @@ pub fn cron_matches_epoch_ms(expr: str, now_ms: u64) -> bool {
         && cron_field_matches(fields[4], dow, 0, 7, true)
 }
 
+pub fn routine_next_due_ms(r: RoutineRecord, now_ms: u64) -> Option<u64> {
+    if (!r.enabled) {
+        return .None
+    }
+    match (parse_routine_interval_ms(r.schedule)) {
+        .Ok(.Some(interval_ms)) => {
+            let last_ms: u64 = match (r.last_run_at) {
+                .Some(ts) => ts
+                .None => r.created_at
+            }
+            .Some(last_ms + interval_ms)
+        }
+        .Ok(.None) => {
+            let fields = split_non_empty_ws(r.schedule.trim())
+            if (fields.len() != 5 || !is_valid_cron_expression(r.schedule)) {
+                return .None
+            }
+            let start_min = (now_ms + 59999) / 60000
+            let limit_min = start_min + 527040
+            let already_ran_min: Option<u64> = match (r.last_run_at) {
+                .Some(ts) => .Some(ts / 60000)
+                .None => .None
+            }
+            let cand_min = start_min
+            while (cand_min <= limit_min) {
+                let minute = cand_min % 60
+                let total_hours = cand_min / 60
+                let hour = total_hours % 24
+                let days = total_hours / 24
+                let (month, day, dow) = utc_date_from_epoch_days(days)
+                if (!cron_field_matches(fields[3], month, 1, 12, false)) {
+                    cand_min = (days + 1) * 1440
+                    continue
+                }
+                if (!cron_field_matches(fields[2], day, 1, 31, false) || !cron_field_matches(fields[4], dow, 0, 7, true)) {
+                    cand_min = (days + 1) * 1440
+                    continue
+                }
+                if (!cron_field_matches(fields[1], hour, 0, 23, false)) {
+                    cand_min = (total_hours + 1) * 60
+                    continue
+                }
+                if (!cron_field_matches(fields[0], minute, 0, 59, false)) {
+                    cand_min += 1
+                    continue
+                }
+                if (already_ran_min is .Some(ran) && ran == cand_min) {
+                    cand_min += 1
+                    continue
+                }
+                return .Some(cand_min * 60000)
+            }
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+pub fn routine_due_list(routines: [RoutineRecord], now_ms: u64) -> Vec<RoutineRecord> {
+    let ids = due_routine_ids(routines, now_ms)
+    let out: Vec<RoutineRecord> = []
+    let i: u64 = 0
+    while (i < routines.len()) {
+        let r = routines[i]
+        let j: u64 = 0
+        while (j < ids.len()) {
+            if (r.id == ids[j]) {
+                out.push(r.clone())
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+    out
+}
+
 pub fn due_routine_ids(routines: [RoutineRecord], now_ms: u64) -> Vec<str> {
     let due: Vec<str> = []
     let now_min = now_ms / 60000
@@ -683,7 +760,7 @@ pub fn exec_read_skill(milo_home: str, workspace_root: str, raw_args: str) -> To
 
 // --- Routines JSON codec & store ---
 
-pub fn format_routine_json(r: RoutineRecord) -> str {
+pub fn format_routine_json(r: RoutineRecord, now_ms: u64) -> str {
     let tools_json: Vec<str> = []
     let i: u64 = 0
     while (i < r.allow_tools.len()) {
@@ -694,14 +771,22 @@ pub fn format_routine_json(r: RoutineRecord) -> str {
         .Some(ts) => "${ts}"
         .None => "null"
     }
-    "{\"id\":${std.json.encode(r.id)},\"name\":${std.json.encode(r.name)},\"schedule\":${std.json.encode(r.schedule)},\"prompt\":${std.json.encode(r.prompt)},\"enabled\":${if (r.enabled) { "true" } else { "false" }},\"allowTools\":[${std.text.join(tools_json, ",")}],\"lastRunAt\":${last_run_str},\"lastStatus\":${std.json.encode(r.last_status)},\"lastSummary\":${std.json.encode(r.last_summary)},\"createdAt\":${r.created_at},\"updatedAt\":${r.updated_at}}"
+    let ref_now = match (r.last_run_at) {
+        .Some(ts) if ts > now_ms => ts
+        _ => if (r.created_at > now_ms) { r.created_at } else { now_ms }
+    }
+    let next_run_str = match (routine_next_due_ms(r, ref_now)) {
+        .Some(ts) => "${ts}"
+        .None => "null"
+    }
+    "{\"id\":${std.json.encode(r.id)},\"name\":${std.json.encode(r.name)},\"schedule\":${std.json.encode(r.schedule)},\"prompt\":${std.json.encode(r.prompt)},\"enabled\":${if (r.enabled) { "true" } else { "false" }},\"allowTools\":[${std.text.join(tools_json, ",")}],\"lastRunAt\":${last_run_str},\"nextRunAt\":${next_run_str},\"lastStatus\":${std.json.encode(r.last_status)},\"lastSummary\":${std.json.encode(r.last_summary)},\"createdAt\":${r.created_at},\"updatedAt\":${r.updated_at}}"
 }
 
-pub fn format_routines_json(routines: [RoutineRecord]) -> str {
+pub fn format_routines_json(routines: [RoutineRecord], now_ms: u64) -> str {
     let parts: Vec<str> = []
     let i: u64 = 0
     while (i < routines.len()) {
-        parts.push(format_routine_json(routines[i]))
+        parts.push(format_routine_json(routines[i], now_ms))
         i += 1
     }
     "{\"routines\":[${std.text.join(parts, ",")}]}"
@@ -825,7 +910,7 @@ pub fn routines_save(path: str, routines: [RoutineRecord]) -> Result<(), str> ne
     if (path.trim().is_empty()) {
         return .Err("Routines store path is not configured.")
     }
-    let body = format_routines_json(routines)
+    let body = format_routines_json(routines, 0)
     if (body.len() > AUTOMATION_STORE_MAX_BYTES) {
         return .Err("Routines store exceeds the ${AUTOMATION_STORE_MAX_BYTES}-byte limit.")
     }
@@ -963,6 +1048,16 @@ pub fn routine_record_run(
         .Some(updated) => .Ok((next_list, updated))
         .None => .Err("Routine \"${target}\" not found.")
     }
+}
+
+pub fn routine_mark_run(
+    routines: [RoutineRecord],
+    id: str,
+    status: str,
+    summary: str,
+    now_ms: u64,
+) -> Result<(Vec<RoutineRecord>, RoutineRecord), str> {
+    routine_record_run(routines, id, status, summary, now_ms)
 }
 
 pub fn find_routine(routines: [RoutineRecord], id: str) -> Option<RoutineRecord> {

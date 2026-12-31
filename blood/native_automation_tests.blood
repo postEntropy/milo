@@ -157,3 +157,41 @@ test "classifies read_skill and todo as read-only internal tools" {
     assert evaluate_permission(.Ask, new_permission_store(), "read_skill", "{\"name\":\"demo\"}", "/work") is .Allow
     assert evaluate_permission(.Ask, new_permission_store(), "todo", "{\"action\":\"list\"}", "/work") is .Allow
 }
+
+test "computes next due timestamps and marks due routines as run" {
+    let routines: Vec<RoutineRecord> = []
+    let .Ok((routines, interval_r)) = routine_create(routines, "Hourly check", "every 1h", "check", ["read_file"], 1000) else { assert false }
+    let .Ok((routines, disabled_r)) = routine_create(routines, "Paused", "every 1h", "check", [], 1000) else { assert false }
+    let .Ok((routines, _)) = routine_toggle(routines, disabled_r.id, 1001) else { assert false }
+
+    let .Some(next_ms) = routine_next_due_ms(interval_r, 1000) else { assert false }
+    assert next_ms == 3601000
+    assert routine_next_due_ms(routines[1], 1000) is .None
+
+    let due_before = routine_due_list(routines.view_of(), 3600000)
+    assert due_before.len() == 0
+
+    let due_now = routine_due_list(routines.view_of(), 3601000)
+    assert due_now.len() == 1
+    assert due_now[0].id == interval_r.id
+
+    let .Ok((routines, marked)) = routine_mark_run(routines, interval_r.id, "ok", "All good.", 3602000) else { assert false }
+    assert marked.last_run_at is .Some(3602000)
+    assert marked.last_status == "ok"
+    let .Some(after_ms) = routine_next_due_ms(marked, 3602000) else { assert false }
+    assert after_ms == 7202000
+
+    // Cron next_due_ms: 2026-01-04 09:29:00 UTC -> next match for "30 9 * * 0" is 09:30:00 UTC.
+    let before_cron_ms: u64 = (20457 * 86400 + 9 * 3600 + 29 * 60) * 1000
+    let expected_cron_ms: u64 = (20457 * 86400 + 9 * 3600 + 30 * 60) * 1000
+    let .Ok((_, cron_r)) = routine_create([], "Sunday cron", "30 9 * * 0", "digest", [], 1000) else { assert false }
+    let .Some(cron_next) = routine_next_due_ms(cron_r, before_cron_ms) else { assert false }
+    assert cron_next == expected_cron_ms
+
+    // format_routine_json computes nextRunAt from now_ms so downtime does not leave stale past timestamps.
+    let json = format_routine_json(cron_r, before_cron_ms)
+    assert json.contains("\"nextRunAt\":${expected_cron_ms}")
+
+    // Security invariant: routines must continue refusing unattended gmail_send.
+    assert routine_create([], "Bad mail", "every 1h", "send", ["gmail_send"], 1000) is .Err(_)
+}

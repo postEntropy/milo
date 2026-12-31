@@ -330,5 +330,5 @@ test "routines cannot grant unattended email sending even when the account allow
     assert routine_create([], "Digest", "every 1h", "Send mail", tools, 1) is .Err(_)
     let .Ok((_, saved)) = routine_create([], "Digest", "every 1h", "Check mail", [], 1) else { assert false; return }
     saved.allow_tools = ["gmail_send"]
-    assert parse_routine_record_cursor(std.json.Cursor.new(format_routine_json(saved))) is .Err(_)
+    assert parse_routine_record_cursor(std.json.Cursor.new(format_routine_json(saved, 1))) is .Err(_)
 }
