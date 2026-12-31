@@ -1813,6 +1813,7 @@ priv fn run_tui_round_native_http(
     let pstate = new_provider_stream_state()
     let reply_buf = ""
     let tool_calls: Vec<ToolCall> = []
+    let last_tick_ms = wall_now_ms()
 
     loop {
         let (cols, rows) = query_winsize()
@@ -1879,6 +1880,14 @@ priv fn run_tui_round_native_http(
             }
         }
 
+        let now_ms = wall_now_ms()
+        if (state.busy && now_ms >= last_tick_ms + 90) {
+            if (tui_tick(mut state, now_ms)) {
+                dirty = true
+            }
+            last_tick_ms = now_ms
+        }
+
         if (dirty) {
             write_raw_all(1, render_frame(state))
         }
@@ -1920,6 +1929,7 @@ fn run_tui_round(
     let read_failed = false
     let read_error = ""
     let aborted_early = false
+    let last_tick_ms = wall_now_ms()
 
     loop {
         let (cols, rows) = query_winsize()
@@ -1972,6 +1982,14 @@ fn run_tui_round(
             }
         } else if (!timed_out) {
             break
+        }
+
+        let now_ms = wall_now_ms()
+        if (state.busy && now_ms >= last_tick_ms + 90) {
+            if (tui_tick(mut state, now_ms)) {
+                dirty = true
+            }
+            last_tick_ms = now_ms
         }
 
         if (dirty) {
@@ -2097,6 +2115,7 @@ pub fn run_native_turn(
     config.tools.sessions_dir = config.sessions_dir.clone()
     let history_checkpoint = history.len()
     history.push(user_message(prompt))
+    tui_start_turn_clock(mut state, wall_now_ms())
     write_raw_all(1, render_frame(state))
 
     let live_config = config.clone()
@@ -2192,6 +2211,7 @@ pub fn run_native_turn(
             let call = calls[i]
             let did_side_effect = false
             tui_handle_event(mut state, .ToolStart { name: call.name.clone() })
+            tui_set_tool_clock(mut state, wall_now_ms())
             write_raw_all(1, render_frame(state))
 
             let (res, limited): (ToolExecutionResult, bool) = if (is_memory_tool_name(call.name)) {
@@ -2317,6 +2337,7 @@ pub fn run_native_turn(
             if (limited) {
                 hit_limit = true
             }
+            tui_finish_tool_clock(mut state, wall_now_ms())
             tui_handle_event(mut state, .ToolEnd { name: call.name.clone(), is_error: res.is_error })
             write_raw_all(1, render_frame(state))
 
