@@ -314,6 +314,33 @@ pub fn ws_encode_client_close(code: u16, reason: str, m0: u8, m1: u8, m2: u8, m3
     ws_encode_client_frame(WS_OP_CLOSE, payload.view_of(), m0, m1, m2, m3)
 }
 
+fn ws_is_valid_opcode(opcode: u8) -> bool {
+    opcode == WS_OP_CONT
+        || opcode == WS_OP_TEXT
+        || opcode == WS_OP_BINARY
+        || opcode == WS_OP_CLOSE
+        || opcode == WS_OP_PING
+        || opcode == WS_OP_PONG
+}
+
+fn ws_validate_frame_header(b0: u64, fin: bool, opcode: u8, len7: u64) -> Result<(), str> {
+    if ((b0 & 0x70) != 0) {
+        return .Err("WebSocket frame sets reserved RSV bits.")
+    }
+    if (!ws_is_valid_opcode(opcode)) {
+        return .Err("WebSocket frame uses reserved opcode (${opcode}).")
+    }
+    if (opcode >= WS_OP_CLOSE) {
+        if (!fin) {
+            return .Err("WebSocket control frame must not be fragmented.")
+        }
+        if (len7 > 125) {
+            return .Err("WebSocket control frame payload exceeds 125 bytes.")
+        }
+    }
+    .Ok(())
+}
+
 /// Decodes a single server -> client RFC 6455 frame from `rx`.
 /// Rejects masked server frames per RFC 6455 §5.1. Returns `.Ok(.None)` when more bytes are needed.
 pub fn ws_decode_server_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
@@ -330,6 +357,7 @@ pub fn ws_decode_server_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
         return .Err("Server WebSocket frame must not be masked.")
     }
     let len7 = b1 & 0x7F
+    ws_validate_frame_header(b0, fin, opcode, len7)?
     let header_len: u64 = 2
     let payload_len: u64 = len7
     if (len7 == 126) {
@@ -394,9 +422,7 @@ pub fn ws_decode_client_frame_max(rx: [u8], max_payload_bytes: u64) -> Result<Op
         return .Err("WebSocket control frame must not be fragmented.")
     }
     let len7 = b1 & 0x7F
-    if (is_control && len7 > 125) {
-        return .Err("WebSocket control frame payload exceeds 125 bytes.")
-    }
+    ws_validate_frame_header(b0, fin, opcode, len7)?
     let header_len: u64 = 2
     let payload_len: u64 = len7
     if (len7 == 126) {

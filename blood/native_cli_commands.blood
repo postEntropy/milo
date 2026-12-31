@@ -44,6 +44,18 @@ fn cli_parse_bounded_u64(raw: str, min_val: u64, max_val: u64, label: str) -> Re
 
 fn cli_subcommand_help(name: str) -> Option<str> {
     match (name) {
+        "setup" => .Some("""
+            Usage:
+              milo-blood setup                         Show setup status and next steps
+              milo-blood setup --provider <id> [--model <id>] [--key <api-key>]
+                                                       Configure provider, default model, or API key
+
+            Options:
+              --provider <id>   Provider id to activate (e.g. openai, anthropic, openrouter)
+              --model, -m <id>  Default model id to save in config.yml
+              --key <api-key>   Store an API key for the provider in secrets.json
+              --help, -h        Show this help
+            """)
         "model" => .Some("""
             Usage:
               milo-blood model                 Show the active provider and model
@@ -59,6 +71,7 @@ fn cli_subcommand_help(name: str) -> Option<str> {
             Usage:
               milo-blood skills [list]         List installed skills
               milo-blood skills show <name>    Show the contents of a skill
+              milo-blood skills remove <name>  Delete a user-installed skill (rm also accepted)
             """)
         "routines" => .Some("""
             Usage:
@@ -90,11 +103,34 @@ fn cli_subcommand_help(name: str) -> Option<str> {
             """)
         "projects" => .Some("""
             Usage:
-              milo-blood projects [list]       List saved projects
+              milo-blood projects [list]                                  List saved projects
+              milo-blood projects add <folder> [--name <name>] [--icon <icon>]  Register a folder
+              milo-blood projects rename <id|folder|name> --name <name>   Rename a project
+              milo-blood projects move <id|folder|name> <folder>          Point a project at another folder
+              milo-blood projects icon <id|folder|name> <icon>            Choose a project's icon
+              milo-blood projects remove <id|folder|name>                 Remove a project (rm also accepted)
+            """)
+        "spotlight" => .Some("""
+            Usage:
+              milo-blood spotlight [--help]
+
+            Speaks the desktop popup's NDJSON line protocol on stdin and stdout.
+            Requires an active `milo-blood serve` daemon.
             """)
         "export" => .Some("""
             Usage:
               milo-blood export <session-id> [--json]  Export a Session as Markdown or JSON
+            """)
+        "import" => .Some("""
+            Usage:
+              milo-blood import <archive.tar.gz>           Restore a Milo backup into ~/.milo
+              milo-blood import <archive.tar.gz> --dry-run Inspect an archive without changing anything
+
+            Options:
+              --dry-run    Inspect the archive contents and exit
+              --yes, -y    Skip confirmation when replacing an existing ~/.milo
+              --no-backup  Replace an existing ~/.milo without keeping a .bak-* copy
+              --help, -h   Show this help
             """)
         "devices" => .Some("""
             Usage:
@@ -124,6 +160,138 @@ fn cli_subcommand_help(name: str) -> Option<str> {
             """)
         _ => .None
     }
+}
+
+// --- setup ---
+
+pub fn cli_setup_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    let provider_arg: Option<str> = .None
+    let model_arg: Option<str> = .None
+    let key_arg: Option<str> = .None
+    let i: u64 = 0
+    while (i < sub_args.len()) {
+        let arg = sub_args[i]
+        if (arg == "--provider") {
+            if (i + 1 >= sub_args.len()) {
+                return .Err("Missing value for --provider.")
+            }
+            provider_arg = .Some(sub_args[i + 1].trim().clone())
+            i += 1
+        } else if (arg == "--model" || arg == "-m") {
+            if (i + 1 >= sub_args.len()) {
+                return .Err("Missing value for ${arg}.")
+            }
+            model_arg = .Some(sub_args[i + 1].trim().clone())
+            i += 1
+        } else if (arg == "--key") {
+            if (i + 1 >= sub_args.len()) {
+                return .Err("Missing value for --key.")
+            }
+            key_arg = .Some(sub_args[i + 1].trim().clone())
+            i += 1
+        } else if (arg.starts_with("-")) {
+            return .Err("Unknown flag \"${arg}\" for `setup`. Valid flags: --provider, --model (-m), --key, --help (-h).")
+        } else {
+            return .Err("Unexpected argument \"${arg}\" for `setup`. Valid flags: --provider, --model (-m), --key, --help (-h).")
+        }
+        i += 1
+    }
+
+    let parsed = load_parsed_config_or_empty(milo_home)?
+    let has_updates = provider_arg is .Some(_) || model_arg is .Some(_) || key_arg is .Some(_)
+    if (!has_updates) {
+        let active_provider = match (parsed.provider) {
+            .Some(p) if !p.trim().is_empty() => p.trim().clone()
+            _ => "(unset)"
+        }
+        let active_model = match (parsed.model) {
+            .Some(m) if !m.trim().is_empty() => m.trim().clone()
+            _ => "(unset)"
+        }
+        let secrets = list_provider_secret_status(milo_home, parsed)
+        let key_status = if (active_provider != "(unset)" && secret_status_has(secrets, active_provider)) {
+            "configured"
+        } else {
+            "not set"
+        }
+        let chatgpt_status = match (load_chatgpt_auth_from_home(milo_home)) {
+            .Ok(state) => if (state.active is .Some(_)) { "signed in" } else { "not signed in" }
+            .Err(_) => "unavailable"
+        }
+        let google_status = match (load_google_account(milo_home, .None)) {
+            .Ok(.Some(_)) => "connected"
+            .Ok(.None) => "not connected"
+            .Err(_) => "unavailable"
+        }
+        let out = "Milo Setup Status\n"
+        out.push("  Home:     ${milo_home}\n")
+        out.push("  Provider: ${active_provider}\n")
+        out.push("  Model:    ${active_model}\n")
+        out.push("  API key:  ${key_status}\n")
+        out.push("  ChatGPT:  ${chatgpt_status}\n")
+        out.push("  Google:   ${google_status}\n")
+        if (active_provider == "(unset)" || active_model == "(unset)") {
+            out.push("\nConfigure a provider and model:\n")
+            out.push("  milo-blood setup --provider <id> --model <id> [--key <api-key>]\n")
+            out.push("List available providers with `milo-blood accounts list`.\n")
+        } else {
+            out.push("\nStart chatting with `milo-blood chat` or run a prompt with `milo-blood run \"...\"`.\n")
+        }
+        return .Ok(out)
+    }
+
+    let changes: Vec<str> = []
+    let config_dirty = false
+    let target_provider: Option<str> = match (parsed.provider) {
+        .Some(p) if !p.trim().is_empty() => .Some(p.trim().clone())
+        _ => .None
+    }
+
+    if (provider_arg is .Some(pid)) {
+        if (pid.is_empty() || has_control_or_nul(pid)) {
+            return .Err("Invalid provider id \"${pid}\".")
+        }
+        if (!cli_provider_exists(parsed, pid)) {
+            let valid = std.text.join(preset_ids(), ", ")
+            return .Err("Unknown provider \"${pid}\". Known presets: ${valid}.")
+        }
+        parsed.provider = .Some(pid.clone())
+        target_provider = .Some(pid.clone())
+        config_dirty = true
+        changes.push("provider=${pid}")
+    }
+
+    if (model_arg is .Some(mid)) {
+        if (mid.is_empty()) {
+            return .Err("Model name cannot be empty.")
+        }
+        if (has_control_or_nul(mid)) {
+            return .Err("Model name contains invalid control characters.")
+        }
+        parsed.model = .Some(mid.clone())
+        config_dirty = true
+        changes.push("model=${mid}")
+    }
+
+    if (key_arg is .Some(api_key)) {
+        if (api_key.is_empty() || has_control_or_nul(api_key)) {
+            return .Err("API key must be non-empty and cannot contain control characters.")
+        }
+        match (target_provider) {
+            .Some(pid) => {
+                save_provider_secret(milo_home, pid, api_key)?
+                changes.push("api-key saved for ${pid}")
+            }
+            .None => {
+                return .Err("Saving an API key requires a provider. Pass --provider <id> or configure one first.")
+            }
+        }
+    }
+
+    if (config_dirty) {
+        save_parsed_config(milo_home, parsed)?
+    }
+    .Ok("Updated setup: ${std.text.join(changes, ", ")}.\n")
 }
 
 // --- model ---
@@ -229,10 +397,25 @@ pub fn cli_history_command(sessions_dir: str, sub_args: [str]) -> Result<str, st
 
 // --- skills ---
 
+fn is_valid_skill_name(name: str) -> bool {
+    if (name.is_empty() || name == "." || name == ".." || has_control_or_nul(name)) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < name.len()) {
+        let b = name.byte(i)
+        if (b == '/' || b == '\\') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 pub fn cli_skills_command(milo_home: str, workspace_root: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
     let action = if (sub_args.len() == 0) { "list" } else { sub_args[0] }
     if (action.starts_with("-")) {
-        return .Err("Unknown flag \"${action}\" for `skills`. Valid actions: list, show.")
+        return .Err("Unknown flag \"${action}\" for `skills`. Valid actions: list, show, remove.")
     }
     match (action) {
         "list" => {
@@ -268,7 +451,39 @@ pub fn cli_skills_command(milo_home: str, workspace_root: str, sub_args: [str]) 
             }
             .Ok("${res.content}\n")
         }
-        _ => .Err("Unknown skills action \"${action}\". Valid actions: list, show.")
+        "remove" | "rm" => {
+            if (sub_args.len() < 2) {
+                return .Err("Missing skill name for `skills remove`. Usage: milo-blood skills remove <name>.")
+            }
+            if (sub_args.len() > 2) {
+                return .Err("Unexpected argument \"${sub_args[2]}\" for `skills remove`.")
+            }
+            let name = sub_args[1].trim()
+            if (!is_valid_skill_name(name)) {
+                return .Err("Invalid skill name \"${name}\".")
+            }
+            if (milo_home.trim().is_empty()) {
+                return .Err("Milo home directory is not configured.")
+            }
+            let target = cli_join_path(cli_join_path(milo_home, "skills"), name)
+            let exists = std.sys.Fs.exists(target) catch {
+                err => { return .Err("Could not access skill \"${name}\": ${format_fs_error(err)}.") }
+            }
+            if (!exists) {
+                return .Err("No skill \"${name}\" found in ${cli_join_path(milo_home, "skills")}.")
+            }
+            let st = std.sys.Fs.lstat(target) catch {
+                err => { return .Err("Could not inspect skill \"${name}\": ${format_fs_error(err)}.") }
+            }
+            if (st.kind != .Dir) {
+                return .Err("Skill entry \"${name}\" is not a directory.")
+            }
+            std.sys.Fs.remove_tree(target) catch {
+                err => { return .Err("Failed to remove skill \"${name}\": ${format_fs_error(err)}.") }
+            }
+            .Ok("Removed skill \"${name}\".\n")
+        }
+        _ => .Err("Unknown skills action \"${action}\". Valid actions: list, show, remove.")
     }
 }
 
@@ -599,9 +814,82 @@ pub fn cli_google_command(milo_home: str, sub_args: [str]) -> Result<str, str> n
 
 // --- projects ---
 
-fn cli_format_project_cursor(cur: std.json.Cursor) -> Option<str> {
+struct CliProjectEntry {
+    id: str
+    name: str
+    path: str
+    created_at: u64
+    icon: Option<str>
+}
+
+const CLI_MAX_PROJECTS: u64 = 50
+
+fn cli_project_basename(path: str) -> str {
+    let trimmed = strip_trailing_slashes_path(path.trim())
+    if (trimmed == "/" || trimmed.is_empty()) {
+        return trimmed
+    }
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0
+    while (i < trimmed.len()) {
+        if (trimmed.byte(i) == '/') {
+            last_slash = .Some(i)
+        }
+        i += 1
+    }
+    match (last_slash) {
+        .Some(pos) => trimmed[(pos + 1)..trimmed.len()].clone()
+        .None => trimmed.clone()
+    }
+}
+
+fn cli_slugify_project_id(name: str, now_ms: u64, existing: [CliProjectEntry]) -> str {
+    let slug = ""
+    let last_dash = false
+    let i: u64 = 0
+    while (i < name.len() && slug.len() < 32) {
+        let b = name.byte(i)
+        if ((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+            slug.push_byte(b)
+            last_dash = false
+        } else if (b >= 'A' && b <= 'Z') {
+            slug.push_byte(b + 32)
+            last_dash = false
+        } else if (!last_dash && !slug.is_empty()) {
+            slug.push("-")
+            last_dash = true
+        }
+        i += 1
+    }
+    while (slug.ends_with("-")) {
+        slug = slug[0..(slug.len() - 1)].clone()
+    }
+    if (slug.is_empty()) {
+        slug = "project"
+    }
+    let candidate = slug.clone()
+    let unique = true
+    let ei: u64 = 0
+    while (ei < existing.len()) {
+        if (existing[ei].id == candidate) {
+            unique = false
+            break
+        }
+        ei += 1
+    }
+    if (unique) {
+        return candidate
+    }
+    let suffix = now_ms % 10000
+    "${slug}-${suffix}"
+}
+
+fn cli_parse_project_entry_cursor(cur: std.json.Cursor) -> Option<CliProjectEntry> {
+    let id_opt = cur.opt_str("id") catch { std.json.Bad { .. } => { return .None } }
     let name_opt = cur.opt_str("name") catch { std.json.Bad { .. } => { return .None } }
     let path_opt = cur.opt_str("path") catch { std.json.Bad { .. } => { return .None } }
+    let icon_opt = cur.opt_str("icon") catch { std.json.Bad { .. } => { return .None } }
+    let created_opt = cur.opt_u64("createdAt") catch { std.json.Bad { .. } => { return .None } }
     let name = match (name_opt) {
         .Some(n) if !n.trim().is_empty() => n.trim().clone()
         _ => ""
@@ -613,16 +901,34 @@ fn cli_format_project_cursor(cur: std.json.Cursor) -> Option<str> {
     if (name.is_empty() && path.is_empty()) {
         return .None
     }
-    if (name.is_empty()) {
-        return .Some(path)
+    let final_name = if (name.is_empty()) { cli_project_basename(path) } else { name }
+    let id = match (id_opt) {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone()
+        _ => final_name.clone()
     }
-    if (path.is_empty()) {
-        return .Some(name)
+    let icon: Option<str> = match (icon_opt) {
+        .Some(ic) if !ic.trim().is_empty() => .Some(ic.trim().clone())
+        _ => .None
     }
-    .Some("${name}\t${path}")
+    .Some(CliProjectEntry {
+        id,
+        name: final_name,
+        path,
+        created_at: created_opt.unwrap_or(0),
+        icon,
+    })
 }
 
-fn cli_parse_projects_json(raw: str) -> Result<Vec<str>, str> {
+fn cli_load_projects(milo_home: str) -> Result<Vec<CliProjectEntry>, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Ok([])
+    }
+    let path = cli_join_path(milo_home, "projects.json")
+    let raw_opt = read_optional_regular_text(path, CLI_PROJECTS_MAX_BYTES)?
+    let raw = match (raw_opt) {
+        .Some(t) if !t.trim().is_empty() => t
+        _ => { return .Ok([]) }
+    }
     let compacted = compact_json(raw)?
     let cur = std.json.Cursor.new(compacted)
     let kind = cur.kind() catch {
@@ -641,7 +947,7 @@ fn cli_parse_projects_json(raw: str) -> Result<Vec<str>, str> {
         }
         _ => { return .Err("Invalid projects.json format.") }
     }
-    let lines: Vec<str> = []
+    let items: Vec<CliProjectEntry> = []
     loop {
         let elem = arr_cur.next_elem() catch {
             std.json.Bad { .. } => { return .Err("Invalid projects.json array.") }
@@ -649,44 +955,510 @@ fn cli_parse_projects_json(raw: str) -> Result<Vec<str>, str> {
         match (elem) {
             .None => { break }
             .Some(item) => {
-                if (cli_format_project_cursor(item) is .Some(line)) {
-                    lines.push(line)
+                if (cli_parse_project_entry_cursor(item) is .Some(entry)) {
+                    items.push(entry)
                 }
             }
         }
     }
-    .Ok(lines)
+    .Ok(items)
 }
 
-pub fn cli_projects_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+fn cli_save_projects(milo_home: str, items: [CliProjectEntry]) -> Result<(), str> needs { std.sys.Fs } {
+    let out = "["
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (i > 0) { out.push(",") }
+        let p = items[i]
+        out.push("{\"id\":${std.json.encode(p.id)},\"name\":${std.json.encode(p.name)},\"path\":${std.json.encode(p.path)},\"createdAt\":${p.created_at}")
+        if (p.icon is .Some(ic)) {
+            out.push(",\"icon\":${std.json.encode(ic)}")
+        }
+        out.push("}")
+        i += 1
+    }
+    out.push("]\n")
+    let path = cli_join_path(milo_home, "projects.json")
+    check_max_config_bytes(out, path)?
+    write_text_atomic(path, out)
+}
+
+fn cli_valid_project_icons() -> str {
+    "folder, code, terminal, branch, notes, tasks, design, camera, music, video, book, game, ideas, science, tools, rocket, chart, map, home, garden, food, coffee, health, fitness, pets, travel, explore, web, mail, security, link, archive, shop, money, business, server, data, cpu, cloud, run"
+}
+
+fn cli_is_valid_project_icon(icon: str) -> bool {
+    icon == "folder" || icon == "code" || icon == "terminal" || icon == "branch"
+        || icon == "notes" || icon == "tasks" || icon == "design" || icon == "camera"
+        || icon == "music" || icon == "video" || icon == "book" || icon == "game"
+        || icon == "ideas" || icon == "science" || icon == "tools" || icon == "rocket"
+        || icon == "chart" || icon == "map" || icon == "home" || icon == "garden"
+        || icon == "food" || icon == "coffee" || icon == "health" || icon == "fitness"
+        || icon == "pets" || icon == "travel" || icon == "explore" || icon == "web"
+        || icon == "mail" || icon == "security" || icon == "link" || icon == "archive"
+        || icon == "shop" || icon == "money" || icon == "business" || icon == "server"
+        || icon == "data" || icon == "cpu" || icon == "cloud" || icon == "run"
+}
+
+fn cli_locate_project(items: [CliProjectEntry], selector: str) -> Result<u64, str> {
+    let wanted = selector.trim()
+    let i: u64 = 0
+    while (i < items.len()) {
+        if (items[i].id == wanted) {
+            return .Ok(i)
+        }
+        i += 1
+    }
+    let normalized = strip_trailing_slashes_path(wanted)
+    i = 0
+    while (i < items.len()) {
+        if (strip_trailing_slashes_path(items[i].path) == normalized) {
+            return .Ok(i)
+        }
+        i += 1
+    }
+    let wanted_lower = ascii_lower_str(wanted)
+    let matches: Vec<u64> = []
+    i = 0
+    while (i < items.len()) {
+        if (ascii_lower_str(items[i].name) == wanted_lower) {
+            matches.push(i)
+        }
+        i += 1
+    }
+    if (matches.len() == 1) {
+        return .Ok(matches[0])
+    }
+    if (matches.len() > 1) {
+        let desc: Vec<str> = []
+        let mi: u64 = 0
+        while (mi < matches.len()) {
+            let p = items[matches[mi]]
+            desc.push("${p.id} (${p.path})")
+            mi += 1
+        }
+        return .Err("${matches.len()} projects are called ${wanted}: ${std.text.join(desc, ", ")} — use the id.")
+    }
+    if (items.len() == 0) {
+        return .Err("No project \"${wanted}\". None yet: milo-blood projects add <folder>.")
+    }
+    let known: Vec<str> = []
+    i = 0
+    while (i < items.len()) {
+        known.push("${items[i].id} — ${items[i].name}")
+        i += 1
+    }
+    .Err("No project \"${wanted}\". Known: ${std.text.join(known, ", ")}")
+}
+
+fn cli_parse_project_flags(args: [str]) -> Result<(Vec<str>, Option<str>, Option<str>), str> {
+    let positionals: Vec<str> = []
+    let name: Option<str> = .None
+    let icon: Option<str> = .None
+    let i: u64 = 0
+    while (i < args.len()) {
+        let tok = args[i]
+        if (tok == "--name") {
+            if (i + 1 >= args.len()) {
+                return .Err("--name needs a value.")
+            }
+            name = .Some(args[i + 1].trim().clone())
+            i += 1
+        } else if (tok == "--icon") {
+            if (i + 1 >= args.len()) {
+                return .Err("--icon needs a value.")
+            }
+            icon = .Some(args[i + 1].trim().clone())
+            i += 1
+        } else if (tok.starts_with("-")) {
+            return .Err("Unknown option \"${tok}\" for `projects`. Valid options: --name, --icon, --help (-h).")
+        } else {
+            positionals.push(tok.clone())
+        }
+        i += 1
+    }
+    .Ok((positionals, name, icon))
+}
+
+fn cli_slice_from(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while (i < args.len()) {
+        out.push(args[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn cli_projects_command(milo_home: str, sub_args: [str], now_ms: u64) -> Result<str, str> needs { std.sys.Fs } {
     let action = if (sub_args.len() == 0) { "list" } else { sub_args[0] }
     if (action.starts_with("-")) {
-        return .Err("Unknown flag \"${action}\" for `projects`. Valid actions: list.")
+        return .Err("Unknown flag \"${action}\" for `projects`. Valid actions: list, add, rename, move, icon, remove.")
     }
-    if (action != "list") {
-        return .Err("Unknown projects action \"${action}\". Valid actions: list.")
+    let rest = cli_slice_from(sub_args, 1)
+    match (action) {
+        "list" => {
+            if (rest.len() > 0) {
+                return .Err("Unexpected argument \"${rest[0]}\" for `projects list`.")
+            }
+            let items = cli_load_projects(milo_home)?
+            if (items.len() == 0) {
+                return .Ok("No saved projects.\n")
+            }
+            let out = ""
+            let i: u64 = 0
+            while (i < items.len()) {
+                let p = items[i]
+                if (!p.name.is_empty() && !p.path.is_empty()) {
+                    out.push("${p.name}\t${p.path}\n")
+                } else if (!p.path.is_empty()) {
+                    out.push("${p.path}\n")
+                } else {
+                    out.push("${p.name}\n")
+                }
+                i += 1
+            }
+            .Ok(out)
+        }
+        "add" => {
+            let (positionals, name_opt, icon_opt) = cli_parse_project_flags(rest.view_of())?
+            if (positionals.len() == 0) {
+                return .Err("add needs a folder: milo-blood projects add <folder> [--name <name>] [--icon <icon>].")
+            }
+            if (positionals.len() > 1) {
+                return .Err("Unexpected argument \"${positionals[1]}\" for `projects add`.")
+            }
+            let folder = strip_trailing_slashes_path(positionals[0].trim())
+            if (folder.is_empty() || !folder.starts_with("/")) {
+                return .Err("Project folder must be an absolute path: \"${positionals[0]}\".")
+            }
+            if (has_control_or_nul(folder)) {
+                return .Err("Project folder contains invalid control characters.")
+            }
+            if (icon_opt is .Some(ic)) {
+                if (!cli_is_valid_project_icon(ic)) {
+                    return .Err("Unknown project icon \"${ic}\". Valid icons: ${cli_valid_project_icons()}.")
+                }
+            }
+            let items = cli_load_projects(milo_home)?
+            if (items.len() >= CLI_MAX_PROJECTS) {
+                return .Err("Cannot add project: limit of ${CLI_MAX_PROJECTS} projects reached.")
+            }
+            let di: u64 = 0
+            while (di < items.len()) {
+                if (strip_trailing_slashes_path(items[di].path) == folder) {
+                    return .Err("Folder \"${folder}\" is already registered as \"${items[di].name}\" (${items[di].id}).")
+                }
+                di += 1
+            }
+            let final_name = match (name_opt) {
+                .Some(n) if !n.is_empty() => {
+                    if (has_control_or_nul(n)) {
+                        return .Err("Project name contains invalid control characters.")
+                    }
+                    n
+                }
+                _ => cli_project_basename(folder)
+            }
+            let id = cli_slugify_project_id(final_name, now_ms, items.view_of())
+            items.push(CliProjectEntry {
+                id: id.clone(),
+                name: final_name.clone(),
+                path: folder.clone(),
+                created_at: now_ms,
+                icon: icon_opt,
+            })
+            cli_save_projects(milo_home, items.view_of())?
+            .Ok("Added ${final_name} (${id}) at ${folder}.\n")
+        }
+        "rename" => {
+            let (positionals, name_opt, icon_opt) = cli_parse_project_flags(rest.view_of())?
+            if (icon_opt is .Some(_)) {
+                return .Err("rename does not take --icon: use milo-blood projects icon <project> <icon>.")
+            }
+            if (positionals.len() == 0) {
+                return .Err("rename needs a project: milo-blood projects rename <id|folder|name> --name <name>.")
+            }
+            if (positionals.len() > 1) {
+                return .Err("Unexpected argument \"${positionals[1]}\" for `projects rename`.")
+            }
+            let new_name = match (name_opt) {
+                .Some(n) if !n.is_empty() => n
+                _ => { return .Err("rename needs --name: milo-blood projects rename <id|folder|name> --name <name>.") }
+            }
+            if (has_control_or_nul(new_name)) {
+                return .Err("Project name contains invalid control characters.")
+            }
+            let items = cli_load_projects(milo_home)?
+            let idx = cli_locate_project(items.view_of(), positionals[0])?
+            let pid = items[idx].id.clone()
+            items[idx].name = new_name.clone()
+            cli_save_projects(milo_home, items.view_of())?
+            .Ok("Renamed ${pid} to ${new_name}.\n")
+        }
+        "move" => {
+            let (positionals, name_opt, icon_opt) = cli_parse_project_flags(rest.view_of())?
+            if (name_opt is .Some(_) || icon_opt is .Some(_)) {
+                return .Err("move takes no flags: milo-blood projects move <project> <folder>.")
+            }
+            if (positionals.len() < 2) {
+                return .Err("move needs a project and a folder: milo-blood projects move <project> <folder>.")
+            }
+            if (positionals.len() > 2) {
+                return .Err("Unexpected argument \"${positionals[2]}\" for `projects move`.")
+            }
+            let folder = strip_trailing_slashes_path(positionals[1].trim())
+            if (folder.is_empty() || !folder.starts_with("/")) {
+                return .Err("Project folder must be an absolute path: \"${positionals[1]}\".")
+            }
+            if (has_control_or_nul(folder)) {
+                return .Err("Project folder contains invalid control characters.")
+            }
+            let items = cli_load_projects(milo_home)?
+            let idx = cli_locate_project(items.view_of(), positionals[0])?
+            let pname = items[idx].name.clone()
+            let pid = items[idx].id.clone()
+            items[idx].path = folder.clone()
+            cli_save_projects(milo_home, items.view_of())?
+            .Ok("${pname} (${pid}) now works in ${folder}.\n")
+        }
+        "icon" => {
+            let (positionals, name_opt, icon_opt) = cli_parse_project_flags(rest.view_of())?
+            if (name_opt is .Some(_) || icon_opt is .Some(_)) {
+                return .Err("icon takes no flags: milo-blood projects icon <project> <icon>.")
+            }
+            if (positionals.len() < 2) {
+                return .Err("icon needs a project and a mark: milo-blood projects icon <project> <icon>. Valid icons: ${cli_valid_project_icons()}.")
+            }
+            if (positionals.len() > 2) {
+                return .Err("Unexpected argument \"${positionals[2]}\" for `projects icon`.")
+            }
+            let mark = positionals[1].trim()
+            if (!cli_is_valid_project_icon(mark)) {
+                return .Err("Unknown project icon \"${mark}\". Valid icons: ${cli_valid_project_icons()}.")
+            }
+            let items = cli_load_projects(milo_home)?
+            let idx = cli_locate_project(items.view_of(), positionals[0])?
+            let pname = items[idx].name.clone()
+            let pid = items[idx].id.clone()
+            items[idx].icon = .Some(mark.clone())
+            cli_save_projects(milo_home, items.view_of())?
+            .Ok("${pname} (${pid}) now wears ${mark}.\n")
+        }
+        "remove" | "rm" => {
+            let (positionals, name_opt, icon_opt) = cli_parse_project_flags(rest.view_of())?
+            if (name_opt is .Some(_) || icon_opt is .Some(_)) {
+                return .Err("remove takes no flags: milo-blood projects remove <project>.")
+            }
+            if (positionals.len() == 0) {
+                return .Err("remove needs a project (see milo-blood projects list).")
+            }
+            if (positionals.len() > 1) {
+                return .Err("Unexpected argument \"${positionals[1]}\" for `projects remove`.")
+            }
+            let items = cli_load_projects(milo_home)?
+            let idx = cli_locate_project(items.view_of(), positionals[0])?
+            let removed_name = items[idx].name.clone()
+            let removed_id = items[idx].id.clone()
+            let next: Vec<CliProjectEntry> = []
+            let i: u64 = 0
+            while (i < items.len()) {
+                if (i != idx) {
+                    next.push(items[i].clone())
+                }
+                i += 1
+            }
+            cli_save_projects(milo_home, next.view_of())?
+            .Ok("Removed ${removed_name} (${removed_id}). Sessions that ran there stay, without a project.\n")
+        }
+        _ => .Err("Unknown projects action \"${action}\". Valid actions: list, add, rename, move, icon, remove.")
     }
-    if (sub_args.len() > 1) {
-        return .Err("Unexpected argument \"${sub_args[1]}\" for `projects list`.")
+}
+
+// --- spotlight ---
+
+pub fn cli_spotlight_command(milo_home: str, sub_args: [str]) -> Result<str, str> needs { std.sys.Fs } {
+    if (sub_args.len() > 0) {
+        return .Err("Unknown option \"${sub_args[0]}\". Usage: milo-blood spotlight [--help].")
     }
-    if (milo_home.trim().is_empty()) {
-        return .Ok("No saved projects.\n")
+    let cfg_path = milo_config_path(milo_home)
+    let has_cfg = std.sys.Fs.exists(cfg_path) catch {
+        std.sys.IoError { .. } => false
     }
-    let path = cli_join_path(milo_home, "projects.json")
-    let raw_opt = read_optional_regular_text(path, CLI_PROJECTS_MAX_BYTES)?
-    let raw = match (raw_opt) {
-        .Some(t) if !t.trim().is_empty() => t
-        _ => { return .Ok("No saved projects.\n") }
+    if (!has_cfg) {
+        return .Err("No configuration found. Run `milo-blood setup` first to set things up.")
     }
-    let lines = cli_parse_projects_json(raw)?
-    if (lines.len() == 0) {
-        return .Ok("No saved projects.\n")
-    }
-    let out = ""
+    .Err("The `spotlight` WebSocket bridge loop requires an active `milo-blood serve` daemon and is not yet supported natively in the Blood CLI. Use `milo-blood serve` and `milo-blood web`, or run the Node CLI (`milo spotlight`).")
+}
+
+// --- import ---
+
+pub struct ImportArgs {
+    archive_path: str
+    dry_run: bool
+    yes: bool
+    backup: bool
+}
+
+pub fn parse_import_args(sub_args: [str]) -> Result<ImportArgs, str> {
+    let archive_path = ""
+    let dry_run = false
+    let yes = false
+    let backup = true
     let i: u64 = 0
-    while (i < lines.len()) {
-        out.push("${lines[i]}\n")
+    while (i < sub_args.len()) {
+        let arg = sub_args[i]
+        if (arg == "--dry-run") {
+            dry_run = true
+        } else if (arg == "--yes" || arg == "-y") {
+            yes = true
+        } else if (arg == "--no-backup") {
+            backup = false
+        } else if (arg.starts_with("-")) {
+            return .Err("Unknown option \"${arg}\". Valid options: --dry-run, --yes (-y), --no-backup, --help (-h).")
+        } else if (archive_path.is_empty()) {
+            archive_path = arg.trim().clone()
+        } else {
+            return .Err("Unexpected argument \"${arg}\". Give one archive path.")
+        }
         i += 1
+    }
+    if (archive_path.is_empty()) {
+        return .Err("Give the path to a backup archive (for example `milo-blood import milo-backup.tar.gz`).")
+    }
+    .Ok(ImportArgs {
+        archive_path,
+        dry_run,
+        yes,
+        backup,
+    })
+}
+
+pub fn is_safe_archive_entry(entry: str) -> bool {
+    let trimmed = entry.trim()
+    if (trimmed.is_empty() || trimmed.starts_with("/") || has_control_or_nul(trimmed)) {
+        return false
+    }
+    for part in trimmed.split("/") {
+        if (part == "..") {
+            return false
+        }
+    }
+    true
+}
+
+fn cli_dir_has_entries(dir: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    if (!exists) {
+        return false
+    }
+    let st = std.sys.Fs.lstat(dir) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    if (st.kind != .Dir) {
+        return true
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => { return false }
+    }
+    entries.len() > 0
+}
+
+pub fn cli_import_command(milo_home: str, sub_args: [str], now_ms: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let parsed = parse_import_args(sub_args)?
+    let exists = std.sys.Fs.exists(parsed.archive_path) catch {
+        err => { return .Err("Could not access archive \"${parsed.archive_path}\": ${format_fs_error(err)}.") }
+    }
+    if (!exists) {
+        return .Err("Archive not found: \"${parsed.archive_path}\".")
+    }
+    let st = std.sys.Fs.lstat(parsed.archive_path) catch {
+        err => { return .Err("Could not inspect archive \"${parsed.archive_path}\": ${format_fs_error(err)}.") }
+    }
+    if (st.kind == .Dir) {
+        return .Err("Archive path is a directory, not a file: \"${parsed.archive_path}\".")
+    }
+
+    let (list_code, list_out, list_err) = cli_update_run_cmd("tar", ["-tzf", parsed.archive_path.clone()], 60000)?
+    if (list_code != 0) {
+        let detail = list_err.trim()
+        let reason = if (detail.is_empty()) { "exit ${list_code}" } else { detail }
+        return .Err("Failed to read archive \"${parsed.archive_path}\": ${reason}")
+    }
+
+    let file_count: u64 = 0
+    let has_secrets = false
+    for raw_line in list_out.split("\n") {
+        let line = raw_line.trim()
+        if (line.is_empty()) {
+            continue
+        }
+        if (!is_safe_archive_entry(line)) {
+            return .Err("Refusing archive with unsafe entry path: \"${line}\".")
+        }
+        if (!line.ends_with("/")) {
+            file_count += 1
+        }
+        if (line == "auth.json" || line == "./auth.json" || line == "devices.json" || line == "./devices.json" || line == "secrets.json" || line == "./secrets.json") {
+            has_secrets = true
+        }
+    }
+
+    let target_exists = cli_dir_has_entries(milo_home)
+    if (parsed.dry_run) {
+        let target_note = if (target_exists) {
+            if (parsed.backup) { "existing install will be backed up" } else { "existing install will be replaced" }
+        } else {
+            "fresh target"
+        }
+        let secrets_note = if (has_secrets) { "yes" } else { "no (auth.json/devices.json not present)" }
+        let out = "Backup archive: ${parsed.archive_path}\n"
+        out.push("  Entries:  ${file_count} file(s)\n")
+        out.push("  Target:   ${milo_home} (${target_note})\n")
+        out.push("  Secrets:  ${secrets_note}\n")
+        out.push("\nNext: run `milo-blood import ${parsed.archive_path} --yes` to restore this backup.\n")
+        return .Ok(out)
+    }
+
+    if (target_exists && !parsed.yes) {
+        return .Err("Target directory \"${milo_home}\" already exists. Re-run with --yes to restore.")
+    }
+
+    let backup_note = ""
+    if (target_exists && parsed.backup) {
+        let backup_path = "${strip_trailing_slashes_path(milo_home)}.bak-${now_ms}"
+        let (mv_code, _mv_out, mv_err) = cli_update_run_cmd("mv", [milo_home.clone(), backup_path.clone()], 30000)?
+        if (mv_code != 0) {
+            let detail = mv_err.trim()
+            let reason = if (detail.is_empty()) { "exit ${mv_code}" } else { detail }
+            return .Err("Failed to back up existing directory to \"${backup_path}\": ${reason}")
+        }
+        backup_note = "Previous install saved at: ${backup_path}\n"
+    }
+
+    std.sys.Fs.make_dir_all(milo_home) catch {
+        err => { return .Err("Failed to create target directory \"${milo_home}\": ${format_fs_error(err)}.") }
+    }
+
+    let (ext_code, _ext_out, ext_err) = cli_update_run_cmd(
+        "tar",
+        ["-xzf", parsed.archive_path.clone(), "-C", milo_home.clone(), "--no-same-owner", "--no-same-permissions"],
+        120000,
+    )?
+    if (ext_code != 0) {
+        let detail = ext_err.trim()
+        let reason = if (detail.is_empty()) { "exit ${ext_code}" } else { detail }
+        return .Err("Failed to extract archive into \"${milo_home}\": ${reason}")
+    }
+
+    let out = "Imported Milo backup into ${milo_home}\n"
+    out.push("  Archive:  ${parsed.archive_path}\n")
+    out.push("  Restored: ${file_count} file(s)\n")
+    out.push(backup_note)
+    if (!has_secrets) {
+        out.push("Note: archive did not include secrets (auth.json, devices.json, secrets.json). Run `milo-blood setup` to add API keys.\n")
     }
     .Ok(out)
 }
@@ -762,7 +1534,7 @@ pub fn cli_completions_command(sub_args: [str]) -> Result<str, str> {
     }
     let shell = sub_args[0].trim()
     let d = "$"
-    let cmds = "chat run serve web gateway pair devices service model history skills routines mcp chatgpt accounts google projects log update completions version"
+    let cmds = "chat run serve web gateway pair devices service setup model history skills routines mcp chatgpt accounts google projects spotlight export import trim prune-memory log update completions version"
     match (shell) {
         "bash" => .Ok("""
             _milo_blood_completions() {
@@ -787,15 +1559,21 @@ pub fn cli_completions_command(sub_args: [str]) -> Result<str, str> {
                     'pair:Open a 6-digit device pairing code'
                     'devices:List paired devices'
                     'service:Manage the systemd user unit'
+                    'setup:Configure provider, model, or inspect setup status'
                     'model:Show or update the default model'
                     'history:List, show, or delete saved Sessions'
-                    'skills:List or show installed skills'
+                    'skills:List, show, or remove installed skills'
                     'routines:List, create, toggle, or delete routines'
                     'mcp:List, enable, or disable MCP servers'
                     'chatgpt:Manage ChatGPT OAuth accounts'
                     'accounts:List providers or switch active provider'
                     'google:Show connected Google account status'
-                    'projects:List saved projects'
+                    'projects:Manage saved projects'
+                    'spotlight:Run the desktop popup bridge'
+                    'export:Export a Session as Markdown or JSON'
+                    'import:Inspect or restore a backup archive'
+                    'trim:Find or delete empty Sessions'
+                    'prune-memory:Remove empty and duplicate memories'
                     'log:Show recent lines from milo.log'
                     'update:Pull latest commits and rebuild'
                     'completions:Print a shell completion script'
@@ -1186,6 +1964,7 @@ pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env,
         }
     }
     let result: Result<str, str> = match (name) {
+        "setup" => cli_setup_command(home_dir, sub_args)
         "model" => cli_model_command(home_dir, sub_args)
         "history" => match (resolve_native_sessions_dir()) {
             .Ok(sdir) => cli_history_command(sdir, sub_args)
@@ -1203,12 +1982,14 @@ pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env,
         "chatgpt" => cli_chatgpt_command(home_dir, sub_args)
         "accounts" => cli_accounts_command(home_dir, sub_args)
         "google" => cli_google_command(home_dir, sub_args)
-        "projects" => cli_projects_command(home_dir, sub_args)
+        "projects" => cli_projects_command(home_dir, sub_args, wall_now_ms())
+        "spotlight" => cli_spotlight_command(home_dir, sub_args)
         "log" => cli_log_command(home_dir, sub_args)
         "export" => match (resolve_native_sessions_dir()) {
             .Ok(sdir) => cli_export_command(sdir, sub_args)
             .Err(msg) => .Err(msg)
         }
+        "import" => cli_import_command(home_dir, sub_args, wall_now_ms())
         "devices" => cli_devices_command(home_dir, sub_args)
         "trim" => match (resolve_native_sessions_dir()) {
             .Ok(sdir) => cli_trim_command(sdir, sub_args)

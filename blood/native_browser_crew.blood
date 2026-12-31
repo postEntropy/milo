@@ -1095,6 +1095,8 @@ pub fn validate_browser_act_args(args: BrowserActArgs) -> Result<str, str> {
     if (act == "scroll") {
         if (!args.ref_id.trim().is_empty()) {
             let _ref_id = parse_browser_ref(args.ref_id)?
+        } else {
+            let _delta_y = cdp_parse_scroll_delta_y(args.value)?
         }
         return .Ok(act.clone())
     }
@@ -2643,7 +2645,8 @@ fn resolve_cdp_target(cdp_base: str, target_id: str) -> Result<CdpTarget, str> n
 }
 
 // Use the selected loopback target, never a second HTTP request to the page.
-// DOM.getOuterHTML reads the rendered document without running page scripts.
+// Binds interactive element refs to live DOM element identities in window.__miloSnapshotRefs
+// and reads the rendered HTML via DOM.getOuterHTML.
 priv fn browser_dom_reader() -> str {
     """
     const [endpoint, limit] = process.argv.slice(1)
@@ -2652,12 +2655,17 @@ priv fn browser_dom_reader() -> str {
     ws.onerror = fail
     ws.onclose = fail
     const send = (id, method, params) => ws.send(JSON.stringify({id, method, params}))
-    ws.onopen = () => send(1, 'DOM.getDocument', {depth: 0})
+    const bindRefsJs = "(() => { const els = Array.from(document.querySelectorAll('a[href],button,input,select,textarea')).filter((el) => !el.hasAttribute('hidden') && !(el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden')); const map = new Map(); const limit = Math.min(els.length, 120); for (let i = 0; i < limit; i++) { map.set('e' + (i + 1), els[i]); } window.__miloSnapshotRefs = map; return { count: limit }; })()"
+    ws.onopen = () => send(1, 'Runtime.evaluate', {expression: bindRefsJs, returnByValue: true, awaitPromise: false})
     ws.onmessage = ({data}) => {
       const {id, result, error} = JSON.parse(data)
       if (error) fail()
-      if (id === 1) send(2, 'DOM.getOuterHTML', {nodeId: result.root.nodeId})
-      if (id === 2) {
+      if (id === 1) {
+        if (result && result.exceptionDetails) fail()
+        send(2, 'DOM.getDocument', {depth: 0})
+      }
+      if (id === 2) send(3, 'DOM.getOuterHTML', {nodeId: result.root.nodeId})
+      if (id === 3) {
         const html = result.outerHTML
         if (!html || Buffer.byteLength(html) > Number(limit)) fail()
         process.stdout.write(html, () => process.exit(0))
@@ -2956,33 +2964,37 @@ pub fn cdp_runtime_evaluate_json(id: u64, expression: str, return_by_value: bool
     cdp_rpc_command_json(id, "Runtime.evaluate", "{\"expression\":${std.json.encode(expression)},\"returnByValue\":${rbv},\"awaitPromise\":false}")
 }
 
+pub fn cdp_mouse_event_params(event_type: str, x: i64, y: i64, button: str, click_count: u64) -> str {
+    "{\"type\":${std.json.encode(event_type)},\"x\":${x},\"y\":${y},\"button\":${std.json.encode(button)},\"clickCount\":${click_count}}"
+}
+
 pub fn cdp_mouse_event_json(id: u64, event_type: str, x: i64, y: i64, button: str, click_count: u64) -> str {
-    cdp_rpc_command_json(
-        id,
-        "Input.dispatchMouseEvent",
-        "{\"type\":${std.json.encode(event_type)},\"x\":${x},\"y\":${y},\"button\":${std.json.encode(button)},\"clickCount\":${click_count}}",
-    )
+    cdp_rpc_command_json(id, "Input.dispatchMouseEvent", cdp_mouse_event_params(event_type, x, y, button, click_count))
+}
+
+pub fn cdp_wheel_event_params(x: i64, y: i64, delta_x: i64, delta_y: i64) -> str {
+    "{\"type\":\"mouseWheel\",\"x\":${x},\"y\":${y},\"deltaX\":${delta_x},\"deltaY\":${delta_y}}"
 }
 
 pub fn cdp_wheel_event_json(id: u64, x: i64, y: i64, delta_x: i64, delta_y: i64) -> str {
-    cdp_rpc_command_json(
-        id,
-        "Input.dispatchMouseEvent",
-        "{\"type\":\"mouseWheel\",\"x\":${x},\"y\":${y},\"deltaX\":${delta_x},\"deltaY\":${delta_y}}",
-    )
+    cdp_rpc_command_json(id, "Input.dispatchMouseEvent", cdp_wheel_event_params(x, y, delta_x, delta_y))
 }
 
 pub fn cdp_insert_text_json(id: u64, text: str) -> str {
     cdp_rpc_command_json(id, "Input.insertText", "{\"text\":${std.json.encode(text)}}")
 }
 
-pub fn cdp_key_event_json(id: u64, event_type: str, stroke: CdpKeyStroke) -> str {
+pub fn cdp_key_event_params(event_type: str, stroke: CdpKeyStroke) -> str {
     let params = "{\"type\":${std.json.encode(event_type)},\"key\":${std.json.encode(stroke.key)},\"code\":${std.json.encode(stroke.code)},\"windowsVirtualKeyCode\":${stroke.key_code},\"nativeVirtualKeyCode\":${stroke.key_code},\"modifiers\":${stroke.modifiers}"
     if (event_type == "keyDown" && !stroke.text.is_empty() && stroke.modifiers == 0) {
         params.push(",\"text\":${std.json.encode(stroke.text)}")
     }
     params.push("}")
-    cdp_rpc_command_json(id, "Input.dispatchKeyEvent", params)
+    params
+}
+
+pub fn cdp_key_event_json(id: u64, event_type: str, stroke: CdpKeyStroke) -> str {
+    cdp_rpc_command_json(id, "Input.dispatchKeyEvent", cdp_key_event_params(event_type, stroke))
 }
 
 fn cdp_connect_ws_socket(url: CdpWsUrl, timeout_ms: u64) -> Result<std.os.Fd, str> needs { std.sys.Net } {
@@ -3157,7 +3169,7 @@ pub fn cdp_ws_recv_text(mut client: CdpWsClient, timeout_ms: u64) -> Result<str,
                         client.closed = true
                         return .Err("Unexpected WebSocket continuation frame.")
                     }
-                    if (frag_payload.len() + frame.payload.len() > WS_MAX_FRAME_BYTES) {
+                    if (frame.payload.len() > WS_MAX_FRAME_BYTES - frag_payload.len()) {
                         client.closed = true
                         return .Err("CDP WebSocket message exceeds maximum size.")
                     }
@@ -3167,27 +3179,44 @@ pub fn cdp_ws_recv_text(mut client: CdpWsClient, timeout_ms: u64) -> Result<str,
                         i += 1
                     }
                     if (frame.fin) {
+                        frag_active = false
                         if (frag_opcode != WS_OP_TEXT) {
+                            client.closed = true
                             return .Err("Unexpected non-text CDP WebSocket message.")
                         }
                         let txt = std.text.from_utf8(frag_payload) catch {
-                            std.Malformed { .. } => { return .Err("CDP WebSocket text frame is not valid UTF-8.") }
+                            std.Malformed { .. } => {
+                                client.closed = true
+                                return .Err("CDP WebSocket text frame is not valid UTF-8.")
+                            }
                         }
                         return .Ok(txt)
                     }
                     continue
                 }
+                if (frag_active) {
+                    client.closed = true
+                    return .Err("Unexpected data frame during fragmented CDP WebSocket message.")
+                }
                 if (!frame.fin) {
+                    if (frame.opcode != WS_OP_TEXT) {
+                        client.closed = true
+                        return .Err("Unexpected non-text CDP WebSocket frame (opcode ${frame.opcode}).")
+                    }
                     frag_active = true
                     frag_opcode = frame.opcode
                     frag_payload = frame.payload
                     continue
                 }
                 if (frame.opcode != WS_OP_TEXT) {
+                    client.closed = true
                     return .Err("Unexpected non-text CDP WebSocket frame (opcode ${frame.opcode}).")
                 }
                 let txt = std.text.from_utf8(frame.payload) catch {
-                    std.Malformed { .. } => { return .Err("CDP WebSocket text frame is not valid UTF-8.") }
+                    std.Malformed { .. } => {
+                        client.closed = true
+                        return .Err("CDP WebSocket text frame is not valid UTF-8.")
+                    }
                 }
                 return .Ok(txt)
             }
@@ -3237,6 +3266,48 @@ pub fn cdp_ws_recv_text(mut client: CdpWsClient, timeout_ms: u64) -> Result<str,
     }
 }
 
+pub fn cdp_parse_rpc_response(msg: str, expected_id: u64) -> Result<Option<str>, str> {
+    let compacted = match (compact_json(msg.trim())) {
+        .Ok(c) => c
+        .Err(_) => { return .Ok(.None) }
+    }
+    let cursor = std.json.Cursor.new(compacted)
+    let msg_id_opt = cursor.opt_u64("id") catch {
+        std.json.Bad { .. } => { return .Ok(.None) }
+    }
+    let msg_id = match (msg_id_opt) {
+        .Some(v) => v
+        .None => { return .Ok(.None) }
+    }
+    if (msg_id != expected_id) {
+        return .Ok(.None)
+    }
+    let err_opt = cursor.opt_field("error") catch {
+        std.json.Bad { .. } => { return .Err("Invalid CDP error field in response.") }
+    }
+    if (err_opt is .Some(err_ref)) {
+        let err_cur = err_ref
+        let code = (err_cur.opt_i64("code") catch { std.json.Bad { .. } => .None }).unwrap_or(-1)
+        let message = (err_cur.opt_str("message") catch { std.json.Bad { .. } => .None }).unwrap_or("unknown CDP error")
+        return .Err("CDP error (${code}): ${message}")
+    }
+    let res_opt = cursor.opt_field("result") catch {
+        std.json.Bad { .. } => { return .Err("Invalid CDP result field in response.") }
+    }
+    match (res_opt) {
+        .Some(r) => {
+            let raw = r.raw() catch {
+                std.json.Bad { .. } => { return .Err("Failed to read CDP result payload.") }
+            }
+            let raw_text = std.text.from_utf8_slice(raw) catch {
+                std.Malformed { .. } => { return .Err("CDP result payload is not valid UTF-8.") }
+            }
+            .Ok(.Some(raw_text))
+        }
+        .None => .Err("CDP response is missing required \"result\" field.")
+    }
+}
+
 pub fn cdp_ws_call(mut client: CdpWsClient, method: str, params_json: str, timeout_ms: u64) -> Result<str, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let id = client.next_id
     client.next_id += 1
@@ -3251,46 +3322,9 @@ pub fn cdp_ws_call(mut client: CdpWsClient, method: str, params_json: str, timeo
         }
         let rem_ms = remaining_ms_ceil(cur, deadline_ns)
         let msg = cdp_ws_recv_text(mut client, rem_ms)?
-        let compacted = match (compact_json(msg.trim())) {
-            .Ok(c) => c
-            .Err(_) => { continue }
-        }
-        let cursor = std.json.Cursor.new(compacted)
-        let msg_id_opt = cursor.opt_u64("id") catch {
-            std.json.Bad { .. } => { continue }
-        }
-        let msg_id = match (msg_id_opt) {
-            .Some(v) => v
+        match (cdp_parse_rpc_response(msg, id)?) {
+            .Some(raw_result) => { return .Ok(raw_result) }
             .None => { continue }
-        }
-        if (msg_id != id) {
-            continue
-        }
-        let err_opt = cursor.opt_field("error") catch {
-            std.json.Bad { .. } => .None
-        }
-        if (err_opt is .Some(err_ref)) {
-            let err_cur = err_ref
-            let code = (err_cur.opt_i64("code") catch { std.json.Bad { .. } => .None }).unwrap_or(-1)
-            let message = (err_cur.opt_str("message") catch { std.json.Bad { .. } => .None }).unwrap_or("unknown CDP error")
-            return .Err("CDP error (${code}): ${message}")
-        }
-        let res_opt = cursor.opt_field("result") catch {
-            std.json.Bad { .. } => .None
-        }
-        match (res_opt) {
-            .Some(r) => {
-                let raw = r.raw() catch {
-                    std.json.Bad { .. } => { return .Ok("{}") }
-                }
-                let raw_text = std.text.from_utf8_slice(raw) catch {
-                    std.Malformed { .. } => { return .Ok("{}") }
-                }
-                return .Ok(raw_text)
-            }
-            .None => {
-                return .Ok("{}")
-            }
         }
     }
 }
@@ -3308,60 +3342,74 @@ fn cdp_eval_json_value(mut client: CdpWsClient, expression: str, timeout_ms: u64
     let params = "{\"expression\":${std.json.encode(expression)},\"returnByValue\":true,\"awaitPromise\":false}"
     let res_raw = cdp_ws_call(mut client, "Runtime.evaluate", params, timeout_ms)?
     let cur = std.json.Cursor.new(res_raw)
-    let ex_opt = cur.opt_field("exceptionDetails") catch { std.json.Bad { .. } => .None }
+    let ex_opt = cur.opt_field("exceptionDetails") catch {
+        std.json.Bad { .. } => { return .Err("Invalid Runtime.evaluate exceptionDetails payload.") }
+    }
     if (ex_opt is .Some(ex_ref)) {
         let ex_cur = ex_ref
         let ex_text = (ex_cur.opt_str("text") catch { std.json.Bad { .. } => .None }).unwrap_or("Runtime evaluation failed.")
         return .Err(ex_text)
     }
-    let val_opt = cur.opt_field("result") catch { std.json.Bad { .. } => .None }
+    let val_opt = cur.opt_field("result") catch {
+        std.json.Bad { .. } => { return .Err("Invalid Runtime.evaluate result payload.") }
+    }
     match (val_opt) {
         .Some(r_ref) => {
             let r_cur = r_ref
-            match (r_cur.opt_field("value") catch { std.json.Bad { .. } => .None }) {
+            match (r_cur.opt_field("value") catch {
+                std.json.Bad { .. } => { return .Err("Invalid Runtime.evaluate value payload.") }
+            }) {
                 .Some(v) => {
                     let raw = v.raw() catch {
-                        std.json.Bad { .. } => { return .Ok("null") }
+                        std.json.Bad { .. } => { return .Err("Failed to read Runtime.evaluate value payload.") }
                     }
                     let raw_text = std.text.from_utf8_slice(raw) catch {
-                        std.Malformed { .. } => { return .Ok("null") }
+                        std.Malformed { .. } => { return .Err("Runtime.evaluate value payload is not valid UTF-8.") }
                     }
                     .Ok(raw_text)
                 }
                 .None => .Ok("null")
             }
         }
-        .None => .Ok("null")
+        .None => .Err("Runtime.evaluate response is missing \"result\" field.")
     }
 }
 
-fn cdp_resolve_ref_js(ref_num: u64) -> str {
-    "(() => { const els = Array.from(document.querySelectorAll('a[href],button,input,select,textarea')).filter((el) => !el.hasAttribute('hidden') && !(el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden')); const idx = ${ref_num} - 1; if (idx < 0 || idx >= els.length) return JSON.stringify({found:false,count:els.length}); const el = els[idx]; el.scrollIntoView({block:'center',inline:'center',behavior:'instant'}); const r = el.getBoundingClientRect(); const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'); const name = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.innerText || el.value || '').trim().slice(0,80); return JSON.stringify({found:true,tag:el.tagName.toLowerCase(),disabled,name,x:Math.round(r.left + r.width / 2),y:Math.round(r.top + r.height / 2),w:Math.round(r.width),h:Math.round(r.height),count:els.length}); })()"
+fn cdp_resolve_ref_js(ref_id: str) -> str {
+    "(() => { const refId = ${std.json.encode(ref_id)}; const map = window.__miloSnapshotRefs; if (!(map instanceof Map)) return {found:false,stale:true,error:'No snapshot ref map found on the live page. Run browser_snapshot again to bind refs.'}; const el = map.get(refId); if (!el || !el.isConnected) return {found:false,stale:true,count:map.size,error:'Element ref was removed or invalidated since the last snapshot. Run browser_snapshot again to refresh refs.'}; el.scrollIntoView({block:'center',inline:'center',behavior:'instant'}); const r = el.getBoundingClientRect(); const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'); const tag = el.tagName.toLowerCase(); const inputType = (el.getAttribute('type') || '').toLowerCase(); const ac = (el.getAttribute('autocomplete') || '').toLowerCase(); const hint = ((el.getAttribute('name') || '') + ' ' + (el.getAttribute('id') || '')).toLowerCase(); const sensitive = inputType === 'password' || ac.includes('cc-') || ac.includes('new-password') || ac.includes('current-password') || ac.includes('one-time-code') || hint.includes('password') || hint.includes('passwd') || hint.includes('otp') || hint.includes('totp') || hint.includes('cvv') || hint.includes('cvc') || hint.includes('cardnumber') || hint.includes('card-number') || hint.includes('secret'); const isButtonInput = tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset'); const rawName = el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.innerText || (isButtonInput && !sensitive ? (el.value || '') : '') || el.getAttribute('name') || el.getAttribute('id') || ''; const name = rawName.trim().slice(0,80); return {found:true,tag,disabled,sensitive,name,x:Math.round(r.left + r.width / 2),y:Math.round(r.top + r.height / 2),w:Math.round(r.width),h:Math.round(r.height),count:map.size}; })()"
 }
 
-fn cdp_focus_ref_js(ref_num: u64) -> str {
-    "(() => { const els = Array.from(document.querySelectorAll('a[href],button,input,select,textarea')).filter((el) => !el.hasAttribute('hidden') && !(el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden')); const el = els[${ref_num} - 1]; if (!el) return false; el.focus(); return true; })()"
+fn cdp_focus_ref_js(ref_id: str) -> str {
+    "(() => { const refId = ${std.json.encode(ref_id)}; const map = window.__miloSnapshotRefs; if (!(map instanceof Map)) return {ok:false,error:'No snapshot ref map found on the live page. Run browser_snapshot again to bind refs.'}; const el = map.get(refId); if (!el || !el.isConnected) return {ok:false,error:'Element ref was removed or invalidated since the last snapshot. Run browser_snapshot again to refresh refs.'}; if (el.disabled || el.getAttribute('aria-disabled') === 'true') return {ok:false,error:'Element is disabled.'}; el.focus(); if (document.activeElement !== el) return {ok:false,error:'Element did not accept focus.'}; return {ok:true}; })()"
 }
 
-fn cdp_select_ref_js(ref_num: u64, want_value: str) -> str {
-    "(() => { const want = ${std.json.encode(want_value)}; const els = Array.from(document.querySelectorAll('a[href],button,input,select,textarea')).filter((el) => !el.hasAttribute('hidden') && !(el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'hidden')); const el = els[${ref_num} - 1]; if (!el) return JSON.stringify({ok:false,error:'Element ref not found.'}); if (el.tagName.toLowerCase() !== 'select') return JSON.stringify({ok:false,error:'Element is not a <select>.'}); const opt = Array.from(el.options).find((o) => o.value === want || (o.textContent || '').trim() === want); if (!opt) return JSON.stringify({ok:false,error:'Option not found: ' + want}); el.value = opt.value; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return JSON.stringify({ok:true,value:opt.value}); })()"
+fn cdp_select_ref_js(ref_id: str, want_value: str) -> str {
+    "(() => { const refId = ${std.json.encode(ref_id)}; const want = ${std.json.encode(want_value)}; const map = window.__miloSnapshotRefs; if (!(map instanceof Map)) return {ok:false,error:'No snapshot ref map found on the live page. Run browser_snapshot again to bind refs.'}; const el = map.get(refId); if (!el || !el.isConnected) return {ok:false,error:'Element ref was removed or invalidated since the last snapshot. Run browser_snapshot again to refresh refs.'}; if (el.tagName.toLowerCase() !== 'select') return {ok:false,error:'Element is not a <select>.'}; const opt = Array.from(el.options).find((o) => o.value === want || (o.textContent || '').trim() === want); if (!opt) return {ok:false,error:'Option not found: ' + want}; el.value = opt.value; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return {ok:true,value:opt.value}; })()"
 }
 
-fn cdp_parse_ref_num(ref_id: str) -> Result<u64, str> {
+pub fn cdp_parse_ref_num(ref_id: str) -> Result<u64, str> {
     let clean = parse_browser_ref(ref_id)?
+    let max_ref = BROWSER_SNAPSHOT_MAX_ELEMENTS
     let num: u64 = 0
     let i: u64 = 1
     while (i < clean.len()) {
-        num = num * 10 + (clean.byte(i) - '0').to_u64()
+        let digit = (clean.byte(i) - '0').to_u64()
+        if (num > (max_ref - digit) / 10) {
+            return .Err("Element ref \"${clean}\" exceeds maximum supported index (${max_ref}).")
+        }
+        num = num * 10 + digit
         i += 1
+    }
+    if (num == 0 || num > max_ref) {
+        return .Err("Element ref \"${clean}\" exceeds maximum supported index (${max_ref}).")
     }
     .Ok(num)
 }
 
-fn cdp_parse_scroll_delta_y(raw: str) -> i64 {
+pub fn cdp_parse_scroll_delta_y(raw: str) -> Result<i64, str> {
     let s = raw.trim()
     if (s.is_empty()) {
-        return 400
+        return .Ok(400)
     }
     let neg = false
     let start: u64 = 0
@@ -3372,48 +3420,108 @@ fn cdp_parse_scroll_delta_y(raw: str) -> i64 {
         start = 1
     }
     if (start >= s.len()) {
-        return 400
+        return .Err("Invalid scroll delta \"${s}\". Expected a signed integer like 400 or -400.")
     }
     let val: i64 = 0
     let i = start
     while (i < s.len()) {
         let b = s.byte(i)
         if (b < '0' || b > '9') {
-            return 400
+            return .Err("Invalid scroll delta \"${s}\". Expected a signed integer like 400 or -400.")
         }
-        val = val * 10 + (b - '0').to_i64()
-        if (val > 20000) {
+        let digit = (b - '0').to_i64()
+        if (val > (20000 - digit) / 10) {
             val = 20000
-            break
+        } else {
+            val = val * 10 + digit
         }
         i += 1
     }
-    if (neg) { -val } else { val }
+    .Ok(if (neg) { -val } else { val })
 }
 
-fn cdp_resolve_live_ref(mut client: CdpWsClient, ref_id: str, timeout_ms: u64) -> Result<(u64, i64, i64, str, bool), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
-    let ref_num = cdp_parse_ref_num(ref_id)?
-    let raw_val = cdp_eval_json_value(mut client, cdp_resolve_ref_js(ref_num), timeout_ms)?
-    let cur = std.json.Cursor.new(raw_val)
-    let inner = match (cur.opt_str("") catch { std.json.Bad { .. } => .None }) {
-        .Some(s) => s
-        .None => raw_val
-    }
-    let info_raw = match (compact_json(inner.trim())) {
+pub fn cdp_parse_resolved_ref_json(raw_val: str, ref_id: str) -> Result<(str, i64, i64, str, bool, bool), str> {
+    let info_raw = match (compact_json(raw_val.trim())) {
         .Ok(c) => c
         .Err(_) => { return .Err("Unexpected DOM ref response for \"${ref_id}\".") }
     }
     let info = std.json.Cursor.new(info_raw)
+    let kind = info.kind() catch {
+        std.json.Bad { .. } => { return .Err("Unexpected DOM ref response for \"${ref_id}\".") }
+    }
+    if (!(kind is .Object)) {
+        return .Err("Unexpected DOM ref response for \"${ref_id}\".")
+    }
     let found = (info.opt_bool("found") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
     let count = (info.opt_u64("count") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
     if (!found) {
+        let err_msg = (info.opt_str("error") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+        if (!err_msg.is_empty()) {
+            return .Err(err_msg)
+        }
         return .Err("Element ref \"${ref_id}\" was not found on the live page (${count} interactive elements). Run browser_snapshot again to refresh refs.")
     }
     let x = (info.opt_i64("x") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
     let y = (info.opt_i64("y") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
     let name = (info.opt_str("name") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     let disabled = (info.opt_bool("disabled") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
-    .Ok((ref_num, x, y, name, disabled))
+    let sensitive = (info.opt_bool("sensitive") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+    .Ok((ref_id.clone(), x, y, name, disabled, sensitive))
+}
+
+pub fn cdp_parse_focus_result_json(raw_val: str) -> Result<(), str> {
+    let res_json = match (compact_json(raw_val.trim())) {
+        .Ok(c) => c
+        .Err(_) => { return .Err("Unexpected focus response from CDP.") }
+    }
+    let res_cur = std.json.Cursor.new(res_json)
+    let kind = res_cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Unexpected focus response from CDP.") }
+    }
+    if (!(kind is .Object)) {
+        return .Err("Unexpected focus response from CDP.")
+    }
+    let ok = (res_cur.opt_bool("ok") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+    if (ok) {
+        .Ok(())
+    } else {
+        let err_msg = (res_cur.opt_str("error") catch { std.json.Bad { .. } => .None }).unwrap_or("Element did not accept focus.")
+        .Err(err_msg)
+    }
+}
+
+pub fn cdp_parse_select_result_json(raw_val: str, fallback_value: str) -> Result<str, str> {
+    let res_json = match (compact_json(raw_val.trim())) {
+        .Ok(c) => c
+        .Err(_) => { return .Err("Unexpected select response from CDP.") }
+    }
+    let res_cur = std.json.Cursor.new(res_json)
+    let kind = res_cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Unexpected select response from CDP.") }
+    }
+    if (!(kind is .Object)) {
+        return .Err("Unexpected select response from CDP.")
+    }
+    let ok = (res_cur.opt_bool("ok") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+    if (ok) {
+        let chosen = (res_cur.opt_str("value") catch { std.json.Bad { .. } => .None }).unwrap_or(fallback_value.clone())
+        .Ok(chosen)
+    } else {
+        let err_msg = (res_cur.opt_str("error") catch { std.json.Bad { .. } => .None }).unwrap_or("Option selection failed.")
+        .Err(err_msg)
+    }
+}
+
+fn cdp_resolve_live_ref(mut client: CdpWsClient, ref_id: str, timeout_ms: u64) -> Result<(str, i64, i64, str, bool, bool), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let clean_ref = parse_browser_ref(ref_id)?
+    let _ref_num = cdp_parse_ref_num(clean_ref)?
+    let raw_val = cdp_eval_json_value(mut client, cdp_resolve_ref_js(clean_ref), timeout_ms)?
+    cdp_parse_resolved_ref_json(raw_val, clean_ref)
+}
+
+fn cdp_focus_live_ref(mut client: CdpWsClient, ref_id: str, timeout_ms: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let raw_val = cdp_eval_json_value(mut client, cdp_focus_ref_js(ref_id), timeout_ms)?
+    cdp_parse_focus_result_json(raw_val)
 }
 
 fn cdp_exec_dom_action(cdp_base: str, act: str, args: BrowserActArgs) -> ToolExecutionResult needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
@@ -3434,23 +3542,18 @@ fn cdp_exec_dom_action(cdp_base: str, act: str, args: BrowserActArgs) -> ToolExe
     let result: ToolExecutionResult = if (act == "click") {
         match (cdp_resolve_live_ref(mut client, args.ref_id, timeout_ms)) {
             .Err(err) => ToolExecutionResult { content: err, is_error: true }
-            .Ok((_, x, y, name, disabled)) => {
+            .Ok((clean_ref, x, y, name, disabled, _sensitive)) => {
                 if (disabled) {
-                    ToolExecutionResult { content: "Cannot click disabled element ${args.ref_id} (\"${name}\").", is_error: true }
+                    ToolExecutionResult { content: "Cannot click disabled element ${clean_ref} (\"${name}\").", is_error: true }
                 } else {
-                    let down_id = client.next_id
-                    client.next_id += 1
-                    let down_res = cdp_ws_send_text(mut client, cdp_mouse_event_json(down_id, "mousePressed", x, y, "left", 1))
-                    let up_id = client.next_id
-                    client.next_id += 1
-                    let up_res = if (down_res is .Ok(())) {
-                        cdp_ws_send_text(mut client, cdp_mouse_event_json(up_id, "mouseReleased", x, y, "left", 1))
-                    } else {
-                        down_res
+                    let down_res = cdp_ws_call(mut client, "Input.dispatchMouseEvent", cdp_mouse_event_params("mousePressed", x, y, "left", 1), timeout_ms)
+                    let up_res: Result<str, str> = match (down_res) {
+                        .Ok(_) => cdp_ws_call(mut client, "Input.dispatchMouseEvent", cdp_mouse_event_params("mouseReleased", x, y, "left", 1), timeout_ms)
+                        .Err(err) => .Err(err)
                     }
                     match (up_res) {
-                        .Ok(()) => ToolExecutionResult { content: "Clicked ${args.ref_id} (\"${name}\") on target ${target.id} at (${x}, ${y}).", is_error: false }
-                        .Err(err) => ToolExecutionResult { content: "Click failed on ${args.ref_id}: ${err}", is_error: true }
+                        .Ok(_) => ToolExecutionResult { content: "Clicked ${clean_ref} (\"${name}\") on target ${target.id} at (${x}, ${y}).", is_error: false }
+                        .Err(err) => ToolExecutionResult { content: "Click failed on ${clean_ref}: ${err}", is_error: true }
                     }
                 }
             }
@@ -3458,33 +3561,39 @@ fn cdp_exec_dom_action(cdp_base: str, act: str, args: BrowserActArgs) -> ToolExe
     } else if (act == "hover") {
         match (cdp_resolve_live_ref(mut client, args.ref_id, timeout_ms)) {
             .Err(err) => ToolExecutionResult { content: err, is_error: true }
-            .Ok((_, x, y, name, _)) => {
-                let id = client.next_id
-                client.next_id += 1
-                match (cdp_ws_send_text(mut client, cdp_mouse_event_json(id, "mouseMoved", x, y, "none", 0))) {
-                    .Ok(()) => ToolExecutionResult { content: "Hovered ${args.ref_id} (\"${name}\") on target ${target.id} at (${x}, ${y}).", is_error: false }
-                    .Err(err) => ToolExecutionResult { content: "Hover failed on ${args.ref_id}: ${err}", is_error: true }
+            .Ok((clean_ref, x, y, name, _, _)) => {
+                match (cdp_ws_call(mut client, "Input.dispatchMouseEvent", cdp_mouse_event_params("mouseMoved", x, y, "none", 0), timeout_ms)) {
+                    .Ok(_) => ToolExecutionResult { content: "Hovered ${clean_ref} (\"${name}\") on target ${target.id} at (${x}, ${y}).", is_error: false }
+                    .Err(err) => ToolExecutionResult { content: "Hover failed on ${clean_ref}: ${err}", is_error: true }
                 }
             }
         }
     } else if (act == "type") {
         match (cdp_resolve_live_ref(mut client, args.ref_id, timeout_ms)) {
             .Err(err) => ToolExecutionResult { content: err, is_error: true }
-            .Ok((ref_num, x, y, name, disabled)) => {
+            .Ok((clean_ref, x, y, name, disabled, _sensitive)) => {
                 if (disabled) {
-                    ToolExecutionResult { content: "Cannot type into disabled element ${args.ref_id} (\"${name}\").", is_error: true }
+                    ToolExecutionResult { content: "Cannot type into disabled element ${clean_ref} (\"${name}\").", is_error: true }
                 } else {
-                    let down_id = client.next_id
-                    client.next_id += 1
-                    let _ = cdp_ws_send_text(mut client, cdp_mouse_event_json(down_id, "mousePressed", x, y, "left", 1))
-                    let up_id = client.next_id
-                    client.next_id += 1
-                    let _ = cdp_ws_send_text(mut client, cdp_mouse_event_json(up_id, "mouseReleased", x, y, "left", 1))
-                    let _ = cdp_eval_json_value(mut client, cdp_focus_ref_js(ref_num), timeout_ms)
-                    let text_params = "{\"text\":${std.json.encode(args.value)}}"
-                    match (cdp_ws_call(mut client, "Input.insertText", text_params, timeout_ms)) {
-                        .Ok(_) => ToolExecutionResult { content: "Typed into ${args.ref_id} (\"${name}\") on target ${target.id}.", is_error: false }
-                        .Err(err) => ToolExecutionResult { content: "Type failed on ${args.ref_id}: ${err}", is_error: true }
+                    let down_res = cdp_ws_call(mut client, "Input.dispatchMouseEvent", cdp_mouse_event_params("mousePressed", x, y, "left", 1), timeout_ms)
+                    let up_res: Result<str, str> = match (down_res) {
+                        .Ok(_) => cdp_ws_call(mut client, "Input.dispatchMouseEvent", cdp_mouse_event_params("mouseReleased", x, y, "left", 1), timeout_ms)
+                        .Err(err) => .Err(err)
+                    }
+                    match (up_res) {
+                        .Err(err) => ToolExecutionResult { content: "Type failed on ${clean_ref}: ${err}", is_error: true }
+                        .Ok(_) => {
+                            match (cdp_focus_live_ref(mut client, clean_ref, timeout_ms)) {
+                                .Err(err) => ToolExecutionResult { content: "Type failed on ${clean_ref}: ${err}", is_error: true }
+                                .Ok(()) => {
+                                    let text_params = "{\"text\":${std.json.encode(args.value)}}"
+                                    match (cdp_ws_call(mut client, "Input.insertText", text_params, timeout_ms)) {
+                                        .Ok(_) => ToolExecutionResult { content: "Typed into ${clean_ref} (\"${name}\") on target ${target.id}.", is_error: false }
+                                        .Err(err) => ToolExecutionResult { content: "Type failed on ${clean_ref}: ${err}", is_error: true }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3492,27 +3601,19 @@ fn cdp_exec_dom_action(cdp_base: str, act: str, args: BrowserActArgs) -> ToolExe
     } else if (act == "select") {
         match (cdp_resolve_live_ref(mut client, args.ref_id, timeout_ms)) {
             .Err(err) => ToolExecutionResult { content: err, is_error: true }
-            .Ok((ref_num, _, _, name, disabled)) => {
+            .Ok((clean_ref, _, _, name, disabled, sensitive)) => {
                 if (disabled) {
-                    ToolExecutionResult { content: "Cannot select on disabled element ${args.ref_id} (\"${name}\").", is_error: true }
+                    ToolExecutionResult { content: "Cannot select on disabled element ${clean_ref} (\"${name}\").", is_error: true }
                 } else {
-                    match (cdp_eval_json_value(mut client, cdp_select_ref_js(ref_num, args.value), timeout_ms)) {
-                        .Err(err) => ToolExecutionResult { content: "Select failed on ${args.ref_id}: ${err}", is_error: true }
+                    match (cdp_eval_json_value(mut client, cdp_select_ref_js(clean_ref, args.value), timeout_ms)) {
+                        .Err(err) => ToolExecutionResult { content: "Select failed on ${clean_ref}: ${err}", is_error: true }
                         .Ok(raw_val) => {
-                            let cur = std.json.Cursor.new(raw_val)
-                            let inner = (cur.opt_str("") catch { std.json.Bad { .. } => .None }).unwrap_or(raw_val)
-                            let res_json = match (compact_json(inner.trim())) {
-                                .Ok(c) => c
-                                .Err(_) => "{}".clone()
-                            }
-                            let res_cur = std.json.Cursor.new(res_json)
-                            let ok = (res_cur.opt_bool("ok") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
-                            if (ok) {
-                                let chosen = (res_cur.opt_str("value") catch { std.json.Bad { .. } => .None }).unwrap_or(args.value.clone())
-                                ToolExecutionResult { content: "Selected \"${chosen}\" on ${args.ref_id} (\"${name}\") on target ${target.id}.", is_error: false }
-                            } else {
-                                let err_msg = (res_cur.opt_str("error") catch { std.json.Bad { .. } => .None }).unwrap_or("Option selection failed.")
-                                ToolExecutionResult { content: err_msg, is_error: true }
+                            match (cdp_parse_select_result_json(raw_val, args.value.clone())) {
+                                .Ok(chosen) => {
+                                    let shown = if (sensitive) { "[redacted]" } else { chosen }
+                                    ToolExecutionResult { content: "Selected \"${shown}\" on ${clean_ref} (\"${name}\") on target ${target.id}.", is_error: false }
+                                }
+                                .Err(err_msg) => ToolExecutionResult { content: err_msg, is_error: true }
                             }
                         }
                     }
@@ -3528,12 +3629,18 @@ fn cdp_exec_dom_action(cdp_base: str, act: str, args: BrowserActArgs) -> ToolExe
                     ok_focus = false
                     focus_err = err
                 }
-                .Ok((ref_num, _, _, _, disabled)) => {
+                .Ok((clean_ref, _, _, _, disabled, _)) => {
                     if (disabled) {
                         ok_focus = false
-                        focus_err = "Cannot press key on disabled element ${args.ref_id}."
+                        focus_err = "Cannot press key on disabled element ${clean_ref}."
                     } else {
-                        let _ = cdp_eval_json_value(mut client, cdp_focus_ref_js(ref_num), timeout_ms)
+                        match (cdp_focus_live_ref(mut client, clean_ref, timeout_ms)) {
+                            .Ok(()) => {}
+                            .Err(err) => {
+                                ok_focus = false
+                                focus_err = "Failed to focus ${clean_ref}: ${err}"
+                            }
+                        }
                     }
                 }
             }
@@ -3542,18 +3649,13 @@ fn cdp_exec_dom_action(cdp_base: str, act: str, args: BrowserActArgs) -> ToolExe
             ToolExecutionResult { content: focus_err, is_error: true }
         } else {
             let stroke = cdp_key_stroke(args.value.trim(), 0)
-            let down_id = client.next_id
-            client.next_id += 1
-            let down_res = cdp_ws_send_text(mut client, cdp_key_event_json(down_id, "keyDown", stroke.clone()))
-            let up_id = client.next_id
-            client.next_id += 1
-            let up_res = if (down_res is .Ok(())) {
-                cdp_ws_send_text(mut client, cdp_key_event_json(up_id, "keyUp", stroke))
-            } else {
-                down_res
+            let down_res = cdp_ws_call(mut client, "Input.dispatchKeyEvent", cdp_key_event_params("keyDown", stroke.clone()), timeout_ms)
+            let up_res: Result<str, str> = match (down_res) {
+                .Ok(_) => cdp_ws_call(mut client, "Input.dispatchKeyEvent", cdp_key_event_params("keyUp", stroke), timeout_ms)
+                .Err(err) => .Err(err)
             }
             match (up_res) {
-                .Ok(()) => ToolExecutionResult { content: "Pressed \"${args.value.trim()}\" on target ${target.id}.", is_error: false }
+                .Ok(_) => ToolExecutionResult { content: "Pressed \"${args.value.trim()}\" on target ${target.id}.", is_error: false }
                 .Err(err) => ToolExecutionResult { content: "Key press failed: ${err}", is_error: true }
             }
         }
@@ -3562,15 +3664,17 @@ fn cdp_exec_dom_action(cdp_base: str, act: str, args: BrowserActArgs) -> ToolExe
         if (!args.ref_id.trim().is_empty()) {
             match (cdp_resolve_live_ref(mut client, args.ref_id, timeout_ms)) {
                 .Err(err) => ToolExecutionResult { content: err, is_error: true }
-                .Ok((_, x, y, name, _)) => ToolExecutionResult { content: "Scrolled ${args.ref_id} (\"${name}\") into view on target ${target.id} at (${x}, ${y}).", is_error: false }
+                .Ok((clean_ref, x, y, name, _, _)) => ToolExecutionResult { content: "Scrolled ${clean_ref} (\"${name}\") into view on target ${target.id} at (${x}, ${y}).", is_error: false }
             }
         } else {
-            let delta_y = cdp_parse_scroll_delta_y(args.value)
-            let id = client.next_id
-            client.next_id += 1
-            match (cdp_ws_send_text(mut client, cdp_wheel_event_json(id, 0, 0, 0, delta_y))) {
-                .Ok(()) => ToolExecutionResult { content: "Scrolled target ${target.id} by deltaY=${delta_y}.", is_error: false }
-                .Err(err) => ToolExecutionResult { content: "Scroll failed: ${err}", is_error: true }
+            match (cdp_parse_scroll_delta_y(args.value)) {
+                .Err(err) => ToolExecutionResult { content: err, is_error: true }
+                .Ok(delta_y) => {
+                    match (cdp_ws_call(mut client, "Input.dispatchMouseEvent", cdp_wheel_event_params(0, 0, 0, delta_y), timeout_ms)) {
+                        .Ok(_) => ToolExecutionResult { content: "Scrolled target ${target.id} by deltaY=${delta_y}.", is_error: false }
+                        .Err(err) => ToolExecutionResult { content: "Scroll failed: ${err}", is_error: true }
+                    }
+                }
             }
         }
     }
