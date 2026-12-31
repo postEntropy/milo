@@ -1587,3 +1587,173 @@ test "browser bridge dispatches tool requests with correlation, timeout, and pau
         std.sys.Net.close_quiet(move cli1)
     }
 }
+
+test "persists and reloads Browser Bridge extension-state.json atomically" {
+    assert extension_state_path("/milo-home") == "/milo-home/browser/extension-state.json"
+    assert extension_state_path("   ") == "browser/extension-state.json"
+
+    provide { std.sys.MemFs } {
+        let dir = "/milo-ext-state-test"
+
+        // Missing file returns default unpaused state with empty metadata.
+        let .Ok(missing) = load_extension_bridge_state(dir) else { assert false }
+        assert !missing.paused
+        assert missing.browser.is_empty()
+        assert missing.extension_version.is_empty()
+        assert missing.last_seen_at_ms == 0
+
+        // Round-trip save and load matches Node schema fields.
+        let saved = ExtensionBridgeState {
+            paused: true,
+            browser: "firefox",
+            extension_version: "1.2.3",
+            last_seen_at_ms: 1700000000000,
+        }
+        assert save_extension_bridge_state(dir, saved) is .Ok(())
+        let path = extension_state_path(dir)
+        let raw_json = std.sys.Fs.read_text(path) catch { _ => { assert false } }
+        assert raw_json.contains("\"paused\":true")
+        assert raw_json.contains("\"browser\":\"firefox\"")
+        assert raw_json.contains("\"extensionVersion\":\"1.2.3\"")
+        assert raw_json.contains("\"lastSeenAtMs\":1700000000000")
+
+        let .Ok(loaded) = load_extension_bridge_state(dir) else { assert false }
+        assert loaded.paused
+        assert loaded.browser == "firefox"
+        assert loaded.extension_version == "1.2.3"
+        assert loaded.last_seen_at_ms == 1700000000000
+
+        // Atomic overwrite replaces the previous state cleanly without leaving stale fields.
+        let updated = ExtensionBridgeState {
+            paused: false,
+            browser: "chromium",
+            extension_version: "2.0.0",
+            last_seen_at_ms: 1700000005000,
+        }
+        assert save_extension_bridge_state(dir, updated) is .Ok(())
+        let .Ok(reloaded) = load_extension_bridge_state(dir) else { assert false }
+        assert !reloaded.paused
+        assert reloaded.browser == "chromium"
+        assert reloaded.extension_version == "2.0.0"
+        assert reloaded.last_seen_at_ms == 1700000005000
+
+        // Node-written file without paused/lastSeenAtMs still parses cleanly.
+        let node_only = "{\"browser\":\"firefox\",\"extensionVersion\":\"0.1.4\"}\n"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(node_only).view_of()) catch { _ => { assert false } }
+        let .Ok(from_node) = load_extension_bridge_state(dir) else { assert false }
+        assert !from_node.paused
+        assert from_node.browser == "firefox"
+        assert from_node.extension_version == "0.1.4"
+        assert from_node.last_seen_at_ms == 0
+
+        // Save rejects empty MILO_HOME and invalid browser or version.
+        assert save_extension_bridge_state("", updated.clone()) is .Err(_)
+        assert save_extension_bridge_state(dir, ExtensionBridgeState {
+            paused: false,
+            browser: "safari",
+            extension_version: "1.0.0",
+            last_seen_at_ms: 0,
+        }) is .Err(_)
+        assert save_extension_bridge_state(dir, ExtensionBridgeState {
+            paused: false,
+            browser: "firefox",
+            extension_version: "not-a-version",
+            last_seen_at_ms: 0,
+        }) is .Err(_)
+    }
+}
+
+test "fails closed on corrupted or oversized extension-state.json without panicking" {
+    provide { std.sys.MemFs } {
+        let dir = "/milo-ext-corrupt-test"
+        let path = extension_state_path(dir)
+        std.sys.Fs.make_dir_all("${dir}/browser") catch { _ => { assert false } }
+
+        // Corrupted JSON
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{not-valid-json").view_of()) catch { _ => { assert false } }
+        assert load_extension_bridge_state(dir) is .Err(_)
+
+        // Non-object JSON
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("[]").view_of()) catch { _ => { assert false } }
+        assert load_extension_bridge_state(dir) is .Err(_)
+
+        // Wrong field types and invalid enum/version values
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{\"paused\":\"yes\"}").view_of()) catch { _ => { assert false } }
+        assert load_extension_bridge_state(dir) is .Err(_)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{\"browser\":\"edge\"}").view_of()) catch { _ => { assert false } }
+        assert load_extension_bridge_state(dir) is .Err(_)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{\"extensionVersion\":\"1.a.0\"}").view_of()) catch { _ => { assert false } }
+        assert load_extension_bridge_state(dir) is .Err(_)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{\"lastSeenAtMs\":\"soon\"}").view_of()) catch { _ => { assert false } }
+        assert load_extension_bridge_state(dir) is .Err(_)
+
+        // Oversized file (> BROWSER_EXT_STATE_MAX_BYTES)
+        let big = "{\"browser\":\"firefox\",\"pad\":\""
+        let i: u64 = 0
+        while (i < BROWSER_EXT_STATE_MAX_BYTES + 64) {
+            big.push("x")
+            i += 1
+        }
+        big.push("\"}")
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(big).view_of()) catch { _ => { assert false } }
+        assert load_extension_bridge_state(dir) is .Err(_)
+    }
+}
+
+test "applies MILO_BROWSER_BRIDGE_PAUSED env override precedence and wires session persistence" {
+    // Env override parsing
+    assert parse_env_paused_override(.None) is .None
+    assert parse_env_paused_override(.Some("")) is .None
+    assert parse_env_paused_override(.Some("   ")) is .None
+    assert parse_env_paused_override(.Some("1")) is .Some(true)
+    assert parse_env_paused_override(.Some("TRUE")) is .Some(true)
+    assert parse_env_paused_override(.Some("yes")) is .Some(true)
+    assert parse_env_paused_override(.Some("0")) is .Some(false)
+    assert parse_env_paused_override(.Some("False")) is .Some(false)
+    assert parse_env_paused_override(.Some("NO")) is .Some(false)
+    assert parse_env_paused_override(.Some("maybe")) is .None
+
+    // Precedence: explicit env override wins over persisted state; unset preserves persisted state.
+    assert !apply_extension_paused_env(false, .None)
+    assert apply_extension_paused_env(true, .None)
+    assert apply_extension_paused_env(false, .Some(true))
+    assert !apply_extension_paused_env(true, .Some(false))
+
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let dir = "/milo-ext-session-test"
+        let session = browser_bridge_session_new(false)
+        session.browser = "firefox"
+        session.extension_version = "0.2.0"
+        session.connected_at_ms = 123456
+
+        // Persisting last-seen stores metadata and current paused flag.
+        assert browser_bridge_session_persist_last_seen(session, dir, 123456) is .Ok(())
+        let .Ok(st1) = load_extension_bridge_state(dir) else { assert false }
+        assert !st1.paused
+        assert st1.browser == "firefox"
+        assert st1.extension_version == "0.2.0"
+        assert st1.last_seen_at_ms == 123456
+
+        // Pause transition updates paused flag while keeping last-seen metadata.
+        assert browser_bridge_session_set_paused_persisted(mut session, dir, true) is .Ok(())
+        assert session.paused
+        let .Ok(st2) = load_extension_bridge_state(dir) else { assert false }
+        assert st2.paused
+        assert st2.browser == "firefox"
+        assert st2.extension_version == "0.2.0"
+        assert st2.last_seen_at_ms == 123456
+
+        // Unpause transition persists paused=false.
+        assert browser_bridge_session_set_paused_persisted(mut session, dir, false) is .Ok(())
+        assert !session.paused
+        let .Ok(st3) = load_extension_bridge_state(dir) else { assert false }
+        assert !st3.paused
+        assert st3.browser == "firefox"
+
+        // Corrupted state fails closed to paused in browser_bridge_session_new_from_disk.
+        let path = extension_state_path(dir)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("{broken").view_of()) catch { _ => { assert false } }
+        let recovered = browser_bridge_session_new_from_disk(dir)
+        assert recovered.paused
+    }
+}
