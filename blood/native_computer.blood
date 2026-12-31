@@ -6,6 +6,26 @@ pub const COMPUTER_RUN_MAX_STEPS_MIN: i64 = 1
 pub const COMPUTER_RUN_MAX_STEPS_MAX: i64 = 30
 pub const COMPUTER_DELTA_TITLE_MAX_BYTES: u64 = 80
 pub const COMPUTER_DEFAULT_SCROLL_AMOUNT: i64 = 3
+pub const COMPUTER_MAX_ELEMENTS: u64 = 120
+pub const COMPUTER_MAX_ELEMENT_DEPTH: u64 = 8
+pub const COMPUTER_ELEMENT_NAME_MAX_BYTES: u64 = 80
+pub const COMPUTER_ELEMENT_ROLE_MAX_BYTES: u64 = 48
+pub const COMPUTER_DELTA_MAX_ITEMS: u64 = 3
+
+pub struct ComputerElement {
+    ref_id: str
+    role: str
+    name: str
+    depth: u64
+    has_bounds: bool
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+    focused: bool
+    enabled: bool
+    checked: bool
+}
 
 pub struct ComputerWindow {
     window_id: str
@@ -47,6 +67,7 @@ pub struct ComputerBoundState {
     zoom_y1: i64
     zoom_x2: i64
     zoom_y2: i64
+    elements: Vec<ComputerElement>
 }
 
 pub struct ComputerRunValidation {
@@ -102,16 +123,16 @@ pub fn computer_tool_specs(
         specs.push(NativeToolSpec {
             kind: .ComputerSnapshot,
             name: "computer_snapshot",
-            description: "Capture the bound window’s desktop region (or a cropped zoom region); other windows may be visible.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"include_screenshot\":{\"type\":\"boolean\",\"description\":\"Include screenshot (default true).\"},\"window_id\":{\"type\":\"string\",\"description\":\"Target windowId.\"},\"since\":{\"type\":\"boolean\",\"description\":\"Report title and geometry changes since the previous snapshot of this window.\"},\"zoom\":{\"type\":\"object\",\"properties\":{\"x1\":{\"type\":\"number\"},\"y1\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"}},\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"],\"additionalProperties\":false,\"description\":\"Window-local pixel crop.\"}},\"additionalProperties\":false}",
+            description: "Capture the bound window’s desktop region (or a cropped zoom region) and inspect AT-SPI accessibility elements when available; other windows may be visible.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"include_screenshot\":{\"type\":\"boolean\",\"description\":\"Include screenshot (default true).\"},\"window_id\":{\"type\":\"string\",\"description\":\"Target windowId.\"},\"since\":{\"type\":\"boolean\",\"description\":\"Report title, geometry, and accessibility element changes since the previous snapshot of this window.\"},\"zoom\":{\"type\":\"object\",\"properties\":{\"x1\":{\"type\":\"number\"},\"y1\":{\"type\":\"number\"},\"x2\":{\"type\":\"number\"},\"y2\":{\"type\":\"number\"}},\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"],\"additionalProperties\":false,\"description\":\"Window-local pixel crop.\"}},\"additionalProperties\":false}",
         })
     }
     if (allow_computer_act) {
         specs.push(NativeToolSpec {
             kind: .ComputerAct,
             name: "computer_act",
-            description: "Act on the bound desktop window or a batch of steps. Coordinate clicks require the current capture_id from a screenshot.",
-            parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"type\",\"press\",\"scroll\",\"menu\"]},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"capture_id\":{\"type\":\"string\"},\"from_zoom\":{\"type\":\"boolean\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"text\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"modifiers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]},\"amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"window_id\":{\"type\":\"string\"},\"include_screenshot\":{\"type\":\"boolean\"},\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"additionalProperties\":false}",
+            description: "Act on the bound desktop window or a batch of steps. Coordinate clicks and element ref clicks require the current capture_id from a screenshot.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"click\",\"type\",\"press\",\"scroll\",\"menu\"]},\"ref\":{\"type\":\"string\",\"description\":\"Element ref (e.g. c1) from the current snapshot.\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"capture_id\":{\"type\":\"string\"},\"from_zoom\":{\"type\":\"boolean\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3},\"text\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"modifiers\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]},\"amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"window_id\":{\"type\":\"string\"},\"include_screenshot\":{\"type\":\"boolean\"},\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"additionalProperties\":false}",
         })
     }
     if (allow_computer_run) {
@@ -230,7 +251,213 @@ priv fn comp_truncate_utf8(text: str, max_bytes: u64) -> str {
     "${text[0..end]}…"
 }
 
-pub fn format_computer_snapshot_delta(prev: ComputerBoundState, curr: ComputerWindow) -> str {
+pub fn is_valid_computer_element_ref(ref_id: str) -> bool {
+    let s = ref_id.trim()
+    if (s.len() < 2 || s != ref_id || s.byte(0) != 'c') {
+        return false
+    }
+    let has_nonzero = false
+    let i: u64 = 1
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b < '0' || b > '9') {
+            return false
+        }
+        if (b != '0') {
+            has_nonzero = true
+        }
+        i += 1
+    }
+    has_nonzero
+}
+
+priv fn is_sensitive_computer_role(role: str) -> bool {
+    comp_ascii_lower(role).contains("password")
+}
+
+priv fn element_display_label(el: ComputerElement) -> str {
+    let role_s = comp_truncate_utf8(el.role.trim(), COMPUTER_ELEMENT_ROLE_MAX_BYTES)
+    let name_s = if (is_sensitive_computer_role(el.role)) {
+        "[redacted]"
+    } else {
+        comp_truncate_utf8(el.name.trim(), COMPUTER_ELEMENT_NAME_MAX_BYTES)
+    }
+    if (name_s.is_empty()) {
+        role_s
+    } else {
+        "${role_s} \"${name_s}\""
+    }
+}
+
+priv fn element_signature(el: ComputerElement) -> str {
+    let state_f = if (el.focused) { "1" } else { "0" }
+    let state_e = if (el.enabled) { "1" } else { "0" }
+    let state_c = if (el.checked) { "1" } else { "0" }
+    let name_s = if (is_sensitive_computer_role(el.role)) { "[redacted]" } else { el.name.clone() }
+    "${comp_ascii_lower(el.role)}|${name_s}|${state_f}${state_e}${state_c}"
+}
+
+pub fn format_computer_element_tree(elements: [ComputerElement], total_found: u64) -> str {
+    if (elements.len() == 0) {
+        return "(no accessible elements discovered)"
+    }
+    let out = ""
+    let i: u64 = 0
+    while (i < elements.len()) {
+        if (i > 0) { out.push("\n") }
+        let el = elements[i]
+        let indent_n: u64 = if (el.depth > 6) { 6 } else { el.depth }
+        let d: u64 = 0
+        while (d < indent_n) {
+            out.push("  ")
+            d += 1
+        }
+        let role_s = if (el.role.trim().is_empty()) { "unknown" } else { comp_truncate_utf8(el.role.trim(), COMPUTER_ELEMENT_ROLE_MAX_BYTES) }
+        let label_part = if (is_sensitive_computer_role(el.role)) {
+            " \"[redacted]\""
+        } else if (el.name.trim().is_empty()) {
+            ""
+        } else {
+            " \"${comp_truncate_utf8(el.name.trim(), COMPUTER_ELEMENT_NAME_MAX_BYTES)}\""
+        }
+        let bounds_part = if (el.has_bounds && el.width > 0 && el.height > 0) {
+            " bounds=${el.width}x${el.height}@(${el.x},${el.y})"
+        } else {
+            ""
+        }
+        let states: Vec<str> = []
+        if (el.focused) { states.push("focused") }
+        if (el.enabled) { states.push("enabled") } else { states.push("disabled") }
+        if (el.checked) { states.push("checked") }
+        let state_str = ""
+        let si: u64 = 0
+        while (si < states.len()) {
+            if (si > 0) { state_str.push(", ") }
+            state_str.push(states[si])
+            si += 1
+        }
+        out.push("- [${el.ref_id}] ${role_s}${label_part}${bounds_part} [${state_str}]")
+        i += 1
+    }
+    if (total_found > elements.len()) {
+        let omitted = total_found - elements.len()
+        out.push("\n... (${omitted} more element(s) omitted; showing ${elements.len()} of ${total_found}).")
+    }
+    out
+}
+
+pub fn parse_atspi_elements_json(body: str, win: ComputerWindow, max_elements: u64) -> Result<Vec<ComputerElement>, str> {
+    let trimmed = body.trim()
+    if (trimmed.is_empty()) {
+        return .Ok([])
+    }
+    let compacted = compact_json(trimmed)?
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Invalid AT-SPI elements JSON.") }
+    }
+    if (!(kind is .Array)) {
+        return .Err("Expected JSON array from AT-SPI inspection helper.")
+    }
+    let out: Vec<ComputerElement> = []
+    let cap: u64 = if (max_elements == 0) { COMPUTER_MAX_ELEMENTS } else { max_elements }
+    loop {
+        if (out.len() >= cap) {
+            break
+        }
+        let el_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => { return .Err("Failed to iterate AT-SPI elements JSON.") }
+        }
+        let item = match (el_opt) {
+            .Some(el) => el
+            .None => { break }
+        }
+        let ik = item.kind() catch {
+            std.json.Bad { .. } => { continue }
+        }
+        if (!(ik is .Object)) {
+            continue
+        }
+        let raw_role = (item.opt_str("role") catch { std.json.Bad { .. } => .None }).unwrap_or("unknown").trim()
+        let role = if (raw_role.is_empty()) {
+            "unknown"
+        } else {
+            comp_truncate_utf8(raw_role, COMPUTER_ELEMENT_ROLE_MAX_BYTES)
+        }
+        let raw_name = (item.opt_str("name") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
+        let name = if (is_sensitive_computer_role(role)) {
+            "[redacted]"
+        } else {
+            comp_truncate_utf8(raw_name, COMPUTER_ELEMENT_NAME_MAX_BYTES)
+        }
+        let raw_depth = (item.opt_i64("depth") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let depth: u64 = if (raw_depth < 0) { 0 } else { raw_depth.to_u64() }
+        let sx = (item.opt_i64("x") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let sy = (item.opt_i64("y") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let sw = (item.opt_i64("width") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let sh = (item.opt_i64("height") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let has_bounds = sw > 0 && sh > 0
+        let local_x = if (has_bounds) { sx - win.x } else { 0 }
+        let local_y = if (has_bounds) { sy - win.y } else { 0 }
+        let focused = (item.opt_bool("focused") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+        let enabled = (item.opt_bool("enabled") catch { std.json.Bad { .. } => .None }).unwrap_or(true)
+        let checked = (item.opt_bool("checked") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+        let ref_id = "c${out.len() + 1}"
+        out.push(ComputerElement {
+            ref_id,
+            role,
+            name,
+            depth,
+            has_bounds,
+            x: local_x,
+            y: local_y,
+            width: if (has_bounds) { sw } else { 0 },
+            height: if (has_bounds) { sh } else { 0 },
+            focused,
+            enabled,
+            checked,
+        })
+    }
+    .Ok(out)
+}
+
+pub fn format_atspi_unavailable_reason(no_at_bridge: bool, has_python3: bool, has_gdbus: bool, detail: str) -> str {
+    if (no_at_bridge) {
+        return "AT-SPI bridge is disabled (NO_AT_BRIDGE=1); accessibility tree inspection is unavailable."
+    }
+    if (!has_python3) {
+        if (has_gdbus) {
+            return "AT-SPI tree inspection requires python3 with gi.repository.Atspi (python3 not found; gdbus is present but full AT-SPI tree walking is unavailable)."
+        }
+        return "AT-SPI tree inspection unavailable (neither python3 nor gdbus found in PATH)."
+    }
+    let clean_detail = detail.trim()
+    if (!clean_detail.is_empty()) {
+        if (has_gdbus) {
+            return "AT-SPI tree inspection unavailable (${clean_detail}; gdbus is present but full AT-SPI tree walking requires gi.repository.Atspi)."
+        }
+        return "AT-SPI tree inspection unavailable (${clean_detail})."
+    }
+    if (has_gdbus) {
+        return "AT-SPI tree inspection unavailable (gi.repository.Atspi missing; gdbus is present but full AT-SPI tree walking is unavailable)."
+    }
+    "AT-SPI tree inspection unavailable (gi.repository.Atspi missing)."
+}
+
+priv fn find_focused_element(elements: [ComputerElement]) -> Option<ComputerElement> {
+    for el in elements {
+        if (el.focused) {
+            return .Some(el.clone())
+        }
+    }
+    .None
+}
+
+pub fn format_computer_snapshot_delta_with_elements(
+    prev: ComputerBoundState,
+    curr: ComputerWindow,
+    curr_elements: [ComputerElement],
+) -> str {
     if (prev.window_id != curr.window_id) {
         return ""
     }
@@ -242,6 +469,53 @@ pub fn format_computer_snapshot_delta(prev: ComputerBoundState, curr: ComputerWi
     }
     if (prev.x != curr.x || prev.y != curr.y || prev.width != curr.width || prev.height != curr.height) {
         changes.push("bounds ${prev.width}x${prev.height}@(${prev.x},${prev.y}) -> ${curr.width}x${curr.height}@(${curr.x},${curr.y})")
+    }
+    if (prev.elements.len() > 0 || curr_elements.len() > 0) {
+        let prev_remaining: Map<str, u64> = Map.new()
+        for el in prev.elements {
+            let sig = element_signature(el)
+            let cur_n = prev_remaining.get(sig) catch { std.NotFound { .. } => 0 }
+            prev_remaining.insert(sig, cur_n + 1)
+        }
+        let added: Vec<str> = []
+        let added_count: u64 = 0
+        for el in curr_elements {
+            let sig = element_signature(el)
+            let rem = prev_remaining.get(sig) catch { std.NotFound { .. } => 0 }
+            if (rem > 0) {
+                prev_remaining.insert(sig, rem - 1)
+            } else {
+                added_count += 1
+                if (added.len() < COMPUTER_DELTA_MAX_ITEMS) {
+                    added.push(element_display_label(el))
+                }
+            }
+        }
+        let removed_count: u64 = 0
+        for (_sig, rem) in prev_remaining.entries() {
+            removed_count += rem
+        }
+        if (prev.elements.len() != curr_elements.len() || added_count > 0 || removed_count > 0) {
+            let summary = "elements ${prev.elements.len()} -> ${curr_elements.len()} (+${added_count} added, -${removed_count} removed)"
+            if (added.len() > 0) {
+                let sample = ""
+                let ai: u64 = 0
+                while (ai < added.len()) {
+                    if (ai > 0) { sample.push(", ") }
+                    sample.push(added[ai])
+                    ai += 1
+                }
+                summary.push(" [e.g. ${sample}]")
+            }
+            changes.push(summary)
+        }
+        let prev_focus = find_focused_element(prev.elements.view_of())
+        let curr_focus = find_focused_element(curr_elements)
+        let prev_f_label = match (prev_focus) { .Some(el) => element_display_label(el), .None => "(none)" }
+        let curr_f_label = match (curr_focus) { .Some(el) => element_display_label(el), .None => "(none)" }
+        if (prev_f_label != curr_f_label) {
+            changes.push("focus ${prev_f_label} -> ${curr_f_label}")
+        }
     }
     if (changes.len() == 0) {
         return "Changed since previous snapshot: no change."
@@ -255,6 +529,13 @@ pub fn format_computer_snapshot_delta(prev: ComputerBoundState, curr: ComputerWi
     }
     out.push(".")
     out
+}
+
+pub fn format_computer_snapshot_delta(prev: ComputerBoundState, curr: ComputerWindow) -> str {
+    let empty: Vec<ComputerElement> = []
+    let prev_no_els = prev.clone()
+    prev_no_els.elements = []
+    format_computer_snapshot_delta_with_elements(prev_no_els, curr, empty.view_of())
 }
 
 pub fn validate_computer_run_args(raw_args: str) -> Result<ComputerRunValidation, str> {
@@ -443,6 +724,70 @@ priv fn computer_state_path(milo_home: str, session_id: str) -> str {
     "${milo_home}/computer-state-${session_id}.json"
 }
 
+priv fn encode_computer_elements_json(elements: [ComputerElement]) -> str {
+    let out = "["
+    let i: u64 = 0
+    while (i < elements.len()) {
+        if (i > 0) { out.push(",") }
+        let el = elements[i]
+        out.push("{\"ref\":${std.json.encode(el.ref_id)},\"role\":${std.json.encode(el.role)},\"name\":${std.json.encode(el.name)},\"depth\":${el.depth},\"hasBounds\":${if (el.has_bounds) { "true" } else { "false" }},\"x\":${el.x},\"y\":${el.y},\"width\":${el.width},\"height\":${el.height},\"focused\":${if (el.focused) { "true" } else { "false" }},\"enabled\":${if (el.enabled) { "true" } else { "false" }},\"checked\":${if (el.checked) { "true" } else { "false" }}}")
+        i += 1
+    }
+    out.push("]")
+    out
+}
+
+priv fn parse_persisted_computer_elements(cur: std.json.Cursor) -> Vec<ComputerElement> {
+    let out: Vec<ComputerElement> = []
+    let arr_opt = cur.opt_field("elements") catch { std.json.Bad { .. } => .None }
+    let arr = match (arr_opt) {
+        .Some(c) => c
+        .None => { return out }
+    }
+    let ak = arr.kind() catch { std.json.Bad { .. } => { return out } }
+    if (!(ak is .Array)) {
+        return out
+    }
+    loop {
+        if (out.len() >= COMPUTER_MAX_ELEMENTS) {
+            break
+        }
+        let el_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+        let item = match (el_opt) {
+            .Some(e) => e
+            .None => { break }
+        }
+        let ik = item.kind() catch { std.json.Bad { .. } => { continue } }
+        if (!(ik is .Object)) {
+            continue
+        }
+        let ref_id = (item.opt_str("ref") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+        if (!is_valid_computer_element_ref(ref_id)) {
+            continue
+        }
+        let raw_depth = (item.opt_i64("depth") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let depth: u64 = if (raw_depth < 0) { 0 } else { raw_depth.to_u64() }
+        let w = (item.opt_i64("width") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let h = (item.opt_i64("height") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let has_bounds = (item.opt_bool("hasBounds") catch { std.json.Bad { .. } => .None }).unwrap_or(w > 0 && h > 0) && w > 0 && h > 0
+        out.push(ComputerElement {
+            ref_id,
+            role: (item.opt_str("role") catch { std.json.Bad { .. } => .None }).unwrap_or("unknown"),
+            name: (item.opt_str("name") catch { std.json.Bad { .. } => .None }).unwrap_or(""),
+            depth,
+            has_bounds,
+            x: (item.opt_i64("x") catch { std.json.Bad { .. } => .None }).unwrap_or(0),
+            y: (item.opt_i64("y") catch { std.json.Bad { .. } => .None }).unwrap_or(0),
+            width: if (has_bounds) { w } else { 0 },
+            height: if (has_bounds) { h } else { 0 },
+            focused: (item.opt_bool("focused") catch { std.json.Bad { .. } => .None }).unwrap_or(false),
+            enabled: (item.opt_bool("enabled") catch { std.json.Bad { .. } => .None }).unwrap_or(true),
+            checked: (item.opt_bool("checked") catch { std.json.Bad { .. } => .None }).unwrap_or(false),
+        })
+    }
+    out
+}
+
 pub fn save_computer_state(milo_home: str, session_id: str, st: ComputerBoundState) -> Result<(), str> needs { std.sys.Fs } {
     if (milo_home.trim().is_empty() || !is_valid_session_id(session_id)) {
         return .Err("A valid Session and MILO_HOME are required for Computer Use.")
@@ -450,7 +795,8 @@ pub fn save_computer_state(milo_home: str, session_id: str, st: ComputerBoundSta
     std.sys.Fs.make_dir_all(milo_home) catch {
         err => { return .Err("Failed to create MILO_HOME directory: ${format_fs_error(err)}.") }
     }
-    let json = "{\"windowId\":${std.json.encode(st.window_id)},\"pid\":${st.pid},\"appName\":${std.json.encode(st.app_name)},\"title\":${std.json.encode(st.title)},\"x\":${st.x},\"y\":${st.y},\"width\":${st.width},\"height\":${st.height},\"captureId\":${std.json.encode(st.capture_id)},\"capturedAtMs\":${st.captured_at_ms},\"hasZoom\":${if (st.has_zoom) { "true" } else { "false" }},\"zoomX1\":${st.zoom_x1},\"zoomY1\":${st.zoom_y1},\"zoomX2\":${st.zoom_x2},\"zoomY2\":${st.zoom_y2}}"
+    let elements_json = encode_computer_elements_json(st.elements.view_of())
+    let json = "{\"windowId\":${std.json.encode(st.window_id)},\"pid\":${st.pid},\"appName\":${std.json.encode(st.app_name)},\"title\":${std.json.encode(st.title)},\"x\":${st.x},\"y\":${st.y},\"width\":${st.width},\"height\":${st.height},\"captureId\":${std.json.encode(st.capture_id)},\"capturedAtMs\":${st.captured_at_ms},\"hasZoom\":${if (st.has_zoom) { "true" } else { "false" }},\"zoomX1\":${st.zoom_x1},\"zoomY1\":${st.zoom_y1},\"zoomX2\":${st.zoom_x2},\"zoomY2\":${st.zoom_y2},\"elements\":${elements_json}}"
     let bytes = std.bytes.of_str(json)
     std.sys.Fs.write_atomic(computer_state_path(milo_home, session_id), bytes.view_of()) catch {
         err => { return .Err("Failed to save computer state: ${format_fs_error(err)}.") }
@@ -475,6 +821,7 @@ pub fn load_computer_state(milo_home: str, session_id: str) -> Option<ComputerBo
     if (window_id.is_empty()) {
         return .None
     }
+    let elements = parse_persisted_computer_elements(cur)
     .Some(ComputerBoundState {
         window_id,
         pid: (cur.opt_i64("pid") catch { std.json.Bad { .. } => .None }).unwrap_or(0),
@@ -491,6 +838,7 @@ pub fn load_computer_state(milo_home: str, session_id: str) -> Option<ComputerBo
         zoom_y1: (cur.opt_i64("zoomY1") catch { std.json.Bad { .. } => .None }).unwrap_or(0),
         zoom_x2: (cur.opt_i64("zoomX2") catch { std.json.Bad { .. } => .None }).unwrap_or(0),
         zoom_y2: (cur.opt_i64("zoomY2") catch { std.json.Bad { .. } => .None }).unwrap_or(0),
+        elements,
     })
 }
 
@@ -774,6 +1122,47 @@ priv fn resolve_open_window(
     .Err("No open window or launchable desktop app matched \"${app_q}\".")
 }
 
+priv fn atspi_query_script() -> str {
+    "import json,sys\ntry:\n import gi\n gi.require_version('Atspi','2.0')\n from gi.repository import Atspi\nexcept Exception as e:\n sys.stderr.write('ATSPI_UNAVAILABLE:'+str(e))\n sys.exit(42)\nraw_pid=sys.argv[1].strip() if len(sys.argv)>1 else ''\ntarget_pid=int(raw_pid) if raw_pid.isdigit() else 0\nif target_pid<=0:\n sys.stderr.write('ATSPI_WINDOW_MISMATCH:missing or invalid target PID')\n sys.exit(43)\ntarget_title=(sys.argv[2] if len(sys.argv)>2 else '').strip()\nmax_el=int(sys.argv[3]) if len(sys.argv)>3 and sys.argv[3].isdigit() else 120\nmax_depth=int(sys.argv[4]) if len(sys.argv)>4 and sys.argv[4].isdigit() else 8\ndesktop=Atspi.get_desktop(0)\nroots=[]\nfor i in range(desktop.get_child_count()):\n try:\n  app=desktop.get_child_at_index(i)\n  if not app: continue\n  if app.get_process_id()!=target_pid: continue\n  for j in range(app.get_child_count()):\n   ch=app.get_child_at_index(j)\n   if ch: roots.append(ch)\n except Exception:\n  continue\nif not roots:\n print('[]')\n sys.exit(0)\ndef norm_title(s):\n return ' '.join(s.split()).casefold()\ncands=[]\nfor cand in roots:\n try:\n  nm=(cand.get_name() or '').strip()\n except Exception:\n  nm=''\n cands.append((nm,cand))\nroot=None\nif not target_title:\n if len(cands)==1:\n  root=cands[0][1]\n else:\n  sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous AT-SPI window match for pid {target_pid} ({len(cands)} windows and no title)')\n  sys.exit(43)\nelse:\n exact=[c for nm,c in cands if nm==target_title]\n if len(exact)==1:\n  root=exact[0]\n elif len(exact)>1:\n  sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous exact AT-SPI window match for pid {target_pid} and title {target_title!r} ({len(exact)} windows matched)')\n  sys.exit(43)\n else:\n  t_norm=norm_title(target_title)\n  norm=[c for nm,c in cands if nm and norm_title(nm)==t_norm]\n  if len(norm)==1:\n   root=norm[0]\n  elif len(norm)>1:\n   sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous normalized AT-SPI window match for pid {target_pid} and title {target_title!r} ({len(norm)} windows matched)')\n   sys.exit(43)\n  else:\n   sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:no AT-SPI window matched pid {target_pid} and title {target_title!r}')\n   sys.exit(43)\nout=[]\ndef walk(node,depth):\n if len(out)>=max_el or depth>max_depth or not node: return\n try:\n  role=(node.get_role_name() or 'unknown').strip()\n  name=(node.get_name() or '').strip()\n  st=node.get_state_set()\n  focused=bool(st and st.contains(Atspi.StateType.FOCUSED))\n  visible=bool(st and st.contains(Atspi.StateType.VISIBLE) and st.contains(Atspi.StateType.SHOWING))\n  enabled=bool(st and st.contains(Atspi.StateType.ENABLED))\n  checked=bool(st and st.contains(Atspi.StateType.CHECKED))\n  x=y=w=h=0\n  comp=node.get_component_iface()\n  if comp:\n   ext=comp.get_extents(Atspi.CoordType.SCREEN)\n   x,y,w,h=int(ext.x),int(ext.y),int(ext.width),int(ext.height)\n  if visible and (role not in ('filler','panel','section') or name or focused or (w>0 and h>0)):\n   out.append({'role':role,'name':name,'depth':depth,'x':x,'y':y,'width':w,'height':h,'focused':focused,'enabled':enabled,'checked':checked})\n  cc=node.get_child_count()\n  for idx in range(cc):\n   if len(out)>=max_el: break\n   walk(node.get_child_at_index(idx),depth+1)\n except Exception:\n  return\nwalk(root,0)\nprint(json.dumps(out,ensure_ascii=False))"
+}
+
+priv fn query_atspi_elements(win: ComputerWindow, max_elements: u64) -> Result<Vec<ComputerElement>, str> needs { std.sys.Env, std.sys.Process } {
+    if (win.pid <= 0) {
+        return .Err("AT-SPI inspection refused: window \"${win.window_id}\" has no valid PID (pid=${win.pid}).")
+    }
+    let no_at_bridge = std.sys.Env.var("NO_AT_BRIDGE").unwrap_or("").trim() == "1"
+    if (no_at_bridge) {
+        return .Err(format_atspi_unavailable_reason(true, false, false, ""))
+    }
+    let has_python3 = has_command_in_path("python3")
+    let has_gdbus = has_command_in_path("gdbus")
+    if (!has_python3) {
+        return .Err(format_atspi_unavailable_reason(false, false, has_gdbus, ""))
+    }
+    let script = atspi_query_script()
+    let cmd = std.sys.command("python3")
+    cmd.args = ["-c", script, "${win.pid}", win.title.clone(), "${max_elements}", "${COMPUTER_MAX_ELEMENT_DEPTH}"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let err_t = std.text.from_utf8_lossy(output.stderr).trim()
+            if (err_t.contains("ATSPI_UNAVAILABLE:")) {
+                return .Err(format_atspi_unavailable_reason(false, true, has_gdbus, err_t))
+            }
+            if (err_t.contains("ATSPI_WINDOW_MISMATCH:")) {
+                return .Err("AT-SPI inspection refused: ${comp_truncate_utf8(err_t, 160)}.")
+            }
+            return .Err("AT-SPI inspection failed: ${if (err_t.is_empty()) { "helper exited nonzero" } else { comp_truncate_utf8(err_t, 120) }}.")
+        }
+        err => {
+            return .Err("Failed to run AT-SPI helper: ${format_fs_error(err)}.")
+        }
+    }
+    parse_atspi_elements_json(std.text.from_utf8_lossy(out.stdout), win, max_elements)
+}
+
 priv fn capture_and_format_window(
     milo_home: str,
     session_id: str,
@@ -785,9 +1174,13 @@ priv fn capture_and_format_window(
     zy1: i64,
     zx2: i64,
     zy2: i64,
-    delta_note: str,
+    want_delta: bool,
+    prior_bound: Option<ComputerBoundState>,
 ) -> Result<ToolExecutionResult, str> needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
-    let prior_ms = match (load_computer_state(milo_home, session_id)) { .Some(prev) => prev.captured_at_ms, .None => 0 }
+    let prior_ms = match (prior_bound) {
+        .Some(prev) => prev.captured_at_ms
+        .None => match (load_computer_state(milo_home, session_id)) { .Some(prev) => prev.captured_at_ms, .None => 0 }
+    }
     let capture_ms = if (now_ms <= prior_ms) { prior_ms + 1 } else { now_ms }
     let capture_id = "cap-${capture_ms}"
     let st = ComputerBoundState {
@@ -799,20 +1192,47 @@ priv fn capture_and_format_window(
         y: win.y,
         width: win.width,
         height: win.height,
-        capture_id: capture_id.clone(),
+        capture_id: "",
         captured_at_ms: capture_ms,
         has_zoom,
         zoom_x1: zx1,
         zoom_y1: zy1,
         zoom_x2: zx2,
         zoom_y2: zy2,
+        elements: [],
     }
-    st.capture_id = ""
     save_computer_state(milo_home, session_id, st.clone())?
+    let atspi_res = query_atspi_elements(win.clone(), COMPUTER_MAX_ELEMENTS)
+    let elements: Vec<ComputerElement> = []
+    let atspi_section = match (atspi_res) {
+        .Ok(els) => {
+            for el in els {
+                elements.push(el.clone())
+            }
+            if (elements.len() == 0) {
+                "Accessibility elements (AT-SPI): none exposed for pid ${win.pid}."
+            } else {
+                "Accessibility elements (AT-SPI, ${elements.len()}):\n${format_computer_element_tree(elements.view_of(), elements.len())}"
+            }
+        }
+        .Err(reason) => {
+            "Accessibility elements: unavailable (${reason})"
+        }
+    }
+    let delta_note = if (want_delta) {
+        match (prior_bound) {
+            .Some(prev) => format_computer_snapshot_delta_with_elements(prev, win.clone(), elements.view_of())
+            .None => ""
+        }
+    } else {
+        ""
+    }
     let title_s = if (win.title.trim().is_empty()) { "(untitled)" } else { win.title.clone() }
     let delta_line = if (delta_note.is_empty()) { "" } else { "\n${delta_note}" }
     if (!include_screenshot) {
-        let text = "${COMPUTER_UNTRUSTED_HEADER}\nWindow: \"${title_s}\" (${win.app_name}, pid ${win.pid}, windowId ${win.window_id})\nWindow bounds (no screenshot): ${win.width}x${win.height}@(${win.x},${win.y})${delta_line}\nInput note: native Blood backend uses Hyprland/grim/wtype (no AT-SPI tree; use screenshot coordinates)."
+        st.elements = elements
+        save_computer_state(milo_home, session_id, st)?
+        let text = "${COMPUTER_UNTRUSTED_HEADER}\nWindow: \"${title_s}\" (${win.app_name}, pid ${win.pid}, windowId ${win.window_id})\nWindow bounds (no screenshot): ${win.width}x${win.height}@(${win.x},${win.y})${delta_line}\n${atspi_section}\nInput note: coordinate and ref clicks require a screenshot capture_id."
         return .Ok(ToolExecutionResult { content: text, is_error: false })
     }
     let rx = if (has_zoom) { win.x + zx1 } else { win.x }
@@ -821,13 +1241,14 @@ priv fn capture_and_format_window(
     let rh = if (has_zoom) { zy2 - zy1 } else { win.height }
     let (filename, cw, ch) = capture_region_screenshot(milo_home, session_id, capture_ms, rx, ry, rw, rh)?
     st.capture_id = capture_id.clone()
+    st.elements = elements
     save_computer_state(milo_home, session_id, st)?
     let zoom_note = if (has_zoom) {
         "\nZoomed region (${zx1},${zy1})-(${zx2},${zy2}). Use from_zoom: true with coordinates from this cropped image."
     } else {
         ""
     }
-    let text = "${COMPUTER_UNTRUSTED_HEADER}\nWindow: \"${title_s}\" (${win.app_name}, pid ${win.pid}, windowId ${win.window_id})\nCapture: ${capture_id} · desktop region ${cw}x${ch} (other windows may be visible) (${filename}) attached automatically${zoom_note}${delta_line}\nInput note: native Blood backend uses Hyprland/grim/wtype (no AT-SPI tree; use screenshot coordinates)."
+    let text = "${COMPUTER_UNTRUSTED_HEADER}\nWindow: \"${title_s}\" (${win.app_name}, pid ${win.pid}, windowId ${win.window_id})\nCapture: ${capture_id} · desktop region ${cw}x${ch} (other windows may be visible) (${filename}) attached automatically${zoom_note}${delta_line}\n${atspi_section}"
     .Ok(ToolExecutionResult { content: text, is_error: false })
 }
 
@@ -949,7 +1370,7 @@ pub fn exec_computer_open(milo_home: str, session_id: str, raw_args: str, now_ms
             }
         }
     }
-    match (capture_and_format_window(milo_home, session_id, target_win, now_ms, true, false, 0, 0, 0, 0, "")) {
+    match (capture_and_format_window(milo_home, session_id, target_win, now_ms, true, false, 0, 0, 0, 0, false, .None)) {
         .Ok(res) => res
         .Err(err) => ToolExecutionResult { content: err, is_error: true }
     }
@@ -993,6 +1414,7 @@ pub fn exec_computer_snapshot(milo_home: str, session_id: str, raw_args: str, no
                 zoom_y1: 0,
                 zoom_x2: 0,
                 zoom_y2: 0,
+                elements: [],
             }
         }
     }
@@ -1033,12 +1455,12 @@ pub fn exec_computer_snapshot(milo_home: str, session_id: str, raw_args: str, no
         }
         .None => {}
     }
-    let delta_note = if (since && had_prior_bound) {
-        format_computer_snapshot_delta(bound, win.clone())
+    let prior_for_delta: Option<ComputerBoundState> = if (since && had_prior_bound) {
+        .Some(bound)
     } else {
-        ""
+        .None
     }
-    match (capture_and_format_window(milo_home, session_id, win, now_ms, include_screenshot, has_zoom, zx1, zy1, zx2, zy2, delta_note)) {
+    match (capture_and_format_window(milo_home, session_id, win, now_ms, include_screenshot, has_zoom, zx1, zy1, zx2, zy2, since && had_prior_bound, prior_for_delta)) {
         .Ok(res) => res
         .Err(err) => ToolExecutionResult { content: err, is_error: true }
     }
@@ -1088,11 +1510,61 @@ pub fn computer_click_capture_valid(bound: ComputerBoundState, win: ComputerWind
         && win.width == bound.width && win.height == bound.height
 }
 
+pub fn resolve_computer_element_ref(
+    bound: ComputerBoundState,
+    win: ComputerWindow,
+    capture_id: str,
+    ref_id: str,
+) -> Result<(i64, i64, ComputerElement), str> {
+    if (!is_valid_computer_element_ref(ref_id)) {
+        return .Err("Invalid element ref \"${ref_id}\". Expected format c1, c2, ...")
+    }
+    if (!computer_click_capture_valid(bound.clone(), win.clone(), capture_id)) {
+        return .Err("Refused: capture_id \"${capture_id}\" is stale (current is \"${bound.capture_id}\"). Call computer_snapshot first.")
+    }
+    let found: Option<ComputerElement> = .None
+    for el in bound.elements {
+        if (el.ref_id == ref_id) {
+            found = .Some(el.clone())
+            break
+        }
+    }
+    let el = match (found) {
+        .Some(e) => e
+        .None => {
+            return .Err("Unknown or stale element ref \"${ref_id}\". Call computer_snapshot to refresh element refs.")
+        }
+    }
+    if (!el.enabled) {
+        return .Err("Element ref \"${ref_id}\" (${element_display_label(el)}) is disabled and cannot be clicked.")
+    }
+    if (!el.has_bounds || el.width <= 0 || el.height <= 0) {
+        return .Err("Element ref \"${ref_id}\" (${element_display_label(el)}) has no bounds and cannot be clicked by coordinate.")
+    }
+    if (el.x + el.width <= 0 || el.y + el.height <= 0 || el.x >= win.width || el.y >= win.height) {
+        return .Err("Element ref \"${ref_id}\" (${element_display_label(el)}) is outside the current window bounds.")
+    }
+    let cx = comp_clamp_i64(el.x + (el.width / 2), 0, win.width - 1)
+    let cy = comp_clamp_i64(el.y + (el.height / 2), 0, win.height - 1)
+    .Ok((cx, cy, el))
+}
+
+priv fn computer_ref_still_matches(saved: ComputerElement, current: [ComputerElement]) -> bool {
+    for el in current {
+        if (el.ref_id == saved.ref_id) {
+            return el.enabled && el.has_bounds && el.role == saved.role && el.name == saved.name &&
+                el.depth == saved.depth && el.x == saved.x && el.y == saved.y &&
+                el.width == saved.width && el.height == saved.height
+        }
+    }
+    false
+}
+
 priv fn run_single_computer_action(
     win: ComputerWindow,
     bound: ComputerBoundState,
     step: std.json.Cursor,
-) -> Result<str, str> needs { std.sys.Process } {
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
     let action = comp_ascii_lower((step.opt_str("action") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim())
     if (action.is_empty()) {
         return .Err("computer_act requires an action (click, type, press, scroll, or menu).")
@@ -1174,16 +1646,31 @@ priv fn run_single_computer_action(
     }
 
     if (action == "click") {
-        let lx = (step.opt_i64("x") catch { std.json.Bad { .. } => .None }).unwrap_or(-1)
-        let ly = (step.opt_i64("y") catch { std.json.Bad { .. } => .None }).unwrap_or(-1)
-        if (lx < 0 || ly < 0) {
-            return .Err("click requires window-local x and y coordinates.")
+        let ref_id = (step.opt_str("ref") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
+        let gx: i64 = 0
+        let gy: i64 = 0
+        let target_desc = ""
+        if (!ref_id.is_empty()) {
+            let (rx, ry, el) = resolve_computer_element_ref(bound.clone(), win.clone(), cap_id, ref_id)?
+            let current = query_atspi_elements(win.clone(), COMPUTER_MAX_ELEMENTS)?
+            if (!computer_ref_still_matches(el.clone(), current.view_of())) {
+                return .Err("Element changed since capture. Call computer_snapshot again.")
+            }
+            gx = win.x + rx
+            gy = win.y + ry
+            target_desc = "ref ${ref_id} (${element_display_label(el)}) "
+        } else {
+            let lx = (step.opt_i64("x") catch { std.json.Bad { .. } => .None }).unwrap_or(-1)
+            let ly = (step.opt_i64("y") catch { std.json.Bad { .. } => .None }).unwrap_or(-1)
+            if (lx < 0 || ly < 0) {
+                return .Err("click requires window-local x and y coordinates or an element ref.")
+            }
+            let from_zoom = (step.opt_bool("from_zoom") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+            let ox = if (from_zoom && bound.has_zoom) { bound.zoom_x1 + lx } else { lx }
+            let oy = if (from_zoom && bound.has_zoom) { bound.zoom_y1 + ly } else { ly }
+            gx = win.x + comp_clamp_i64(ox, 0, win.width - 1)
+            gy = win.y + comp_clamp_i64(oy, 0, win.height - 1)
         }
-        let from_zoom = (step.opt_bool("from_zoom") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
-        let ox = if (from_zoom && bound.has_zoom) { bound.zoom_x1 + lx } else { lx }
-        let oy = if (from_zoom && bound.has_zoom) { bound.zoom_y1 + ly } else { ly }
-        let gx = win.x + comp_clamp_i64(ox, 0, win.width - 1)
-        let gy = win.y + comp_clamp_i64(oy, 0, win.height - 1)
         move_hypr_cursor(gx, gy)?
         let btn = comp_ascii_lower((step.opt_str("button") catch { std.json.Bad { .. } => .None }).unwrap_or("left"))
         let count = comp_clamp_i64((step.opt_i64("count") catch { std.json.Bad { .. } => .None }).unwrap_or(1), 1, 3)
@@ -1205,7 +1692,7 @@ priv fn run_single_computer_action(
                 }
                 i += 1
             }
-            return .Ok("Clicked ${btn} (${count}x) at (${gx},${gy}) via ydotool.")
+            return .Ok("Clicked ${target_desc}${btn} (${count}x) at (${gx},${gy}) via ydotool.")
         }
         return .Err("Refused: moved cursor to (${gx},${gy}), but pointer clicking requires ydotool (not installed).")
     }
@@ -1330,7 +1817,7 @@ pub fn exec_computer_act(milo_home: str, session_id: str, raw_args: str, now_ms:
         }
         .Err(_) => win
     }
-    match (capture_and_format_window(milo_home, session_id, refreshed_win, now_ms, include_screenshot, false, 0, 0, 0, 0, "")) {
+    match (capture_and_format_window(milo_home, session_id, refreshed_win, now_ms, include_screenshot, false, 0, 0, 0, 0, false, .None)) {
         .Ok(obs) => ToolExecutionResult {
             content: "Action: ${if (had_error) { "refused" } else { "executed" }}\n${summary_lines}\n\n${obs.content}",
             is_error: had_error,
