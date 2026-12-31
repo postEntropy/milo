@@ -177,7 +177,7 @@ test "formats actionable CDP disconnect hint and rejects invalid browser open an
     assert hint.contains("--remote-debugging-port=9222")
     assert hint.contains("MILO_BROWSER_CDP_URL")
 
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
         let bad_open = exec_browser_open("http://127.0.0.1:9222", "javascript:alert(1)")
         assert bad_open.is_error
         assert bad_open.content.contains("http:// or https://")
@@ -352,11 +352,16 @@ test "validates browser refs and action arguments honestly" {
     assert validate_browser_act_args(BrowserActArgs { action: "scroll", target_id: "", url: "", ref_id: "", value: "" }) is .Ok(_)
     assert validate_browser_act_args(BrowserActArgs { action: "scroll", target_id: "", url: "", ref_id: "bad", value: "" }) is .Err(_)
 
-    provide { std.sys.SystemProcess } {
-        let dom_res = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "click", target_id: "", url: "", ref_id: "e1", value: "" })
+    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
+        // Closed ephemeral loopback port guarantees fast, honest failure without depending on a live browser.
+        let dom_res = exec_browser_act("http://127.0.0.1:1", BrowserActArgs { action: "click", target_id: "", url: "", ref_id: "e1", value: "" })
         assert dom_res.is_error
-        assert dom_res.content.contains("CDP WebSocket")
-        assert dom_res.content.contains("Only argument syntax")
+        assert dom_res.content.contains("disconnected") || dom_res.content.contains("unreachable") || dom_res.content.contains("Failed")
+        let missing_ref = exec_browser_act("http://127.0.0.1:1", BrowserActArgs { action: "click", target_id: "", url: "", ref_id: "", value: "" })
+        assert missing_ref.is_error
+        assert missing_ref.content.contains("must not be empty")
+        let stale_ref = exec_browser_act("http://127.0.0.1:1", BrowserActArgs { action: "click", target_id: "", url: "", ref_id: "e999", value: "" })
+        assert stale_ref.is_error
         assert live_browser_html("https://example.com", "abc") is .Err(_)
         assert live_browser_html("http://127.0.0.1:9222", "../bad") is .Err(_)
     }
@@ -490,5 +495,428 @@ test "refuses non-loopback and non-HTTP CDP endpoints for DOM reads" {
         assert live_browser_html("http://example.com/", "abc") is .Err(_)
         assert live_browser_html("http://192.168.1.10/", "abc") is .Err(_)
         assert live_browser_html("file:///etc/passwd", "abc") is .Err(_)
+    }
+}
+
+test "validates loopback-only CDP WebSocket URLs and rejects remote or invalid schemes" {
+    let .Ok(u1) = validate_cdp_ws_url("ws://127.0.0.1:9222/devtools/page/tab-1") else { assert false }
+    assert u1.host == "127.0.0.1"
+    assert u1.port == 9222
+    assert u1.path == "/devtools/page/tab-1"
+
+    let .Ok(u2) = validate_cdp_ws_url("ws://localhost:9223/devtools/browser/abc?v=1") else { assert false }
+    assert u2.host == "localhost"
+    assert u2.port == 9223
+    assert u2.path == "/devtools/browser/abc?v=1"
+
+    let .Ok(u3) = validate_cdp_ws_url("ws://[::1]:9224/devtools/page/1") else { assert false }
+    assert u3.host == "::1"
+    assert u3.port == 9224
+
+    let .Ok(ep) = cdp_ws_endpoint_for_target("http://127.0.0.1:9222", "tab-42") else { assert false }
+    assert ep.raw == "ws://127.0.0.1:9222/devtools/page/tab-42"
+
+    assert validate_cdp_ws_url("wss://127.0.0.1:9222/devtools/page/1") is .Err(_)
+    assert validate_cdp_ws_url("http://127.0.0.1:9222/devtools/page/1") is .Err(_)
+    assert validate_cdp_ws_url("ws://example.com:9222/devtools/page/1") is .Err(_)
+    assert validate_cdp_ws_url("ws://192.168.1.10:9222/devtools/page/1") is .Err(_)
+    assert validate_cdp_ws_url("ws://user@127.0.0.1:9222/devtools/page/1") is .Err(_)
+    assert validate_cdp_ws_url("ws://127.0.0.1:0/devtools/page/1") is .Err(_)
+    assert validate_cdp_ws_url("ws://127.0.0.1:99999/devtools/page/1") is .Err(_)
+    assert validate_cdp_ws_url("ws://127.0.0.1:9222/page#frag") is .Err(_)
+    assert validate_cdp_ws_url("ws://127.0.0.1:9222/bad path") is .Err(_)
+    assert validate_cdp_ws_url("") is .Err(_)
+}
+
+test "encodes CDP JSON-RPC commands and maps keys accurately" {
+    let eval_cmd = cdp_runtime_evaluate_json(1, "document.title", true)
+    assert eval_cmd.contains("\"id\":1")
+    assert eval_cmd.contains("\"method\":\"Runtime.evaluate\"")
+    assert eval_cmd.contains("\"expression\":\"document.title\"")
+    assert eval_cmd.contains("\"returnByValue\":true")
+
+    let mouse_cmd = cdp_mouse_event_json(2, "mousePressed", 120, 240, "left", 1)
+    assert mouse_cmd.contains("\"id\":2")
+    assert mouse_cmd.contains("\"method\":\"Input.dispatchMouseEvent\"")
+    assert mouse_cmd.contains("\"type\":\"mousePressed\"")
+    assert mouse_cmd.contains("\"x\":120")
+    assert mouse_cmd.contains("\"y\":240")
+    assert mouse_cmd.contains("\"button\":\"left\"")
+    assert mouse_cmd.contains("\"clickCount\":1")
+
+    let wheel_cmd = cdp_wheel_event_json(3, 10, 20, 0, 400)
+    assert wheel_cmd.contains("\"type\":\"mouseWheel\"")
+    assert wheel_cmd.contains("\"deltaY\":400")
+
+    let ins_cmd = cdp_insert_text_json(4, "hello \"world\"")
+    assert ins_cmd.contains("\"method\":\"Input.insertText\"")
+    assert ins_cmd.contains("\"text\":\"hello \\\"world\\\"\"")
+
+    let enter_stroke = cdp_key_stroke("Enter", 0)
+    assert enter_stroke.code == "Enter"
+    assert enter_stroke.key_code == 13
+    assert enter_stroke.text == "\r"
+    let enter_down = cdp_key_event_json(5, "keyDown", enter_stroke.clone())
+    assert enter_down.contains("\"method\":\"Input.dispatchKeyEvent\"")
+    assert enter_down.contains("\"type\":\"keyDown\"")
+    assert enter_down.contains("\"windowsVirtualKeyCode\":13")
+    assert enter_down.contains("\"text\":\"\\r\"")
+
+    let enter_up = cdp_key_event_json(6, "keyUp", enter_stroke)
+    assert !enter_up.contains("\"text\":")
+
+    // With a modifier held, Enter is a shortcut — no literal text is inserted.
+    let mod_enter = cdp_key_stroke("Enter", 2)
+    assert mod_enter.text == ""
+    assert !cdp_key_event_json(7, "keyDown", mod_enter).contains("\"text\":")
+
+    let letter_a = cdp_key_stroke("a", 4)
+    assert letter_a.code == "KeyA"
+    assert letter_a.key_code == 65
+    let digit_7 = cdp_key_stroke("7", 0)
+    assert digit_7.code == "Digit7"
+    assert digit_7.key_code == 55
+}
+
+test "encodes masked client WebSocket frames and decodes unmasked server frames" {
+    let masked = ws_encode_client_text("{\"id\":1}", 0x12, 0x34, 0x56, 0x78)
+    assert (masked[0].to_u64() & 0x80) != 0
+    assert (masked[1].to_u64() & 0x80) != 0
+    let .Ok(.Some((decoded_by_srv, c))) = ws_decode_client_frame(masked.view_of()) else { assert false }
+    assert c == masked.len()
+    assert decoded_by_srv.opcode == WS_OP_TEXT
+    assert std.text.from_utf8_lossy(decoded_by_srv.payload.view_of()) == "{\"id\":1}"
+
+    let srv = ws_encode_text("{\"id\":1,\"result\":{\"ok\":true}}")
+    let .Ok(.Some((decoded_by_cli, c2))) = ws_decode_server_frame(srv.view_of()) else { assert false }
+    assert c2 == srv.len()
+    assert decoded_by_cli.fin
+    assert decoded_by_cli.opcode == WS_OP_TEXT
+    assert std.text.from_utf8_lossy(decoded_by_cli.payload.view_of()) == "{\"id\":1,\"result\":{\"ok\":true}}"
+
+    // Masked server frame must be rejected per RFC 6455 §5.1.
+    assert ws_decode_server_frame(masked.view_of()) is .Err(_)
+
+    // Partial frame asks for more bytes.
+    let partial: Vec<u8> = [0x81]
+    let .Ok(none_f) = ws_decode_server_frame(partial.view_of()) else { assert false }
+    assert none_f is .None
+
+    let key = cdp_ws_client_key(12345)
+    let ok_hdr = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${ws_accept_key(key)}"
+    assert cdp_ws_validate_handshake_response(ok_hdr, key) is .Ok(())
+    let bad_hdr = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong"
+    assert cdp_ws_validate_handshake_response(bad_hdr, key) is .Err(_)
+}
+
+test "completes RFC 6455 CDP WebSocket handshake and RPC round-trip on loopback" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 4,
+            v6_only: .None,
+        }) catch { _ => { assert false } }
+        let port = std.sys.Net.local_port(listener) catch {
+            _ => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        let ws_url = "ws://127.0.0.1:${port}/devtools/page/test-1"
+        let .Ok(parsed) = validate_cdp_ws_url(ws_url) else {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        let cli_fd = match (cdp_connect_ws_socket(parsed, 2000)) {
+            .Ok(fd) => fd
+            .Err(_) => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        let srv_fd = std.sys.Net.accept(listener) catch {
+            _ => {
+                std.sys.Net.close_quiet(move cli_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        std.sys.Net.set_nonblocking(srv_fd, true) catch {
+            _ => {
+                std.sys.Net.close_quiet(move srv_fd)
+                std.sys.Net.close_quiet(move cli_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+
+        let key = cdp_ws_client_key(999)
+        let req = cdp_ws_handshake_request(parsed, key)
+        let _ = native_http_send_all(cli_fd, std.bytes.of_str(req).view_of(), 2000)
+
+        let req_buf = std.bytes.Bytes.new()
+        let _ = std.os.term_poll(raw_fd_of(srv_fd), std.os.POLLIN, 500)
+        let _ = std.sys.Net.recv_upto(srv_fd, mut req_buf, 4096) catch { _ => 0 }
+        let req_text = std.text.from_utf8_lossy(req_buf.view_of())
+        assert req_text.contains("Upgrade: websocket")
+        assert req_text.contains("Sec-WebSocket-Key: ${key}")
+
+        // Server answers 101 Switching Protocols.
+        let resp = ws_handshake_response(key)
+        let _ = ws_send_bytes(srv_fd, std.bytes.of_str(resp).view_of())
+
+        // Client reads and validates the 101 handshake.
+        let cli_hdr_buf = std.bytes.Bytes.new()
+        let _ = std.os.term_poll(raw_fd_of(cli_fd), std.os.POLLIN, 500)
+        let _ = std.sys.Net.recv_upto(cli_fd, mut cli_hdr_buf, 4096) catch { _ => 0 }
+        let cli_hdr_text = std.text.from_utf8_lossy(cli_hdr_buf.view_of())
+        let .Some(h_end) = cdp_find_header_end(cli_hdr_buf.view_of()) else {
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move cli_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert cdp_ws_validate_handshake_response(cli_hdr_text[0..h_end], key) is .Ok(())
+
+        // Construct CdpWsClient over the established socket and round-trip a CDP command.
+        let client = CdpWsClient {
+            fd: cli_fd,
+            rx_buf: [],
+            next_id: 1,
+            rng_state: 42,
+            closed: false,
+        }
+        let _ = cdp_ws_send_text(mut client, cdp_runtime_evaluate_json(1, "1+1", true))
+
+        // Server receives and unmasks the client's JSON-RPC command.
+        let cmd_buf = std.bytes.Bytes.new()
+        let _ = std.os.term_poll(raw_fd_of(srv_fd), std.os.POLLIN, 500)
+        let _ = std.sys.Net.recv_upto(srv_fd, mut cmd_buf, 4096) catch { _ => 0 }
+        let .Ok(.Some((cli_frame, _))) = ws_decode_client_frame(cmd_buf.view_of()) else {
+            cdp_ws_close(move client)
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        let cmd_text = std.text.from_utf8_lossy(cli_frame.payload.view_of())
+        assert cmd_text.contains("\"method\":\"Runtime.evaluate\"")
+        assert cmd_text.contains("\"expression\":\"1+1\"")
+
+        // Server sends a Ping, an unrelated CDP event, and then the matching response.
+        let ping_body: Vec<u8> = ['o', 'k']
+        let _ = ws_send_bytes(srv_fd, ws_encode_frame(WS_OP_PING, ping_body.view_of()).view_of())
+        let _ = ws_send_bytes(srv_fd, ws_encode_text("{\"method\":\"Runtime.consoleAPICalled\",\"params\":{}}").view_of())
+        let _ = ws_send_bytes(srv_fd, ws_encode_text("{\"id\":1,\"result\":{\"result\":{\"type\":\"number\",\"value\":2}}}").view_of())
+
+        // Client auto-pongs on Ping, delivers event, then delivers matching response.
+        let .Ok(ev_msg) = cdp_ws_recv_text(mut client, 1000) else {
+            cdp_ws_close(move client)
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert ev_msg.contains("Runtime.consoleAPICalled")
+        let .Ok(res_msg) = cdp_ws_recv_text(mut client, 1000) else {
+            cdp_ws_close(move client)
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert res_msg.contains("\"value\":2")
+
+        // Server verifies the client sent a masked Pong in reply to the Ping.
+        let pong_buf = std.bytes.Bytes.new()
+        let _ = std.os.term_poll(raw_fd_of(srv_fd), std.os.POLLIN, 500)
+        let _ = std.sys.Net.recv_upto(srv_fd, mut pong_buf, 4096) catch { _ => 0 }
+        let .Ok(.Some((pong_frame, _))) = ws_decode_client_frame(pong_buf.view_of()) else {
+            cdp_ws_close(move client)
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert pong_frame.opcode == WS_OP_PONG
+        assert std.text.from_utf8_lossy(pong_frame.payload.view_of()) == "ok"
+
+        cdp_ws_close(move client)
+        std.sys.Net.close_quiet(move srv_fd)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "parses CDP RPC responses strictly and decodes direct ref, focus, and select objects" {
+    // Unrelated events / mismatched IDs return Ok(None)
+    assert cdp_parse_rpc_response("{\"method\":\"Page.loadEventFired\",\"params\":{}}", 1) is .Ok(.None)
+    assert cdp_parse_rpc_response("{\"id\":2,\"result\":{}}", 1) is .Ok(.None)
+
+    // Actual empty result object returns Ok(Some("{}"))
+    let .Ok(.Some(empty_obj)) = cdp_parse_rpc_response("{\"id\":1,\"result\":{}}", 1) else { assert false; return }
+    assert empty_obj == "{}"
+
+    // Missing result field returns Err instead of silently faking "{}"
+    assert cdp_parse_rpc_response("{\"id\":1}", 1) is .Err(_)
+    // Explicit CDP error propagates code and message
+    let .Err(cdp_err) = cdp_parse_rpc_response("{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"Node detached\"}}", 1) else { assert false; return }
+    assert cdp_err.contains("-32000")
+    assert cdp_err.contains("Node detached")
+
+    // Direct JS object decoding for ref resolution (no JSON.stringify double-decode)
+    let .Ok((rid, x, y, name, disabled, sensitive)) = cdp_parse_resolved_ref_json(
+        "{\"found\":true,\"tag\":\"input\",\"disabled\":false,\"sensitive\":true,\"name\":\"password\",\"x\":42,\"y\":84,\"count\":3}",
+        "e2",
+    ) else { assert false; return }
+    assert rid == "e2"
+    assert x == 42
+    assert y == 84
+    assert name == "password"
+    assert !disabled
+    assert sensitive
+
+    let .Err(stale_err) = cdp_parse_resolved_ref_json(
+        "{\"found\":false,\"stale\":true,\"error\":\"Element ref was removed or invalidated since the last snapshot. Run browser_snapshot again to refresh refs.\"}",
+        "e2",
+    ) else { assert false; return }
+    assert stale_err.contains("removed or invalidated")
+
+    // Rejects JSON-stringified object (must be direct object from returnByValue:true)
+    assert cdp_parse_resolved_ref_json("\"{\\\"found\\\":true}\"", "e1") is .Err(_)
+
+    // Focus result parsing fails closed unless ok is true
+    assert cdp_parse_focus_result_json("{\"ok\":true}") is .Ok(())
+    assert cdp_parse_focus_result_json("{\"ok\":false,\"error\":\"Element did not accept focus.\"}") is .Err(_)
+    assert cdp_parse_focus_result_json("{}") is .Err(_)
+    assert cdp_parse_focus_result_json("false") is .Err(_)
+
+    // Select result parsing decodes direct object
+    let .Ok(chosen) = cdp_parse_select_result_json("{\"ok\":true,\"value\":\"br\"}", "Brazil") else { assert false; return }
+    assert chosen == "br"
+    let .Err(sel_err) = cdp_parse_select_result_json("{\"ok\":false,\"error\":\"Option not found: xx\"}", "xx") else { assert false; return }
+    assert sel_err.contains("Option not found")
+    assert cdp_parse_select_result_json("\"{\\\"ok\\\":true,\\\"value\\\":\\\"br\\\"}\"", "br") is .Err(_)
+
+    // Generated JS uses stable snapshot ref map, direct objects, activeElement check, and never leaks password values
+    let resolve_js = cdp_resolve_ref_js("e2")
+    assert resolve_js.contains("__miloSnapshotRefs")
+    assert !resolve_js.contains("querySelectorAll")
+    assert !resolve_js.contains("JSON.stringify")
+    assert resolve_js.contains("isConnected")
+    assert resolve_js.contains("sensitive")
+    let focus_js = cdp_focus_ref_js("e2")
+    assert focus_js.contains("__miloSnapshotRefs")
+    assert focus_js.contains("document.activeElement !== el")
+    let select_js = cdp_select_ref_js("e2", "br")
+    assert select_js.contains("__miloSnapshotRefs")
+    assert !select_js.contains("querySelectorAll")
+    assert !select_js.contains("JSON.stringify")
+}
+
+test "bounds-checks numeric refs and rejects invalid scroll deltas" {
+    assert cdp_parse_ref_num("e1") is .Ok(1)
+    assert cdp_parse_ref_num("e120") is .Ok(120)
+    assert cdp_parse_ref_num("e121") is .Err(_)
+    assert cdp_parse_ref_num("e9999999999999999999999999999999") is .Err(_)
+
+    assert cdp_parse_scroll_delta_y("") is .Ok(400)
+    assert cdp_parse_scroll_delta_y("   ") is .Ok(400)
+    assert cdp_parse_scroll_delta_y("250") is .Ok(250)
+    assert cdp_parse_scroll_delta_y("-150") is .Ok(-150)
+    assert cdp_parse_scroll_delta_y("+80") is .Ok(80)
+    assert cdp_parse_scroll_delta_y("99999999999999999999") is .Ok(20000)
+    assert cdp_parse_scroll_delta_y("-99999999999999999999") is .Ok(-20000)
+    assert cdp_parse_scroll_delta_y("abc") is .Err(_)
+    assert cdp_parse_scroll_delta_y("+") is .Err(_)
+    assert cdp_parse_scroll_delta_y("-") is .Err(_)
+    assert cdp_parse_scroll_delta_y("12px") is .Err(_)
+    assert validate_browser_act_args(BrowserActArgs { action: "scroll", target_id: "", url: "", ref_id: "", value: "invalid" }) is .Err(_)
+}
+
+test "resolves live refs over loopback CDP WebSocket and rejects invalid fragmentation" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 4,
+            v6_only: .None,
+        }) catch { _ => { assert false } }
+        let port = std.sys.Net.local_port(listener) catch {
+            _ => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        let .Ok(parsed) = validate_cdp_ws_url("ws://127.0.0.1:${port}/devtools/page/dom-1") else {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        let .Ok(cli_fd) = cdp_connect_ws_socket(parsed, 2000) else {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        let srv_fd = std.sys.Net.accept(listener) catch {
+            _ => {
+                std.sys.Net.close_quiet(move cli_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        std.sys.Net.set_nonblocking(srv_fd, true) catch {
+            _ => {
+                std.sys.Net.close_quiet(move srv_fd)
+                std.sys.Net.close_quiet(move cli_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+
+        let client = CdpWsClient {
+            fd: cli_fd,
+            rx_buf: [],
+            next_id: 1,
+            rng_state: 77,
+            closed: false,
+        }
+
+        // Queue a direct Runtime.evaluate response for ref resolution (id=1), then a focus failure (id=2), then an RPC error (id=3)
+        let _ = ws_send_bytes(srv_fd, ws_encode_text("{\"id\":1,\"result\":{\"result\":{\"type\":\"object\",\"value\":{\"found\":true,\"tag\":\"button\",\"disabled\":false,\"sensitive\":false,\"name\":\"Save\",\"x\":100,\"y\":200,\"count\":2}}}}").view_of())
+        let .Ok((ref_id, x, y, name, disabled, sensitive)) = cdp_resolve_live_ref(mut client, "e1", 1000) else {
+            cdp_ws_close(move client)
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert ref_id == "e1"
+        assert x == 100
+        assert y == 200
+        assert name == "Save"
+        assert !disabled
+        assert !sensitive
+
+        // Focus failure must return Err
+        let _ = ws_send_bytes(srv_fd, ws_encode_text("{\"id\":2,\"result\":{\"result\":{\"type\":\"object\",\"value\":{\"ok\":false,\"error\":\"Element did not accept focus.\"}}}}").view_of())
+        assert cdp_focus_live_ref(mut client, "e1", 1000) is .Err(_)
+
+        // Missing result field must return Err
+        let _ = ws_send_bytes(srv_fd, ws_encode_text("{\"id\":3}").view_of())
+        assert cdp_ws_call(mut client, "Input.dispatchMouseEvent", "{}", 1000) is .Err(_)
+
+        // Non-continuation data frame interrupting a fragmented message must fail closed
+        let frag_start: Vec<u8> = [0x01, 0x02, 'h', 'i']
+        let interrupting_text = ws_encode_text("boom")
+        let _ = ws_send_bytes(srv_fd, frag_start.view_of())
+        let _ = ws_send_bytes(srv_fd, interrupting_text.view_of())
+        let .Err(frag_err) = cdp_ws_recv_text(mut client, 1000) else {
+            cdp_ws_close(move client)
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert frag_err.contains("fragmented")
+        assert client.closed
+
+        cdp_ws_close(move client)
+        std.sys.Net.close_quiet(move srv_fd)
+        std.sys.Net.close_quiet(move listener)
     }
 }

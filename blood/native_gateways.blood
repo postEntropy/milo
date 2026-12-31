@@ -1425,7 +1425,7 @@ fn gateway_authorize_and_execute_tool(
     gw_cfg: NativeConfig,
     perm_store: PermissionStore,
     call: ToolCall,
-) -> ToolExecutionResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+) -> ToolExecutionResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.os.Libc } {
     match (gateway_check_tool_permission(gw_cfg, perm_store, call)) {
         .Ok(()) => execute_native_tool(gw_cfg.tools, call.name, call.raw_args)
         .Err(denied) => denied

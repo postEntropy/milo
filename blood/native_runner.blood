@@ -773,7 +773,7 @@ fn execute_memory_and_save(
     (res, false)
 }
 
-fn execute_live_or_regular_tool(config: NativeConfig, mut store: MemoryStore, path: str, call: ToolCall, mut budget: LoopBudget) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+fn execute_live_or_regular_tool(config: NativeConfig, mut store: MemoryStore, path: str, call: ToolCall, mut budget: LoopBudget) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.os.Libc } {
     if (call.name == "memories") {
         execute_memory_and_save(config, mut store, path, call.name, call.raw_args, mut budget)
     } else {
@@ -844,7 +844,7 @@ fn execute_single_tool_call(
     cfg: NativeToolConfig,
     call: ToolCall,
     mut budget: LoopBudget,
-) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.os.Libc } {
     if (budget.total_tool_calls >= budget.max_tool_calls) {
         (
             ToolExecutionResult {

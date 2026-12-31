@@ -276,3 +276,41 @@ test "sibling reads stop at the frame limit even with a partially buffered frame
     assert ws_receive_room(WS_MAX_FRAME_BYTES + 14, 4096) == 0
     assert ws_receive_room(WS_MAX_FRAME_BYTES + 15, 4096) == 0
 }
+
+test "rejects RSV bits, reserved opcodes, and invalid control frames" {
+    // RSV1/RSV2/RSV3 set on server text frame
+    let rsv1: Vec<u8> = [0xC1, 0x00]
+    let rsv2: Vec<u8> = [0xA1, 0x00]
+    let rsv3: Vec<u8> = [0x91, 0x00]
+    assert ws_decode_server_frame(rsv1.view_of()) is .Err(_)
+    assert ws_decode_server_frame(rsv2.view_of()) is .Err(_)
+    assert ws_decode_server_frame(rsv3.view_of()) is .Err(_)
+
+    // RSV1 set on masked client text frame
+    let cli_rsv: Vec<u8> = [0xC1, 0x80, 0x00, 0x00, 0x00, 0x00]
+    assert ws_decode_client_frame(cli_rsv.view_of()) is .Err(_)
+
+    // Reserved non-control and control opcodes
+    let res3: Vec<u8> = [0x83, 0x00]
+    let res7: Vec<u8> = [0x87, 0x00]
+    let resb: Vec<u8> = [0x8B, 0x00]
+    let resf: Vec<u8> = [0x8F, 0x00]
+    assert ws_decode_server_frame(res3.view_of()) is .Err(_)
+    assert ws_decode_server_frame(res7.view_of()) is .Err(_)
+    assert ws_decode_server_frame(resb.view_of()) is .Err(_)
+    assert ws_decode_server_frame(resf.view_of()) is .Err(_)
+    let cli_resb: Vec<u8> = [0x8B, 0x80, 0x00, 0x00, 0x00, 0x00]
+    assert ws_decode_client_frame(cli_resb.view_of()) is .Err(_)
+
+    // Fragmented control frames (FIN=0)
+    let frag_ping: Vec<u8> = [0x09, 0x00]
+    let frag_close: Vec<u8> = [0x08, 0x00]
+    assert ws_decode_server_frame(frag_ping.view_of()) is .Err(_)
+    assert ws_decode_server_frame(frag_close.view_of()) is .Err(_)
+
+    // Control frame payload > 125 bytes (16-bit extended length marker 126)
+    let big_ping: Vec<u8> = [0x89, 126, 0x00, 0x7E]
+    assert ws_decode_server_frame(big_ping.view_of()) is .Err(_)
+    let cli_big_ping: Vec<u8> = [0x89, 0x80 | 126, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00]
+    assert ws_decode_client_frame(cli_big_ping.view_of()) is .Err(_)
+}

@@ -1441,7 +1441,7 @@ pub fn execute_native_tool(
     cfg: NativeToolConfig,
     name: str,
     raw_args: str,
-) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.os.Libc } {
     if (name == "read_file") {
         if (!cfg.allow_read_file) {
             return ToolExecutionResult {
