@@ -7,6 +7,19 @@ backend executable (`MILO_BACKEND`). The launcher selects this worktree's Node b
 
 See the [migration log and benchmark history](../docs/blood.md).
 
+## Quick install
+
+Installs into `~/.local/share/milo/milo` (`/opt/milo/milo` as root) and links `milo` and `milo-blood`
+into `~/.local/bin` (`/usr/local/bin` as root):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install-blood.sh | bash
+```
+
+Pass `--service` (or `MILO_SERVICE=1`) to install and start `milo-blood.service`. If
+`milo-blood.service` is already active, the installer restarts it after replacing the binary
+atomically (keeping the previous binary at `~/.local/share/milo/milo.prev`).
+
 ## Build
 
 Requires Blood 0.0.26 (`.tools/blood/bin/blood` from the repository root) with `BLOOD_TOOLCHAIN=local` and Clang 16+
