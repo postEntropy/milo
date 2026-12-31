@@ -439,6 +439,17 @@ fn push_responses_tools(mut out: str, tools: [NativeToolSpec]) {
     out.push("],\"tool_choice\":\"auto\",\"parallel_tool_calls\":true")
 }
 
+pub fn anthropic_has_unsigned_tool_call(messages: [ChatMessage]) -> bool {
+    let i: u64 = 0
+    while (i < messages.len()) {
+        if (messages[i].role == "assistant" && messages[i].tool_calls.len() > 0) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
 pub fn build_request_body_with_tools(
     config: NativeConfig,
     messages: [ChatMessage],
@@ -521,8 +532,12 @@ pub fn build_request_body_with_tools(
                 .Some(mt) if mt > 0 => mt
                 _ => 4096
             }
+            // ChatMessage does not yet persist signed thinking/redacted_thinking blocks.
+            // Anthropic rejects requests that enable thinking when prior assistant tool_use
+            // turns lack a leading signed thinking block, so only enable thinking until a
+            // tool_use message appears in history.
             let thinking = ""
-            if (config.reasoning_effort is .Some(effort)) {
+            if (config.reasoning_effort is .Some(effort) && !anthropic_has_unsigned_tool_call(messages)) {
                 let budget: u64 = if (effort == "high") { 4096 } else if (effort == "medium") { 2048 } else { 1024 }
                 if (anthropic_max < budget + 1024) { anthropic_max = budget + 1024 }
                 thinking = ",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":$budget}"

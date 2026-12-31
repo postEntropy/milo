@@ -441,6 +441,195 @@ pub fn exec_settings_tool(cfg: NativeToolConfig) -> ToolExecutionResult needs { 
 
 // --- format ---
 
+fn is_valid_rust_edition(ed: str) -> bool {
+    ed == "2015" || ed == "2018" || ed == "2021" || ed == "2024"
+}
+
+fn strip_toml_inline_comment(s: str) -> str {
+    let in_quote = false
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b = s.byte(i)
+        if (b == '"' && (i == 0 || s.byte(i - 1) != '\\')) {
+            in_quote = !in_quote
+        } else if (b == '#' && !in_quote) {
+            return s[0..i].trim()
+        }
+        i += 1
+    }
+    s.trim()
+}
+
+fn parse_cargo_edition(toml: str, workspace_only: bool) -> (Option<str>, bool) {
+    let section = ""
+    let inherit_workspace = false
+    let lines = std.text.lines(toml)
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let line = lines[i].trim()
+        if (line.is_empty() || line.starts_with("#")) {
+            i += 1
+            continue
+        }
+        if (line.starts_with("[") && line.ends_with("]")) {
+            section = line[1..(line.len() - 1)].trim()
+            i += 1
+            continue
+        }
+        let in_pkg = !workspace_only && section == "package"
+        let in_ws_pkg = section == "workspace.package"
+        if (!in_pkg && !in_ws_pkg) {
+            i += 1
+            continue
+        }
+        let eq = std.text.find(line, "=") catch {
+            std.NotFound { .. } => {
+                i += 1
+                continue
+            }
+        }
+        let key = line[0..eq].trim()
+        let val = strip_toml_inline_comment(line[(eq + 1)..line.len()])
+        if (key == "edition") {
+            if (val.starts_with("\"") && val.ends_with("\"") && val.len() >= 2) {
+                let ed = val[1..(val.len() - 1)].trim()
+                if (is_valid_rust_edition(ed)) {
+                    return (.Some(ed.clone()), false)
+                }
+            } else if (val.starts_with("'") && val.ends_with("'") && val.len() >= 2) {
+                let ed = val[1..(val.len() - 1)].trim()
+                if (is_valid_rust_edition(ed)) {
+                    return (.Some(ed.clone()), false)
+                }
+            } else if (in_pkg && val.contains("workspace") && val.contains("true")) {
+                inherit_workspace = true
+            }
+        } else if (in_pkg && key == "edition.workspace" && val == "true") {
+            inherit_workspace = true
+        }
+        i += 1
+    }
+    (.None, inherit_workspace)
+}
+
+fn p1_join_path(base: str, child: str) -> str {
+    if (base.is_empty()) {
+        child.clone()
+    } else if (base.ends_with("/")) {
+        "${base}${child}"
+    } else {
+        "${base}/${child}"
+    }
+}
+
+fn detect_rust_edition(root: str, rel_segs: [str]) -> Option<str> needs { std.sys.Fs } {
+    if (rel_segs.len() == 0) {
+        return .None
+    }
+    let dir_depth: u64 = rel_segs.len() - 1
+    let need_workspace = false
+    loop {
+        let dir_path = root.clone()
+        let j: u64 = 0
+        while (j < dir_depth) {
+            dir_path = p1_join_path(dir_path, rel_segs[j])
+            j += 1
+        }
+        let manifest_path = p1_join_path(dir_path, "Cargo.toml")
+        let manifest_text: Option<str> = .None
+        {
+            let loaded = std.sys.Fs.read_regular_bounded_nofollow(manifest_path, 262144) catch {
+                _ => {
+                    if (dir_depth == 0) {
+                        break
+                    }
+                    dir_depth -= 1
+                    continue
+                }
+            }
+            manifest_text = .Some(std.text.from_utf8_lossy(loaded))
+        }
+        if (manifest_text is .Some(text)) {
+            let (ed_opt, wants_ws) = parse_cargo_edition(text, need_workspace)
+            if (ed_opt is .Some(ed)) {
+                return .Some(ed)
+            }
+            if (wants_ws) {
+                need_workspace = true
+            }
+        }
+        if (dir_depth == 0) {
+            break
+        }
+        dir_depth -= 1
+    }
+    .None
+}
+
+fn git_tool_command(root: str, sandbox: SandboxMode, args: [str]) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = if (sandbox is .Workspace) {
+        let wrapped = std.sys.command("bwrap")
+        let bwrap_args = workspace_sandbox_args(root, root)
+        // Insert read-only binds for the user's global git config right before "--"
+        // so sandboxed commits keep the configured identity without exposing HOME.
+        let sep_idx = bwrap_args.len()
+        if (sep_idx > 0 && bwrap_args[sep_idx - 1] == "--") {
+            let _ = bwrap_args.pop() catch { std.NotFound { .. } => "" }
+        }
+        if (std.sys.Env.var("HOME") is .Some(home) && !home.trim().is_empty()) {
+            let h = home.trim()
+            let gitconfig = p1_join_path(h, ".gitconfig")
+            bwrap_args.push("--ro-bind-try")
+            bwrap_args.push(gitconfig.clone())
+            bwrap_args.push(gitconfig)
+            let xdg_git = p1_join_path(p1_join_path(h, ".config"), "git")
+            bwrap_args.push("--ro-bind-try")
+            bwrap_args.push(xdg_git.clone())
+            bwrap_args.push(xdg_git)
+        }
+        if (std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.trim().is_empty()) {
+            let xdg_git = p1_join_path(xdg.trim(), "git")
+            bwrap_args.push("--ro-bind-try")
+            bwrap_args.push(xdg_git.clone())
+            bwrap_args.push(xdg_git)
+        }
+        if (std.sys.Env.var("GIT_CONFIG_GLOBAL") is .Some(gc) && !gc.trim().is_empty()) {
+            let gcp = gc.trim()
+            bwrap_args.push("--ro-bind-try")
+            bwrap_args.push(gcp.clone())
+            bwrap_args.push(gcp)
+        }
+        bwrap_args.push("--")
+        bwrap_args.push("git")
+        wrapped.args = bwrap_args
+        wrapped
+    } else {
+        std.sys.command("git")
+    }
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = root.clone()
+    let env = shell_command_safe_env()
+    let git_keys: [str; 7] = [
+        "XDG_CONFIG_HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "EMAIL",
+    ]
+    let gi: u64 = 0
+    while (gi < git_keys.len()) {
+        let key = git_keys[gi]
+        if (std.sys.Env.var(key) is .Some(val)) {
+            env.push("${key}=${val}")
+        }
+        gi += 1
+    }
+    cmd.env = .Some(env)
+    cmd
+}
+
 fn workspace_tool_command(root: str, sandbox: SandboxMode, program: str, args: [str]) -> std.sys.Command needs { std.sys.Env } {
     let cmd = if (sandbox is .Workspace) {
         let wrapped = std.sys.command("bwrap")
@@ -496,8 +685,17 @@ pub fn exec_format_tool(root: str, raw_args: str, sandbox: SandboxMode) -> ToolE
     let (program, args): (str, Vec<str>) = if (chosen == "gofmt") {
         ("gofmt", ["-w", abs_path.clone()])
     } else if (chosen == "cargo" || chosen == "rustfmt") {
-        // Keep rustfmt from following module declarations into other files.
-        ("rustfmt", ["--config", "skip_children=true", abs_path.clone()])
+        // Keep rustfmt from following module declarations into other files,
+        // and preserve the crate edition from the nearest Cargo.toml under root.
+        let rf_args: Vec<str> = []
+        if (detect_rust_edition(root, rel_segs.view_of()) is .Some(ed)) {
+            rf_args.push("--edition")
+            rf_args.push(ed)
+        }
+        rf_args.push("--config")
+        rf_args.push("skip_children=true")
+        rf_args.push(abs_path.clone())
+        ("rustfmt", rf_args)
     } else if (chosen == "ruff") {
         ("ruff", ["format", abs_path.clone()])
     } else if (chosen == "biome") {
@@ -556,7 +754,7 @@ pub fn exec_git_commit_tool(root: str, raw_args: str, sandbox: SandboxMode) -> T
     if (files.len() > 0) {
         let add_args: Vec<str> = ["-C", root.clone(), "add", "--"]
         for f in files { add_args.push(f.clone()) }
-        let add_cmd = workspace_tool_command(root, sandbox, "git", add_args.view_of())
+        let add_cmd = git_tool_command(root, sandbox, add_args.view_of())
         add_cmd.stdout = .Capture
         add_cmd.stderr = .Capture
         add_cmd.timeout_ns = 15000000000
@@ -568,7 +766,7 @@ pub fn exec_git_commit_tool(root: str, raw_args: str, sandbox: SandboxMode) -> T
             err => { return ToolExecutionResult { content: "Failed to run git add: ${format_fs_error(err)}.", is_error: true } }
         }
     }
-    let commit_cmd = workspace_tool_command(root, sandbox, "git", ["-C", root.clone(), "commit", "-m", message.clone()])
+    let commit_cmd = git_tool_command(root, sandbox, ["-C", root.clone(), "commit", "-m", message.clone()])
     commit_cmd.stdout = .Capture
     commit_cmd.stderr = .Capture
     commit_cmd.timeout_ns = 15000000000

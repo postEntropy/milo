@@ -91,3 +91,32 @@ test "workspace formatters and commits run as sandboxed argument vectors" {
         assert !git.args.contains("/bin/sh")
     }
 }
+
+test "detects rust crate edition from nearest Cargo.toml including workspace inheritance" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/crates/app/src") catch { _ => { assert false } }
+        std.sys.Fs.write("/ws/Cargo.toml", std.bytes.of_str("[workspace.package]\nedition = \"2024\"\n")) catch { _ => { assert false } }
+        std.sys.Fs.write("/ws/crates/app/Cargo.toml", std.bytes.of_str("[package]\nname = \"app\"\nedition.workspace = true\n")) catch { _ => { assert false } }
+        let inherited = detect_rust_edition("/ws", ["crates", "app", "src", "main.rs"])
+        assert inherited is .Some("2024")
+
+        std.sys.Fs.make_dir_all("/pkg/src") catch { _ => { assert false } }
+        std.sys.Fs.write("/pkg/Cargo.toml", std.bytes.of_str("[package]\nname = \"solo\"\nedition = \"2021\" # comment\n")) catch { _ => { assert false } }
+        let direct = detect_rust_edition("/pkg", ["src", "lib.rs"])
+        assert direct is .Some("2021")
+
+        let missing = detect_rust_edition("/empty", ["src", "lib.rs"])
+        assert missing is .None
+    }
+}
+
+test "sandboxed git command mounts global git config read-only and keeps identity env vars" {
+    provide { std.sys.Host } {
+        let cmd = git_tool_command("/work", .Workspace, ["-C", "/work", "commit", "-m", "msg"])
+        let joined = std.text.join(cmd.args, " ")
+        assert joined.contains("--ro-bind-try")
+        assert joined.contains(".gitconfig")
+        assert joined.contains("-- git -C /work commit -m msg")
+        assert cmd.cwd == "/work"
+    }
+}
