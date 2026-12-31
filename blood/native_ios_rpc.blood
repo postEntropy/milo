@@ -353,16 +353,6 @@ pub fn format_ios_palette_json(palette: str, sync: bool) -> str {
     "{\"palette\":${std.json.encode(name)},\"sync\":${sync_s}}"
 }
 
-pub fn format_ios_update_status_json(version: str) -> str {
-    "{\"version\":${std.json.encode(version)},\"commit\":null,\"branch\":null,\"active\":false,\"hasUpdate\":false,\"incoming\":0,\"canRollback\":false,\"checkIntervalMinutes\":null}"
-}
-
-pub fn format_ios_update_overview_json(version: str, install_root: str) -> str {
-    let installed = "{\"version\":${std.json.encode(version)},\"installRoot\":${std.json.encode(install_root)},\"isGitRepo\":false,\"commit\":null,\"fullCommit\":null,\"branch\":null,\"commitDate\":null,\"dirty\":null}"
-    let service = "{\"kind\":\"manual\",\"installed\":false,\"running\":true,\"system\":false}"
-    "{\"installed\":${installed},\"service\":${service},\"canUpdate\":false,\"disabledReason\":\"Native runtime updates are managed externally.\",\"canRollback\":false,\"rollbackTarget\":null,\"active\":false,\"run\":null,\"lastCheck\":null,\"checkIntervalMinutes\":null}"
-}
-
 pub fn format_ios_routines_array_json(routines: [RoutineRecord]) -> str {
     let out = "["
     let i: u64 = 0
@@ -950,7 +940,7 @@ pub fn format_ios_overview_json(
     state: ServerSettingsState,
     mem_store: MemoryStore,
     version: str,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let parsed = match (load_parsed_config_or_empty(config.milo_home)) {
         .Ok(p) => p
         .Err(_) => empty_milo_parsed_config()
@@ -964,7 +954,8 @@ pub fn format_ios_overview_json(
     let mode_s = permission_mode_label(config.permission_mode)
     let skills = scan_installed_skills(config.milo_home, config.tools.root)
     let skills_json = format_ios_skills_array_json(skills.view_of())
-    let updates_json = format_ios_update_status_json(version)
+    let install_root = upd_resolve_install_root(config.tools.root)
+    let updates_json = upd_read_badge_summary_json(version, install_root, config.milo_home, wall_now_ms())
     let mem_bytes: u64 = 0
     let mi: u64 = 0
     while (mi < mem_store.entries.len()) {
