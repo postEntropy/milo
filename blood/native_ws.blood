@@ -1668,13 +1668,13 @@ fn ws_run_agent_turn(
             }
             _ => {
                 match (gateway_run_round_curl(config, body, .Some((raw_fd_of(fd), turn_id.clone())))) {
-                    .Ok(r) => {
-                        if (!r.reply_text.is_empty()) {
-                            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: r.reply_text.clone() })))
+                    .Ok(r) => r
+                    .Err(msg) => {
+                        if (is_ws_stream_disconnect_error(msg)) {
+                            return (session, pool, mcp_reg, true)
                         }
-                        r
+                        failed_round_outcome(msg, false)
                     }
-                    .Err(msg) => failed_round_outcome(msg, false)
                 }
             }
         }

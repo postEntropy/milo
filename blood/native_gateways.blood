@@ -1326,18 +1326,37 @@ pub fn gateway_tool_config(base: NativeToolConfig, is_private: bool) -> NativeTo
     next
 }
 
-fn forward_ws_reasoning(events: [ProviderEvent], target: Option<(i32, str)>) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+pub fn is_ws_stream_disconnect_error(msg: str) -> bool {
+    msg.starts_with("Client disconnected while streaming")
+}
+
+fn forward_ws_stream_events(events: [ProviderEvent], target: Option<(i32, str)>) -> Result<bool, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let wrote_text = false
     if (target is .Some(pair)) {
         let (fd, turn_id) = pair
         for event in events {
-            if (event is .ReasoningDelta { .. }) {
-                if (!ws_raw_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(event)))) {
-                    return .Err("Client disconnected while streaming reasoning.")
+            match (event) {
+                .ReasoningDelta { .. } => {
+                    if (!ws_raw_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(event)))) {
+                        return .Err("Client disconnected while streaming reasoning.")
+                    }
                 }
+                .TextDelta { .. } => {
+                    wrote_text = true
+                    if (!ws_raw_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(event)))) {
+                        return .Err("Client disconnected while streaming text.")
+                    }
+                }
+                .Usage { .. } => {
+                    if (!ws_raw_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(event)))) {
+                        return .Err("Client disconnected while streaming usage.")
+                    }
+                }
+                _ => {}
             }
         }
     }
-    .Ok(())
+    .Ok(wrote_text)
 }
 
 fn gateway_run_round_curl(
@@ -1350,6 +1369,7 @@ fn gateway_run_round_curl(
     let pstate = new_provider_stream_state()
     let reply_buf = ""
     let tool_calls: Vec<ToolCall> = []
+    let wrote_any_text = false
     let buf = std.bytes.Bytes.new()
     let timeout_ns: u64 = 120000000000
     loop {
@@ -1371,9 +1391,14 @@ fn gateway_run_round_curl(
         }
         for sm in sse_msgs {
             let events = decode_provider_sse(config.provider, sm, mut pstate)
-            if (forward_ws_reasoning(events.view_of(), ws_target) is .Err(msg)) {
-                child.abort()
-                return .Err(msg)
+            match (forward_ws_stream_events(events.view_of(), ws_target)) {
+                .Ok(wrote) => {
+                    if (wrote) { wrote_any_text = true }
+                }
+                .Err(msg) => {
+                    child.abort()
+                    return .Err(msg)
+                }
             }
             apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
             if (pstate.failed) {
@@ -1391,13 +1416,15 @@ fn gateway_run_round_curl(
     }
     for sm in tail_msgs {
         let events = decode_provider_sse(config.provider, sm, mut pstate)
-        forward_ws_reasoning(events.view_of(), ws_target)?
+        if (forward_ws_stream_events(events.view_of(), ws_target)?) {
+            wrote_any_text = true
+        }
         apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
         if (pstate.failed) {
             return .Err("Provider stream failed.")
         }
     }
-    .Ok(finalize_native_http_outcome(decoder.status_code, decoder, mut pstate, reply_buf, mut tool_calls, false))
+    .Ok(finalize_native_http_outcome(decoder.status_code, decoder, mut pstate, reply_buf, mut tool_calls, wrote_any_text))
 }
 
 fn gateway_check_tool_permission(
