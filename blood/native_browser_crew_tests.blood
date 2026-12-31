@@ -744,3 +744,179 @@ test "completes RFC 6455 CDP WebSocket handshake and RPC round-trip on loopback"
         std.sys.Net.close_quiet(move listener)
     }
 }
+
+test "parses CDP RPC responses strictly and decodes direct ref, focus, and select objects" {
+    // Unrelated events / mismatched IDs return Ok(None)
+    assert cdp_parse_rpc_response("{\"method\":\"Page.loadEventFired\",\"params\":{}}", 1) is .Ok(.None)
+    assert cdp_parse_rpc_response("{\"id\":2,\"result\":{}}", 1) is .Ok(.None)
+
+    // Actual empty result object returns Ok(Some("{}"))
+    let .Ok(.Some(empty_obj)) = cdp_parse_rpc_response("{\"id\":1,\"result\":{}}", 1) else { assert false; return }
+    assert empty_obj == "{}"
+
+    // Missing result field returns Err instead of silently faking "{}"
+    assert cdp_parse_rpc_response("{\"id\":1}", 1) is .Err(_)
+    // Explicit CDP error propagates code and message
+    let .Err(cdp_err) = cdp_parse_rpc_response("{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"Node detached\"}}", 1) else { assert false; return }
+    assert cdp_err.contains("-32000")
+    assert cdp_err.contains("Node detached")
+
+    // Direct JS object decoding for ref resolution (no JSON.stringify double-decode)
+    let .Ok((rid, x, y, name, disabled, sensitive)) = cdp_parse_resolved_ref_json(
+        "{\"found\":true,\"tag\":\"input\",\"disabled\":false,\"sensitive\":true,\"name\":\"password\",\"x\":42,\"y\":84,\"count\":3}",
+        "e2",
+    ) else { assert false; return }
+    assert rid == "e2"
+    assert x == 42
+    assert y == 84
+    assert name == "password"
+    assert !disabled
+    assert sensitive
+
+    let .Err(stale_err) = cdp_parse_resolved_ref_json(
+        "{\"found\":false,\"stale\":true,\"error\":\"Element ref was removed or invalidated since the last snapshot. Run browser_snapshot again to refresh refs.\"}",
+        "e2",
+    ) else { assert false; return }
+    assert stale_err.contains("removed or invalidated")
+
+    // Rejects JSON-stringified object (must be direct object from returnByValue:true)
+    assert cdp_parse_resolved_ref_json("\"{\\\"found\\\":true}\"", "e1") is .Err(_)
+
+    // Focus result parsing fails closed unless ok is true
+    assert cdp_parse_focus_result_json("{\"ok\":true}") is .Ok(())
+    assert cdp_parse_focus_result_json("{\"ok\":false,\"error\":\"Element did not accept focus.\"}") is .Err(_)
+    assert cdp_parse_focus_result_json("{}") is .Err(_)
+    assert cdp_parse_focus_result_json("false") is .Err(_)
+
+    // Select result parsing decodes direct object
+    let .Ok(chosen) = cdp_parse_select_result_json("{\"ok\":true,\"value\":\"br\"}", "Brazil") else { assert false; return }
+    assert chosen == "br"
+    let .Err(sel_err) = cdp_parse_select_result_json("{\"ok\":false,\"error\":\"Option not found: xx\"}", "xx") else { assert false; return }
+    assert sel_err.contains("Option not found")
+    assert cdp_parse_select_result_json("\"{\\\"ok\\\":true,\\\"value\\\":\\\"br\\\"}\"", "br") is .Err(_)
+
+    // Generated JS uses stable snapshot ref map, direct objects, activeElement check, and never leaks password values
+    let resolve_js = cdp_resolve_ref_js("e2")
+    assert resolve_js.contains("__miloSnapshotRefs")
+    assert !resolve_js.contains("querySelectorAll")
+    assert !resolve_js.contains("JSON.stringify")
+    assert resolve_js.contains("isConnected")
+    assert resolve_js.contains("sensitive")
+    let focus_js = cdp_focus_ref_js("e2")
+    assert focus_js.contains("__miloSnapshotRefs")
+    assert focus_js.contains("document.activeElement !== el")
+    let select_js = cdp_select_ref_js("e2", "br")
+    assert select_js.contains("__miloSnapshotRefs")
+    assert !select_js.contains("querySelectorAll")
+    assert !select_js.contains("JSON.stringify")
+}
+
+test "bounds-checks numeric refs and rejects invalid scroll deltas" {
+    assert cdp_parse_ref_num("e1") is .Ok(1)
+    assert cdp_parse_ref_num("e120") is .Ok(120)
+    assert cdp_parse_ref_num("e121") is .Err(_)
+    assert cdp_parse_ref_num("e9999999999999999999999999999999") is .Err(_)
+
+    assert cdp_parse_scroll_delta_y("") is .Ok(400)
+    assert cdp_parse_scroll_delta_y("   ") is .Ok(400)
+    assert cdp_parse_scroll_delta_y("250") is .Ok(250)
+    assert cdp_parse_scroll_delta_y("-150") is .Ok(-150)
+    assert cdp_parse_scroll_delta_y("+80") is .Ok(80)
+    assert cdp_parse_scroll_delta_y("99999999999999999999") is .Ok(20000)
+    assert cdp_parse_scroll_delta_y("-99999999999999999999") is .Ok(-20000)
+    assert cdp_parse_scroll_delta_y("abc") is .Err(_)
+    assert cdp_parse_scroll_delta_y("+") is .Err(_)
+    assert cdp_parse_scroll_delta_y("-") is .Err(_)
+    assert cdp_parse_scroll_delta_y("12px") is .Err(_)
+    assert validate_browser_act_args(BrowserActArgs { action: "scroll", target_id: "", url: "", ref_id: "", value: "invalid" }) is .Err(_)
+}
+
+test "resolves live refs over loopback CDP WebSocket and rejects invalid fragmentation" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 4,
+            v6_only: .None,
+        }) catch { _ => { assert false } }
+        let port = std.sys.Net.local_port(listener) catch {
+            _ => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        let .Ok(parsed) = validate_cdp_ws_url("ws://127.0.0.1:${port}/devtools/page/dom-1") else {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        let .Ok(cli_fd) = cdp_connect_ws_socket(parsed, 2000) else {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        let srv_fd = std.sys.Net.accept(listener) catch {
+            _ => {
+                std.sys.Net.close_quiet(move cli_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        std.sys.Net.set_nonblocking(srv_fd, true) catch {
+            _ => {
+                std.sys.Net.close_quiet(move srv_fd)
+                std.sys.Net.close_quiet(move cli_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+
+        let client = CdpWsClient {
+            fd: cli_fd,
+            rx_buf: [],
+            next_id: 1,
+            rng_state: 77,
+            closed: false,
+        }
+
+        // Queue a direct Runtime.evaluate response for ref resolution (id=1), then a focus failure (id=2), then an RPC error (id=3)
+        let _ = ws_send_bytes(srv_fd, ws_encode_text("{\"id\":1,\"result\":{\"result\":{\"type\":\"object\",\"value\":{\"found\":true,\"tag\":\"button\",\"disabled\":false,\"sensitive\":false,\"name\":\"Save\",\"x\":100,\"y\":200,\"count\":2}}}}").view_of())
+        let .Ok((ref_id, x, y, name, disabled, sensitive)) = cdp_resolve_live_ref(mut client, "e1", 1000) else {
+            cdp_ws_close(move client)
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert ref_id == "e1"
+        assert x == 100
+        assert y == 200
+        assert name == "Save"
+        assert !disabled
+        assert !sensitive
+
+        // Focus failure must return Err
+        let _ = ws_send_bytes(srv_fd, ws_encode_text("{\"id\":2,\"result\":{\"result\":{\"type\":\"object\",\"value\":{\"ok\":false,\"error\":\"Element did not accept focus.\"}}}}").view_of())
+        assert cdp_focus_live_ref(mut client, "e1", 1000) is .Err(_)
+
+        // Missing result field must return Err
+        let _ = ws_send_bytes(srv_fd, ws_encode_text("{\"id\":3}").view_of())
+        assert cdp_ws_call(mut client, "Input.dispatchMouseEvent", "{}", 1000) is .Err(_)
+
+        // Non-continuation data frame interrupting a fragmented message must fail closed
+        let frag_start: Vec<u8> = [0x01, 0x02, 'h', 'i']
+        let interrupting_text = ws_encode_text("boom")
+        let _ = ws_send_bytes(srv_fd, frag_start.view_of())
+        let _ = ws_send_bytes(srv_fd, interrupting_text.view_of())
+        let .Err(frag_err) = cdp_ws_recv_text(mut client, 1000) else {
+            cdp_ws_close(move client)
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert frag_err.contains("fragmented")
+        assert client.closed
+
+        cdp_ws_close(move client)
+        std.sys.Net.close_quiet(move srv_fd)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
