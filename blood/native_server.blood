@@ -77,8 +77,10 @@ pub enum ServerRoute {
     PostGatewayRemove
     GetEmailStatus
     PostEmailStatus
+    PostEmailUnread
     PostEmailSeen
     PostEmailBody
+    PostEmailMessage
     PostEmailSort
     PostEmailAssist
     PostEmailThread
@@ -1280,6 +1282,12 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
+    if (path == "/api/email-unread") {
+        if (method == "POST") {
+            return .PostEmailUnread
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
     if (path == "/api/email-seen") {
         if (method == "POST") {
             return .PostEmailSeen
@@ -1289,6 +1297,12 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
     if (path == "/api/email-body") {
         if (method == "POST") {
             return .PostEmailBody
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-message") {
+        if (method == "POST") {
+            return .PostEmailMessage
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
@@ -4343,6 +4357,36 @@ fn handle_http_route(
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }
+        .PostEmailUnread => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let since_ms = match (mail_seen_at(config.milo_home)) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (google_resolve_client(config.milo_home, .None)) {
+                .Ok(c) => {
+                    let client = c
+                    match (google_gmail_unread_since(mut client, since_ms, 99, wall_now_ms().to_i64())) {
+                        .Ok(unread) => {
+                            let body = format_gmail_unread_json(unread)
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
         .PostEmailSeen => {
             match (mail_mark_seen(config.milo_home, wall_now_ms())) {
                 .Ok(at_ms) => {
@@ -4387,6 +4431,43 @@ fn handle_http_route(
                     match (google_gmail_read_body(mut client, msg_id, offset_val, wall_now_ms().to_i64())) {
                         .Ok(mail_body) => {
                             let body = format_gmail_body_json(mail_body)
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostEmailMessage => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let id_opt = match (parse_ios_opt_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let msg_id = match (id_opt) {
+                .Some(raw) if is_valid_google_id(raw.trim()) => raw.trim().clone()
+                _ => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid mail id.", allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (google_resolve_client(config.milo_home, .None)) {
+                .Ok(c) => {
+                    let client = c
+                    match (google_gmail_read(mut client, msg_id, 0, wall_now_ms().to_i64())) {
+                        .Ok(msg) => {
+                            let body = format_gmail_web_message_json(msg)
                             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
