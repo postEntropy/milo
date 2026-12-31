@@ -2726,12 +2726,12 @@ pub fn cli_update_command(sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs
         ""
     }
 
-    if (check_only) {
+    if (check_only || count == 0) {
         upd_cli_step_stop(mut progress)
         if (count == 0) {
             upd_cli_write_out_line(mut progress, format_update_current(before_short, progress.color))
         } else {
-            upd_cli_write_out_line(mut progress, format_update_range(before_short, remote_short, count, "",))
+            upd_cli_write_out_raw(format_update_range(before_short, remote_short, count, ""))
             let block = format_update_commits_block(commit_list, count, progress.color)
             if (!block.is_empty()) {
                 upd_cli_write_out_raw(block)
@@ -2740,7 +2740,8 @@ pub fn cli_update_command(sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs
         return 0
     }
 
-    upd_cli_write_out_line(mut progress, format_update_range(before_short, remote_short, count, ""))
+    upd_cli_clear(mut progress)
+    upd_cli_write_out_raw(format_update_range(before_short, remote_short, count, ""))
     upd_cli_step_done(mut progress, "Fetched changes")
 
     if (count > 0) {
