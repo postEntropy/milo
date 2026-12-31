@@ -7612,7 +7612,7 @@ fn handle_http_route(
             let store_path = routines_store_path(config.milo_home)
             match (routines_load(store_path)) {
                 .Ok(routines) => {
-                    match (ios_routine_update(routines.view_of(), id, req.body, wall_now_ms())) {
+                    match (ios_routine_update_with_home(config.milo_home, routines.view_of(), id, req.body, wall_now_ms())) {
                         .Ok(next_routines) => {
                             match (routines_save(store_path, next_routines.view_of())) {
                                 .Ok(_) => {
