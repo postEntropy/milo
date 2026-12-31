@@ -544,3 +544,76 @@ test "parses plan controls, job-kill, action, and panel frames and formats plan 
     assert ready.contains("\"commands\":[")
     assert !ready.contains("\"activeTurn\"")
 }
+
+test "ready frame includes activeTurn when active and omits it when idle" {
+    let cfg = test_openai_config("http://127.0.0.1:1234/v1", .None)
+    let sess = NativeSession {
+        id: "active-turn-ready-1",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [
+            user_message("long running question with enough text to test chunked ready output 0123456789"),
+            assistant_message("earlier reply with enough text to ensure multiple chunks are produced 0123456789", []),
+        ],
+        extra_json_fields: Map.new<str, str>(),
+    }
+
+    let idle_ready = ws_ready_frame_json_with_active_turn(sess, cfg, .None)
+    assert !idle_ready.contains("\"activeTurn\"")
+
+    let active = ws_active_turn_new(sess.id.clone(), "turn-7", "2026-12-31T22:00:00.000Z")
+    let active_ready = ws_ready_frame_json_with_active_turn(sess, cfg, .Some(active.clone()))
+    assert active_ready.contains("\"activeTurn\":{\"id\":\"turn-7\",\"at\":\"2026-12-31T22:00:00.000Z\"}")
+    assert !active_ready.contains("\"followUps\"")
+
+    let chunked = ws_ready_chunks_with_active_turn(sess, cfg, 320, .Some(active))
+    assert chunked.len() > 1
+    assert chunked[0].contains("\"continues\":true")
+    assert chunked[0].contains("\"activeTurn\":{\"id\":\"turn-7\",\"at\":\"2026-12-31T22:00:00.000Z\"}")
+    assert !chunked[0].contains("\"followUps\"")
+    assert !chunked[1].contains("\"activeTurn\"")
+}
+
+test "active turn registry tracks add, lookup, buffers, detach on write error, stop request, and remove" {
+    let reg = ws_active_turns_new()
+    assert ws_active_turns_get(reg, "sess-a") is .None
+    assert !ws_active_turns_request_stop(mut reg, "sess-a")
+    assert !ws_active_turns_mark_detached(mut reg, "sess-a")
+
+    let t1 = ws_active_turn_new("sess-a", "turn-1", "2026-12-31T22:01:00.000Z")
+    ws_active_turns_set(mut reg, t1)
+    let .Some(found) = ws_active_turns_get(reg, "sess-a") else { assert false; return }
+    assert found.turn_id == "turn-1"
+    assert found.at == "2026-12-31T22:01:00.000Z"
+    assert !found.detached
+    assert !found.stop_requested
+
+    ws_active_turns_update_buffers(mut reg, "sess-a", "partial answer", "thinking step")
+    let .Some(buffered) = ws_active_turns_get(reg, "sess-a") else { assert false; return }
+    assert buffered.reply_buf == "partial answer"
+    assert buffered.reasoning_buf == "thinking step"
+
+    // A healthy write leaves the turn attached and running.
+    assert !ws_active_turn_on_write_result(mut reg, "sess-a", true)
+    assert !ws_active_turns_is_stopped(reg, "sess-a")
+
+    // A write error detaches the client without marking the turn cancelled/stopped.
+    assert ws_active_turn_on_write_result(mut reg, "sess-a", false)
+    let .Some(detached) = ws_active_turns_get(reg, "sess-a") else { assert false; return }
+    assert detached.detached
+    assert !detached.stop_requested
+    assert !ws_active_turns_is_stopped(reg, "sess-a")
+    assert detached.reply_buf == "partial answer"
+    assert detached.reasoning_buf == "thinking step"
+
+    // Explicit stop request marks the active turn stopped.
+    assert ws_active_turns_request_stop(mut reg, "sess-a")
+    assert ws_active_turns_is_stopped(reg, "sess-a")
+
+    let .Some(removed) = ws_active_turns_remove(mut reg, "sess-a") else { assert false; return }
+    assert removed.turn_id == "turn-1"
+    assert ws_active_turns_get(reg, "sess-a") is .None
+    assert ws_active_turns_remove(mut reg, "sess-a") is .None
+}
