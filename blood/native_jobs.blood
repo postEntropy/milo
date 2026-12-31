@@ -297,7 +297,7 @@ pub fn job_update(
 fn job_visible_to_session(job: JobRecord, session_id: str) -> bool {
     let scope = session_id.trim()
     if (scope.is_empty()) {
-        return true
+        return false
     }
     job.session_id == scope
 }
@@ -377,6 +377,12 @@ pub fn exec_jobs_tool(
     if (store_path.is_empty()) {
         return ToolExecutionResult {
             content: "Jobs store is not configured (missing MILO_HOME).",
+            is_error: true,
+        }
+    }
+    if (session_id.trim().is_empty()) {
+        return ToolExecutionResult {
+            content: "A valid Session is required to access jobs.",
             is_error: true,
         }
     }

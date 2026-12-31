@@ -7527,9 +7527,57 @@ fn check_and_run_due_routine(
             return http_pool
         }
     }
+    let jobs_path = jobs_store_path(config.milo_home)
+    let active_job_id = ""
+    let jobs_list: Vec<JobRecord> = []
+    if (!jobs_path.is_empty()) {
+        match (jobs_load(jobs_path)) {
+            .Ok(existing) => {
+                jobs_list = existing
+                match (job_create(jobs_list.view_of(), "routine", routine.name, "routine:${first_id}", now_ms)) {
+                    .Ok((queued_list, rec)) => {
+                        match (job_update(queued_list.view_of(), rec.id, .Running, "", "", now_ms)) {
+                            .Ok((running_list, _)) => {
+                                jobs_list = running_list
+                                active_job_id = rec.id.clone()
+                                if (jobs_save(jobs_path, jobs_list.view_of()) is .Err(msg)) {
+                                    std.sys.Stdio.eprintln("Routine scheduler failed to save running job: ${msg}")
+                                }
+                            }
+                            .Err(msg) => {
+                                std.sys.Stdio.eprintln("Routine scheduler failed to mark job running: ${msg}")
+                            }
+                        }
+                    }
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("Routine scheduler failed to create job record: ${msg}")
+                    }
+                }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("Routine scheduler failed to load jobs store: ${msg}")
+            }
+        }
+    }
     let (ok, summary, next_pool) = run_routine_headless(config, routine, move http_pool)
+    let finish_ms = wall_now_ms()
+    if (!active_job_id.is_empty()) {
+        let final_status: JobStatus = if (ok) { .Completed } else { .Failed }
+        let job_out = if (ok) { summary.clone() } else { "" }
+        let job_err = if (ok) { "" } else { summary.clone() }
+        match (job_update(jobs_list.view_of(), active_job_id, final_status, job_out, job_err, finish_ms)) {
+            .Ok((finished_list, _)) => {
+                if (jobs_save(jobs_path, finished_list.view_of()) is .Err(msg)) {
+                    std.sys.Stdio.eprintln("Routine scheduler failed to save finished job: ${msg}")
+                }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("Routine scheduler failed to update finished job: ${msg}")
+            }
+        }
+    }
     let status_label = if (ok) { "ok" } else { "error" }
-    match (routine_mark_run(routines, first_id, status_label, summary, wall_now_ms())) {
+    match (routine_mark_run(routines, first_id, status_label, summary, finish_ms)) {
         .Ok((next_routines, _)) => {
             match (routines_save(store_path, next_routines.view_of())) {
                 .Ok(_) => {}

@@ -29,6 +29,11 @@ test "persists job store lifecycle and rejects transitions from terminal states"
 
         // Cross-session cancel is refused cleanly.
         assert job_cancel(loaded.view_of(), j2.id, "sess-a", 1800) is .Err(_)
+        // Empty or whitespace session scope fails closed.
+        assert jobs_list_for_session(loaded.view_of(), "").len() == 0
+        assert jobs_list_for_session(loaded.view_of(), "   ").len() == 0
+        assert find_job_for_session(loaded.view_of(), j2.id, "") is .None
+        assert job_cancel(loaded.view_of(), j2.id, "", 1805) is .Err(_)
         let .Ok((loaded, cancelled)) = job_cancel(loaded.view_of(), j2.id, "sess-b", 1850) else { assert false }
         assert cancelled.status is .Cancelled
         assert cancelled.finished_at is .Some(1850)
@@ -71,6 +76,10 @@ test "executes jobs tool list status cancel with session scoping and rejects inv
         let .Ok((jobs, j1)) = job_create(jobs.view_of(), "shell", "Run tests", "sess-1", 2000) else { assert false }
         let .Ok((jobs, j2)) = job_create(jobs.view_of(), "shell", "Other session job", "sess-2", 2001) else { assert false }
         assert jobs_save(store, jobs.view_of()) is .Ok(_)
+
+        let empty_sess = exec_jobs_tool(home, "   ", "{\"action\":\"list\"}", 2099)
+        assert empty_sess.is_error
+        assert empty_sess.content.contains("valid Session")
 
         let listed = exec_jobs_tool(home, "sess-1", "{\"action\":\"list\"}", 2100)
         assert !listed.is_error
