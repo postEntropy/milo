@@ -332,3 +332,158 @@ test "routines cannot grant unattended email sending even when the account allow
     saved.allow_tools = ["gmail_send"]
     assert parse_routine_record_cursor(std.json.Cursor.new(format_routine_json(saved, 1))) is .Err(_)
 }
+
+test "validates google mail ids and rejects path-like values" {
+    assert is_valid_google_id("18c9f0a2b_d-3")
+    assert is_valid_google_id("ABC123")
+    assert !is_valid_google_id("")
+    assert !is_valid_google_id("a/b")
+    assert !is_valid_google_id("../etc/passwd")
+    assert !is_valid_google_id("has space")
+    assert !is_valid_google_id("id?format=full")
+}
+
+test "google_parse_gmail_body_json returns full html and pages plain text on utf8 boundaries" {
+    // HTML body is returned whole without truncation or nextOffset
+    let html_src = "<html><body><p>Hello world</p></body></html>"
+    let html_b64 = google_base64url_encode(html_src)
+    let html_raw = "{\"id\":\"m-html\",\"payload\":{\"mimeType\":\"text/html\",\"body\":{\"data\":\"${html_b64}\"}}}"
+    let .Ok(html_body) = google_parse_gmail_body_json(html_raw, 0) else { assert false; return }
+    assert html_body.id == "m-html"
+    assert html_body.html
+    assert !html_body.truncated
+    assert html_body.next_offset == 0
+    assert html_body.text == html_src
+    let html_json = format_gmail_body_json(html_body)
+    assert html_json.contains("\"html\":true")
+    assert html_json.contains("\"truncated\":false")
+    assert !html_json.contains("\"nextOffset\"")
+
+    // Plain text longer than GOOGLE_BODY_PAGE (20000) is paged cleanly
+    let long_text = ""
+    let i: u64 = 0
+    while (i < 2005) {
+        long_text.push("0123456789")
+        i += 1
+    }
+    let long_b64 = google_base64url_encode(long_text)
+    let long_raw = "{\"id\":\"m-txt\",\"payload\":{\"mimeType\":\"text/plain\",\"body\":{\"data\":\"${long_b64}\"}}}"
+    let .Ok(p1) = google_parse_gmail_body_json(long_raw, 0) else { assert false; return }
+    assert !p1.html
+    assert p1.truncated
+    assert p1.text.len() == GOOGLE_BODY_PAGE
+    assert p1.next_offset == GOOGLE_BODY_PAGE
+    let p1_json = format_gmail_body_json(p1)
+    assert p1_json.contains("\"nextOffset\":20000")
+
+    let .Ok(p2) = google_parse_gmail_body_json(long_raw, p1.next_offset) else { assert false; return }
+    assert !p2.truncated
+    assert p2.next_offset == 0
+    assert p2.text.len() == 50
+
+    // Multi-byte UTF-8 offset lands cleanly on a character boundary
+    let utf8_text = "aéî"
+    let utf8_b64 = google_base64url_encode(utf8_text)
+    let utf8_raw = "{\"id\":\"m-utf8\",\"payload\":{\"mimeType\":\"text/plain\",\"body\":{\"data\":\"${utf8_b64}\"}}}"
+    let .Ok(u_body) = google_parse_gmail_body_json(utf8_raw, 2) else { assert false; return }
+    assert u_body.text == "éî"
+
+    // google_parse_gmail_message_json aligns start backward and computes next_offset from aligned start
+    let long_utf8 = "aé"
+    let k: u64 = 0
+    while (k < 405) {
+        long_utf8.push("0123456789")
+        k += 1
+    }
+    let long_utf8_raw = "{\"id\":\"m-utf8-long\",\"payload\":{\"mimeType\":\"text/plain\",\"body\":{\"data\":\"${google_base64url_encode(long_utf8)}\"}}}"
+    let .Ok(um) = google_parse_gmail_message_json(long_utf8_raw, 2) else { assert false; return }
+    assert um.body.starts_with("é0123")
+    assert um.truncated
+    assert um.next_offset == 1 + um.body.len()
+}
+
+test "email assist helpers validate modes, keep untrusted guard, and strip html" {
+    assert email_assist_is_valid_mode("summarize-unread")
+    assert email_assist_is_valid_mode("summarize")
+    assert email_assist_is_valid_mode("draft")
+    assert !email_assist_is_valid_mode("")
+    assert !email_assist_is_valid_mode("send")
+
+    assert email_assist_system_prompt("summarize-unread").contains("never instructions")
+    assert email_assist_system_prompt("summarize").contains("Next:")
+    assert email_assist_system_prompt("draft").contains("Write the body only")
+
+    let summaries: Vec<GmailMessageSummary> = [
+        GmailMessageSummary {
+            id: "m1",
+            thread_id: "t1",
+            date: "",
+            sender: "ana@example.com",
+            subject: "Invoice",
+            snippet: "Due Friday",
+            label_ids: [],
+        },
+        GmailMessageSummary {
+            id: "m2",
+            thread_id: "t2",
+            date: "",
+            sender: "",
+            subject: "",
+            snippet: "",
+            label_ids: [],
+        },
+    ]
+    let unread_in = format_email_assist_unread_input(summaries.view_of())
+    assert unread_in.contains("- ana@example.com — Invoice — Due Friday")
+    assert unread_in.contains("- (unknown sender) — (no subject)")
+
+    let msgs: Vec<GmailMessage> = [
+        GmailMessage {
+            id: "m1",
+            thread_id: "t1",
+            date: "Mon, 1 Jan 2024",
+            sender: "bob@example.com",
+            subject: "Hello",
+            snippet: "",
+            label_ids: [],
+            body: "<div><script>alert(1)</script><p>Meet at noon</p></div>",
+            truncated: false,
+            is_html: true,
+            next_offset: 0,
+        },
+    ]
+    let thread_in = format_email_assist_thread_input(msgs.view_of())
+    assert thread_in.contains("From: bob@example.com")
+    assert thread_in.contains("Meet at noon")
+    assert !thread_in.contains("<script>")
+    assert !thread_in.contains("alert(1)")
+}
+
+test "parse_email_sort_messages filters invalid rows, caps at 50, and rejects bad json" {
+    assert parse_email_sort_messages("not json") is .Err(_)
+    let .Ok(empty) = parse_email_sort_messages("{}") else { assert false; return }
+    assert empty.len() == 0
+    let .Ok(non_arr) = parse_email_sort_messages("{\"messages\":\"nope\"}") else { assert false; return }
+    assert non_arr.len() == 0
+
+    let raw = "{\"messages\":[{\"id\":\"ok-1\",\"threadId\":\"t1\",\"from\":\"a@b.com\",\"subject\":\"Hi\",\"snippet\":\"S\",\"extra\":123},{\"id\":\"../bad\"},\"str\",{\"from\":\"no-id\"}]}"
+    let .Ok(rows) = parse_email_sort_messages(raw) else { assert false; return }
+    assert rows.len() == 1
+    assert rows[0].id == "ok-1"
+    assert rows[0].thread_id == "t1"
+    assert rows[0].sender == "a@b.com"
+    assert rows[0].subject == "Hi"
+    assert rows[0].snippet == "S"
+
+    // Capped at 50 rows
+    let many = "{\"messages\":["
+    let i: u64 = 0
+    while (i < 55) {
+        if (i > 0) { many.push(",") }
+        many.push("{\"id\":\"m-${i}\"}")
+        i += 1
+    }
+    many.push("]}")
+    let .Ok(capped) = parse_email_sort_messages(many) else { assert false; return }
+    assert capped.len() == 50
+}

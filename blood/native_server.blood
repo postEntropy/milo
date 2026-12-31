@@ -78,6 +78,9 @@ pub enum ServerRoute {
     GetEmailStatus
     PostEmailStatus
     PostEmailSeen
+    PostEmailBody
+    PostEmailSort
+    PostEmailAssist
     PostEmailThread
     PostWebEmailLabelCreate
     PostWebEmailLabelDelete
@@ -1188,6 +1191,24 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
     if (path == "/api/email-seen") {
         if (method == "POST") {
             return .PostEmailSeen
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-body") {
+        if (method == "POST") {
+            return .PostEmailBody
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-sort") {
+        if (method == "POST") {
+            return .PostEmailSort
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/email-assist") {
+        if (method == "POST") {
+            return .PostEmailAssist
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
@@ -3630,6 +3651,115 @@ pub fn parse_email_outgoing_body(body: str) -> Result<GoogleMailOutgoing, str> {
     .Ok(GoogleMailOutgoing { to, subject, body: msg_body, thread_id })
 }
 
+const EMAIL_ASSIST_TIMEOUT_MS: u64 = 30000
+
+fn run_email_assist_curl(
+    config: NativeConfig,
+    body: str,
+    timeout_ms: u64,
+) -> Result<RoundOutcome, str> needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let child = spawn_curl(config, body)?
+    let decoder = new_http_sse_decoder()
+    let pstate = new_provider_stream_state()
+    let reply_buf = ""
+    let tool_calls: Vec<ToolCall> = []
+    let buf = std.bytes.Bytes.new()
+    let timeout_ns: u64 = timeout_ms * 1000000
+    let deadline_ns: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now_ns = std.sys.Clock.now()
+        if (now_ns >= deadline_ns) {
+            child.abort()
+            return .Err("request timed out after ${timeout_ms / 1000}s")
+        }
+        buf.clear()
+        let n = child.read_stdout_within(mut buf, deadline_ns - now_ns) catch {
+            err => {
+                child.abort()
+                return .Err(format_curl_io_error(err))
+            }
+        }
+        if (n == 0) {
+            break
+        }
+        let view = buf.view_of()
+        let sse_msgs = feed_http_sse(mut decoder, view[0..n])
+        if (decoder.failed) {
+            child.abort()
+            return .Err(decoder.error_message)
+        }
+        for sm in sse_msgs {
+            let events = decode_provider_sse(config.provider, sm, mut pstate)
+            apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
+            if (pstate.failed) {
+                child.abort()
+                return .Err("Provider stream failed.")
+            }
+        }
+    }
+    let _ = child.wait() catch {
+        err => { return .Err(format_curl_io_error(err)) }
+    }
+    let tail_msgs = finish_http_sse(mut decoder)
+    if (decoder.failed) {
+        return .Err(decoder.error_message)
+    }
+    for sm in tail_msgs {
+        let events = decode_provider_sse(config.provider, sm, mut pstate)
+        apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
+        if (pstate.failed) {
+            return .Err("Provider stream failed.")
+        }
+    }
+    .Ok(finalize_native_http_outcome(decoder.status_code, decoder, mut pstate, reply_buf, mut tool_calls, false))
+}
+
+fn run_email_assist_model(
+    base_config: NativeConfig,
+    mode: str,
+    mail: str,
+    move http_pool: NativeHttpPool,
+) -> (Result<str, str>, NativeHttpPool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.os.Libc } {
+    let assist_cfg = base_config.clone()
+    assist_cfg.system_prompt = .Some(email_assist_system_prompt(mode))
+    let history: Vec<ChatMessage> = [user_message(mail)]
+    let req_messages = with_system_prompt(assist_cfg.system_prompt, history.view_of())
+    let no_tools: Vec<NativeToolSpec> = []
+    let body = build_request_body_with_tools(assist_cfg, req_messages.view_of(), no_tools.view_of())
+    let endpoint = provider_endpoint(assist_cfg)
+    let pool = move http_pool
+    let round: RoundOutcome = match (parse_http_url(endpoint)) {
+        .Ok(url) if native_http_supports_scheme(url.is_https) => {
+            let (r, next_pool) = run_routine_round_native_http_timeout(
+                assist_cfg,
+                url,
+                body,
+                move pool,
+                EMAIL_ASSIST_TIMEOUT_MS,
+                EMAIL_ASSIST_TIMEOUT_MS,
+            )
+            pool = next_pool
+            r
+        }
+        _ => match (run_email_assist_curl(assist_cfg, body, EMAIL_ASSIST_TIMEOUT_MS)) {
+            .Ok(r) => r
+            .Err(msg) => { return (.Err("The model could not answer: ${msg}"), pool) }
+        }
+    }
+    if (round.status is .Failed) {
+        let err = if (round.error_message.is_empty()) { "unknown error" } else { round.error_message }
+        return (.Err("The model could not answer: ${err}"), pool)
+    }
+    if (round.status is .Cancelled) {
+        return (.Err("The model could not answer: request cancelled."), pool)
+    }
+    let trimmed = round.reply_text.trim().clone()
+    if (trimmed.is_empty()) {
+        return (.Err("The model answered with nothing."), pool)
+    }
+    (.Ok(trimmed), pool)
+}
+
 fn handle_email_messages_query(
     milo_home: str,
     q: str,
@@ -4058,6 +4188,170 @@ fn handle_http_route(
                 }
                 .Err(msg) => {
                     let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostEmailBody => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let id_opt = match (parse_ios_opt_str_field(req.body, "id")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let msg_id = match (id_opt) {
+                .Some(raw) if is_valid_google_id(raw.trim()) => raw.trim().clone()
+                _ => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid mail id.", allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let offset_val: u64 = match (ios_parse_opt_u64_field(req.body, "offset")) {
+                .Ok(.Some(n)) => n
+                .Ok(.None) => 0
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (google_resolve_client(config.milo_home, .None)) {
+                .Ok(c) => {
+                    let client = c
+                    match (google_gmail_read_body(mut client, msg_id, offset_val, wall_now_ms().to_i64())) {
+                        .Ok(mail_body) => {
+                            let body = format_gmail_body_json(mail_body)
+                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostEmailSort => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (parse_email_sort_messages(req.body)) {
+                .Ok(_messages) => {
+                    // No classifier is configured in the Blood runtime yet (email-status reports sorting: false).
+                    // Match Node's contract when runtime.classifier is null or messages is empty.
+                    let body = "{\"byMessage\":{},\"labels\":[]}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostEmailAssist => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let mode_opt = match (parse_ios_opt_str_field(req.body, "mode")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let mode = match (mode_opt) {
+                .Some(raw) => raw.trim().clone()
+                .None => ""
+            }
+            if (!email_assist_is_valid_mode(mode)) {
+                let shown = if (mode.is_empty()) { "(none)" } else { mode }
+                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Unknown mail assistance \"${shown}\" — one of summarize-unread, summarize, draft.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            if (mode == "summarize-unread") {
+                match (google_resolve_client(config.milo_home, .None)) {
+                    .Ok(c) => {
+                        let client = c
+                        match (google_gmail_search(mut client, "is:unread newer_than:3d", 20, wall_now_ms().to_i64())) {
+                            .Ok(found) => {
+                                if (found.messages.len() == 0) {
+                                    let body = "{\"text\":\"Nothing unread in the last three days.\"}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                    return (http_pool, mcp_reg)
+                                }
+                                let mail_input = format_email_assist_unread_input(found.messages.view_of())
+                                let (res, next_pool) = run_email_assist_model(config, mode, mail_input, move http_pool)
+                                match (res) {
+                                    .Ok(text) => {
+                                        let body = "{\"text\":${std.json.encode(text)}}"
+                                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                    }
+                                    .Err(msg) => {
+                                        let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", msg, allow_origin))
+                                    }
+                                }
+                                return (next_pool, mcp_reg)
+                            }
+                            .Err(msg) => {
+                                let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", msg, allow_origin))
+                            }
+                        }
+                    }
+                    .Err(msg) => {
+                        let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    }
+                }
+                return (http_pool, mcp_reg)
+            }
+            let tid_opt = match (parse_ios_opt_str_field(req.body, "threadId")) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            let thread_id = match (tid_opt) {
+                .Some(raw) if is_valid_google_id(raw.trim()) => raw.trim().clone()
+                _ => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid mail id.", allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (google_resolve_client(config.milo_home, .None)) {
+                .Ok(c) => {
+                    let client = c
+                    match (google_gmail_thread(mut client, thread_id, wall_now_ms().to_i64())) {
+                        .Ok(thread) => {
+                            if (thread.messages.len() == 0) {
+                                let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "That thread has no messages to read.", allow_origin))
+                                return (http_pool, mcp_reg)
+                            }
+                            let mail_input = format_email_assist_thread_input(thread.messages.view_of())
+                            let (res, next_pool) = run_email_assist_model(config, mode, mail_input, move http_pool)
+                            match (res) {
+                                .Ok(text) => {
+                                    let body = "{\"text\":${std.json.encode(text)}}"
+                                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", msg, allow_origin))
+                                }
+                            }
+                            return (next_pool, mcp_reg)
+                        }
+                        .Err(msg) => {
+                            let _ = server_send_all(client_fd, format_json_error(502, "Bad Gateway", msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
                 }
             }
             (http_pool, mcp_reg)
@@ -7359,14 +7653,32 @@ fn run_routine_round_native_http(
     body: str,
     move pool: NativeHttpPool,
 ) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    run_routine_round_native_http_timeout(
+        config,
+        url,
+        body,
+        move pool,
+        HTTP_DEFAULT_IDLE_TIMEOUT_MS,
+        HTTP_DEFAULT_TOTAL_TIMEOUT_MS,
+    )
+}
+
+fn run_routine_round_native_http_timeout(
+    config: NativeConfig,
+    url: ParsedHttpUrl,
+    body: str,
+    move pool: NativeHttpPool,
+    idle_timeout_ms: u64,
+    total_timeout_ms: u64,
+) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let stream = match (native_http_open_stream(
         move pool,
         url,
         config,
         body,
         HTTP_DEFAULT_CONNECT_TIMEOUT_MS,
-        HTTP_DEFAULT_IDLE_TIMEOUT_MS,
-        HTTP_DEFAULT_TOTAL_TIMEOUT_MS,
+        idle_timeout_ms,
+        total_timeout_ms,
         true,
     )) {
         .Opened { stream } => stream
