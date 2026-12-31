@@ -589,8 +589,24 @@ test "ios crew crud and triggers persist cleanly" {
         assert tc_bad == 400
 
         let .Ok((tf_code, tf_body)) = ios_fire_trigger(home, "trg-1", 1060) else { assert false }
-        assert tf_code == 501
+        assert tf_code == 400
         assert tf_body.contains("\"ok\":false")
+        assert tf_body.contains("paused")
+
+        let .Ok((tr_resume, _)) = ios_control_trigger(home, "trg-1", "resume") else { assert false }
+        assert tr_resume == 200
+
+        let .Ok((tf_ok, tf_ok_body)) = ios_fire_trigger(home, "trg-1", 1070) else { assert false }
+        assert tf_ok == 200
+        assert tf_ok_body.contains("\"ok\":true")
+        assert tf_ok_body.contains("\"runId\":\"run-1070-1\"")
+        assert tf_ok_body.contains("<untrusted_trigger_event")
+        assert tf_ok_body.contains("Run checks")
+
+        let .Ok(after_fire_json) = ios_list_triggers_json(home, "") else { assert false }
+        assert after_fire_json.contains("\"lastFiredAt\":1070")
+        assert after_fire_json.contains("\"id\":\"run-1070-1\"")
+        assert after_fire_json.contains("\"result\":\"completed\"")
 
         let .Ok((tr_code, tr_body)) = ios_remove_trigger(home, "trg-1") else { assert false }
         assert tr_code == 200
@@ -599,6 +615,141 @@ test "ios crew crud and triggers persist cleanly" {
         let .Ok((rm_code, rm_body)) = ios_crew_remove_bot(home, "nova") else { assert false }
         assert rm_code == 200
         assert rm_body.contains("\"removed\":true")
+    }
+}
+
+test "ios_fire_trigger validates id, missing trigger, disabled state, source kind, and missing bot" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-ios-fire-trigger-validation"
+        std.sys.Fs.make_dir_all(home)?
+
+        let .Ok((c_code, _)) = ios_crew_create_bot(home, "{\"name\":\"Pulse\",\"handle\":\"pulse\"}", 100) else { assert false }
+        assert c_code == 200
+        let .Ok(crew_store) = crew_load(home) else { assert false }
+        let bot_id = crew_store.bots[0].id.clone()
+
+        // Invalid empty / whitespace id
+        let .Ok((empty_code, empty_body)) = ios_fire_trigger(home, "   ", 200) else { assert false }
+        assert empty_code == 400
+        assert empty_body.contains("\"ok\":false")
+
+        // Missing trigger
+        let .Ok((miss_code, miss_body)) = ios_fire_trigger(home, "does-not-exist", 200) else { assert false }
+        assert miss_code == 404
+        assert miss_body.contains("\"ok\":false")
+
+        let trigs: Vec<IosBotTrigger> = [
+            IosBotTrigger {
+                id: "trg-ok",
+                bot_id: bot_id.clone(),
+                name: "Daily Digest",
+                enabled: true,
+                source_kind: "schedule",
+                source_path: "",
+                source_account: "",
+                prompt: "Summarize updates",
+                mode: "digest",
+                silent: false,
+                created_at: 100,
+                last_fired_at: 0,
+                has_last_fired: false,
+                consecutive_errors: 2,
+                last_error: "prior error",
+                auto_paused_reason: "",
+                runs: [],
+            },
+            IosBotTrigger {
+                id: "trg-off",
+                bot_id: bot_id.clone(),
+                name: "Paused Hook",
+                enabled: false,
+                source_kind: "webhook",
+                source_path: "/hook",
+                source_account: "",
+                prompt: "",
+                mode: "ask",
+                silent: false,
+                created_at: 100,
+                last_fired_at: 0,
+                has_last_fired: false,
+                consecutive_errors: 0,
+                last_error: "",
+                auto_paused_reason: "",
+                runs: [],
+            },
+            IosBotTrigger {
+                id: "trg-bad-src",
+                bot_id: bot_id,
+                name: "Bad Source",
+                enabled: true,
+                source_kind: "carrier-pigeon",
+                source_path: "",
+                source_account: "",
+                prompt: "",
+                mode: "ask",
+                silent: false,
+                created_at: 100,
+                last_fired_at: 0,
+                has_last_fired: false,
+                consecutive_errors: 0,
+                last_error: "",
+                auto_paused_reason: "",
+                runs: [],
+            },
+            IosBotTrigger {
+                id: "trg-orphan",
+                bot_id: "ghost-bot",
+                name: "Orphan Trigger",
+                enabled: true,
+                source_kind: "mail",
+                source_path: "",
+                source_account: "work",
+                prompt: "Read mail",
+                mode: "per-item",
+                silent: false,
+                created_at: 100,
+                last_fired_at: 0,
+                has_last_fired: false,
+                consecutive_errors: 0,
+                last_error: "",
+                auto_paused_reason: "",
+                runs: [],
+            },
+        ]
+        let .Ok(_) = ios_save_triggers(home, trigs.view_of()) else { assert false }
+
+        // Happy path clears prior errors and records run
+        let .Ok((ok_code, ok_body)) = ios_fire_trigger(home, "trg-ok", 300) else { assert false }
+        assert ok_code == 200
+        assert ok_body.contains("\"ok\":true")
+        assert ok_body.contains("\"runId\":\"run-300-1\"")
+        assert ok_body.contains("Trigger fired: Daily Digest (schedule)")
+        assert ok_body.contains("Summarize updates")
+        assert ok_body.contains("1970-01-01T00:00:00.300Z")
+        let .Ok(ok_list) = ios_list_triggers_json(home, "") else { assert false }
+        assert ok_list.contains("\"consecutiveErrors\":0")
+        assert ok_list.contains("\"lastError\":null")
+
+        // Disabled trigger fails closed
+        let .Ok((off_code, off_body)) = ios_fire_trigger(home, "trg-off", 400) else { assert false }
+        assert off_code == 400
+        assert off_body.contains("\"ok\":false")
+        assert off_body.contains("paused")
+
+        // Unsupported source kind fails closed
+        let .Ok((src_code, src_body)) = ios_fire_trigger(home, "trg-bad-src", 500) else { assert false }
+        assert src_code == 400
+        assert src_body.contains("\"ok\":false")
+        assert src_body.contains("Unsupported trigger source kind")
+
+        // Missing owning bot fails closed and records failure on trigger
+        let .Ok((bot_code, bot_body)) = ios_fire_trigger(home, "trg-orphan", 600) else { assert false }
+        assert bot_code == 404
+        assert bot_body.contains("\"ok\":false")
+        assert bot_body.contains("no longer exists")
+        let .Ok(orphan_list) = ios_list_triggers_json(home, "ghost-bot") else { assert false }
+        assert orphan_list.contains("\"result\":\"failed\"")
+        assert orphan_list.contains("\"consecutiveErrors\":1")
     }
 }
 
