@@ -1757,3 +1757,230 @@ test "applies MILO_BROWSER_BRIDGE_PAUSED env override precedence and wires sessi
         assert recovered.paused
     }
 }
+
+test "exposes browser_screenshot tool spec and validates format and quality args" {
+    let spec = browser_screenshot_tool_spec()
+    assert spec.name == "browser_screenshot"
+    assert spec.description.contains("Page.captureScreenshot")
+    assert spec.parameters_json.contains("\"format\"")
+    assert spec.parameters_json.contains("\"png\"")
+    assert spec.parameters_json.contains("\"jpeg\"")
+    assert spec.parameters_json.contains("\"quality\"")
+    assert spec.parameters_json.contains("\"capture_beyond_viewport\"")
+    assert spec.parameters_json.contains("\"additionalProperties\":false")
+
+    assert is_browser_bridge_tool_name("browser_screenshot")
+
+    assert validate_browser_screenshot_format("") is .Ok("png")
+    assert validate_browser_screenshot_format(" PNG ") is .Ok("png")
+    assert validate_browser_screenshot_format("jpeg") is .Ok("jpeg")
+    let .Err(fmt_err) = validate_browser_screenshot_format("webp") else { assert false; return }
+    assert fmt_err.contains("png, jpeg")
+
+    let .Ok(png_cmd) = cdp_capture_screenshot_json(7, BrowserScreenshotArgs {
+        target_id: "",
+        format: "",
+        quality: .None,
+        capture_beyond_viewport: false,
+    }) else { assert false; return }
+    assert png_cmd.contains("\"id\":7")
+    assert png_cmd.contains("\"method\":\"Page.captureScreenshot\"")
+    assert png_cmd.contains("\"format\":\"png\"")
+    assert png_cmd.contains("\"captureBeyondViewport\":false")
+    assert !png_cmd.contains("\"quality\":")
+
+    let .Ok(jpeg_cmd) = cdp_capture_screenshot_json(8, BrowserScreenshotArgs {
+        target_id: "tab-1",
+        format: "jpeg",
+        quality: .Some(72),
+        capture_beyond_viewport: true,
+    }) else { assert false; return }
+    assert jpeg_cmd.contains("\"format\":\"jpeg\"")
+    assert jpeg_cmd.contains("\"quality\":72")
+    assert jpeg_cmd.contains("\"captureBeyondViewport\":true")
+
+    assert validate_browser_screenshot_args(BrowserScreenshotArgs {
+        target_id: "",
+        format: "png",
+        quality: .Some(80),
+        capture_beyond_viewport: false,
+    }) is .Err(_)
+    assert validate_browser_screenshot_args(BrowserScreenshotArgs {
+        target_id: "",
+        format: "jpeg",
+        quality: .Some(101),
+        capture_beyond_viewport: false,
+    }) is .Err(_)
+    assert validate_browser_screenshot_args(BrowserScreenshotArgs {
+        target_id: "../bad",
+        format: "png",
+        quality: .None,
+        capture_beyond_viewport: false,
+    }) is .Err(_)
+}
+
+test "parses browser screenshot CDP responses and rejects oversized or invalid payloads" {
+    // Minimal 1x1 PNG encoded in base64 (70 bytes encoded, 52? Actually 68/70 bytes).
+    let sample_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    let ok_json = "{\"data\":\"${sample_png_b64}\"}"
+    let .Ok(shot) = parse_cdp_screenshot_result_json(ok_json, "tab-10", "png") else { assert false; return }
+    assert shot.target_id == "tab-10"
+    assert shot.format == "png"
+    assert shot.mime_type == "image/png"
+    assert shot.data_base64 == sample_png_b64
+    assert shot.encoded_bytes == sample_png_b64.len()
+    assert shot.decoded_bytes == 70
+
+    let meta_json = format_browser_screenshot_result_json(shot)
+    assert meta_json.contains("\"targetId\":\"tab-10\"")
+    assert meta_json.contains("\"mimeType\":\"image/png\"")
+    assert meta_json.contains("\"decodedBytes\":70")
+
+    // Invalid/missing/empty data fails closed.
+    assert parse_cdp_screenshot_result_json("", "tab-10", "png") is .Err(_)
+    assert parse_cdp_screenshot_result_json("{}", "tab-10", "png") is .Err(_)
+    assert parse_cdp_screenshot_result_json("{\"data\":\"\"}", "tab-10", "png") is .Err(_)
+    assert parse_cdp_screenshot_result_json("{\"data\":123}", "tab-10", "png") is .Err(_)
+    assert parse_cdp_screenshot_result_json("{\"data\":\"not!valid!b64!\"}", "tab-10", "png") is .Err(_)
+    assert parse_cdp_screenshot_result_json("{\"data\":\"abc\"}", "tab-10", "png") is .Err(_)
+    assert parse_cdp_screenshot_result_json("{\"data\":\"====\"}", "tab-10", "png") is .Err(_)
+
+    // Oversized base64 payload must be rejected before decoding/returning.
+    let big_b64 = std.bytes.Bytes.with_capacity(BROWSER_SCREENSHOT_MAX_BASE64_BYTES + 4)
+    let i: u64 = 0
+    while (i < BROWSER_SCREENSHOT_MAX_BASE64_BYTES + 4) {
+        big_b64.push_byte('A')
+        i += 1
+    }
+    let big_str = std.text.from_utf8_lossy(big_b64.view_of())
+    let .Err(big_err) = validate_screenshot_base64(big_str) else { assert false; return }
+    assert big_err.contains("exceeds maximum allowed size")
+
+    // Browser Bridge screenshot response supports data URL strings and { data } objects.
+    let .Ok(ext_png) = parse_extension_screenshot_response("\"data:image/png;base64,${sample_png_b64}\"") else { assert false; return }
+    assert ext_png.format == "png"
+    assert ext_png.mime_type == "image/png"
+    assert ext_png.decoded_bytes == 70
+
+    let .Ok(ext_jpg) = parse_extension_screenshot_response("{\"data\":\"/9j/4AAQSkZJRg==\"}") else { assert false; return }
+    assert ext_jpg.format == "jpeg"
+    assert ext_jpg.mime_type == "image/jpeg"
+    assert parse_extension_screenshot_response("{}") is .Err(_)
+    assert parse_extension_screenshot_response("") is .Err(_)
+}
+
+test "captures screenshot over loopback CDP WebSocket and fails closed when unavailable" {
+    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
+        // Invalid format and non-loopback endpoint fail closed before connecting.
+        let bad_fmt = exec_browser_screenshot("http://127.0.0.1:9222", BrowserScreenshotArgs {
+            target_id: "",
+            format: "bmp",
+            quality: .None,
+            capture_beyond_viewport: false,
+        })
+        assert bad_fmt.is_error
+        assert bad_fmt.content.contains("png, jpeg")
+
+        let bad_host = exec_browser_screenshot("http://example.com:9222", BrowserScreenshotArgs {
+            target_id: "",
+            format: "png",
+            quality: .None,
+            capture_beyond_viewport: false,
+        })
+        assert bad_host.is_error
+        assert bad_host.content.contains("non-loopback")
+
+        let closed_port = exec_browser_screenshot("http://127.0.0.1:1", BrowserScreenshotArgs {
+            target_id: "",
+            format: "png",
+            quality: .None,
+            capture_beyond_viewport: false,
+        })
+        assert closed_port.is_error
+
+        // Loopback RFC 6455 WebSocket round-trip for Page.captureScreenshot.
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 4,
+            v6_only: .None,
+        }) catch { _ => { assert false } }
+        let port = std.sys.Net.local_port(listener) catch {
+            _ => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        let .Ok(parsed) = validate_cdp_ws_url("ws://127.0.0.1:${port}/devtools/page/tab-shot") else {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        let cli_fd = match (cdp_connect_ws_socket(parsed, 2000)) {
+            .Ok(fd) => fd
+            .Err(_) => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        let srv_fd = std.sys.Net.accept(listener) catch {
+            _ => {
+                std.sys.Net.close_quiet(move cli_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        std.sys.Net.set_nonblocking(srv_fd, true) catch {
+            _ => {
+                std.sys.Net.close_quiet(move srv_fd)
+                std.sys.Net.close_quiet(move cli_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+
+        let client = CdpWsClient {
+            fd: cli_fd,
+            rx_buf: [],
+            next_id: 1,
+            rng_state: 7,
+            closed: false,
+        }
+        let sample_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        let _ = ws_send_bytes(srv_fd, ws_encode_text("{\"id\":1,\"result\":{\"data\":\"${sample_png_b64}\"}}").view_of())
+
+        let .Ok(shot) = cdp_ws_capture_screenshot(mut client, "tab-shot", BrowserScreenshotArgs {
+            target_id: "tab-shot",
+            format: "png",
+            quality: .None,
+            capture_beyond_viewport: false,
+        }, 1000) else {
+            cdp_ws_close(move client)
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert shot.target_id == "tab-shot"
+        assert shot.format == "png"
+        assert shot.mime_type == "image/png"
+        assert shot.data_base64 == sample_png_b64
+        assert shot.decoded_bytes == 70
+
+        let cmd_buf = std.bytes.Bytes.new()
+        let _ = std.os.term_poll(raw_fd_of(srv_fd), std.os.POLLIN, 500)
+        let _ = std.sys.Net.recv_upto(srv_fd, mut cmd_buf, 4096) catch { _ => 0 }
+        let .Ok(.Some((cli_frame, _))) = ws_decode_client_frame(cmd_buf.view_of()) else {
+            cdp_ws_close(move client)
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        let cmd_text = std.text.from_utf8_lossy(cli_frame.payload.view_of())
+        assert cmd_text.contains("\"method\":\"Page.captureScreenshot\"")
+        assert cmd_text.contains("\"format\":\"png\"")
+
+        cdp_ws_close(move client)
+        std.sys.Net.close_quiet(move srv_fd)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
