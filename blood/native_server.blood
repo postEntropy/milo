@@ -5314,9 +5314,11 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .GetBrowserStatus => {
+            let bridge = resolve_browser_bridge_status()
+            let bridge_json = format_browser_bridge_status_json(bridge)
             let body = match (resolve_browser_cdp_url()) {
-                .Ok(base) => browser_status_json(base)
-                .Err(err) => "{\"connected\":false,\"cdpUrl\":\"\",\"summary\":${std.json.encode(err)}}"
+                .Ok(base) => browser_status_json_with_bridge(base, bridge)
+                .Err(err) => "{\"connected\":false,\"cdpUrl\":\"\",\"summary\":${std.json.encode(err)},\"mode\":${std.json.encode(bridge.mode)},\"bridge\":${bridge_json}}"
             }
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)

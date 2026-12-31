@@ -1585,11 +1585,31 @@ pub fn execute_native_tool(
         match (check_tool_object_args(if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() })) {
             .Ok(_) => {
                 let cur = std.json.Cursor.new(if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() })
-                let act = (cur.opt_str("action") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-                let tid = (cur.opt_str("target_id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-                let url = (cur.opt_str("url") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+                let act = (cur.opt_str("action") catch {
+                    std.json.Bad { .. } => { return ToolExecutionResult { content: "browser_act field \"action\" must be a string.", is_error: true } }
+                }).unwrap_or("")
+                let tid = (cur.opt_str("target_id") catch {
+                    std.json.Bad { .. } => { return ToolExecutionResult { content: "browser_act field \"target_id\" must be a string.", is_error: true } }
+                }).unwrap_or("")
+                let url = (cur.opt_str("url") catch {
+                    std.json.Bad { .. } => { return ToolExecutionResult { content: "browser_act field \"url\" must be a string.", is_error: true } }
+                }).unwrap_or("")
+                let ref_primary = (cur.opt_str("ref") catch {
+                    std.json.Bad { .. } => { return ToolExecutionResult { content: "browser_act field \"ref\" must be a string.", is_error: true } }
+                }).unwrap_or("")
+                let ref_alt = (cur.opt_str("ref_id") catch {
+                    std.json.Bad { .. } => { return ToolExecutionResult { content: "browser_act field \"ref_id\" must be a string.", is_error: true } }
+                }).unwrap_or("")
+                let ref_id = if (!ref_primary.is_empty()) { ref_primary } else { ref_alt }
+                let val_primary = (cur.opt_str("value") catch {
+                    std.json.Bad { .. } => { return ToolExecutionResult { content: "browser_act field \"value\" must be a string.", is_error: true } }
+                }).unwrap_or("")
+                let val_alt = (cur.opt_str("text") catch {
+                    std.json.Bad { .. } => { return ToolExecutionResult { content: "browser_act field \"text\" must be a string.", is_error: true } }
+                }).unwrap_or("")
+                let value = if (!val_primary.is_empty()) { val_primary } else { val_alt }
                 match (resolve_browser_cdp_url()) {
-                    .Ok(base) => exec_browser_act(base, BrowserActArgs { action: act, target_id: tid, url })
+                    .Ok(base) => exec_browser_act(base, BrowserActArgs { action: act, target_id: tid, url, ref_id, value })
                     .Err(err) => ToolExecutionResult { content: err, is_error: true }
                 }
             }
