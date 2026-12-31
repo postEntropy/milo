@@ -379,7 +379,7 @@ test "replays persisted attachments and groups multi-round tool calls in ready a
         assert ready.contains("\"attachments\":[{\"id\":\"shot-77.png\",\"name\":\"shot-77.png\",\"mimeType\":\"image/png\",\"size\":2048,\"image\":true}]")
 
         // Chunking a long multi-round session into history preserves the grouped assistant message.
-        let chunks = ws_ready_chunks(reloaded, cfg, 240)
+        let chunks = ws_ready_chunks(reloaded, cfg, 320)
         assert chunks.len() == 2
         assert chunks[0].contains("\"type\":\"ready\"")
         assert chunks[0].contains("\"continues\":true")
@@ -445,6 +445,45 @@ test "truncates oversized tool previews on utf-8 boundaries and caps single read
     assert !tight_chunks[1].contains("\"input\":")
     assert !tight_chunks[1].contains("\"result\":")
     assert tight_chunks[1].contains("\"callId\":\"big-1\"")
+
+    // Huge shell_command summaries are capped on UTF-8 boundaries both normally and in compact fallback.
+    let big_cmd = ""
+    let ci: u64 = 0
+    while (ci < 80) {
+        big_cmd.push("echo café ")
+        ci += 1
+    }
+    let big_cmd_args = "{\"command\":${std.json.encode(big_cmd)}}"
+    let shell_sess = NativeSession {
+        id: "calm-otter-9",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [
+            user_message("run shell"),
+            assistant_message("executing", [
+                ToolCall { id: "sh-1", name: "shell_command", raw_args: big_cmd_args },
+            ]),
+        ],
+        extra_json_fields: Map.new<str, str>(),
+    }
+    let shell_normal = ws_encode_wire_messages(shell_sess.messages.view_of())
+    assert shell_normal.len() == 2
+    assert shell_normal[1].contains("… (truncated)")
+    let shell_normal_len = shell_normal[1].len()
+    let shell_compact = ws_encode_wire_messages_with_limit(shell_sess.messages.view_of(), 0)
+    assert shell_compact.len() == 2
+    assert shell_compact[1].contains("… (truncated)")
+    assert !shell_compact[1].contains("\"input\":")
+    assert shell_compact[1].len() < shell_normal_len
+    let shell_chunks = ws_ready_chunks(shell_sess, cfg, 320)
+    assert shell_chunks.len() == 2
+    assert shell_chunks[0].contains("\"type\":\"ready\"")
+    assert shell_chunks[0].contains("\"continues\":true")
+    assert shell_chunks[1].len() <= 320
+    assert shell_chunks[1].contains("\"callId\":\"sh-1\"")
+    assert shell_chunks[1].contains("… (truncated)")
 }
 
 test "deduplicates repeated attachment ids across folded assistant rounds" {
@@ -480,7 +519,7 @@ test "deduplicates repeated attachment ids across folded assistant rounds" {
     assert !encoded[0].contains("shot-dup-copy.png")
 }
 
-test "marks unmatched tool calls as unknown and preserves orphan tool results" {
+test "omits state for unmatched tool calls and preserves orphan tool results" {
     let msgs = [
         assistant_message("starting", [
             ToolCall { id: "missing-res", name: "list_dir", raw_args: "{\"path\":\".\"}" },
@@ -494,10 +533,11 @@ test "marks unmatched tool calls as unknown and preserves orphan tool results" {
 
     let encoded = ws_encode_wire_messages(msgs)
     assert encoded.len() == 1
-    // Unmatched call is NOT falsely marked failed.
+    // Unmatched call omits "state" instead of emitting an invalid ToolState value.
     assert encoded[0].contains("\"callId\":\"missing-res\"")
-    assert encoded[0].contains("\"state\":\"unknown\"")
+    assert !encoded[0].contains("\"state\":\"unknown\"")
     assert !encoded[0].contains("\"state\":\"failed\"")
+    assert encoded[0].contains("{\"kind\":\"tool\",\"tool\":{\"name\":\"list_dir\",\"text\":${std.json.encode(summarize_permission_request("list_dir", "{\"path\":\".\"}"))},\"callId\":\"missing-res\"")
     // Orphan and out-of-order tool results are emitted instead of dropped silently.
     assert encoded[0].contains("\"callId\":\"orphan-res\"")
     assert encoded[0].contains("\"result\":\"orphan body\"")

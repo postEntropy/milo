@@ -820,6 +820,8 @@ pub fn ws_permission_result_json(perm_id: str, allowed: bool) -> str {
 }
 
 const WS_TOOL_PREVIEW_MAX_BYTES: u64 = 16384
+const WS_TOOL_SUMMARY_MAX_BYTES: u64 = 512
+const WS_TOOL_SUMMARY_COMPACT_MAX_BYTES: u64 = 120
 const WS_TOOL_TRUNCATED_SUFFIX: str = "… (truncated)"
 
 struct WsMatchedToolResult {
@@ -876,12 +878,17 @@ fn ws_find_tool_result_after(messages: [ChatMessage], assistant_idx: u64, call_i
 }
 
 fn ws_tool_part_json(call: ToolCall, result: Option<ToolResult>, tool_preview_max: u64) -> str {
-    let summary = summarize_permission_request(call.name, call.raw_args)
-    let state = match (result) {
-        .Some(tr) => if (tr.is_error) { "failed" } else { "done" }
-        .None => "unknown"
+    let summary_max = if (tool_preview_max == 0) {
+        WS_TOOL_SUMMARY_COMPACT_MAX_BYTES
+    } else {
+        WS_TOOL_SUMMARY_MAX_BYTES
     }
-    let out = "{\"kind\":\"tool\",\"tool\":{\"name\":${std.json.encode(call.name)},\"text\":${std.json.encode(summary)},\"state\":${std.json.encode(state)}"
+    let summary = ws_truncate_tool_preview(summarize_permission_request(call.name, call.raw_args), summary_max)
+    let state_part = match (result) {
+        .Some(tr) => ",\"state\":${std.json.encode(if (tr.is_error) { "failed" } else { "done" })}"
+        .None => ""
+    }
+    let out = "{\"kind\":\"tool\",\"tool\":{\"name\":${std.json.encode(call.name)},\"text\":${std.json.encode(summary)}${state_part}"
     if (!call.id.is_empty()) {
         out.push(",\"callId\":${std.json.encode(call.id)}")
     }
@@ -1081,6 +1088,11 @@ pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: 
                 }
                 if (compact_msgs is .Some(cm) && idx < cm.len()) {
                     item = cm[idx].clone()
+                }
+                let compacted_projected = frame.len() + sep_len + item.len() + 2
+                if (is_first && compacted_projected > max_bytes) {
+                    // Retry the compacted message in a history frame where the prefix overhead is smaller.
+                    break
                 }
             }
             if (chunk_count > 0) {
