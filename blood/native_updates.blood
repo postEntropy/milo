@@ -1718,3 +1718,192 @@ pub fn upd_perform_rollback(
     }
     snap
 }
+
+// --- CLI update progress formatting (matching src/bin/update-progress.ts) ---
+
+pub const UPDATE_SPINNER_INTERVAL_MS: u64 = 80
+pub const UPDATE_STEP_ROW_MAX_WIDTH: u64 = 46
+pub const UPDATE_CURSOR_HIDE: str = "\x1b[?25l"
+pub const UPDATE_CURSOR_SHOW: str = "\x1b[?25h"
+pub const UPDATE_LINE_CLEAR: str = "\r\x1b[2K"
+
+pub fn update_spinner_frame(index: u64) -> str {
+    match (index % 10) {
+        0 => "⠋"
+        1 => "⠙"
+        2 => "⠹"
+        3 => "⠸"
+        4 => "⠼"
+        5 => "⠴"
+        6 => "⠦"
+        7 => "⠧"
+        8 => "⠇"
+        _ => "⠏"
+    }
+}
+
+pub fn update_progress_color_enabled(is_tty: bool, term: Option<str>, no_color: Option<str>) -> bool {
+    if (!is_tty) {
+        return false
+    }
+    match (term) {
+        .Some(t) if t == "dumb" => { return false }
+        _ => {}
+    }
+    match (no_color) {
+        .Some(_) => false
+        .None => true
+    }
+}
+
+pub fn format_update_seconds(ms: u64) -> str {
+    let rounded_tenths = (ms + 50) / 100
+    let secs = rounded_tenths / 10
+    let tenths = rounded_tenths % 10
+    "${secs}.${tenths}s"
+}
+
+fn upd_style(color: bool, code: str, text: str) -> str {
+    if (color) {
+        "\x1b[${code}m${text}\x1b[0m"
+    } else {
+        text.clone()
+    }
+}
+
+fn upd_char_count(s: str) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        if ((s.byte(i) & 0xC0) != 0x80) {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+fn upd_utf8_char_prefix(s: str, max_chars: u64) -> str {
+    if (max_chars == 0) {
+        return ""
+    }
+    let count: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        if ((s.byte(i) & 0xC0) != 0x80) {
+            if (count == max_chars) {
+                return s[0..i].clone()
+            }
+            count += 1
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+fn upd_repeat_spaces(count: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < count) {
+        out.push(" ")
+        i += 1
+    }
+    out
+}
+
+pub fn format_update_title(rollback: bool, color: bool) -> str {
+    let label = if (rollback) { "Milo rollback" } else { "Milo update" }
+    "  ${upd_style(color, "1", label)}\n"
+}
+
+pub fn format_update_current(hash: str, color: bool) -> str {
+    "  ${upd_style(color, "32", "✓")} Already up to date  ·  ${hash}"
+}
+
+pub fn format_update_range(from: str, to: str, count: u64, label: str) -> str {
+    let commits = if (count == 0) {
+        ""
+    } else if (count == 1) {
+        "  ·  1 commit"
+    } else {
+        "  ·  ${count} commits"
+    }
+    let span = if (from == to) { to.clone() } else { "${from} → ${to}" }
+    "  ${span}${label}${commits}\n"
+}
+
+pub fn format_update_commit_line(line: str, color: bool) -> str {
+    let trimmed = line.trim()
+    if (!color || trimmed.is_empty()) {
+        return "  ${trimmed}"
+    }
+    match (parse_update_commit_line(trimmed)) {
+        .None => "  ${trimmed}"
+        .Some(parsed) => {
+            if (parsed.subject.is_empty()) {
+                "  \x1b[33m${parsed.hash}\x1b[0m"
+            } else {
+                match (parsed.area) {
+                    .Some(area) => "  \x1b[33m${parsed.hash}\x1b[0m \x1b[36m${area}:\x1b[0m ${parsed.subject}"
+                    .None => "  \x1b[33m${parsed.hash}\x1b[0m ${parsed.subject}"
+                }
+            }
+        }
+    }
+}
+
+pub fn format_update_commits_block(list: str, total_count: u64, color: bool) -> str {
+    let raw_lines = upd_split_lines(list)
+    let shown: Vec<str> = []
+    let i: u64 = 0
+    while (i < raw_lines.len() && shown.len() < 10) {
+        if (!raw_lines[i].trim().is_empty()) {
+            shown.push(format_update_commit_line(raw_lines[i], color))
+        }
+        i += 1
+    }
+    if (shown.len() == 0) {
+        return ""
+    }
+    let out = "\n"
+    let j: u64 = 0
+    while (j < shown.len()) {
+        out.push("${shown[j]}\n")
+        j += 1
+    }
+    if (total_count > shown.len()) {
+        let rest = total_count - shown.len()
+        let plural = if (rest == 1) { "" } else { "s" }
+        out.push("${format_update_note("… and ${rest} more commit${plural}", color)}\n")
+    }
+    out
+}
+
+pub fn format_update_note(message: str, color: bool) -> str {
+    upd_style(color, "2", "  ${message}")
+}
+
+pub fn format_update_spinner_frame(frame_index: u64, label: str, cols: u64) -> str {
+    let width = if (cols > 1) { cols - 1 } else { 0 }
+    let line = "  ${update_spinner_frame(frame_index)} ${label}"
+    "${UPDATE_LINE_CLEAR}${upd_utf8_char_prefix(line, width)}"
+}
+
+pub fn format_update_step_row(label: str, ok: bool, duration_ms: u64, cols: u64, color: bool) -> str {
+    let duration = format_update_seconds(duration_ms)
+    let col_limit = if (cols > 0) { cols - 1 } else { 79 }
+    let width = if (col_limit < UPDATE_STEP_ROW_MAX_WIDTH) { col_limit } else { UPDATE_STEP_ROW_MAX_WIDTH }
+    let used = 4 + upd_char_count(label) + duration.len()
+    let gap = if (width > used) { upd_repeat_spaces(width - used) } else { "\n    " }
+    let mark = if (ok) { upd_style(color, "32", "✓") } else { upd_style(color, "31", "✗") }
+    "  ${mark} ${label}${gap}${upd_style(color, "2", duration)}"
+}
+
+pub fn format_update_finish(action: str, total_ms: u64, color: bool) -> str {
+    "\n  ${upd_style(color, "32", action)} in ${format_update_seconds(total_ms)}"
+}
+
+pub fn format_update_failure(message: str, rollback: bool, total_ms: u64) -> str {
+    let label = if (rollback) { "Rollback" } else { "Update" }
+    "\n  ${message}\n\n  ${label} failed after ${format_update_seconds(total_ms)}"
+}

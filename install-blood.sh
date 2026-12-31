@@ -128,7 +128,6 @@ install -m 755 "$BUILT_BIN" "$TMP_NEW"
 mv -f "$TMP_NEW" "$INSTALL_DIR/milo"
 TMP_NEW=""
 
-ln -sfn "$INSTALL_DIR/milo" "$INSTALL_DIR/blood/milo-blood"
 ln -sfn "$INSTALL_DIR/milo" "$BIN_DIR/milo"
 ln -sfn "$INSTALL_DIR/milo" "$BIN_DIR/milo-blood"
 

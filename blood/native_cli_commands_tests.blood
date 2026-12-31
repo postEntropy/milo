@@ -651,3 +651,87 @@ test "installs local and built-in skills safely and rejects unsafe or remote sou
         assert list_out.contains("my-skill")
     }
 }
+
+test "gates CLI update colors on TTY TERM and NO_COLOR" {
+    assert update_progress_color_enabled(true, .Some("xterm-256color"), .None)
+    assert update_progress_color_enabled(true, .None, .None)
+    assert !update_progress_color_enabled(false, .Some("xterm-256color"), .None)
+    assert !update_progress_color_enabled(true, .Some("dumb"), .None)
+    assert !update_progress_color_enabled(true, .Some("xterm-256color"), .Some("1"))
+    assert !update_progress_color_enabled(true, .Some("xterm-256color"), .Some(""))
+}
+
+test "formats CLI update spinner frames cursor control and step rows for TTY and non-TTY" {
+    assert update_spinner_frame(0) == "⠋"
+    assert update_spinner_frame(1) == "⠙"
+    assert update_spinner_frame(9) == "⠏"
+    assert update_spinner_frame(10) == "⠋"
+    assert UPDATE_CURSOR_HIDE == "\x1b[?25l"
+    assert UPDATE_CURSOR_SHOW == "\x1b[?25h"
+    assert UPDATE_LINE_CLEAR == "\r\x1b[2K"
+
+    let frame = format_update_spinner_frame(0, "Fetching changes", 80)
+    assert frame == "\r\x1b[2K  ⠋ Fetching changes"
+
+    let clipped = format_update_spinner_frame(2, "Fetching changes", 10)
+    assert clipped == "\r\x1b[2K  ⠹ Fetch"
+
+    assert format_update_seconds(0) == "0.0s"
+    assert format_update_seconds(149) == "0.1s"
+    assert format_update_seconds(1250) == "1.3s"
+    assert format_update_seconds(12600) == "12.6s"
+
+    let ok_color = format_update_step_row("Fetched changes", true, 1200, 80, true)
+    assert ok_color.contains("\x1b[32m✓\x1b[0m Fetched changes")
+    assert ok_color.contains("\x1b[2m1.2s\x1b[0m")
+
+    let ok_plain = format_update_step_row("Fetched changes", true, 1200, 80, false)
+    assert !ok_plain.contains("\x1b[")
+    assert ok_plain.starts_with("  ✓ Fetched changes")
+    assert ok_plain.ends_with("1.2s")
+
+    let fail_color = format_update_step_row("Failed to build Milo", false, 3400, 80, true)
+    assert fail_color.contains("\x1b[31m✗\x1b[0m Failed to build Milo")
+    assert fail_color.contains("\x1b[2m3.4s\x1b[0m")
+
+    let narrow = format_update_step_row("Very long step label that wraps cleanly", true, 500, 20, false)
+    assert narrow.contains("\n    0.5s")
+}
+
+test "formats CLI update title range commits finish and failure messages matching Node" {
+    assert format_update_title(false, true) == "  \x1b[1mMilo update\x1b[0m\n"
+    assert format_update_title(false, false) == "  Milo update\n"
+    assert format_update_title(true, false) == "  Milo rollback\n"
+
+    assert format_update_current("abc1234", true) == "  \x1b[32m✓\x1b[0m Already up to date  ·  abc1234"
+    assert format_update_current("abc1234", false) == "  ✓ Already up to date  ·  abc1234"
+
+    assert format_update_range("abc1234", "def5678", 3, "") == "  abc1234 → def5678  ·  3 commits\n"
+    assert format_update_range("abc1234", "def5678", 1, " on origin/main") == "  abc1234 → def5678 on origin/main  ·  1 commit\n"
+    assert format_update_range("abc1234", "abc1234", 0, "") == "  abc1234\n"
+
+    assert format_update_commit_line("abc1234 cli: add spinner", true) == "  \x1b[33mabc1234\x1b[0m \x1b[36mcli:\x1b[0m add spinner"
+    assert format_update_commit_line("abc1234 plain commit", true) == "  \x1b[33mabc1234\x1b[0m plain commit"
+    assert format_update_commit_line("abc1234", true) == "  \x1b[33mabc1234\x1b[0m"
+    assert format_update_commit_line("abc1234 cli: add spinner", false) == "  abc1234 cli: add spinner"
+
+    let twelve = "c1 a: one\nc2 a: two\nc3 a: three\nc4 a: four\nc5 a: five\nc6 a: six\nc7 a: seven\nc8 a: eight\nc9 a: nine\nc10 a: ten\nc11 a: eleven\nc12 a: twelve"
+    let block_plain = format_update_commits_block(twelve, 12, false)
+    assert block_plain.contains("  c1 a: one\n")
+    assert block_plain.contains("  c10 a: ten\n")
+    assert !block_plain.contains("c11")
+    assert block_plain.contains("  … and 2 more commits\n")
+
+    let block_color = format_update_commits_block("c1 cli: fix", 2, true)
+    assert block_color.contains("\x1b[33mc1\x1b[0m \x1b[36mcli:\x1b[0m fix")
+    assert block_color.contains("\x1b[2m  … and 1 more commit\x1b[0m")
+
+    assert format_update_note("Heads up", true) == "\x1b[2m  Heads up\x1b[0m"
+    assert format_update_note("Heads up", false) == "  Heads up"
+
+    assert format_update_finish("Updated", 4200, true) == "\n  \x1b[32mUpdated\x1b[0m in 4.2s"
+    assert format_update_finish("Rebuilt", 1500, false) == "\n  Rebuilt in 1.5s"
+
+    assert format_update_failure("git fetch failed: timeout", false, 5000) == "\n  git fetch failed: timeout\n\n  Update failed after 5.0s"
+    assert format_update_failure("bad snapshot", true, 2100) == "\n  bad snapshot\n\n  Rollback failed after 2.1s"
+}
