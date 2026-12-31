@@ -13,17 +13,29 @@ pub const MCP_MAX_TOOL_NAME_CHARS: u64 = 64
 pub const MCP_MAX_DESCRIPTION_CHARS: u64 = 2048
 pub const MCP_MAX_LIST_PAGES: u64 = 100
 pub const MCP_MAX_CONFIG_BYTES: u64 = 1048576
+pub const MCP_HTTP_MAX_RESPONSE_BYTES: u64 = 4194304
+const MCP_HTTP_MAX_HEADER_BYTES: u64 = 65536
+const MCP_HTTP_CONNECT_TIMEOUT_MS: u64 = 10000
+const MCP_HTTP_DELETE_TIMEOUT_MS: u64 = 1000
 const MCP_MAX_STDERR_LINES: u64 = 20
 const MCP_MAX_STDERR_LINE_CHARS: u64 = 300
 const MCP_JSON_MAX_DEPTH: u64 = 64
 const MCP_METHOD_NOT_FOUND: i64 = -32601
 
+pub enum McpTransport {
+    Stdio
+    Http
+}
+
 pub struct McpServerConfig {
     name: str
+    transport: McpTransport
     command: str
     args: Vec<str>
     env: Map<str, str>
     cwd: Option<str>
+    url: Option<str>
+    headers: Map<str, str>
     enabled: bool
     read_only: Set<str>
     timeout_ms: u64
@@ -53,9 +65,20 @@ pub enum McpJsonRpcMessage {
     Request { id_json: str, method: str }
 }
 
+pub struct McpHttpResponse {
+    status: i64
+    content_type: str
+    session_id: Option<str>
+    body: str
+}
+
 pub linear struct McpClient {
     server: McpServerConfig
-    child: std.sys.IoChild
+    child_slot: Vec<std.sys.IoChild>
+    is_http: bool
+    http_url: str
+    http_headers: Map<str, str>
+    session_id: Option<str>
     next_id: u64
     negotiated_version: str
     read_buf: std.bytes.Bytes
@@ -630,6 +653,111 @@ fn mj_parse_string_map(mut r: McpJsonReader, context: str) -> Result<Map<str, st
     }
 }
 
+fn mcp_is_header_name_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+        (b >= 'a' && b <= 'z') ||
+        is_ascii_digit(b) ||
+        b == '-' || b == '_' || b == '.'
+}
+
+fn mcp_parse_port_u16(port: str) -> Result<u16, str> {
+    if (port.is_empty() || port.len() > 5) {
+        return .Err("Invalid port \"${port}\".")
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < port.len()) {
+        let b = port.byte(i)
+        if (!is_ascii_digit(b)) {
+            return .Err("Invalid port \"${port}\".")
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if (val < 1 || val > 65535) {
+        return .Err("Port \"${port}\" is out of range (1-65535).")
+    }
+    .Ok(val.to_u16())
+}
+
+/// Validates a remote MCP HTTP / Streamable HTTP endpoint URL.
+/// Requires `http://` or `https://` scheme, a non-empty host, optional valid port,
+/// and forbids whitespace, control characters, fragments, and embedded userinfo.
+pub fn validate_mcp_http_url(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("MCP server URL must not be empty.")
+    }
+    if (has_control_or_nul(trimmed) || has_whitespace(trimmed)) {
+        return .Err("MCP server URL must not contain whitespace or control characters.")
+    }
+    if (trimmed.contains("#")) {
+        return .Err("MCP server URL must not contain a fragment.")
+    }
+    let scheme_end = trimmed.find("://") catch {
+        NotFound => {
+            return .Err("MCP server URL must start with http:// or https://.")
+        }
+    }
+    let scheme = ascii_lower_str(trimmed[0..scheme_end])
+    if (scheme != "http" && scheme != "https") {
+        return .Err("Unsupported MCP URL scheme \"${scheme}\". Use http:// or https://.")
+    }
+    let after_scheme = trimmed[scheme_end + 3..trimmed.len()]
+    let slash_pos = after_scheme.find("/") catch { NotFound => after_scheme.len() }
+    let query_pos = after_scheme.find("?") catch { NotFound => after_scheme.len() }
+    let auth_end = if (slash_pos < query_pos) { slash_pos } else { query_pos }
+    let authority = after_scheme[0..auth_end]
+    if (authority.is_empty()) {
+        return .Err("MCP server URL is missing a host.")
+    }
+    if (authority.contains("@")) {
+        return .Err("MCP server URL must not contain embedded credentials; use headers instead.")
+    }
+    if (authority.starts_with("[")) {
+        let close_pos = authority.find("]") catch {
+            NotFound => { return .Err("MCP server URL has an unclosed IPv6 host.") }
+        }
+        if (close_pos <= 1) {
+            return .Err("MCP server URL has an empty IPv6 host.")
+        }
+        if (close_pos + 1 < authority.len()) {
+            if (authority.byte(close_pos + 1) != ':') {
+                return .Err("MCP server URL has an invalid host authority.")
+            }
+            let _ = mcp_parse_port_u16(authority[close_pos + 2..authority.len()])?
+        }
+    } else {
+        let colon_pos = authority.find(":") catch { NotFound => authority.len() }
+        let host = authority[0..colon_pos]
+        if (host.is_empty()) {
+            return .Err("MCP server URL is missing a host.")
+        }
+        if (colon_pos < authority.len()) {
+            let port_part = authority[colon_pos + 1..authority.len()]
+            if (port_part.contains(":")) {
+                return .Err("MCP server URL has an invalid host/port.")
+            }
+            let _ = mcp_parse_port_u16(port_part)?
+        }
+    }
+    .Ok(trimmed.clone())
+}
+
+fn validate_mcp_header_name(name: str) -> Result<(), str> {
+    if (name.is_empty()) {
+        return .Err("MCP header name must not be empty.")
+    }
+    let i: u64 = 0
+    while (i < name.len()) {
+        if (!mcp_is_header_name_byte(name.byte(i))) {
+            return .Err("MCP header name \"${name}\" contains invalid characters.")
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
 // --- MCP config parser & env resolution ---
 
 fn parse_mcp_server_entry(name: str, mut r: McpJsonReader) -> Result<McpServerConfig, str> {
@@ -639,10 +767,13 @@ fn parse_mcp_server_entry(name: str, mut r: McpJsonReader) -> Result<McpServerCo
         _ => { return .Err("${prefix} must be a JSON object.") }
     }
 
+    let explicit_transport: Option<McpTransport> = .None
     let command: Option<str> = .None
     let args: Vec<str> = []
     let env = Map.new<str, str>()
     let cwd: Option<str> = .None
+    let url: Option<str> = .None
+    let headers = Map.new<str, str>()
     let enabled = true
     let read_only = Set.new<str>()
     let timeout_ms: u64 = MCP_DEFAULT_TIMEOUT_MS
@@ -659,7 +790,19 @@ fn parse_mcp_server_entry(name: str, mut r: McpJsonReader) -> Result<McpServerCo
                 .Some(':') => { r.pos += 1 }
                 _ => { return .Err("${prefix}: expected ':' after \"${field}\".") }
             }
-            if (field == "command") {
+            if (field == "transport") {
+                let t = match (mj_parse_string(mut r)) {
+                    .Ok(s) => ascii_lower_str(s.trim())
+                    .Err(msg) => { return .Err("${prefix}.transport: ${msg}.") }
+                }
+                if (t == "stdio") {
+                    explicit_transport = .Some(.Stdio)
+                } else if (t == "http" || t == "streamable-http" || t == "streamable_http") {
+                    explicit_transport = .Some(.Http)
+                } else {
+                    return .Err("${prefix}.transport \"${t}\" is unsupported. Valid values: stdio, http, streamable-http.")
+                }
+            } else if (field == "command") {
                 let c = match (mj_parse_string(mut r)) {
                     .Ok(s) => s
                     .Err(msg) => { return .Err("${prefix}.command: ${msg}.") }
@@ -684,6 +827,27 @@ fn parse_mcp_server_entry(name: str, mut r: McpJsonReader) -> Result<McpServerCo
                     return .Err("${prefix}.cwd must not contain control characters.")
                 }
                 cwd = .Some(dir)
+            } else if (field == "url") {
+                let raw_url = match (mj_parse_string(mut r)) {
+                    .Ok(s) => s
+                    .Err(msg) => { return .Err("${prefix}.url: ${msg}.") }
+                }
+                let valid_url = match (validate_mcp_http_url(raw_url)) {
+                    .Ok(u) => u
+                    .Err(msg) => { return .Err("${prefix}.url: ${msg}") }
+                }
+                url = .Some(valid_url)
+            } else if (field == "headers") {
+                let raw_headers = mj_parse_string_map(mut r, "${prefix}.headers")?
+                for (hname, hval) in raw_headers.entries() {
+                    if (validate_mcp_header_name(hname) is .Err(msg)) {
+                        return .Err("${prefix}.headers: ${msg}")
+                    }
+                    if (mcp_has_control_or_nul(hval)) {
+                        return .Err("${prefix}.headers.${hname} must not contain control characters.")
+                    }
+                }
+                headers = raw_headers
             } else if (field == "enabled") {
                 enabled = match (mj_parse_bool(mut r)) {
                     .Ok(b) => b
@@ -702,7 +866,7 @@ fn parse_mcp_server_entry(name: str, mut r: McpJsonReader) -> Result<McpServerCo
                     .Err(_) => { return .Err("${prefix}.timeoutMs must be a positive integer.") }
                 }
             } else {
-                return .Err("${prefix} has no field named \"${field}\". Valid fields: command, args, env, cwd, enabled, readOnly, timeoutMs.")
+                return .Err("${prefix} has no field named \"${field}\". Valid fields: transport, command, args, env, cwd, url, headers, enabled, readOnly, timeoutMs.")
             }
 
             match (mj_peek(mut r)) {
@@ -716,17 +880,51 @@ fn parse_mcp_server_entry(name: str, mut r: McpJsonReader) -> Result<McpServerCo
         }
     }
 
-    let final_command = match (command) {
-        .Some(c) => c
-        .None => { return .Err("${prefix} is missing required field \"command\".") }
+    if (command is .Some(_) && url is .Some(_)) {
+        return .Err("${prefix} cannot set both \"command\" and \"url\".")
+    }
+
+    let transport = match (explicit_transport) {
+        .Some(t) => t
+        .None => {
+            if (url is .Some(_)) {
+                McpTransport.Http
+            } else {
+                McpTransport.Stdio
+            }
+        }
+    }
+
+    let final_command = match (transport) {
+        .Stdio => {
+            if (url is .Some(_)) {
+                return .Err("${prefix} uses stdio transport and cannot set \"url\".")
+            }
+            match (command) {
+                .Some(c) => c
+                .None => { return .Err("${prefix} is missing required field \"command\".") }
+            }
+        }
+        .Http => {
+            if (command is .Some(_)) {
+                return .Err("${prefix} uses http transport and cannot set \"command\".")
+            }
+            if (url is .None) {
+                return .Err("${prefix} is missing required field \"url\".")
+            }
+            ""
+        }
     }
 
     .Ok(McpServerConfig {
         name: name.clone(),
+        transport,
         command: final_command,
         args,
         env,
         cwd,
+        url,
+        headers,
         enabled,
         read_only,
         timeout_ms,
@@ -842,43 +1040,68 @@ pub fn read_mcp_config(milo_home: str) -> Result<McpConfig, str> needs { std.sys
     parse_mcp_config(text)
 }
 
+fn mcp_interpolate_env_value(
+    server_name: str,
+    field_path: str,
+    raw_val: str,
+    env_vars: Map<str, str>,
+) -> Result<str, str> {
+    let out = ""
+    let i: u64 = 0
+    while (i < raw_val.len()) {
+        if (i + 2 < raw_val.len() && raw_val.byte(i) == '$' && raw_val.byte(i + 1) == '{' && mcp_is_env_start(raw_val.byte(i + 2))) {
+            let name_start = i + 2
+            let j = name_start + 1
+            while (j < raw_val.len() && mcp_is_env_cont(raw_val.byte(j))) {
+                j += 1
+            }
+            if (j < raw_val.len() && raw_val.byte(j) == '}') {
+                let var_name = raw_val[name_start..j]
+                match (mcp_map_get(env_vars, var_name)) {
+                    .Some(v) => {
+                        out.push(v)
+                    }
+                    .None => {
+                        return .Err("mcp.json -> servers.${server_name}.${field_path} names $${${var_name}}, which is not set in the environment.")
+                    }
+                }
+                i = j + 1
+                continue
+            }
+        }
+        let b = raw_val.byte(i)
+        if (b < 128) {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let next = next_char_boundary(raw_val, i)
+            out.push(raw_val[i..next])
+            i = next
+        }
+    }
+    .Ok(out)
+}
+
 /// Resolves `${ENV_VAR}` placeholders in a server's `env` map.
 /// Missing environment variables are returned as errors instead of silently becoming "".
 pub fn resolve_mcp_env(server: McpServerConfig, env_vars: Map<str, str>) -> Result<Map<str, str>, str> {
     let resolved = Map.new<str, str>()
     for (key, raw_val) in server.env.entries() {
-        let out = ""
-        let i: u64 = 0
-        while (i < raw_val.len()) {
-            if (i + 2 < raw_val.len() && raw_val.byte(i) == '$' && raw_val.byte(i + 1) == '{' && mcp_is_env_start(raw_val.byte(i + 2))) {
-                let name_start = i + 2
-                let j = name_start + 1
-                while (j < raw_val.len() && mcp_is_env_cont(raw_val.byte(j))) {
-                    j += 1
-                }
-                if (j < raw_val.len() && raw_val.byte(j) == '}') {
-                    let var_name = raw_val[name_start..j]
-                    match (mcp_map_get(env_vars, var_name)) {
-                        .Some(v) => {
-                            out.push(v)
-                        }
-                        .None => {
-                            return .Err("mcp.json -> servers.${server.name}.env.${key} names $${${var_name}}, which is not set in the environment.")
-                        }
-                    }
-                    i = j + 1
-                    continue
-                }
-            }
-            let b = raw_val.byte(i)
-            if (b < 128) {
-                out.push_byte(b)
-                i += 1
-            } else {
-                let next = next_char_boundary(raw_val, i)
-                out.push(raw_val[i..next])
-                i = next
-            }
+        let out = mcp_interpolate_env_value(server.name, "env.${key}", raw_val, env_vars)?
+        resolved.insert(key.clone(), out)
+    }
+    .Ok(resolved)
+}
+
+/// Resolves `${ENV_VAR}` placeholders in a remote HTTP server's `headers` map.
+/// Missing variables and control characters in resolved header values are rejected.
+pub fn resolve_mcp_headers(server: McpServerConfig, env_vars: Map<str, str>) -> Result<Map<str, str>, str> {
+    let resolved = Map.new<str, str>()
+    for (key, raw_val) in server.headers.entries() {
+        validate_mcp_header_name(key)?
+        let out = mcp_interpolate_env_value(server.name, "headers.${key}", raw_val, env_vars)?
+        if (mcp_has_control_or_nul(out)) {
+            return .Err("mcp.json -> servers.${server.name}.headers.${key} resolved to a value containing control characters.")
         }
         resolved.insert(key.clone(), out)
     }
@@ -1664,8 +1887,11 @@ fn mcp_stderr_note(lines: [str]) -> str {
 }
 
 fn mcp_drain_stderr(mut client: McpClient) {
+    if (client.is_http || client.child_slot.len() == 0) {
+        return
+    }
     let chunk = std.bytes.Bytes.new()
-    let n = client.child.read_stderr_within(mut chunk, 0) catch {
+    let n = client.child_slot[0].read_stderr_within(mut chunk, 0) catch {
         std.sys.IoError { .. } => 0
     }
     if (n == 0 || chunk.len() == 0) {
@@ -1692,8 +1918,11 @@ fn mcp_drain_stderr(mut client: McpClient) {
 }
 
 fn mcp_write_raw(mut client: McpClient, message: str) -> Result<(), str> {
+    if (client.is_http || client.child_slot.len() == 0) {
+        return .Err("MCP server \"${client.server.name}\" does not support stdio writes on HTTP transport.")
+    }
     let bytes = std.bytes.of_str(message)
-    client.child.write_all(bytes.view_of()) catch {
+    client.child_slot[0].write_all(bytes.view_of()) catch {
         err => {
             return .Err(mcp_format_io_error(client.server.name, client.server.command, err))
         }
@@ -1721,6 +1950,9 @@ fn mcp_extract_line_from_buf(mut buf: std.bytes.Bytes) -> Option<str> {
 }
 
 fn mcp_read_line_within(mut client: McpClient, deadline_ms: u64, method: str, timeout_ms: u64) -> Result<str, str> needs { std.sys.Clock } {
+    if (client.is_http || client.child_slot.len() == 0) {
+        return .Err("MCP server \"${client.server.name}\" does not support stdio reads on HTTP transport.")
+    }
     let chunk = std.bytes.Bytes.new()
     loop {
         mcp_drain_stderr(mut client)
@@ -1738,7 +1970,7 @@ fn mcp_read_line_within(mut client: McpClient, deadline_ms: u64, method: str, ti
         let wait_ms = mcp_min_u64(remain_ms, 50)
         chunk.clear()
         let timed_out = false
-        let n = client.child.read_stdout_within(mut chunk, wait_ms * 1000000) catch {
+        let n = client.child_slot[0].read_stdout_within(mut chunk, wait_ms * 1000000) catch {
             err => {
                 if (err.kind is .TimedOut) {
                     timed_out = true
@@ -1756,6 +1988,501 @@ fn mcp_read_line_within(mut client: McpClient, deadline_ms: u64, method: str, ti
             return .Err("mcp server \"${client.server.name}\" closed stdout unexpectedly.${mcp_stderr_note(client.stderr_lines.view_of())}")
         }
     }
+}
+
+// --- HTTP / Streamable HTTP transport helpers ---
+
+fn mcp_format_timeout_sec(timeout_ms: u64) -> str {
+    let clamped = if (timeout_ms == 0) { 1000 } else { timeout_ms }
+    let secs = clamped / 1000
+    let ms = clamped % 1000
+    if (ms == 0) {
+        "${secs}"
+    } else if (ms < 10) {
+        "${secs}.00${ms}"
+    } else if (ms < 100) {
+        "${secs}.0${ms}"
+    } else {
+        "${secs}.${ms}"
+    }
+}
+
+fn mcp_strip_media_type(content_type: str) -> str {
+    let trimmed = ascii_lower_str(content_type.trim())
+    let semi = trimmed.find(";") catch { NotFound => trimmed.len() }
+    trimmed[0..semi].trim().clone()
+}
+
+pub fn build_mcp_http_curl_config(
+    method: str,
+    url: str,
+    headers: Map<str, str>,
+    session_id: Option<str>,
+    protocol_version: Option<str>,
+    body: Option<str>,
+) -> Result<str, str> {
+    let valid_url = validate_mcp_http_url(url)?
+    let out = "url = \"${escape_curl_config_value(valid_url)}\"\n"
+    out.push("request = \"${escape_curl_config_value(method)}\"\n")
+    out.push("header = \"Accept: application/json, text/event-stream\"\n")
+    if (body is .Some(_)) {
+        out.push("header = \"Content-Type: application/json\"\n")
+    }
+    if (protocol_version is .Some(ver) && !ver.is_empty()) {
+        if (mcp_has_control_or_nul(ver)) {
+            return .Err("MCP protocol version must not contain control characters.")
+        }
+        out.push("header = \"MCP-Protocol-Version: ${escape_curl_config_value(ver)}\"\n")
+    }
+    if (session_id is .Some(sid) && !sid.is_empty()) {
+        if (mcp_has_control_or_nul(sid)) {
+            return .Err("MCP session id must not contain control characters.")
+        }
+        out.push("header = \"Mcp-Session-Id: ${escape_curl_config_value(sid)}\"\n")
+    }
+    for (hname, hval) in headers.entries() {
+        validate_mcp_header_name(hname)?
+        if (mcp_has_control_or_nul(hval)) {
+            return .Err("MCP header \"${hname}\" must not contain control characters.")
+        }
+        let lower = ascii_lower_str(hname)
+        if (lower == "content-type" || lower == "accept" || lower == "mcp-session-id" || lower == "mcp-protocol-version") {
+            continue
+        }
+        out.push("header = \"${escape_curl_config_value(hname)}: ${escape_curl_config_value(hval)}\"\n")
+    }
+    if (body is .Some(b)) {
+        let trimmed_body = b.trim_end()
+        out.push("data-raw = \"${escape_curl_config_value(trimmed_body)}\"\n")
+    }
+    .Ok(out)
+}
+
+fn mcp_parse_http_status_line(line: str) -> Result<i64, str> {
+    let trimmed = line.trim()
+    if (!trimmed.starts_with("HTTP/")) {
+        return .Err("Malformed HTTP status line from MCP server.")
+    }
+    let sp = trimmed.find(" ") catch {
+        NotFound => { return .Err("Malformed HTTP status line from MCP server.") }
+    }
+    let after = trimmed[sp + 1..trimmed.len()].trim_start()
+    if (after.len() < 3) {
+        return .Err("Malformed HTTP status code from MCP server.")
+    }
+    let code: i64 = 0
+    let i: u64 = 0
+    while (i < 3) {
+        let b = after.byte(i)
+        if (!is_ascii_digit(b)) {
+            return .Err("Malformed HTTP status code from MCP server.")
+        }
+        code = code * 10 + (b - '0').to_i64()
+        i += 1
+    }
+    .Ok(code)
+}
+
+fn mcp_find_header_sep(raw: str) -> Option<(u64, u64)> {
+    let crlf = raw.find("\r\n\r\n") catch { NotFound => raw.len() }
+    let lf = raw.find("\n\n") catch { NotFound => raw.len() }
+    if (crlf == raw.len() && lf == raw.len()) {
+        return .None
+    }
+    if (crlf <= lf) {
+        .Some((crlf, 4))
+    } else {
+        .Some((lf, 2))
+    }
+}
+
+pub fn parse_mcp_http_response(raw: str) -> Result<McpHttpResponse, str> {
+    let rest = raw.clone()
+    let status: i64 = 0
+    let content_type = ""
+    let session_id: Option<str> = .None
+    let saw_block = false
+
+    loop {
+        if (!rest.starts_with("HTTP/")) {
+            break
+        }
+        let (sep_pos, sep_len) = match (mcp_find_header_sep(rest)) {
+            .Some(pair) => pair
+            .None => {
+                if (!saw_block) {
+                    return .Err("MCP HTTP server returned incomplete headers.")
+                }
+                break
+            }
+        }
+        let header_block = rest[0..sep_pos].clone()
+        rest = rest[sep_pos + sep_len..rest.len()].clone()
+
+        let line_start: u64 = 0
+        let block_status: i64 = 0
+        let block_ct = ""
+        let block_sid: Option<str> = .None
+        let first_line = true
+        let i: u64 = 0
+        while (i <= header_block.len()) {
+            let at_end = i == header_block.len()
+            if (at_end || header_block.byte(i) == '\n') {
+                let line_end = if (i > line_start && header_block.byte(i - 1) == '\r') { i - 1 } else { i }
+                let line = header_block[line_start..line_end]
+                if (first_line) {
+                    block_status = mcp_parse_http_status_line(line)?
+                    first_line = false
+                } else {
+                    let colon = line.find(":") catch { NotFound => line.len() }
+                    if (colon < line.len()) {
+                        let hname = ascii_lower_str(line[0..colon].trim())
+                        let hval = line[colon + 1..line.len()].trim()
+                        if (hname == "content-type") {
+                            block_ct = hval.clone()
+                        } else if (hname == "mcp-session-id" && !hval.is_empty()) {
+                            block_sid = .Some(hval.clone())
+                        }
+                    }
+                }
+                line_start = i + 1
+            }
+            i += 1
+        }
+        status = block_status
+        content_type = block_ct
+        if (block_sid is .Some(sid)) {
+            session_id = .Some(sid)
+        }
+        saw_block = true
+        if (!(block_status >= 100 && block_status < 200 && block_status != 101)) {
+            break
+        }
+    }
+
+    if (!saw_block) {
+        return .Err("MCP HTTP server returned a malformed HTTP response.")
+    }
+
+    .Ok(McpHttpResponse {
+        status,
+        content_type,
+        session_id,
+        body: rest,
+    })
+}
+
+pub fn extract_mcp_sse_jsonrpc_message(body: str, expected_id: str) -> Result<McpJsonRpcMessage, str> {
+    let data_lines: Vec<str> = []
+    let line_start: u64 = 0
+    let saw_invalid = false
+    let i: u64 = 0
+    while (i <= body.len()) {
+        let at_end = i == body.len()
+        if (at_end || body.byte(i) == '\n') {
+            let line_end = if (i > line_start && body.byte(i - 1) == '\r') { i - 1 } else { i }
+            let line = body[line_start..line_end]
+            if (line.is_empty()) {
+                if (data_lines.len() > 0) {
+                    let payload = std.text.join(data_lines, "\n").trim()
+                    data_lines = []
+                    if (!payload.is_empty() && payload != "[DONE]") {
+                        match (parse_mcp_jsonrpc_line(payload)) {
+                            .Some(.Response { id, result_json, error }) => {
+                                if (id == expected_id) {
+                                    return .Ok(.Response { id, result_json, error })
+                                }
+                            }
+                            .Some(.Notification { .. }) | .Some(.Request { .. }) => {}
+                            .None => {
+                                saw_invalid = true
+                            }
+                        }
+                    }
+                }
+            } else if (!line.starts_with(":")) {
+                if (line.starts_with("data:")) {
+                    let raw_val = line[5..line.len()]
+                    let val = if (raw_val.starts_with(" ")) {
+                        raw_val[1..raw_val.len()]
+                    } else {
+                        raw_val
+                    }
+                    data_lines.push(val.clone())
+                }
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+
+    if (data_lines.len() > 0) {
+        let payload = std.text.join(data_lines, "\n").trim()
+        if (!payload.is_empty() && payload != "[DONE]") {
+            match (parse_mcp_jsonrpc_line(payload)) {
+                .Some(.Response { id, result_json, error }) => {
+                    if (id == expected_id) {
+                        return .Ok(.Response { id, result_json, error })
+                    }
+                }
+                .Some(.Notification { .. }) | .Some(.Request { .. }) => {}
+                .None => {
+                    saw_invalid = true
+                }
+            }
+        }
+    }
+
+    if (saw_invalid) {
+        .Err("MCP SSE response contained an invalid JSON-RPC payload.")
+    } else {
+        .Err("MCP SSE response did not contain a JSON-RPC response for id ${expected_id}.")
+    }
+}
+
+pub fn parse_mcp_http_jsonrpc_response(
+    resp: McpHttpResponse,
+    expected_id: str,
+) -> Result<McpJsonRpcMessage, str> {
+    if (resp.status < 200 || resp.status >= 300) {
+        let snippet = mcp_clip_prefix(resp.body.trim(), 300)
+        if (snippet.is_empty()) {
+            return .Err("MCP HTTP server returned status ${resp.status}.")
+        }
+        return .Err("MCP HTTP server returned status ${resp.status}: ${snippet}")
+    }
+    let media_type = mcp_strip_media_type(resp.content_type)
+    if (media_type == "text/event-stream") {
+        return extract_mcp_sse_jsonrpc_message(resp.body, expected_id)
+    }
+    if (media_type == "application/json") {
+        match (parse_mcp_jsonrpc_line(resp.body)) {
+            .Some(.Response { id, result_json, error }) => {
+                if (id != expected_id) {
+                    return .Err("MCP HTTP server answered with unexpected JSON-RPC id \"${id}\" (expected \"${expected_id}\").")
+                }
+                return .Ok(.Response { id, result_json, error })
+            }
+            .Some(_) => {
+                return .Err("MCP HTTP server returned a non-response JSON-RPC message.")
+            }
+            .None => {
+                return .Err("MCP HTTP server returned invalid JSON-RPC payload.")
+            }
+        }
+    }
+    .Err("MCP HTTP server returned unsupported Content-Type \"${media_type}\". Expected application/json or text/event-stream.")
+}
+
+fn mcp_drain_child_stderr_text(mut child: std.sys.IoChild) -> str {
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = child.read_stderr_within(mut chunk, 20000000) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if (n == 0 || out.len() >= 1024) {
+            break
+        }
+        let view = chunk.view_of()
+        out.push_bytes(view[0..n])
+    }
+    mcp_clip_prefix(std.text.from_utf8_lossy(out.view_of()).trim(), 300)
+}
+
+fn mcp_http_send_curl(
+    server_name: str,
+    method: str,
+    label: str,
+    url: str,
+    headers: Map<str, str>,
+    session_id: Option<str>,
+    protocol_version: Option<str>,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> Result<McpHttpResponse, str> needs { std.sys.Process, std.sys.Clock } {
+    let cfg = build_mcp_http_curl_config(method, url, headers, session_id, protocol_version, body)?
+    let connect_ms = mcp_min_u64(timeout_ms, MCP_HTTP_CONNECT_TIMEOUT_MS)
+    let cmd = std.sys.command("curl")
+    cmd.args = [
+        "-q", "-sS", "-i", "--globoff", "--suppress-connect-headers",
+        "--proto", "=http,https",
+        "--max-redirs", "0",
+        "--max-filesize", "${MCP_HTTP_MAX_RESPONSE_BYTES}",
+        "--connect-timeout", mcp_format_timeout_sec(connect_ms),
+        "--max-time", mcp_format_timeout_sec(timeout_ms),
+        "--config", "-",
+    ]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        err => { return .Err(format_curl_io_error(err)) }
+    }
+    let cfg_bytes = std.bytes.of_str(cfg)
+    child.write_all(cfg_bytes.view_of()) catch {
+        err => {
+            child.abort()
+            return .Err(format_curl_io_error(err))
+        }
+    }
+    child.close_stdin()
+
+    let out_bytes = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    let deadline_ms = mcp_clock_now_ms() + timeout_ms + 500
+    loop {
+        let now = mcp_clock_now_ms()
+        if (now >= deadline_ms) {
+            child.abort()
+            return .Err("mcp server \"${server_name}\" did not answer ${label} within ${timeout_ms}ms.")
+        }
+        let remain_ms = deadline_ms - now
+        let wait_ms = mcp_min_u64(remain_ms, 50)
+        buf.clear()
+        let timed_out = false
+        let n = child.read_stdout_within(mut buf, wait_ms * 1000000) catch {
+            err => {
+                if (err.kind is .TimedOut) {
+                    timed_out = true
+                    0
+                } else {
+                    child.abort()
+                    return .Err(format_curl_io_error(err))
+                }
+            }
+        }
+        if (n > 0) {
+            if (out_bytes.len() + n > MCP_HTTP_MAX_RESPONSE_BYTES + MCP_HTTP_MAX_HEADER_BYTES) {
+                child.abort()
+                return .Err("mcp server \"${server_name}\" response exceeded ${MCP_HTTP_MAX_RESPONSE_BYTES} bytes.")
+            }
+            let view = buf.view_of()
+            out_bytes.push_bytes(view[0..n])
+        } else if (!timed_out) {
+            break
+        }
+    }
+
+    let stderr_note = mcp_drain_child_stderr_text(mut child)
+    let status = child.wait() catch {
+        err => { return .Err(format_curl_io_error(err)) }
+    }
+    let exit_code: i64 = match (status) {
+        .Code { code } => code.to_i64()
+        _ => -1
+    }
+    if (exit_code == 28) {
+        return .Err("mcp server \"${server_name}\" did not answer ${label} within ${timeout_ms}ms.")
+    }
+    if (exit_code == 63) {
+        return .Err("mcp server \"${server_name}\" response exceeded ${MCP_HTTP_MAX_RESPONSE_BYTES} bytes.")
+    }
+    if (exit_code != 0) {
+        if (stderr_note.is_empty()) {
+            return .Err("MCP HTTP request to \"${server_name}\" failed (curl exited with status ${exit_code}).")
+        }
+        return .Err("MCP HTTP request to \"${server_name}\" failed (curl exited with status ${exit_code}): ${stderr_note}")
+    }
+    let raw = std.text.from_utf8_lossy(out_bytes.view_of())
+    parse_mcp_http_response(raw)
+}
+
+fn mcp_http_post_request(
+    mut client: McpClient,
+    expected_id: u64,
+    method: str,
+    body: str,
+    timeout_ms: u64,
+    send_protocol_header: bool,
+) -> McpRequestOutcome needs { std.sys.Process, std.sys.Clock } {
+    if (!client.is_http) {
+        return .Failed { message: "MCP server \"${client.server.name}\" is not an HTTP transport." }
+    }
+    let proto_opt: Option<str> = if (send_protocol_header && !client.negotiated_version.is_empty()) {
+        .Some(client.negotiated_version.clone())
+    } else {
+        .None
+    }
+    let resp = match (mcp_http_send_curl(
+        client.server.name,
+        "POST",
+        method,
+        client.http_url,
+        client.http_headers,
+        client.session_id,
+        proto_opt,
+        .Some(body.clone()),
+        timeout_ms,
+    )) {
+        .Ok(r) => r
+        .Err(msg) => {
+            if (msg.contains("did not answer ${method} within")) {
+                return .TimedOut { message: msg }
+            }
+            return .Failed { message: msg }
+        }
+    }
+    if (resp.session_id is .Some(new_sid)) {
+        client.session_id = .Some(new_sid.clone())
+    }
+    match (parse_mcp_http_jsonrpc_response(resp, "${expected_id}")) {
+        .Ok(.Response { result_json, error, .. }) => {
+            match (error) {
+                .Some(e) => .RpcError { code: e.code, message: "${e.message} (${method})" }
+                .None => .Ok { result_json: result_json ?? "{}" }
+            }
+        }
+        .Ok(_) => .Failed { message: "MCP HTTP server \"${client.server.name}\" returned an unexpected JSON-RPC message for ${method}." }
+        .Err(msg) => .Failed { message: msg }
+    }
+}
+
+fn mcp_http_post_notification(
+    mut client: McpClient,
+    label: str,
+    body: str,
+    timeout_ms: u64,
+) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    if (!client.is_http) {
+        return .Ok(())
+    }
+    let proto_opt: Option<str> = if (!client.negotiated_version.is_empty()) {
+        .Some(client.negotiated_version.clone())
+    } else {
+        .None
+    }
+    let resp = mcp_http_send_curl(
+        client.server.name,
+        "POST",
+        label,
+        client.http_url,
+        client.http_headers,
+        client.session_id,
+        proto_opt,
+        .Some(body.clone()),
+        timeout_ms,
+    )?
+    if (resp.session_id is .Some(new_sid)) {
+        client.session_id = .Some(new_sid.clone())
+    }
+    if (resp.status < 200 || resp.status >= 300) {
+        let snippet = mcp_clip_prefix(resp.body.trim(), 300)
+        if (snippet.is_empty()) {
+            return .Err("MCP HTTP server returned status ${resp.status} for ${label}.")
+        }
+        return .Err("MCP HTTP server returned status ${resp.status} for ${label}: ${snippet}")
+    }
+    .Ok(())
 }
 
 enum McpRequestOutcome {
@@ -1822,7 +2549,9 @@ fn mcp_wait_for_response(
 fn mcp_mark_closed(mut client: McpClient) needs { std.sys.Process } {
     if (!client.closed) {
         client.closed = true
-        client.child.close_stdin()
+        if (!client.is_http && client.child_slot.len() > 0) {
+            client.child_slot[0].close_stdin()
+        }
     }
 }
 
@@ -1832,84 +2561,149 @@ pub fn mcp_connect(server: McpServerConfig, env_vars: Map<str, str>) -> Result<M
     if (!is_valid_mcp_server_name(server.name)) {
         return .Err("Invalid MCP server name \"${server.name}\". Use lowercase letters, digits, and single underscores or hyphens.")
     }
-    if (server.command.is_empty() || mcp_has_control_or_nul(server.command)) {
-        return .Err("MCP server \"${server.name}\" command must be a non-empty string without control characters.")
-    }
-    let resolved_env = resolve_mcp_env(server, env_vars)?
-    let spawn_env = build_mcp_spawn_env(env_vars, resolved_env)
-
-    let cmd = std.sys.command(server.command)
-    cmd.args = server.args.clone()
-    cmd.env = .Some(spawn_env)
-    cmd.stdout = .Capture
-    cmd.stderr = .Capture
-    if (server.cwd is .Some(dir) && !dir.is_empty()) {
-        cmd.cwd = dir.clone()
-    }
-
-    let spawn_opts = std.sys.SpawnOptions {
-        stdin: .Pipe,
-        stdout: .Capture,
-        stderr: .Capture,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: false,
-    }
-
-    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
-        err => { return .Err(mcp_format_io_error(server.name, server.command, err)) }
-    }
-
-    let client = McpClient {
-        server: server.clone(),
-        child,
-        next_id: 2,
-        negotiated_version: MCP_PROTOCOL_VERSION,
-        read_buf: std.bytes.Bytes.new(),
-        stderr_lines: [],
-        stderr_partial: std.bytes.Bytes.new(),
-        closed: false,
-    }
-
-    let init_id: u64 = 1
-    let init_msg = encode_mcp_initialize_request(init_id)
-    if (mcp_write_raw(mut client, init_msg) is .Err(msg)) {
-        mcp_close_abort(move client)
-        return .Err(msg)
-    }
-
-    let init_timeout = mcp_min_u64(client.server.timeout_ms, MCP_INITIALIZE_TIMEOUT_MS)
-    let result_json = match (mcp_wait_for_response(mut client, init_id, "initialize", init_timeout, false)) {
-        .Ok { result_json } => result_json
-        .RpcError { code, message } => {
-            mcp_close_abort(move client)
-            return .Err("MCP server \"${server.name}\" rejected initialize (${code}): ${message}")
+    match (server.transport) {
+        .Http => {
+            let raw_url = match (server.url) {
+                .Some(u) => u
+                .None => {
+                    return .Err("MCP server \"${server.name}\" uses http transport but is missing \"url\".")
+                }
+            }
+            let valid_url = validate_mcp_http_url(raw_url)?
+            let resolved_headers = resolve_mcp_headers(server, env_vars)?
+            let client = McpClient {
+                server: server.clone(),
+                child_slot: [],
+                is_http: true,
+                http_url: valid_url,
+                http_headers: resolved_headers,
+                session_id: .None,
+                next_id: 2,
+                negotiated_version: MCP_PROTOCOL_VERSION,
+                read_buf: std.bytes.Bytes.new(),
+                stderr_lines: [],
+                stderr_partial: std.bytes.Bytes.new(),
+                closed: false,
+            }
+            let init_id: u64 = 1
+            let init_msg = encode_mcp_initialize_request(init_id)
+            let init_timeout = mcp_min_u64(client.server.timeout_ms, MCP_INITIALIZE_TIMEOUT_MS)
+            let result_json = match (mcp_http_post_request(mut client, init_id, "initialize", init_msg, init_timeout, false)) {
+                .Ok { result_json } => result_json
+                .RpcError { code, message } => {
+                    mcp_close_abort(move client)
+                    return .Err("MCP server \"${server.name}\" rejected initialize (${code}): ${message}")
+                }
+                .TimedOut { message } => {
+                    mcp_close_abort(move client)
+                    return .Err(message)
+                }
+                .Failed { message } => {
+                    mcp_close_abort(move client)
+                    return .Err(message)
+                }
+            }
+            let negotiated = match (decode_mcp_initialize_result(result_json)) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    mcp_close_abort(move client)
+                    return .Err(msg)
+                }
+            }
+            client.negotiated_version = negotiated
+            let _ = mcp_http_post_notification(
+                mut client,
+                "notifications/initialized",
+                encode_mcp_initialized_notification(),
+                init_timeout,
+            )
+            .Ok(client)
         }
-        .TimedOut { message } => {
-            mcp_close_abort(move client)
-            return .Err(message)
-        }
-        .Failed { message } => {
-            mcp_close_abort(move client)
-            return .Err(message)
+        .Stdio => {
+            if (server.command.is_empty() || mcp_has_control_or_nul(server.command)) {
+                return .Err("MCP server \"${server.name}\" command must be a non-empty string without control characters.")
+            }
+            let resolved_env = resolve_mcp_env(server, env_vars)?
+            let spawn_env = build_mcp_spawn_env(env_vars, resolved_env)
+
+            let cmd = std.sys.command(server.command)
+            cmd.args = server.args.clone()
+            cmd.env = .Some(spawn_env)
+            cmd.stdout = .Capture
+            cmd.stderr = .Capture
+            if (server.cwd is .Some(dir) && !dir.is_empty()) {
+                cmd.cwd = dir.clone()
+            }
+
+            let spawn_opts = std.sys.SpawnOptions {
+                stdin: .Pipe,
+                stdout: .Capture,
+                stderr: .Capture,
+                own_group: true,
+                reset_sigpipe: true,
+                detached: false,
+            }
+
+            let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+                err => { return .Err(mcp_format_io_error(server.name, server.command, err)) }
+            }
+
+            let client = McpClient {
+                server: server.clone(),
+                child_slot: [child],
+                is_http: false,
+                http_url: "",
+                http_headers: Map.new<str, str>(),
+                session_id: .None,
+                next_id: 2,
+                negotiated_version: MCP_PROTOCOL_VERSION,
+                read_buf: std.bytes.Bytes.new(),
+                stderr_lines: [],
+                stderr_partial: std.bytes.Bytes.new(),
+                closed: false,
+            }
+
+            let init_id: u64 = 1
+            let init_msg = encode_mcp_initialize_request(init_id)
+            if (mcp_write_raw(mut client, init_msg) is .Err(msg)) {
+                mcp_close_abort(move client)
+                return .Err(msg)
+            }
+
+            let init_timeout = mcp_min_u64(client.server.timeout_ms, MCP_INITIALIZE_TIMEOUT_MS)
+            let result_json = match (mcp_wait_for_response(mut client, init_id, "initialize", init_timeout, false)) {
+                .Ok { result_json } => result_json
+                .RpcError { code, message } => {
+                    mcp_close_abort(move client)
+                    return .Err("MCP server \"${server.name}\" rejected initialize (${code}): ${message}")
+                }
+                .TimedOut { message } => {
+                    mcp_close_abort(move client)
+                    return .Err(message)
+                }
+                .Failed { message } => {
+                    mcp_close_abort(move client)
+                    return .Err(message)
+                }
+            }
+
+            let negotiated = match (decode_mcp_initialize_result(result_json)) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    mcp_close_abort(move client)
+                    return .Err(msg)
+                }
+            }
+            client.negotiated_version = negotiated
+
+            if (mcp_write_raw(mut client, encode_mcp_initialized_notification()) is .Err(msg)) {
+                mcp_close_abort(move client)
+                return .Err(msg)
+            }
+
+            .Ok(client)
         }
     }
-
-    let negotiated = match (decode_mcp_initialize_result(result_json)) {
-        .Ok(v) => v
-        .Err(msg) => {
-            mcp_close_abort(move client)
-            return .Err(msg)
-        }
-    }
-    client.negotiated_version = negotiated
-
-    if (mcp_write_raw(mut client, encode_mcp_initialized_notification()) is .Err(msg)) {
-        mcp_close_abort(move client)
-        return .Err(msg)
-    }
-
-    .Ok(client)
 }
 
 pub fn mcp_list_tools(mut client: McpClient) -> Result<Vec<McpRemoteTool>, str> needs { std.sys.Process, std.sys.Clock } {
@@ -1926,11 +2720,16 @@ pub fn mcp_list_tools(mut client: McpClient) -> Result<Vec<McpRemoteTool>, str> 
         let req_id = client.next_id
         client.next_id += 1
         let req_msg = encode_mcp_tools_list_request(req_id, cursor)
-        if (mcp_write_raw(mut client, req_msg) is .Err(msg)) {
-            mcp_mark_closed(mut client)
-            return .Err(msg)
+        let outcome = if (client.is_http) {
+            mcp_http_post_request(mut client, req_id, "tools/list", req_msg, list_timeout, true)
+        } else {
+            if (mcp_write_raw(mut client, req_msg) is .Err(msg)) {
+                mcp_mark_closed(mut client)
+                return .Err(msg)
+            }
+            mcp_wait_for_response(mut client, req_id, "tools/list", list_timeout, false)
         }
-        let result_json = match (mcp_wait_for_response(mut client, req_id, "tools/list", list_timeout, false)) {
+        let result_json = match (outcome) {
             .Ok { result_json } => result_json
             .RpcError { code, message } => {
                 return .Err("MCP server \"${client.server.name}\" tools/list failed (${code}): ${message}")
@@ -1988,11 +2787,16 @@ pub fn mcp_call_tool(
             return ToolExecutionResult { content: msg, is_error: true }
         }
     }
-    if (mcp_write_raw(mut client, req_msg) is .Err(msg)) {
-        mcp_mark_closed(mut client)
-        return ToolExecutionResult { content: msg, is_error: true }
+    let outcome = if (client.is_http) {
+        mcp_http_post_request(mut client, req_id, "tools/call", req_msg, client.server.timeout_ms, true)
+    } else {
+        if (mcp_write_raw(mut client, req_msg) is .Err(msg)) {
+            mcp_mark_closed(mut client)
+            return ToolExecutionResult { content: msg, is_error: true }
+        }
+        mcp_wait_for_response(mut client, req_id, "tools/call", client.server.timeout_ms, true)
     }
-    match (mcp_wait_for_response(mut client, req_id, "tools/call", client.server.timeout_ms, true)) {
+    match (outcome) {
         .Ok { result_json } => {
             decode_mcp_tools_call_result(client.server.name, remote_name, result_json)
         }
@@ -2022,45 +2826,68 @@ fn msg_or_closed(server_name: str, message: str) -> str {
 }
 
 fn mcp_close_abort(move client: McpClient) needs { std.sys.Process } {
-    let McpClient { child, .. } = move client
-    child.abort()
+    let McpClient { child_slot, .. } = move client
+    for child in move child_slot {
+        child.abort()
+    }
 }
 
 pub fn mcp_close(move client: McpClient) needs { std.sys.Process, std.sys.Clock } {
-    let McpClient { child, closed, .. } = move client
-    if (closed) {
-        child.abort()
+    let McpClient { server, child_slot, is_http, http_url, http_headers, session_id, negotiated_version, closed, .. } = move client
+    if (is_http) {
+        if (!closed && session_id is .Some(sid) && !sid.is_empty()) {
+            let _ = mcp_http_send_curl(
+                server.name,
+                "DELETE",
+                "session close",
+                http_url,
+                http_headers,
+                .Some(sid),
+                .Some(negotiated_version),
+                .None,
+                MCP_HTTP_DELETE_TIMEOUT_MS,
+            )
+        }
+        for child in move child_slot {
+            child.abort()
+        }
         return
     }
-    child.close_stdin()
+    for child in move child_slot {
+        if (closed) {
+            child.abort()
+            continue
+        }
+        child.close_stdin()
 
-    let scratch = std.bytes.Bytes.new()
-    let deadline_ms = mcp_clock_now_ms() + MCP_CLOSE_GRACE_MS
-    let saw_eof = false
-    while (mcp_clock_now_ms() < deadline_ms) {
-        scratch.clear()
-        let timed_out = false
-        let n = child.read_stdout_within(mut scratch, 25000000) catch {
-            err => {
-                if (err.kind is .TimedOut) {
-                    timed_out = true
-                    0
-                } else {
-                    0
+        let scratch = std.bytes.Bytes.new()
+        let deadline_ms = mcp_clock_now_ms() + MCP_CLOSE_GRACE_MS
+        let saw_eof = false
+        while (mcp_clock_now_ms() < deadline_ms) {
+            scratch.clear()
+            let timed_out = false
+            let n = child.read_stdout_within(mut scratch, 25000000) catch {
+                err => {
+                    if (err.kind is .TimedOut) {
+                        timed_out = true
+                        0
+                    } else {
+                        0
+                    }
                 }
             }
+            if (n == 0 && !timed_out) {
+                saw_eof = true
+                break
+            }
         }
-        if (n == 0 && !timed_out) {
-            saw_eof = true
-            break
-        }
-    }
 
-    if (saw_eof) {
-        let _ = child.close_exit() catch {
-            std.sys.IoError { .. } => std.sys.Exit.Unknown
+        if (saw_eof) {
+            let _ = child.close_exit() catch {
+                std.sys.IoError { .. } => std.sys.Exit.Unknown
+            }
+        } else {
+            child.abort()
         }
-    } else {
-        child.abort()
     }
 }
