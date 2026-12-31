@@ -549,6 +549,15 @@ test "validates element ref format and resolves bounds only for current valid ca
     assert cx == 90
     assert cy == 80
     assert el.name == "Save"
+    assert computer_ref_still_matches(el.clone(), bound.elements.view_of())
+    let changed = el.clone()
+    changed.x += 1
+    let current: Vec<ComputerElement> = [changed]
+    assert !computer_ref_still_matches(el.clone(), current.view_of())
+    let renamed = el.clone()
+    renamed.name = "Delete"
+    let current: Vec<ComputerElement> = [renamed]
+    assert !computer_ref_still_matches(el, current.view_of())
 
     assert resolve_computer_element_ref(bound.clone(), win.clone(), "cap-stale", "c1") is .Err(_)
     assert resolve_computer_element_ref(bound.clone(), win.clone(), "", "c1") is .Err(_)
@@ -772,7 +781,7 @@ test "counts duplicate element signatures as a multiset in snapshot deltas" {
 
 priv fn run_atspi_mock(pid: str, title: str, windows_json: str) -> Result<str, str> needs { std.sys.Process } {
     let script = atspi_query_script()
-    let harness = "import json,sys,types\nscript=sys.argv[1]\npid=sys.argv[2]\ntitle=sys.argv[3]\nwindows=json.loads(sys.argv[4])\nclass StateSet:\n def contains(self,s): return s==1\nclass Node:\n def __init__(self,pid,name,kids):\n  self._pid=pid; self._name=name; self._kids=kids\n def get_process_id(self): return self._pid\n def get_name(self): return self._name\n def get_role_name(self): return 'push button'\n def get_state_set(self): return StateSet()\n def get_component_iface(self): return None\n def get_child_count(self): return len(self._kids)\n def get_child_at_index(self,i): return self._kids[i]\napps=[]\nby_pid={}\nfor w in windows:\n by_pid.setdefault(w['pid'],[]).append(Node(w['pid'],w['title'],[]))\nfor p,kids in by_pid.items():\n apps.append(Node(p,'app',kids))\ndesktop=Node(0,'desktop',apps)\nclass ST:\n FOCUSED=0; ENABLED=1; CHECKED=2\nclass CT:\n SCREEN=0\natspi=types.SimpleNamespace(get_desktop=lambda _:desktop,StateType=ST,CoordType=CT)\ngi=types.ModuleType('gi')\ngi.require_version=lambda a,b:None\nrepo=types.ModuleType('gi.repository')\nrepo.Atspi=atspi\nsys.modules['gi']=gi\nsys.modules['gi.repository']=repo\nsys.argv=['atspi',pid,title,'10','4']\nexec(compile(script,'atspi','exec'),{'__name__':'__main__'})\n"
+    let harness = "import json,sys,types\nscript=sys.argv[1]\npid=sys.argv[2]\ntitle=sys.argv[3]\nwindows=json.loads(sys.argv[4])\nclass StateSet:\n def contains(self,s): return s==1 or (s in (3,4) and title!='Hidden')\nclass Node:\n def __init__(self,pid,name,kids):\n  self._pid=pid; self._name=name; self._kids=kids\n def get_process_id(self): return self._pid\n def get_name(self): return self._name\n def get_role_name(self): return 'push button'\n def get_state_set(self): return StateSet()\n def get_component_iface(self): return None\n def get_child_count(self): return len(self._kids)\n def get_child_at_index(self,i): return self._kids[i]\napps=[]\nby_pid={}\nfor w in windows:\n by_pid.setdefault(w['pid'],[]).append(Node(w['pid'],w['title'],[]))\nfor p,kids in by_pid.items():\n apps.append(Node(p,'app',kids))\ndesktop=Node(0,'desktop',apps)\nclass ST:\n FOCUSED=0; ENABLED=1; CHECKED=2; VISIBLE=3; SHOWING=4\nclass CT:\n SCREEN=0\natspi=types.SimpleNamespace(get_desktop=lambda _:desktop,StateType=ST,CoordType=CT)\ngi=types.ModuleType('gi')\ngi.require_version=lambda a,b:None\nrepo=types.ModuleType('gi.repository')\nrepo.Atspi=atspi\nsys.modules['gi']=gi\nsys.modules['gi.repository']=repo\nsys.argv=['atspi',pid,title,'10','4']\nexec(compile(script,'atspi','exec'),{'__name__':'__main__'})\n"
     let cmd = std.sys.command("python3")
     cmd.args = ["-c", harness, script, pid.clone(), title.clone(), windows_json.clone()]
     cmd.stdout = .Capture
@@ -819,6 +828,9 @@ test "fails closed on missing pid, unmatched title, and ambiguous title in at-sp
         // Ambiguous empty title with multiple windows for same PID fails closed
         let .Err(e3) = run_atspi_mock("10", "", "[{\"pid\":10,\"title\":\"One\"},{\"pid\":10,\"title\":\"Two\"}]") else { assert false }
         assert e3.contains("ambiguous AT-SPI window match")
+
+        let .Ok(hidden) = run_atspi_mock("10", "Hidden", "[{\"pid\":10,\"title\":\"Hidden\"}]") else { assert false }
+        assert hidden.trim() == "[]"
 
         // Exact title succeeds when a sibling window exists
         let .Ok(o4) = run_atspi_mock("10", "Settings", "[{\"pid\":10,\"title\":\"Settings Extra\"},{\"pid\":10,\"title\":\"Settings\"}]") else { assert false }

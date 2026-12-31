@@ -1123,7 +1123,7 @@ priv fn resolve_open_window(
 }
 
 priv fn atspi_query_script() -> str {
-    "import json,sys\ntry:\n import gi\n gi.require_version('Atspi','2.0')\n from gi.repository import Atspi\nexcept Exception as e:\n sys.stderr.write('ATSPI_UNAVAILABLE:'+str(e))\n sys.exit(42)\nraw_pid=sys.argv[1].strip() if len(sys.argv)>1 else ''\ntarget_pid=int(raw_pid) if raw_pid.isdigit() else 0\nif target_pid<=0:\n sys.stderr.write('ATSPI_WINDOW_MISMATCH:missing or invalid target PID')\n sys.exit(43)\ntarget_title=(sys.argv[2] if len(sys.argv)>2 else '').strip()\nmax_el=int(sys.argv[3]) if len(sys.argv)>3 and sys.argv[3].isdigit() else 120\nmax_depth=int(sys.argv[4]) if len(sys.argv)>4 and sys.argv[4].isdigit() else 8\ndesktop=Atspi.get_desktop(0)\nroots=[]\nfor i in range(desktop.get_child_count()):\n try:\n  app=desktop.get_child_at_index(i)\n  if not app: continue\n  if app.get_process_id()!=target_pid: continue\n  for j in range(app.get_child_count()):\n   ch=app.get_child_at_index(j)\n   if ch: roots.append(ch)\n except Exception:\n  continue\nif not roots:\n print('[]')\n sys.exit(0)\ndef norm_title(s):\n return ' '.join(s.split()).casefold()\ncands=[]\nfor cand in roots:\n try:\n  nm=(cand.get_name() or '').strip()\n except Exception:\n  nm=''\n cands.append((nm,cand))\nroot=None\nif not target_title:\n if len(cands)==1:\n  root=cands[0][1]\n else:\n  sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous AT-SPI window match for pid {target_pid} ({len(cands)} windows and no title)')\n  sys.exit(43)\nelse:\n exact=[c for nm,c in cands if nm==target_title]\n if len(exact)==1:\n  root=exact[0]\n elif len(exact)>1:\n  sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous exact AT-SPI window match for pid {target_pid} and title {target_title!r} ({len(exact)} windows matched)')\n  sys.exit(43)\n else:\n  t_norm=norm_title(target_title)\n  norm=[c for nm,c in cands if nm and norm_title(nm)==t_norm]\n  if len(norm)==1:\n   root=norm[0]\n  elif len(norm)>1:\n   sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous normalized AT-SPI window match for pid {target_pid} and title {target_title!r} ({len(norm)} windows matched)')\n   sys.exit(43)\n  else:\n   sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:no AT-SPI window matched pid {target_pid} and title {target_title!r}')\n   sys.exit(43)\nout=[]\ndef walk(node,depth):\n if len(out)>=max_el or depth>max_depth or not node: return\n try:\n  role=(node.get_role_name() or 'unknown').strip()\n  name=(node.get_name() or '').strip()\n  st=node.get_state_set()\n  focused=bool(st and st.contains(Atspi.StateType.FOCUSED))\n  enabled=bool(st.contains(Atspi.StateType.ENABLED)) if st else True\n  checked=bool(st and st.contains(Atspi.StateType.CHECKED))\n  x=y=w=h=0\n  comp=node.get_component_iface()\n  if comp:\n   ext=comp.get_extents(Atspi.CoordType.SCREEN)\n   x,y,w,h=int(ext.x),int(ext.y),int(ext.width),int(ext.height)\n  if role not in ('filler','panel','section') or name or focused or (w>0 and h>0):\n   out.append({'role':role,'name':name,'depth':depth,'x':x,'y':y,'width':w,'height':h,'focused':focused,'enabled':enabled,'checked':checked})\n  cc=node.get_child_count()\n  for idx in range(cc):\n   if len(out)>=max_el: break\n   walk(node.get_child_at_index(idx),depth+1)\n except Exception:\n  return\nwalk(root,0)\nprint(json.dumps(out,ensure_ascii=False))"
+    "import json,sys\ntry:\n import gi\n gi.require_version('Atspi','2.0')\n from gi.repository import Atspi\nexcept Exception as e:\n sys.stderr.write('ATSPI_UNAVAILABLE:'+str(e))\n sys.exit(42)\nraw_pid=sys.argv[1].strip() if len(sys.argv)>1 else ''\ntarget_pid=int(raw_pid) if raw_pid.isdigit() else 0\nif target_pid<=0:\n sys.stderr.write('ATSPI_WINDOW_MISMATCH:missing or invalid target PID')\n sys.exit(43)\ntarget_title=(sys.argv[2] if len(sys.argv)>2 else '').strip()\nmax_el=int(sys.argv[3]) if len(sys.argv)>3 and sys.argv[3].isdigit() else 120\nmax_depth=int(sys.argv[4]) if len(sys.argv)>4 and sys.argv[4].isdigit() else 8\ndesktop=Atspi.get_desktop(0)\nroots=[]\nfor i in range(desktop.get_child_count()):\n try:\n  app=desktop.get_child_at_index(i)\n  if not app: continue\n  if app.get_process_id()!=target_pid: continue\n  for j in range(app.get_child_count()):\n   ch=app.get_child_at_index(j)\n   if ch: roots.append(ch)\n except Exception:\n  continue\nif not roots:\n print('[]')\n sys.exit(0)\ndef norm_title(s):\n return ' '.join(s.split()).casefold()\ncands=[]\nfor cand in roots:\n try:\n  nm=(cand.get_name() or '').strip()\n except Exception:\n  nm=''\n cands.append((nm,cand))\nroot=None\nif not target_title:\n if len(cands)==1:\n  root=cands[0][1]\n else:\n  sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous AT-SPI window match for pid {target_pid} ({len(cands)} windows and no title)')\n  sys.exit(43)\nelse:\n exact=[c for nm,c in cands if nm==target_title]\n if len(exact)==1:\n  root=exact[0]\n elif len(exact)>1:\n  sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous exact AT-SPI window match for pid {target_pid} and title {target_title!r} ({len(exact)} windows matched)')\n  sys.exit(43)\n else:\n  t_norm=norm_title(target_title)\n  norm=[c for nm,c in cands if nm and norm_title(nm)==t_norm]\n  if len(norm)==1:\n   root=norm[0]\n  elif len(norm)>1:\n   sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous normalized AT-SPI window match for pid {target_pid} and title {target_title!r} ({len(norm)} windows matched)')\n   sys.exit(43)\n  else:\n   sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:no AT-SPI window matched pid {target_pid} and title {target_title!r}')\n   sys.exit(43)\nout=[]\ndef walk(node,depth):\n if len(out)>=max_el or depth>max_depth or not node: return\n try:\n  role=(node.get_role_name() or 'unknown').strip()\n  name=(node.get_name() or '').strip()\n  st=node.get_state_set()\n  focused=bool(st and st.contains(Atspi.StateType.FOCUSED))\n  visible=bool(st and st.contains(Atspi.StateType.VISIBLE) and st.contains(Atspi.StateType.SHOWING))\n  enabled=bool(st and st.contains(Atspi.StateType.ENABLED))\n  checked=bool(st and st.contains(Atspi.StateType.CHECKED))\n  x=y=w=h=0\n  comp=node.get_component_iface()\n  if comp:\n   ext=comp.get_extents(Atspi.CoordType.SCREEN)\n   x,y,w,h=int(ext.x),int(ext.y),int(ext.width),int(ext.height)\n  if visible and (role not in ('filler','panel','section') or name or focused or (w>0 and h>0)):\n   out.append({'role':role,'name':name,'depth':depth,'x':x,'y':y,'width':w,'height':h,'focused':focused,'enabled':enabled,'checked':checked})\n  cc=node.get_child_count()\n  for idx in range(cc):\n   if len(out)>=max_el: break\n   walk(node.get_child_at_index(idx),depth+1)\n except Exception:\n  return\nwalk(root,0)\nprint(json.dumps(out,ensure_ascii=False))"
 }
 
 priv fn query_atspi_elements(win: ComputerWindow, max_elements: u64) -> Result<Vec<ComputerElement>, str> needs { std.sys.Env, std.sys.Process } {
@@ -1549,11 +1549,22 @@ pub fn resolve_computer_element_ref(
     .Ok((cx, cy, el))
 }
 
+priv fn computer_ref_still_matches(saved: ComputerElement, current: [ComputerElement]) -> bool {
+    for el in current {
+        if (el.ref_id == saved.ref_id) {
+            return el.enabled && el.has_bounds && el.role == saved.role && el.name == saved.name &&
+                el.depth == saved.depth && el.x == saved.x && el.y == saved.y &&
+                el.width == saved.width && el.height == saved.height
+        }
+    }
+    false
+}
+
 priv fn run_single_computer_action(
     win: ComputerWindow,
     bound: ComputerBoundState,
     step: std.json.Cursor,
-) -> Result<str, str> needs { std.sys.Process } {
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
     let action = comp_ascii_lower((step.opt_str("action") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim())
     if (action.is_empty()) {
         return .Err("computer_act requires an action (click, type, press, scroll, or menu).")
@@ -1641,6 +1652,10 @@ priv fn run_single_computer_action(
         let target_desc = ""
         if (!ref_id.is_empty()) {
             let (rx, ry, el) = resolve_computer_element_ref(bound.clone(), win.clone(), cap_id, ref_id)?
+            let current = query_atspi_elements(win.clone(), COMPUTER_MAX_ELEMENTS)?
+            if (!computer_ref_still_matches(el.clone(), current.view_of())) {
+                return .Err("Element changed since capture. Call computer_snapshot again.")
+            }
             gx = win.x + rx
             gy = win.y + ry
             target_desc = "ref ${ref_id} (${element_display_label(el)}) "
