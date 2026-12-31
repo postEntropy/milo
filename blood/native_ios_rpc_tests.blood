@@ -1084,3 +1084,107 @@ test "detects real git repo commit branch dirty state and cached update summary"
         let _ = upd_run_cmd("/bin/sh", ["-c", "rm -rf \"$$1\"", "cleanup-test-repo", tmp], .None, 5000)
     }
 }
+
+test "overview JSON includes every field required by web Settings and iOS SettingsOverview" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let home = "/tmp/milo-ios-overview-parity"
+        let sessions_dir = "${home}/sessions"
+        std.sys.Fs.make_dir_all(sessions_dir)?
+
+        let cfg = NativeConfig {
+            provider: .OpenAI,
+            provider_id: "openai",
+            base_url: "https://api.openai.com/v1",
+            model: "gpt-5.4",
+            reasoning_effort: .Some("medium"),
+            api_key: .None,
+            oauth: .None,
+            chatgpt_account_id: .None,
+            is_http: true,
+            tools: empty_native_tool_config(),
+            system_prompt: .None,
+            use_sessions: true,
+            sessions_dir: sessions_dir.clone(),
+            milo_home: home.clone(),
+            permission_mode: .Ask,
+            from_milo_config: false,
+            max_tokens: .Some(4096),
+            max_steps: .Some(25),
+        }
+        let state = init_server_settings_state(cfg.clone(), "127.0.0.1", 4321)
+        let mem = MemoryStore {
+            version: 1,
+            next_seq: 2,
+            entries: [
+                MemoryEntry {
+                    id: "m-1",
+                    text: "Prefers concise replies",
+                    category: "preference",
+                    tags: [],
+                    embedding: [],
+                    created_at: 1000,
+                    updated_at: 1000,
+                },
+            ],
+        }
+        let empty_tools: Vec<McpToolEntry> = []
+        let empty_warns: Vec<str> = []
+        let ov = format_ios_overview_json_with_mcp(
+            cfg,
+            state,
+            mem,
+            empty_tools.view_of(),
+            empty_warns.view_of(),
+            "0.1.0",
+        )
+
+        // Ensure valid JSON
+        assert compact_json(ov) is .Ok(_)
+
+        // Top-level fields required by web Settings.tsx
+        assert ov.contains("\"auth\":{\"providers\":")
+        assert ov.contains("\"webToken\":{\"source\":")
+        assert ov.contains("\"chatgpt\":{")
+        assert ov.contains("\"providerAccounts\":{")
+        assert ov.contains("\"computer\":{")
+        assert ov.contains("\"presets\":[")
+        assert ov.contains("\"skills\":[")
+        assert ov.contains("\"sessions\":[")
+        assert ov.contains("\"memoryStats\":{\"backend\":\"json\"")
+        assert ov.contains("\"scopes\":1")
+        assert ov.contains("\"facts\":1")
+        assert ov.contains("\"mcp\":{\"file\":")
+        assert ov.contains("\"servers\":[]")
+        assert ov.contains("\"live\":{")
+        assert ov.contains("\"search\":{\"kind\":\"off\"}")
+        assert ov.contains("\"credentials\":[]")
+        assert ov.contains("\"google\":{\"kind\":\"off\",\"tools\":[],\"writeTools\":[],\"tiers\":[")
+        assert ov.contains("\"updates\":{")
+        assert ov.contains("\"options\":{")
+
+        // Config sub-objects accessed unconditionally in Settings.tsx
+        assert ov.contains("\"provider\":\"openai\"")
+        assert ov.contains("\"model\":\"gpt-5.4\"")
+        assert ov.contains("\"providers\":{")
+        assert ov.contains("\"memory\":{\"derive\":false}")
+        assert ov.contains("\"sessions\":{\"compactAt\":0.75,\"contextWindow\":128000,\"maxInputTokens\":128000,\"keepTurns\":4,\"compaction\":true,\"maxSessions\":200,\"generateTitles\":true}")
+        assert ov.contains("\"display\":{\"tools\":\"full\",\"thinking\":\"expanded\",\"genui\":false}")
+        assert ov.contains("\"gateways\":{}")
+        assert ov.contains("\"web\":{\"enabled\":true,\"host\":\"127.0.0.1\",\"port\":4321}")
+        assert ov.contains("\"google\":{\"enabled\":false}")
+        assert ov.contains("\"permissions\":{\"mode\":\"ask\",\"allow\":[],\"deny\":[],\"jevThreshold\":0.35,\"jevTimeoutMs\":5000}")
+        assert ov.contains("\"classifier\":{\"backend\":\"commandcode\"}")
+        assert ov.contains("\"browser\":{\"enabled\":false,\"engine\":\"chromium\",\"chromePath\":null,\"headless\":true,\"profileDir\":null,\"cdpUrl\":null,\"keepSnapshots\":3}")
+        assert ov.contains("\"computer\":{\"enabled\":false}")
+
+        // Preset items include baseURL, wire, models alongside iOS fields
+        assert ov.contains("\"baseURL\":\"https://api.openai.com/v1\"")
+        assert ov.contains("\"wire\":\"openai\"")
+        assert ov.contains("\"models\":[")
+        assert ov.contains("\"configured\":")
+        assert ov.contains("\"active\":true")
+
+        // Live includes skills, browser, computer
+        assert ov.contains("\"permissionMode\":\"ask\",\"skills\":[],\"browser\":false,\"computer\":false")
+    }
+}
