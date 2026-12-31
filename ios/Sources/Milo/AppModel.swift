@@ -3254,7 +3254,7 @@ final class AppModel {
             if let messageId = result.messageId,
                let index = messages.firstIndex(where: { $0.id.uuidString == messageId }) {
                 messages[index].parts = parts
-                messages[index].attachments = result.attachments ?? []
+                messages[index].attachments = AppModel.uniqueAttachments(result.attachments ?? [])
                 messages[index].actions = result.actions
                 messages[index].cards = result.cards
                 messages[index].routine = result.routine
@@ -3276,7 +3276,7 @@ final class AppModel {
                     Message(
                         isUser: false,
                         parts: parts,
-                        attachments: result.attachments ?? [],
+                        attachments: AppModel.uniqueAttachments(result.attachments ?? []),
                         streaming: false,
                         thought: nil,
                         actions: result.actions,
@@ -3427,6 +3427,16 @@ final class AppModel {
         for frame in batch {
             process(frame)
         }
+    }
+
+    private static func uniqueAttachments(_ attachments: [FrameAttachment]) -> [FrameAttachment] {
+        var seen = Set<String>()
+        var out: [FrameAttachment] = []
+        out.reserveCapacity(attachments.count)
+        for attachment in attachments where seen.insert(attachment.id).inserted {
+            out.append(attachment)
+        }
+        return out
     }
 
     private static func appendUniqueAttachments(_ attachments: [FrameAttachment], to message: inout Message) {
