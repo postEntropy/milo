@@ -99,6 +99,11 @@ pub struct GmailSearchResult {
     next_page_token: Option<str>
 }
 
+pub struct GmailUnreadCount {
+    count: u64
+    more: bool
+}
+
 pub struct MailLabel {
     id: str
     name: str
@@ -1230,8 +1235,8 @@ pub fn google_gmail_read(
     now_ms: i64,
 ) -> Result<GmailMessage, str> needs { std.sys.Fs, std.sys.Process } {
     let trimmed_id = id.trim()
-    if (trimmed_id.is_empty()) {
-        return .Err("Name the message by its id.")
+    if (!is_valid_google_id(trimmed_id)) {
+        return .Err("Invalid mail id.")
     }
     let tok = google_ensure_token(mut client, now_ms)?
     let url = "${client.gmail_base}/gmail/v1/users/me/messages/${wt_url_encode(trimmed_id)}?format=full"
@@ -1241,6 +1246,41 @@ pub fn google_gmail_read(
         return .Err(google_api_error_message(status, body))
     }
     google_parse_gmail_message_json(body, offset)
+}
+
+pub fn build_gmail_unread_query(since_ms: u64) -> str {
+    let seconds = since_ms / 1000
+    if (seconds > 0) {
+        "in:inbox is:unread after:${seconds}"
+    } else {
+        "in:inbox is:unread"
+    }
+}
+
+pub fn google_parse_gmail_unread_count_json(raw_json: str) -> Result<GmailUnreadCount, str> {
+    let (ids, next_tok) = google_parse_gmail_list_page(raw_json)?
+    .Ok(GmailUnreadCount {
+        count: ids.len(),
+        more: next_tok is .Some(_),
+    })
+}
+
+pub fn google_gmail_unread_since(
+    mut client: GoogleClient,
+    since_ms: u64,
+    limit: u64,
+    now_ms: i64,
+) -> Result<GmailUnreadCount, str> needs { std.sys.Fs, std.sys.Process } {
+    let effective_limit = if (limit == 0) { 99 } else if (limit > 500) { 500 } else { limit }
+    let tok = google_ensure_token(mut client, now_ms)?
+    let q = build_gmail_unread_query(since_ms)
+    let url = "${client.gmail_base}/gmail/v1/users/me/messages?q=${wt_url_encode(q)}&maxResults=${effective_limit}"
+    let auth_hdr = "Authorization: Bearer ${tok}"
+    let (status, body) = google_curl_request("GET", url, .Some(auth_hdr), .None, .None, GOOGLE_TIMEOUT_SEC)?
+    if (status < 200 || status >= 300) {
+        return .Err(google_api_error_message(status, body))
+    }
+    google_parse_gmail_unread_count_json(body)
 }
 
 pub fn google_gmail_thread(
@@ -2069,6 +2109,26 @@ pub fn format_gmail_search_json(res: GmailSearchResult) -> str {
     out
 }
 
+pub fn format_gmail_unread_json(c: GmailUnreadCount) -> str {
+    "{\"count\":${c.count},\"more\":${if (c.more) { "true" } else { "false" }}}"
+}
+
+pub fn format_gmail_web_message_json(m: GmailMessage) -> str {
+    let out = "{\"id\":${std.json.encode(m.id)},\"threadId\":${std.json.encode(m.thread_id)},\"date\":${std.json.encode(m.date)},\"from\":${std.json.encode(m.sender)},\"subject\":${std.json.encode(m.subject)},\"snippet\":${std.json.encode(m.snippet)},\"text\":${std.json.encode(m.body)},\"truncated\":${if (m.truncated) { "true" } else { "false" }},\"html\":${if (m.is_html) { "true" } else { "false" }}"
+    if (!m.is_html && m.next_offset > 0) {
+        out.push(",\"nextOffset\":${m.next_offset}")
+    }
+    out.push(",\"labelIds\":[")
+    let i: u64 = 0
+    while (i < m.label_ids.len()) {
+        if (i > 0) { out.push(",") }
+        out.push(std.json.encode(m.label_ids[i]))
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
 pub fn format_gmail_message_json(m: GmailMessage) -> str {
     let out = "{\"id\":${std.json.encode(m.id)},\"threadId\":${std.json.encode(m.thread_id)},\"date\":${std.json.encode(m.date)},\"from\":${std.json.encode(m.sender)},\"subject\":${std.json.encode(m.subject)},\"snippet\":${std.json.encode(m.snippet)},\"body\":${std.json.encode(m.body)},\"truncated\":${if (m.truncated) { "true" } else { "false" }},\"isHtml\":${if (m.is_html) { "true" } else { "false" }},\"nextOffset\":${m.next_offset},\"labelIds\":["
     let i: u64 = 0
@@ -2079,6 +2139,47 @@ pub fn format_gmail_message_json(m: GmailMessage) -> str {
     }
     out.push("]}")
     out
+}
+
+pub fn mail_seen_at(milo_home: str) -> Result<u64, str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Ok(0)
+    }
+    let path = "${strip_trailing_slashes_path(milo_home)}/mail-seen.json"
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if (kind is .NotFound) {
+                return .Ok(0)
+            }
+            return .Err("Failed to read mail-seen.json.")
+        }
+        std.Malformed => {
+            return .Err("mail-seen.json is not valid UTF-8.")
+        }
+    }
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("mail-seen.json is empty.")
+    }
+    let compacted = compact_json(trimmed)?
+    let cursor = std.json.Cursor.new(compacted)
+    let kind = cursor.kind() catch {
+        std.json.Bad { .. } => { return .Err("mail-seen.json must be a JSON object.") }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Err("mail-seen.json must be a JSON object.") }
+    }
+    match (cursor.opt_i64("seenAt") catch { std.json.Bad { .. } => .None }) {
+        .Some(v) => {
+            if (v > 0) {
+                .Ok(v.to_u64())
+            } else {
+                .Ok(0)
+            }
+        }
+        .None => .Ok(0)
+    }
 }
 
 pub fn mail_mark_seen(milo_home: str, at_ms: u64) -> Result<u64, str> needs { std.sys.Fs } {
