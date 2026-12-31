@@ -487,3 +487,174 @@ test "parse_email_sort_messages filters invalid rows, caps at 50, and rejects ba
     let .Ok(capped) = parse_email_sort_messages(many) else { assert false; return }
     assert capped.len() == 50
 }
+
+test "build_gmail_unread_query uses inbox unread and optional unix seconds floor" {
+    assert build_gmail_unread_query(0) == "in:inbox is:unread"
+    assert build_gmail_unread_query(999) == "in:inbox is:unread"
+    assert build_gmail_unread_query(1000) == "in:inbox is:unread after:1"
+    assert build_gmail_unread_query(1700000000500) == "in:inbox is:unread after:1700000000"
+}
+
+test "google_parse_gmail_unread_count_json handles empty, exact, paginated, and invalid payloads" {
+    let .Ok(empty) = google_parse_gmail_unread_count_json("{}") else { assert false; return }
+    assert empty.count == 0
+    assert !empty.more
+    assert format_gmail_unread_json(empty) == "{\"count\":0,\"more\":false}"
+
+    let .Ok(exact) = google_parse_gmail_unread_count_json("{\"messages\":[{\"id\":\"m1\"},{\"id\":\"m2\"}]}") else { assert false; return }
+    assert exact.count == 2
+    assert !exact.more
+    assert format_gmail_unread_json(exact) == "{\"count\":2,\"more\":false}"
+
+    let .Ok(paged) = google_parse_gmail_unread_count_json("{\"messages\":[{\"id\":\"m1\"}],\"nextPageToken\":\"tok-2\"}") else { assert false; return }
+    assert paged.count == 1
+    assert paged.more
+    assert format_gmail_unread_json(paged) == "{\"count\":1,\"more\":true}"
+
+    let .Ok(blank_tok) = google_parse_gmail_unread_count_json("{\"messages\":[{\"id\":\"m1\"}],\"nextPageToken\":\"   \"}") else { assert false; return }
+    assert blank_tok.count == 1
+    assert !blank_tok.more
+
+    assert google_parse_gmail_unread_count_json("not json") is .Err(_)
+}
+
+test "mail_seen_at reads watermark, defaults missing file to zero, and rejects bad data" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/milo-blood-mail-seen-at-test"
+        assert mail_seen_at("") is .Ok(0)
+        assert mail_seen_at(dir) is .Ok(0)
+
+        std.sys.Fs.make_dir_all(dir) catch { _ => { assert false } }
+        assert mail_mark_seen(dir, 1700000000000) is .Ok(1700000000000)
+        assert mail_seen_at(dir) is .Ok(1700000000000)
+
+        // Trailing slashes on milo_home are tolerated
+        assert mail_seen_at("${dir}/") is .Ok(1700000000000)
+
+        // Missing, non-numeric, or negative seenAt falls back to zero
+        let path = "${dir}/mail-seen.json"
+        assert write_text_atomic(path, "{}") is .Ok(_)
+        assert mail_seen_at(dir) is .Ok(0)
+        assert write_text_atomic(path, "{\"seenAt\":\"later\"}") is .Ok(_)
+        assert mail_seen_at(dir) is .Ok(0)
+        assert write_text_atomic(path, "{\"seenAt\":-5}") is .Ok(_)
+        assert mail_seen_at(dir) is .Ok(0)
+
+        // Empty file, invalid JSON, and non-object JSON surface errors
+        assert write_text_atomic(path, "") is .Ok(_)
+        assert mail_seen_at(dir) is .Err(_)
+        assert write_text_atomic(path, "{bad json") is .Ok(_)
+        assert mail_seen_at(dir) is .Err(_)
+        assert write_text_atomic(path, "[1,2,3]") is .Ok(_)
+        assert mail_seen_at(dir) is .Err(_)
+
+        std.sys.Fs.remove(path) catch { _ => { assert false } }
+        std.sys.Fs.remove(dir) catch { _ => { assert false } }
+    }
+}
+
+test "format_gmail_web_message_json matches node MailMessage shape for plain and html messages" {
+    let plain_msg = GmailMessage {
+        id: "m1",
+        thread_id: "t1",
+        date: "Mon, 1 Jan 2026",
+        sender: "Ana <ana@example.com>",
+        subject: "Update",
+        snippet: "Hello",
+        label_ids: ["INBOX", "UNREAD"],
+        body: "Plain body",
+        truncated: false,
+        is_html: false,
+        next_offset: 0,
+    }
+    let plain_json = format_gmail_web_message_json(plain_msg)
+    assert plain_json.contains("\"id\":\"m1\"")
+    assert plain_json.contains("\"threadId\":\"t1\"")
+    assert plain_json.contains("\"from\":\"Ana <ana@example.com>\"")
+    assert plain_json.contains("\"subject\":\"Update\"")
+    assert plain_json.contains("\"text\":\"Plain body\"")
+    assert plain_json.contains("\"html\":false")
+    assert plain_json.contains("\"truncated\":false")
+    assert !plain_json.contains("\"nextOffset\"")
+    assert plain_json.contains("\"labelIds\":[\"INBOX\",\"UNREAD\"]")
+
+    let cut_msg = GmailMessage {
+        id: "m2",
+        thread_id: "t2",
+        date: "",
+        sender: "",
+        subject: "",
+        snippet: "",
+        label_ids: [],
+        body: "Chunk",
+        truncated: true,
+        is_html: false,
+        next_offset: 4000,
+    }
+    let cut_json = format_gmail_web_message_json(cut_msg)
+    assert cut_json.contains("\"truncated\":true")
+    assert cut_json.contains("\"nextOffset\":4000")
+
+    let html_msg = GmailMessage {
+        id: "m3",
+        thread_id: "t3",
+        date: "",
+        sender: "news@example.com",
+        subject: "Digest",
+        snippet: "",
+        label_ids: [],
+        body: "<p>HTML content</p>",
+        truncated: false,
+        is_html: true,
+        next_offset: 4000,
+    }
+    let html_json = format_gmail_web_message_json(html_msg)
+    assert html_json.contains("\"text\":\"<p>HTML content</p>\"")
+    assert html_json.contains("\"html\":true")
+    assert !html_json.contains("\"nextOffset\"")
+}
+
+test "google_gmail_read rejects invalid and empty mail ids before making network calls" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let client = GoogleClient {
+            gmail_base: "http://127.0.0.1:1",
+            drive_base: "http://127.0.0.1:1",
+            token_url: "http://127.0.0.1:1/token",
+            account_name: "default",
+            email: "me@example.com",
+            access: .None,
+            access_token: "tok",
+            refresh_token: "ref",
+            expires_at_ms: 9999999999999,
+            client_id: "cid",
+            client_secret: "csec",
+            milo_home: "/tmp/milo-unused",
+        }
+        let r_empty = google_gmail_read(mut client, "", 0, 0)
+        assert r_empty is .Err("Invalid mail id.")
+        let r_space = google_gmail_read(mut client, "   ", 0, 0)
+        assert r_space is .Err("Invalid mail id.")
+        let r_path = google_gmail_read(mut client, "../etc/passwd", 0, 0)
+        assert r_path is .Err("Invalid mail id.")
+        let r_query = google_gmail_read(mut client, "abc?format=raw", 0, 0)
+        assert r_query is .Err("Invalid mail id.")
+    }
+}
+
+test "google_parse_gmail_message_json handles html-only, empty, and invalid payloads" {
+    let html_only = "<p>Only HTML</p>"
+    let html_raw = "{\"id\":\"m-html\",\"threadId\":\"t-html\",\"payload\":{\"mimeType\":\"text/html\",\"body\":{\"data\":\"${google_base64url_encode(html_only)}\"}}}"
+    let .Ok(hm) = google_parse_gmail_message_json(html_raw, 0) else { assert false; return }
+    assert hm.is_html
+    assert hm.body == html_only
+    assert !hm.truncated
+
+    let empty_raw = "{\"id\":\"m-empty\",\"threadId\":\"t-empty\",\"payload\":{\"mimeType\":\"multipart/mixed\",\"parts\":[]}}"
+    let .Ok(em) = google_parse_gmail_message_json(empty_raw, 0) else { assert false; return }
+    assert !em.is_html
+    assert em.body == ""
+    assert !em.truncated
+    assert em.next_offset == 0
+
+    assert google_parse_gmail_message_json("not json", 0) is .Err(_)
+}
