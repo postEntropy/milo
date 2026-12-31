@@ -760,7 +760,7 @@ pub fn exec_read_skill(milo_home: str, workspace_root: str, raw_args: str) -> To
 
 // --- Routines JSON codec & store ---
 
-pub fn format_routine_json(r: RoutineRecord) -> str {
+pub fn format_routine_json(r: RoutineRecord, now_ms: u64) -> str {
     let tools_json: Vec<str> = []
     let i: u64 = 0
     while (i < r.allow_tools.len()) {
@@ -771,22 +771,22 @@ pub fn format_routine_json(r: RoutineRecord) -> str {
         .Some(ts) => "${ts}"
         .None => "null"
     }
-    let base_now = match (r.last_run_at) {
-        .Some(ts) => ts
-        .None => r.created_at
+    let ref_now = match (r.last_run_at) {
+        .Some(ts) if ts > now_ms => ts
+        _ => if (r.created_at > now_ms) { r.created_at } else { now_ms }
     }
-    let next_run_str = match (routine_next_due_ms(r, base_now)) {
+    let next_run_str = match (routine_next_due_ms(r, ref_now)) {
         .Some(ts) => "${ts}"
         .None => "null"
     }
     "{\"id\":${std.json.encode(r.id)},\"name\":${std.json.encode(r.name)},\"schedule\":${std.json.encode(r.schedule)},\"prompt\":${std.json.encode(r.prompt)},\"enabled\":${if (r.enabled) { "true" } else { "false" }},\"allowTools\":[${std.text.join(tools_json, ",")}],\"lastRunAt\":${last_run_str},\"nextRunAt\":${next_run_str},\"lastStatus\":${std.json.encode(r.last_status)},\"lastSummary\":${std.json.encode(r.last_summary)},\"createdAt\":${r.created_at},\"updatedAt\":${r.updated_at}}"
 }
 
-pub fn format_routines_json(routines: [RoutineRecord]) -> str {
+pub fn format_routines_json(routines: [RoutineRecord], now_ms: u64) -> str {
     let parts: Vec<str> = []
     let i: u64 = 0
     while (i < routines.len()) {
-        parts.push(format_routine_json(routines[i]))
+        parts.push(format_routine_json(routines[i], now_ms))
         i += 1
     }
     "{\"routines\":[${std.text.join(parts, ",")}]}"
@@ -910,7 +910,7 @@ pub fn routines_save(path: str, routines: [RoutineRecord]) -> Result<(), str> ne
     if (path.trim().is_empty()) {
         return .Err("Routines store path is not configured.")
     }
-    let body = format_routines_json(routines)
+    let body = format_routines_json(routines, 0)
     if (body.len() > AUTOMATION_STORE_MAX_BYTES) {
         return .Err("Routines store exceeds the ${AUTOMATION_STORE_MAX_BYTES}-byte limit.")
     }

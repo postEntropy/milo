@@ -118,3 +118,91 @@ test "registers jobs tool risk and authorization flag" {
         assert check_native_tool_enabled(cfg, "jobs") is .None
     }
 }
+
+test "exposes system routine jobs to interactive sessions while keeping private jobs isolated" {
+    provide { std.sys.MemFs } {
+        let jobs: Vec<JobRecord> = []
+        let .Ok((jobs, sys_r)) = job_create(jobs.view_of(), "routine", "Morning digest", "routine:r-1", 1000) else { assert false }
+        let .Ok((jobs, priv_a)) = job_create(jobs.view_of(), "shell", "Session A build", "sess-a", 1010) else { assert false }
+        let .Ok((jobs, priv_b)) = job_create(jobs.view_of(), "shell", "Session B build", "sess-b", 1020) else { assert false }
+
+        // Empty/whitespace Session scope remains strictly fail-closed even for system routines.
+        assert jobs_list_for_session(jobs.view_of(), "").len() == 0
+        assert jobs_list_for_session(jobs.view_of(), "   ").len() == 0
+        assert find_job_for_session(jobs.view_of(), sys_r.id, "") is .None
+        assert job_cancel(jobs.view_of(), sys_r.id, "   ", 1100) is .Err(_)
+
+        // Authenticated interactive Session sees system routine + its own jobs, never another Session's private job.
+        let visible_a = jobs_list_for_session(jobs.view_of(), "sess-a")
+        assert visible_a.len() == 2
+        assert find_job_for_session(jobs.view_of(), sys_r.id, "sess-a") is .Some(_)
+        assert find_job_for_session(jobs.view_of(), priv_a.id, "sess-a") is .Some(_)
+        assert find_job_for_session(jobs.view_of(), priv_b.id, "sess-a") is .None
+        assert job_cancel(jobs.view_of(), priv_b.id, "sess-a", 1105) is .Err(_)
+
+        // Interactive Session can cancel a system routine job.
+        let .Ok((_, cancelled)) = job_cancel(jobs.view_of(), sys_r.id, "sess-a", 1110) else { assert false }
+        assert cancelled.status is .Cancelled
+    }
+}
+
+test "finishing a persisted job reloads disk state without overwriting cancellation or concurrent records" {
+    provide { std.sys.MemFs } {
+        let store = jobs_store_path("/m20-jobs-race")
+        let jobs: Vec<JobRecord> = []
+        let .Ok((jobs, r1)) = job_create(jobs.view_of(), "routine", "Hourly digest", "routine:r-1", 1000) else { assert false }
+        let .Ok((jobs, r1)) = job_update(jobs.view_of(), r1.id, .Running, "", "", 1010) else { assert false }
+        assert jobs_save(store, jobs.view_of()) is .Ok(_)
+
+        // Simulate concurrent cancellation and another caller adding a new job while routine runs.
+        let .Ok((concurrent, _)) = job_cancel(jobs.view_of(), r1.id, "sess-user", 1050) else { assert false }
+        let .Ok((concurrent, other)) = job_create(concurrent.view_of(), "shell", "Concurrent task", "sess-user", 1060) else { assert false }
+        assert jobs_save(store, concurrent.view_of()) is .Ok(_)
+
+        let .Ok(outcome) = job_finish_persisted(store, r1.id, .Completed, "late result", "", 1200) else { assert false }
+        assert outcome is .AlreadyTerminal(_)
+
+        let .Ok(reloaded) = jobs_load(store) else { assert false }
+        assert reloaded.len() == 2
+        assert reloaded[0].id == r1.id
+        assert reloaded[0].status is .Cancelled
+        assert reloaded[1].id == other.id
+        assert reloaded[1].status is .Queued
+    }
+}
+
+test "evicts oldest terminal job record at max capacity and fails when all records are active" {
+    let jobs: Vec<JobRecord> = []
+    let i: u64 = 0
+    while (i < JOBS_MAX_RECORDS) {
+        let .Ok((next, rec)) = job_create(jobs.view_of(), "shell", "Job ${i}", "sess-a", 1000 + i) else { assert false }
+        jobs = next
+        if (i == 0) {
+            let .Ok((done_list, _)) = job_update(jobs.view_of(), rec.id, .Completed, "old", "", 2000) else { assert false }
+            jobs = done_list
+        } else if (i == 5) {
+            let .Ok((done_list, _)) = job_update(jobs.view_of(), rec.id, .Failed, "", "newer", 3000) else { assert false }
+            jobs = done_list
+        }
+        i += 1
+    }
+    assert jobs.len() == JOBS_MAX_RECORDS
+    let oldest_id = jobs[0].id.clone()
+    let newer_failed_id = jobs[5].id.clone()
+
+    let .Ok((after_evict, created)) = job_create(jobs.view_of(), "shell", "Overflow job", "sess-a", 4000) else { assert false }
+    assert after_evict.len() == JOBS_MAX_RECORDS
+    assert find_job_for_session(after_evict.view_of(), oldest_id, "sess-a") is .None
+    assert find_job_for_session(after_evict.view_of(), newer_failed_id, "sess-a") is .Some(_)
+    assert find_job_for_session(after_evict.view_of(), created.id, "sess-a") is .Some(_)
+
+    // With all 200 records non-terminal, creation must still fail.
+    let active_jobs: Vec<JobRecord> = []
+    let j: u64 = 0
+    while (j < JOBS_MAX_RECORDS) {
+        let .Ok((next, _)) = job_create(active_jobs.view_of(), "shell", "Active ${j}", "sess-a", 5000 + j) else { assert false }
+        active_jobs = next
+        j += 1
+    }
+    assert job_create(active_jobs.view_of(), "shell", "Too many", "sess-a", 6000) is .Err(_)
+}

@@ -4780,7 +4780,7 @@ fn handle_http_route(
             let store_path = routines_store_path(config.milo_home)
             match (routines_load(store_path)) {
                 .Ok(routines) => {
-                    let body = format_routines_json(routines.view_of())
+                    let body = format_routines_json(routines.view_of(), wall_now_ms())
                     let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                 }
                 .Err(msg) => {
@@ -4823,7 +4823,7 @@ fn handle_http_route(
                         .Ok((next_routines, created)) => {
                             match (routines_save(store_path, next_routines.view_of())) {
                                 .Ok(_) => {
-                                    let body = "{\"routine\":${format_routine_json(created)}}"
+                                    let body = "{\"routine\":${format_routine_json(created, wall_now_ms())}}"
                                     let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
                                 }
                                 .Err(msg) => {
@@ -4856,7 +4856,7 @@ fn handle_http_route(
                         .Ok((next_routines, updated)) => {
                             match (routines_save(store_path, next_routines.view_of())) {
                                 .Ok(_) => {
-                                    let body = "{\"routine\":${format_routine_json(updated)}}"
+                                    let body = "{\"routine\":${format_routine_json(updated, wall_now_ms())}}"
                                     let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                                 }
                                 .Err(msg) => {
@@ -4904,7 +4904,7 @@ fn handle_http_route(
                 .Ok((next_routines, updated)) => {
                     match (routines_save(store_path, next_routines.view_of())) {
                         .Ok(_) => {
-                            let body = "{\"ok\":${if (ok) { "true" } else { "false" }},\"routine\":${format_routine_json(updated)}}"
+                            let body = "{\"ok\":${if (ok) { "true" } else { "false" }},\"routine\":${format_routine_json(updated, now_ms)}}"
                             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                         }
                         .Err(msg) => {
@@ -7561,23 +7561,29 @@ fn check_and_run_due_routine(
     }
     let (ok, summary, next_pool) = run_routine_headless(config, routine, move http_pool)
     let finish_ms = wall_now_ms()
+    let was_cancelled = false
     if (!active_job_id.is_empty()) {
         let final_status: JobStatus = if (ok) { .Completed } else { .Failed }
         let job_out = if (ok) { summary.clone() } else { "" }
         let job_err = if (ok) { "" } else { summary.clone() }
-        match (job_update(jobs_list.view_of(), active_job_id, final_status, job_out, job_err, finish_ms)) {
-            .Ok((finished_list, _)) => {
-                if (jobs_save(jobs_path, finished_list.view_of()) is .Err(msg)) {
-                    std.sys.Stdio.eprintln("Routine scheduler failed to save finished job: ${msg}")
+        match (job_finish_persisted(jobs_path, active_job_id, final_status, job_out, job_err, finish_ms)) {
+            .Ok(.Updated(_)) => {}
+            .Ok(.AlreadyTerminal(existing)) => {
+                if (existing.status is .Cancelled) {
+                    was_cancelled = true
                 }
+            }
+            .Ok(.Missing) => {
+                std.sys.Stdio.eprintln("Routine scheduler could not find active job \"${active_job_id}\" to finalize.")
             }
             .Err(msg) => {
                 std.sys.Stdio.eprintln("Routine scheduler failed to update finished job: ${msg}")
             }
         }
     }
-    let status_label = if (ok) { "ok" } else { "error" }
-    match (routine_mark_run(routines, first_id, status_label, summary, finish_ms)) {
+    let status_label = if (was_cancelled) { "cancelled" } else if (ok) { "ok" } else { "error" }
+    let run_summary = if (was_cancelled) { "Cancelled while running." } else { summary }
+    match (routine_mark_run(routines, first_id, status_label, run_summary, finish_ms)) {
         .Ok((next_routines, _)) => {
             match (routines_save(store_path, next_routines.view_of())) {
                 .Ok(_) => {}

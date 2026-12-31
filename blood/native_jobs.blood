@@ -222,8 +222,23 @@ pub fn job_create(
     if (clean_label.is_empty()) {
         return .Err("Job label is required.")
     }
+    let evict_idx: Option<u64> = .None
     if (jobs.len() >= JOBS_MAX_RECORDS) {
-        return .Err("Maximum number of jobs (${JOBS_MAX_RECORDS}) reached.")
+        let oldest_ts: u64 = 0
+        let ti: u64 = 0
+        while (ti < jobs.len()) {
+            if (is_terminal_job_status(jobs[ti].status)) {
+                let ts = jobs[ti].finished_at ?? jobs[ti].updated_at
+                if (evict_idx is .None || ts < oldest_ts) {
+                    evict_idx = .Some(ti)
+                    oldest_ts = ts
+                }
+            }
+            ti += 1
+        }
+        if (evict_idx is .None) {
+            return .Err("Maximum number of jobs (${JOBS_MAX_RECORDS}) reached.")
+        }
     }
     let rec = JobRecord {
         id: next_unique_job_id(jobs, clean_kind, now_ms),
@@ -240,6 +255,10 @@ pub fn job_create(
     let next: Vec<JobRecord> = []
     let i: u64 = 0
     while (i < jobs.len()) {
+        if (evict_idx is .Some(skip) && i == skip) {
+            i += 1
+            continue
+        }
         next.push(jobs[i].clone())
         i += 1
     }
@@ -294,10 +313,59 @@ pub fn job_update(
     }
 }
 
+pub enum JobFinishOutcome {
+    Updated(JobRecord)
+    AlreadyTerminal(JobRecord)
+    Missing
+}
+
+/// Reloads the jobs store and records a terminal status for `job_id` only if it
+/// is still non-terminal, preserving concurrent changes and cancellations.
+pub fn job_finish_persisted(
+    store_path: str,
+    job_id: str,
+    status: JobStatus,
+    output: str,
+    error: str,
+    now_ms: u64,
+) -> Result<JobFinishOutcome, str> needs { std.sys.Fs } {
+    let target = job_id.trim()
+    if (store_path.trim().is_empty() || target.is_empty()) {
+        return .Ok(.Missing)
+    }
+    let current = jobs_load(store_path)?
+    let found_opt: Option<JobRecord> = .None
+    let i: u64 = 0
+    while (i < current.len()) {
+        if (current[i].id == target) {
+            found_opt = .Some(current[i].clone())
+            break
+        }
+        i += 1
+    }
+    let found = match (found_opt) {
+        .Some(j) => j
+        .None => { return .Ok(.Missing) }
+    }
+    if (is_terminal_job_status(found.status)) {
+        return .Ok(.AlreadyTerminal(found))
+    }
+    let (next_list, updated) = job_update(current.view_of(), target, status, output, error, now_ms)?
+    jobs_save(store_path, next_list.view_of())?
+    .Ok(.Updated(updated))
+}
+
+fn is_system_routine_job(job: JobRecord) -> bool {
+    job.kind == "routine" && (job.session_id.is_empty() || job.session_id.starts_with("routine:"))
+}
+
 fn job_visible_to_session(job: JobRecord, session_id: str) -> bool {
     let scope = session_id.trim()
     if (scope.is_empty()) {
         return false
+    }
+    if (is_system_routine_job(job)) {
+        return true
     }
     job.session_id == scope
 }

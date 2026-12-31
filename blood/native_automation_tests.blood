@@ -188,6 +188,10 @@ test "computes next due timestamps and marks due routines as run" {
     let .Some(cron_next) = routine_next_due_ms(cron_r, before_cron_ms) else { assert false }
     assert cron_next == expected_cron_ms
 
+    // format_routine_json computes nextRunAt from now_ms so downtime does not leave stale past timestamps.
+    let json = format_routine_json(cron_r, before_cron_ms)
+    assert json.contains("\"nextRunAt\":${expected_cron_ms}")
+
     // Security invariant: routines must continue refusing unattended gmail_send.
     assert routine_create([], "Bad mail", "every 1h", "send", ["gmail_send"], 1000) is .Err(_)
 }
