@@ -4,34 +4,58 @@
 
 # Milo
 
-**Blood branch** · [Build and run the experimental CLI](blood/README.md) · [Migration log and benchmarks](docs/blood.md)
+**Native Blood runtime** (`blood/`) · [Build and run instructions](blood/README.md) · [Migration log and benchmarks](docs/blood.md)
 
 [![CI](https://github.com/postEntropy/milo/actions/workflows/ci.yml/badge.svg)](https://github.com/postEntropy/milo/actions/workflows/ci.yml)
 
 A multi-surface agent — one transport-agnostic **core** with pluggable **gateways**, pluggable **LLM
 providers**, a pluggable **memory** layer and durable **sessions**. Milo is built around three surfaces:
 the **terminal**, the **browser** and the **iPhone**; the **Telegram** and **Discord** bots are optional
-and ride the same core. Hand-rolled LLM layer (no provider SDKs), built for a fast boot and immediate
-token streaming.
+and ride the same core. Hand-rolled LLM layer (no provider SDKs), compiled to a single native **Blood**
+binary for instant boot and low memory usage.
 
 ```
-GATEWAYS   CLI (Ink)        Web (React)        iOS (SwiftUI)
-               └─────────────────┴───────────────────┘
-           Telegram (grammY) · Discord (discord.js)   optional bots
-CORE       AgentRuntime → Session → AgentLoop   +  Tools · Memory · Providers · Config · Routines
+SURFACES   Terminal TUI (Blood)   Embedded Web UI   iOS (SwiftUI)
+                     └─────────────────┴─────────────────┘
+           Telegram · Discord   optional bots (same daemon)
+CORE       Blood Runtime (blood/) → Sessions · Tools · Memory · Compaction · MCP · Routines · Updates
 PROVIDERS  Command Code Provider API · OpenCode Zen · OpenRouter · OpenAI · ChatGPT (Codex) · Anthropic · Ollama · custom
 ```
 
-The core never knows about Ink, a browser, a phone, Telegram or Discord: it hands each gateway a stream
-of normalized `AgentEvent`s, and the gateway translates input in and events out.
+## Blood vs Node baseline (paired medians, `3aafa16f`)
+
+Measured with `--runs 6` (1 warmup discarded, median of 5 samples) against local loopback fixtures:
+
+| Workload | Metric | Node baseline | Blood | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Server (`milo web` vs `serve`) | Startup to listening | 319.17 ms | **1.24 ms** | **257.4×** |
+| Server (`milo web` vs `serve`) | Idle RSS | 103.03 MiB | **5.93 MiB** | **17.4×** |
+| Server (`milo web` vs `serve`) | Status API latency | 4.03 ms | **0.27 ms** | **14.9×** |
+| Interactive TUI (2 turns) | Prompt ready | 537.22 ms | **1.02 ms** | **526.7×** |
+| Interactive TUI (2 turns) | Idle RSS | 150.10 MiB | **4.13 MiB** | **36.3×** |
+| One-shot direct text | First output | 61.20 ms | **3.12 ms** | **19.6×** |
+| 07 · Persistent 2-turn Session | Elapsed | 840.50 ms | **7.94 ms** | **105.9×** |
+| 12 · MCP stdio (`init`+`list`+`call`) | Elapsed | 195.44 ms | **24.12 ms** | **8.1×** |
+
+Full paired tables and methodology: [docs/blood.md](docs/blood.md). Test suite: **408/408 passing** (`BLOOD_TOOLCHAIN=local blood test`).
 
 ## Requirements
 
-- Node.js >= 22.13 (developed on 26). The floor is where `node:sqlite` stops being behind a flag; the
-  memory store runs on it.
+- **Blood runtime (default):** local Blood toolchain (see [blood/README.md](blood/README.md)). Optional host helpers: `python3` + `gi.repository.Atspi` for Computer Use AT-SPI actions/menus, and Node.js 22+ only for the isolated DOM fallback when the Browser Bridge extension is disconnected.
+- **Node runtime (legacy reference):** Node.js >= 22.13 (uses `node:sqlite`).
 - An API key for one provider (or a local Ollama).
 
-## Quick install
+## Build and run (Blood)
+
+```bash
+cd blood
+BLOOD_TOOLCHAIN=local blood build --release
+BLOOD_TOOLCHAIN=local blood check
+BLOOD_DB=/tmp/milo-blood.db BLOOD_TOOLCHAIN=local blood test
+./milo_blood serve --allow-lan --port 7717
+```
+
+## Quick install (Node legacy installer)
 
 Clones Milo from GitHub, builds both the CLI and Web UI, and installs `milo` and `milo-web` on `PATH`.
 
