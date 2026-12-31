@@ -6,6 +6,7 @@ pub enum KeyEvent {
     Enter
     Backspace
     Delete
+    Tab
     Left
     Right
     Up
@@ -26,6 +27,7 @@ pub enum KeyEvent {
     MouseWheelUp
     MouseWheelDown
     Escape
+    Paste { text: str }
 }
 
 fn utf8_seq_len(lead: u8) -> u64 {
@@ -81,6 +83,67 @@ fn decode_csi_final(final_byte: u8, param: str) -> Option<KeyEvent> {
         }
         _ => .None
     }
+}
+
+fn clean_paste_text(raw: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let len = raw.len()
+    while (i < len) {
+        let b = raw.byte(i)
+        if (b == 13) {
+            out.push("\n")
+            if (i + 1 < len && raw.byte(i + 1) == 10) {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if (b == 10) {
+            out.push("\n")
+            i += 1
+        } else if (b == 9) {
+            out.push("    ")
+            i += 1
+        } else if (b == 27) {
+            // Strip nested bracketed paste markers if present.
+            if (i + 6 <= len && raw[i..i + 6] == "\x1b[200~") {
+                i += 6
+            } else if (i + 6 <= len && raw[i..i + 6] == "\x1b[201~") {
+                i += 6
+            } else {
+                i += 1
+            }
+        } else if (b < 32 || b == 127) {
+            i += 1
+        } else {
+            let end = next_char_boundary(raw, i)
+            out.push(raw[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+fn find_paste_end(view: [u8], from: u64) -> Option<u64> {
+    let len = view.len()
+    if (len < 6 || from + 6 > len) {
+        return .None
+    }
+    let i = from
+    while (i + 6 <= len) {
+        if (
+            view[i] == 27
+            && view[i + 1] == '['
+            && view[i + 2] == '2'
+            && view[i + 3] == '0'
+            && view[i + 4] == '1'
+            && view[i + 5] == '~'
+        ) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
 }
 
 pub fn decode_keys(mut pending: std.bytes.Bytes, flush_lone_esc: bool) -> Vec<KeyEvent> {
@@ -160,10 +223,36 @@ pub fn decode_keys(mut pending: std.bytes.Bytes, flush_lone_esc: bool) -> Vec<Ke
                         } else {
                             ""
                         }
-                        if (decode_csi_final(final_byte, param) is .Some(ev)) {
-                            events.push(ev)
+                        if (final_byte == '~' && param == "200") {
+                            let content_start = j + 1
+                            match (find_paste_end(view, content_start)) {
+                                .Some(end_idx) => {
+                                    let raw = std.text.from_utf8_lossy(view[content_start..end_idx])
+                                    let cleaned = clean_paste_text(raw)
+                                    if (!cleaned.is_empty()) {
+                                        events.push(.Paste { text: cleaned })
+                                    }
+                                    i = end_idx + 6
+                                }
+                                .None => {
+                                    if (flush_lone_esc) {
+                                        let raw = std.text.from_utf8_lossy(view[content_start..len])
+                                        let cleaned = clean_paste_text(raw)
+                                        if (!cleaned.is_empty()) {
+                                            events.push(.Paste { text: cleaned })
+                                        }
+                                        i = len
+                                    } else {
+                                        break
+                                    }
+                                }
+                            }
+                        } else {
+                            if (decode_csi_final(final_byte, param) is .Some(ev)) {
+                                events.push(ev)
+                            }
+                            i = j + 1
                         }
-                        i = j + 1
                     }
                 } else if (next == 'O') {
                     if (i + 2 >= len) {
@@ -194,7 +283,7 @@ pub fn decode_keys(mut pending: std.bytes.Bytes, flush_lone_esc: bool) -> Vec<Ke
                 }
             }
         } else if (b == 9) {
-            events.push(.Char { text: "    " })
+            events.push(.Tab)
             i += 1
         } else if (b >= 32 && b < 127) {
             let start = i

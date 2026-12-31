@@ -373,6 +373,15 @@ pub fn picker_handle_key(mut picker: PickerState, ev: KeyEvent) -> PickerAction 
             picker_snap_selected(mut picker)
             .Continue
         }
+        .Paste { text } => {
+            let flat = text.replace("\n", " ")
+            if (!flat.is_empty()) {
+                picker.query.push(flat)
+                picker.selected = 0
+                picker_snap_selected(mut picker)
+            }
+            .Continue
+        }
         _ => .Continue
     }
 }
