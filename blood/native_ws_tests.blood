@@ -425,3 +425,122 @@ test "caps oversized replayed tool results and preserves tool parts across chunk
     assert joined.contains("\"state\":\"done\"")
     assert joined.contains("\"result\":\"exit 0\\nok\"")
 }
+
+test "replays persisted reasoning before text and tool parts and keeps it across chunked ready frames" {
+    let cfg = test_openai_config("http://127.0.0.1:1234/v1", .None)
+    let sess = NativeSession {
+        id: "reasoning-replay-1",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [
+            user_message("Check status."),
+            assistant_message("Checking now.", [
+                ToolCall { id: "c1", name: "shell_command", raw_args: "{\"command\":\"echo ok\"}" },
+            ]),
+            tool_message([
+                ToolResult { id: "c1", name: "shell_command", content: "ok", is_error: false },
+            ]),
+            assistant_message("All good.", []),
+        ],
+        extra_json_fields: Map.new<str, str>(),
+    }
+    session_set_message_reasoning(mut sess, 1, "I should verify the command output first.")
+    session_set_message_reasoning(mut sess, 3, "Output matched expectations.")
+
+    let wire = ws_session_wire_messages_list(sess)
+    assert wire.len() == 2
+    let reply = wire[1]
+    let i_r1 = reply.find("{\"kind\":\"reasoning\",\"text\":\"I should verify the command output first.\"}")?
+    let i_t1 = reply.find("{\"kind\":\"text\",\"text\":\"Checking now.\"}")?
+    let i_tool = reply.find("\"callId\":\"c1\"")?
+    let i_r2 = reply.find("{\"kind\":\"reasoning\",\"text\":\"Output matched expectations.\"}")?
+    let i_t2 = reply.find("{\"kind\":\"text\",\"text\":\"All good.\"}")?
+    assert i_r1 < i_t1
+    assert i_t1 < i_tool
+    assert i_tool < i_r2
+    assert i_r2 < i_t2
+
+    let chunks = ws_ready_chunks(sess, cfg, 320)
+    assert chunks.len() > 1
+    assert chunks[0].contains("\"plan\":false")
+    assert chunks[0].contains("\"jobs\":[]")
+    assert chunks[0].contains("\"commands\":[{\"name\":\"new\",\"hint\":\"start a new session\"},{\"name\":\"sessions\",\"hint\":\"list saved sessions\"}]")
+    assert !chunks[0].contains("\"activeTurn\"")
+    let joined = ""
+    for ch in chunks {
+        joined.push(ch)
+    }
+    assert joined.contains("I should verify the command output first.")
+    assert joined.contains("Output matched expectations.")
+}
+
+test "parses plan controls, job-kill, action, and panel frames and formats plan and sessions-changed broadcasts" {
+    let .Ok(plan_on) = ws_parse_client_frame("{\"type\":\"control\",\"action\":\"plan\",\"plan\":true}") else { assert false; return }
+    match (plan_on) {
+        .Control { action, plan, .. } => {
+            assert action == "plan"
+            assert plan is .Some(true)
+        }
+        _ => { assert false }
+    }
+    assert ws_parse_client_frame("{\"type\":\"control\",\"action\":\"plan\"}") is .Err(_)
+    assert ws_parse_client_frame("{\"type\":\"control\",\"action\":\"plan\",\"plan\":\"yes\"}") is .Err(_)
+
+    let .Ok(approve) = ws_parse_client_frame("{\"type\":\"control\",\"action\":\"approve-plan\"}") else { assert false; return }
+    assert approve is .Control { action: "approve-plan", .. }
+
+    let .Ok(jk) = ws_parse_client_frame("{\"type\":\"job-kill\",\"id\":\"job-42\"}") else { assert false; return }
+    assert jk is .JobKill { id: "job-42" }
+    assert ws_parse_client_frame("{\"type\":\"job-kill\",\"id\":\"\"}") is .Err(_)
+
+    let .Ok(act) = ws_parse_client_frame("{\"type\":\"action\",\"actionId\":\"sessions:2\",\"messageId\":\"m1\"}") else { assert false; return }
+    match (act) {
+        .Action { action_id, message_id } => {
+            assert action_id == "sessions:2"
+            assert message_id is .Some("m1")
+        }
+        _ => { assert false }
+    }
+    assert ws_parse_client_frame("{\"type\":\"action\",\"actionId\":\"   \"}") is .Err(_)
+
+    let .Ok(pi) = ws_parse_client_frame("{\"type\":\"panel-input\",\"browserProfile\":\"default\",\"input\":{\"kind\":\"click\",\"x\":0.5,\"y\":0.25}}") else { assert false; return }
+    match (pi) {
+        .PanelInput { browser_profile } => {
+            assert browser_profile is .Some("default")
+        }
+        _ => { assert false }
+    }
+    assert ws_parse_client_frame("{\"type\":\"panel-input\",\"input\":{\"kind\":\"bogus\"}}") is .Err(_)
+    assert ws_parse_client_frame("{\"type\":\"panel-input\"}") is .Err(_)
+
+    let .Ok(pa) = ws_parse_client_frame("{\"type\":\"panel-activate\",\"key\":\"tab-1\"}") else { assert false; return }
+    assert pa is .PanelActivate { key: "tab-1" }
+    assert ws_parse_client_frame("{\"type\":\"panel-activate\",\"key\":\"\"}") is .Err(_)
+
+    let .Ok(pc) = ws_parse_client_frame("{\"type\":\"panel-close\",\"key\":\"tab-1\"}") else { assert false; return }
+    assert pc is .PanelClose { key: "tab-1" }
+    assert ws_parse_client_frame("{\"type\":\"panel-close\"}") is .Err(_)
+
+    assert ws_plan_frame_json(true) == "{\"type\":\"plan\",\"plan\":true}"
+    assert ws_plan_frame_json(false) == "{\"type\":\"plan\",\"plan\":false}"
+    assert ws_sessions_changed_json() == "{\"type\":\"sessions-changed\"}"
+
+    let cfg = test_openai_config("http://127.0.0.1:1234/v1", .None)
+    let sess = NativeSession {
+        id: "plan-ready-1",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [],
+        extra_json_fields: Map.new<str, str>(),
+    }
+    session_set_plan_mode(mut sess, true)
+    let ready = ws_ready_frame_json(sess, cfg)
+    assert ready.contains("\"plan\":true")
+    assert ready.contains("\"jobs\":[]")
+    assert ready.contains("\"commands\":[")
+    assert !ready.contains("\"activeTurn\"")
+}
