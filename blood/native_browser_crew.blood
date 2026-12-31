@@ -2860,7 +2860,7 @@ pub fn exec_browser_open(cdp_base: str, url: str) -> ToolExecutionResult needs {
     }
 }
 
-fn resolve_cdp_target(cdp_base: str, target_id: str) -> Result<CdpTarget, str> needs { std.sys.Process } {
+pub fn resolve_cdp_target(cdp_base: str, target_id: str) -> Result<CdpTarget, str> needs { std.sys.Process } {
     let base = validate_cdp_loopback_url(cdp_base)?
     let (status, body) = match (cdp_curl_request("GET", "${base}/json/list", BROWSER_CDP_TIMEOUT_SEC)) {
         .Ok(res) => res
