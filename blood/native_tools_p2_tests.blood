@@ -319,3 +319,181 @@ test "authorization checks gate send_file and panel in native tool config" {
         assert check_native_tool_enabled(empty, "panel") is .Some(_)
     }
 }
+
+test "resolves live job tools, exposes schemas, and classifies risks" {
+    assert classify_tool_risk("job_status") is .ReadOnly
+    assert classify_tool_risk("job_wait") is .ReadOnly
+    assert classify_tool_risk("job_kill") is .Shell
+    assert classify_tool_risk("job_input") is .Shell
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work") catch { _ => { assert false } }
+        let .Ok(ro_cfg) = resolve_native_tool_config(.Some("readonly"), .Some("/work")) else { assert false; return }
+        assert ro_cfg.allow_job_status
+        assert ro_cfg.allow_job_wait
+        assert !ro_cfg.allow_job_kill
+        assert !ro_cfg.allow_job_input
+
+        let .Ok(all_cfg) = resolve_native_tool_config(.Some("all"), .Some("/work")) else { assert false; return }
+        assert all_cfg.allow_job_status
+        assert all_cfg.allow_job_wait
+        assert all_cfg.allow_job_kill
+        assert all_cfg.allow_job_input
+
+        let .Ok(only_cfg) = resolve_native_tool_config(.Some("job_status,job_wait,job_kill,job_input"), .None) else { assert false; return }
+        assert check_native_tool_enabled(only_cfg, "job_status") is .None
+        assert check_native_tool_enabled(only_cfg, "job_wait") is .None
+        assert check_native_tool_enabled(only_cfg, "job_kill") is .None
+        assert check_native_tool_enabled(only_cfg, "job_input") is .None
+        let specs = active_native_tool_specs(only_cfg)
+        assert specs.len() == 4
+        assert specs[0].name == "job_status"
+        assert specs[0].parameters_json.contains("\"additionalProperties\":false")
+        assert specs[1].name == "job_wait"
+        assert specs[1].parameters_json.contains("\"enum\":[\"all\",\"any\"]")
+        assert specs[2].name == "job_kill"
+        assert specs[2].parameters_json.contains("\"required\":[\"id\"]")
+        assert specs[3].name == "job_input"
+        assert specs[3].parameters_json.contains("\"required\":[\"id\",\"input\"]")
+
+        let empty = empty_native_tool_config()
+        assert check_native_tool_enabled(empty, "job_status") is .Some(_)
+        assert check_native_tool_enabled(empty, "job_wait") is .Some(_)
+        assert check_native_tool_enabled(empty, "job_kill") is .Some(_)
+        assert check_native_tool_enabled(empty, "job_input") is .Some(_)
+    }
+}
+
+test "validates live job tool arguments and fails closed when unwired" {
+    // Session scoping
+    assert parse_job_status_args("", "{}") is .Err(_)
+    assert parse_job_wait_args("   ", "{}") is .Err(_)
+    assert parse_job_kill_args("", "{\"id\":\"job_1\"}") is .Err(_)
+    assert parse_job_input_args("", "{\"id\":\"job_1\",\"input\":\"hi\"}") is .Err(_)
+
+    // job_status args
+    let .Ok(st_empty) = parse_job_status_args("s1", "") else { assert false; return }
+    assert st_empty.is_empty()
+    let .Ok(st_id) = parse_job_status_args("s1", "{\"id\":\" job_2 \"}") else { assert false; return }
+    assert st_id == "job_2"
+    assert parse_job_status_args("s1", "[]") is .Err(_)
+    assert parse_job_status_args("s1", "{\"id\":123}") is .Err(_)
+
+    // job_wait args (dedup, mode validation, timeout bounds)
+    let .Ok(wa) = parse_job_wait_args("s1", "{\"id\":\"job_1\",\"ids\":[\"job_1\",\"job_2\"],\"mode\":\"any\",\"timeout_ms\":500}") else { assert false; return }
+    assert wa.ids.len() == 2
+    assert wa.ids[0] == "job_1"
+    assert wa.ids[1] == "job_2"
+    assert wa.mode is .Any
+    assert wa.timeout_ms == 500
+    assert parse_job_wait_args("s1", "{\"mode\":\"invalid\"}") is .Err(_)
+    assert parse_job_wait_args("s1", "{\"ids\":\"job_1\"}") is .Err(_)
+    assert parse_job_wait_args("s1", "{\"ids\":[123]}") is .Err(_)
+    assert parse_job_wait_args("s1", "{\"ids\":[\"   \"]}") is .Err(_)
+    assert parse_job_wait_args("s1", "{\"timeout_ms\":86400001}") is .Err(_)
+
+    // job_kill args
+    assert parse_job_kill_args("s1", "{}") is .Err(_)
+    assert parse_job_kill_args("s1", "{\"id\":\"\"}") is .Err(_)
+    assert parse_job_kill_args("s1", "{\"id\":9}") is .Err(_)
+    let .Ok(kill_id) = parse_job_kill_args("s1", "{\"id\":\"job_3\"}") else { assert false; return }
+    assert kill_id == "job_3"
+
+    // job_input args
+    assert parse_job_input_args("s1", "{\"id\":\"job_1\"}") is .Err(_)
+    assert parse_job_input_args("s1", "{\"input\":\"hi\"}") is .Err(_)
+    assert parse_job_input_args("s1", "{\"id\":\"job_1\",\"input\":42}") is .Err(_)
+    assert parse_job_input_args("s1", "{\"id\":\"job_1\",\"input\":\"hi\",\"appendNewline\":\"no\"}") is .Err(_)
+    assert parse_job_input_args("s1", "{\"id\":\"job_1\",\"input\":\"hi\",\"waitMs\":10001}") is .Err(_)
+    let .Ok(ia) = parse_job_input_args("s1", "{\"id\":\"job_1\",\"input\":\"\",\"appendNewline\":true,\"waitMs\":200}") else { assert false; return }
+    assert ia.id == "job_1"
+    assert ia.input == ""
+    assert ia.append_newline
+    assert ia.wait_ms == 200
+
+    // Unwired fallback validates args first, then returns honest missing-manager error
+    let bad = exec_unwired_live_job_tool("s1", "job_kill", "{}")
+    assert bad.is_error
+    assert bad.content.contains("Missing required")
+    let unwired = exec_unwired_live_job_tool("s1", "job_status", "{}")
+    assert unwired.is_error
+    assert unwired.content.contains("no live job manager wired")
+}
+
+test "executes job_status, job_wait, job_input, and job_kill via LiveJobManager" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let mgr = live_jobs_new(4)
+        let cfg = empty_native_tool_config()
+        cfg.session_id = "sess-live-1"
+        cfg.allow_job_status = true
+        cfg.allow_job_wait = true
+        cfg.allow_job_kill = true
+        cfg.allow_job_input = true
+
+        // Empty list and empty wait
+        let empty_list = execute_live_job_tool(mut mgr, cfg, "job_status", "{}", 100)
+        assert !empty_list.is_error
+        assert empty_list.content == "No background jobs."
+        let empty_wait = execute_live_job_tool(mut mgr, cfg, "job_wait", "{}", 100)
+        assert !empty_wait.is_error
+        assert empty_wait.content == "No running background jobs to wait for."
+
+        // Start fast + slow jobs
+        let .Ok(fast) = live_job_start(mut mgr, "echo tool-fast", "", "sess-live-1", 100) else { assert false; return }
+        let .Ok(slow) = live_job_start(mut mgr, "sleep 0.25; echo tool-slow", "", "sess-live-1", 101) else { assert false; return }
+
+        // Cross-session isolation fails closed for all four tools
+        let other = exec_job_status_tool(mut mgr, "sess-other", "{\"id\":\"${fast.id}\"}", 102)
+        assert other.is_error
+        assert exec_job_wait_tool(mut mgr, "sess-other", "{\"id\":\"${fast.id}\",\"timeout_ms\":200}").is_error
+        assert exec_job_kill_tool(mut mgr, "sess-other", "{\"id\":\"${slow.id}\"}", 102).is_error
+        assert exec_job_input_tool(mut mgr, "sess-other", "{\"id\":\"${slow.id}\",\"input\":\"x\"}", 102).is_error
+
+        // job_wait with mode=any and mode=all
+        let wait_any = execute_live_job_tool(mut mgr, cfg, "job_wait", "{\"ids\":[\"${fast.id}\",\"${slow.id}\"],\"mode\":\"any\",\"timeout_ms\":5000}", 103)
+        assert !wait_any.is_error
+        let wait_all = execute_live_job_tool(mut mgr, cfg, "job_wait", "{\"id\":\"${fast.id}\",\"ids\":[\"${fast.id}\",\"${slow.id}\"],\"mode\":\"all\",\"timeout_ms\":5000}", 104)
+        assert !wait_all.is_error
+        assert wait_all.content.contains("tool-fast")
+        assert wait_all.content.contains("tool-slow")
+
+        // job_status on finished job and full list
+        let st = execute_live_job_tool(mut mgr, cfg, "job_status", "{\"id\":\"${fast.id}\"}", 200)
+        assert !st.is_error
+        assert st.content.contains("done (exit 0)")
+        let listed = execute_live_job_tool(mut mgr, cfg, "job_status", "{}", 201)
+        assert !listed.is_error
+        assert listed.content.contains(fast.id)
+        assert listed.content.contains(slow.id)
+
+        // job_input on interactive cat pipe job
+        let .Ok(cat_job) = live_job_start(mut mgr, "cat", "", "sess-live-1", 300) else { assert false; return }
+        let fed = execute_live_job_tool(mut mgr, cfg, "job_input", "{\"id\":\"${cat_job.id}\",\"input\":\"ping-pong\",\"appendNewline\":true,\"waitMs\":1500}", 301)
+        assert !fed.is_error
+        assert fed.content.contains("ping-pong")
+
+        // job_kill stops running job and rejects second kill
+        let killed = execute_live_job_tool(mut mgr, cfg, "job_kill", "{\"id\":\"${cat_job.id}\"}", 310)
+        assert !killed.is_error
+        assert killed.content.contains("Stopped job ${cat_job.id}.")
+        let killed_again = execute_live_job_tool(mut mgr, cfg, "job_kill", "{\"id\":\"${cat_job.id}\"}", 311)
+        assert killed_again.is_error
+
+        // job_wait timeout reports still running
+        let .Ok(sleeper) = live_job_start(mut mgr, "sleep 5", "", "sess-live-1", 400) else { assert false; return }
+        let timed = execute_live_job_tool(mut mgr, cfg, "job_wait", "{\"id\":\"${sleeper.id}\",\"timeout_ms\":50}", 401)
+        assert !timed.is_error
+        assert timed.content.contains("Timed out while still running:")
+        assert timed.content.contains(sleeper.id)
+
+        // Authorization gate
+        let no_kill = cfg.clone()
+        no_kill.allow_job_kill = false
+        let denied = execute_live_job_tool(mut mgr, no_kill, "job_kill", "{\"id\":\"${sleeper.id}\"}", 402)
+        assert denied.is_error
+        assert denied.content.contains("not authorized")
+
+        let _ = execute_live_job_tool(mut mgr, cfg, "job_kill", "{\"id\":\"${sleeper.id}\"}", 403)
+        let _ = live_job_close_all(move mgr, 500)
+    }
+}

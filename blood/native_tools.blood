@@ -54,6 +54,10 @@ pub enum NativeToolKind {
     GitCommit
     Routine
     Jobs
+    JobStatus
+    JobWait
+    JobKill
+    JobInput
     BotTrigger
     ReadAttachment
     ReadXPost
@@ -119,6 +123,10 @@ pub struct NativeToolConfig {
     allow_git_commit: bool
     allow_routine: bool
     allow_jobs: bool
+    allow_job_status: bool
+    allow_job_wait: bool
+    allow_job_kill: bool
+    allow_job_input: bool
     allow_bot_trigger: bool
     allow_read_attachment: bool
     allow_read_x_post: bool
@@ -194,6 +202,10 @@ pub fn empty_native_tool_config() -> NativeToolConfig {
         allow_git_commit: false,
         allow_routine: false,
         allow_jobs: false,
+        allow_job_status: false,
+        allow_job_wait: false,
+        allow_job_kill: false,
+        allow_job_input: false,
         allow_bot_trigger: false,
         allow_read_attachment: false,
         allow_read_x_post: false,
@@ -357,6 +369,15 @@ pub fn active_native_tool_specs(cfg: NativeToolConfig) -> Vec<NativeToolSpec> {
     if (cfg.allow_jobs) {
         specs.push(jobs_tool_spec())
     }
+    let lj_specs = live_job_tool_specs(
+        cfg.allow_job_status,
+        cfg.allow_job_wait,
+        cfg.allow_job_kill,
+        cfg.allow_job_input,
+    )
+    for lj in lj_specs {
+        specs.push(lj.clone())
+    }
     let p2_specs = p2_tool_specs(
         cfg.allow_bot_trigger,
         cfg.allow_read_attachment,
@@ -481,6 +502,10 @@ pub fn resolve_native_tool_config(
     let allow_git_commit = false
     let allow_routine = false
     let allow_jobs = false
+    let allow_job_status = false
+    let allow_job_wait = false
+    let allow_job_kill = false
+    let allow_job_input = false
     let allow_bot_trigger = false
     let allow_read_attachment = false
     let allow_read_x_post = false
@@ -583,6 +608,14 @@ pub fn resolve_native_tool_config(
             allow_routine = true
         } else if (name == "jobs") {
             allow_jobs = true
+        } else if (name == "job_status") {
+            allow_job_status = true
+        } else if (name == "job_wait") {
+            allow_job_wait = true
+        } else if (name == "job_kill") {
+            allow_job_kill = true
+        } else if (name == "job_input") {
+            allow_job_input = true
         } else if (name == "bot_trigger") {
             allow_bot_trigger = true
         } else if (name == "read_attachment") {
@@ -641,6 +674,8 @@ pub fn resolve_native_tool_config(
             allow_settings = true
             allow_read_attachment = true
             allow_read_x_post = true
+            allow_job_status = true
+            allow_job_wait = true
         } else if (name == "all") {
             allow_read_file = true
             allow_list_dir = true
@@ -687,6 +722,10 @@ pub fn resolve_native_tool_config(
             allow_git_commit = true
             allow_routine = true
             allow_jobs = true
+            allow_job_status = true
+            allow_job_wait = true
+            allow_job_kill = true
+            allow_job_input = true
             allow_bot_trigger = true
             allow_read_attachment = true
             allow_read_x_post = true
@@ -694,12 +733,12 @@ pub fn resolve_native_tool_config(
             allow_panel = true
             allow_crew = true
         } else {
-            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, google, browser_status, browser_open, browser_snapshot, browser_act, browser, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, computer, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, jobs, bot_trigger, read_attachment, read_x_post, send_file, panel, crew, readonly, all.")
+            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, google, browser_status, browser_open, browser_snapshot, browser_act, browser, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, computer, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, jobs, job_status, job_wait, job_kill, job_input, bot_trigger, read_attachment, read_x_post, send_file, panel, crew, readonly, all.")
         }
     }
 
     let allow_any_google = allow_gmail_search || allow_gmail_read || allow_gmail_modify || allow_gmail_draft || allow_gmail_send || allow_mail_labels || allow_drive_search || allow_drive_read
-    let allow_any_browser_crew = allow_browser_status || allow_browser_open || allow_browser_snapshot || allow_browser_act || allow_computer_status || allow_computer_screenshot || allow_computer_list || allow_computer_open || allow_computer_snapshot || allow_computer_act || allow_computer_run || allow_task_lists || allow_memories || allow_sessions || allow_search_history || allow_instructions || allow_providers || allow_settings || allow_routine || allow_jobs || allow_bot_trigger || allow_read_attachment || allow_read_x_post || allow_send_file || allow_panel || allow_crew
+    let allow_any_browser_crew = allow_browser_status || allow_browser_open || allow_browser_snapshot || allow_browser_act || allow_computer_status || allow_computer_screenshot || allow_computer_list || allow_computer_open || allow_computer_snapshot || allow_computer_act || allow_computer_run || allow_task_lists || allow_memories || allow_sessions || allow_search_history || allow_instructions || allow_providers || allow_settings || allow_routine || allow_jobs || allow_job_status || allow_job_wait || allow_job_kill || allow_job_input || allow_bot_trigger || allow_read_attachment || allow_read_x_post || allow_send_file || allow_panel || allow_crew
     let needs_fs_root = allow_read_file || allow_list_dir || allow_glob || allow_grep || allow_git || allow_write_file || allow_edit_file || allow_apply_patch || allow_shell_command || allow_view_image || allow_format || allow_git_commit || allow_send_file || allow_panel
     if (!needs_fs_root && !allow_memory && !allow_fetch_url && !allow_web_search && !allow_read_skill && !allow_todo && !allow_any_google && !allow_any_browser_crew) {
         return .Ok(empty_native_tool_config())
@@ -754,6 +793,10 @@ pub fn resolve_native_tool_config(
             allow_git_commit,
             allow_routine,
             allow_jobs,
+            allow_job_status,
+            allow_job_wait,
+            allow_job_kill,
+            allow_job_input,
             allow_bot_trigger,
             allow_read_attachment,
             allow_read_x_post,
@@ -870,6 +913,10 @@ pub fn resolve_native_tool_config(
         allow_git_commit,
         allow_routine,
         allow_jobs,
+        allow_job_status,
+        allow_job_wait,
+        allow_job_kill,
+        allow_job_input,
         allow_bot_trigger,
         allow_read_attachment,
         allow_read_x_post,
@@ -1444,6 +1491,14 @@ pub fn check_native_tool_enabled(cfg: NativeToolConfig, name: str) -> Option<str
         if (!cfg.allow_routine) { .Some("Tool \"routine\" is not authorized.") } else { .None }
     } else if (name == "jobs") {
         if (!cfg.allow_jobs) { .Some("Tool \"jobs\" is not authorized.") } else { .None }
+    } else if (name == "job_status") {
+        if (!cfg.allow_job_status) { .Some("Tool \"job_status\" is not authorized.") } else { .None }
+    } else if (name == "job_wait") {
+        if (!cfg.allow_job_wait) { .Some("Tool \"job_wait\" is not authorized.") } else { .None }
+    } else if (name == "job_kill") {
+        if (!cfg.allow_job_kill) { .Some("Tool \"job_kill\" is not authorized.") } else { .None }
+    } else if (name == "job_input") {
+        if (!cfg.allow_job_input) { .Some("Tool \"job_input\" is not authorized.") } else { .None }
     } else if (name == "bot_trigger") {
         if (!cfg.allow_bot_trigger) { .Some("Tool \"bot_trigger\" is not authorized.") } else { .None }
     } else if (name == "read_attachment") {
@@ -1743,6 +1798,26 @@ pub fn execute_native_tool(
             return ToolExecutionResult { content: "Tool \"jobs\" is not authorized.", is_error: true }
         }
         exec_jobs_tool(cfg.milo_home, cfg.session_id, raw_args, wall_now_ms())
+    } else if (name == "job_status") {
+        if (!cfg.allow_job_status) {
+            return ToolExecutionResult { content: "Tool \"job_status\" is not authorized.", is_error: true }
+        }
+        exec_unwired_live_job_tool(cfg.session_id, name, raw_args)
+    } else if (name == "job_wait") {
+        if (!cfg.allow_job_wait) {
+            return ToolExecutionResult { content: "Tool \"job_wait\" is not authorized.", is_error: true }
+        }
+        exec_unwired_live_job_tool(cfg.session_id, name, raw_args)
+    } else if (name == "job_kill") {
+        if (!cfg.allow_job_kill) {
+            return ToolExecutionResult { content: "Tool \"job_kill\" is not authorized.", is_error: true }
+        }
+        exec_unwired_live_job_tool(cfg.session_id, name, raw_args)
+    } else if (name == "job_input") {
+        if (!cfg.allow_job_input) {
+            return ToolExecutionResult { content: "Tool \"job_input\" is not authorized.", is_error: true }
+        }
+        exec_unwired_live_job_tool(cfg.session_id, name, raw_args)
     } else if (name == "bot_trigger") {
         if (!cfg.allow_bot_trigger) {
             return ToolExecutionResult { content: "Tool \"bot_trigger\" is not authorized.", is_error: true }
