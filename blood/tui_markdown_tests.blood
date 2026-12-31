@@ -338,3 +338,142 @@ test "renders picker with filled selection row, single footer, and accent only o
     }
     assert accent_rows == 1
 }
+
+// ---- Motion, timers, context meter, and visual polish tests ----
+
+test "formats elapsed time matching node formatSeconds" {
+    assert format_elapsed_ms(0) == "0.0s"
+    assert format_elapsed_ms(1200) == "1.2s"
+    assert format_elapsed_ms(6440) == "6.4s"
+    assert format_elapsed_ms(9940) == "9.9s"
+    assert format_elapsed_ms(10000) == "10s"
+    assert format_elapsed_ms(51400) == "51s"
+}
+
+test "formats context meter glyphs, percentages, and fallback tokens" {
+    let (empty_text, empty_pct) = format_context_meter(0, 100000)
+    assert empty_text == ""
+    assert empty_pct == 0
+
+    let (t24, p24) = format_context_meter(24000, 100000)
+    assert t24 == "◔ 24%"
+    assert p24 == 24
+
+    let (t50, p50) = format_context_meter(50000, 100000)
+    assert t50 == "◑ 50%"
+    assert p50 == 50
+
+    let (t75, p75) = format_context_meter(75000, 100000)
+    assert t75 == "◕ 75%"
+    assert p75 == 75
+
+    let (t95, p95) = format_context_meter(95000, 100000)
+    assert t95 == "● 95%"
+    assert p95 == 95
+
+    let (tok_only, tok_pct) = format_context_meter(12500, 0)
+    assert tok_only == "13k tok"
+    assert tok_pct == 0
+}
+
+test "cycles braille dots spinner and only ticks when busy" {
+    assert spinner_frame(0) == "⠋"
+    assert spinner_frame(1) == "⠙"
+    assert spinner_frame(9) == "⠏"
+    assert spinner_frame(10) == "⠋"
+
+    let st = new_tui_state("s-anim", "milo", 80, 24)
+    assert !tui_tick(mut st, 1000)
+    assert st.anim_frame == 0
+
+    st.busy = true
+    push_item(mut st, .User, "hi")
+    tui_start_turn_clock(mut st, 1000)
+    assert tui_tick(mut st, 2200)
+    assert st.anim_frame == 1
+    assert st.turn_elapsed_ms == 1200
+
+    let frame = render_frame(st)
+    assert test_has_substr(frame, "⠙")
+    assert test_has_substr(frame, "1.2s")
+
+    // Disabling animation freezes spinner while still updating elapsed timer.
+    st.animate = false
+    assert !tui_tick(mut st, 3500)
+    assert st.turn_elapsed_ms == 2500
+    assert st.anim_frame == 1
+}
+
+test "renders streaming caret during generation and clears it on finish" {
+    let st = new_tui_state("s-caret", "milo", 80, 24)
+    st.busy = true
+    tui_handle_event(mut st, .TextDelta { delta: "Hello world" })
+    let streaming = render_frame(st)
+    assert test_has_substr(streaming, "Hello world")
+    assert test_has_substr(streaming, "▍")
+
+    tui_finish_turn(mut st)
+    let settled = render_frame(st)
+    assert test_has_substr(settled, "Hello world")
+    assert !test_has_substr(settled, "▍")
+}
+
+test "renders live tool spinner with elapsed time and settles to check or cross with duration" {
+    let st = new_tui_state("s-tool", "milo", 80, 24)
+    st.busy = true
+    tui_start_turn_clock(mut st, 1000)
+    tui_set_tool_clock(mut st, 1100)
+    tui_handle_event(mut st, .ToolStart { name: "read_file" })
+    let _ = tui_tick(mut st, 2300)
+    let running_frame = render_frame(st)
+    assert test_has_substr(running_frame, "read_file")
+    assert test_has_substr(running_frame, "1.2s")
+
+    tui_finish_tool_clock(mut st, 2600)
+    tui_handle_event(mut st, .ToolEnd { name: "read_file", is_error: false })
+    let done_frame = render_frame(st)
+    assert test_has_substr(done_frame, "✓")
+    assert test_has_substr(done_frame, "read_file")
+    assert test_has_substr(done_frame, "1.5s")
+
+    tui_set_tool_clock(mut st, 3000)
+    tui_handle_event(mut st, .ToolStart { name: "bash" })
+    tui_finish_tool_clock(mut st, 3800)
+    tui_handle_event(mut st, .ToolEnd { name: "bash", is_error: true })
+    let fail_frame = render_frame(st)
+    assert test_has_substr(fail_frame, "✗")
+    assert test_has_substr(fail_frame, "bash")
+    assert test_has_substr(fail_frame, "0.8s")
+}
+
+test "renders adaptive composer surface, context meter, and empty state cue" {
+    let st = new_tui_state("s-polish", "milo", 80, 24)
+    st.model = "claude-sonnet-4"
+    st.cwd = "/home/user/milo"
+    st.context_tokens = 24000
+    st.context_budget = 100000
+    st.term_surface = .Light
+
+    let light_frame = render_frame(st)
+    assert test_has_substr(light_frame, "48;2;236;231;223m")
+    assert test_has_substr(light_frame, "◔ 24%")
+    assert test_has_substr(light_frame, "⌂ milo")
+    assert test_has_substr(light_frame, "Type a message or @file… · /help")
+
+    st.term_surface = .Dark
+    st.context_tokens = 92000
+    let dark_frame = render_frame(st)
+    assert test_has_substr(dark_frame, "48;2;38;35;32m")
+    assert test_has_substr(dark_frame, "● 92%")
+    assert test_has_substr(dark_frame, "218;57;47")
+}
+
+test "renders slash popup with filled selection highlight instead of reverse video" {
+    let st = new_tui_state("", "milo", 80, 24)
+    st.term_surface = .Dark
+    let _ = tui_handle_key(mut st, .Char { text: "/" })
+    let frame = render_frame(st)
+    assert test_has_substr(frame, "Commands (")
+    assert test_has_substr(frame, "48;2;58;53;48m")
+    assert !test_has_substr(frame, "\x1b[7m")
+}

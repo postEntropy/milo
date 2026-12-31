@@ -73,7 +73,40 @@ fn read_input_into(mut pending: std.bytes.Bytes) -> bool needs { std.os.Libc, st
     }
 }
 
-fn extract_tui_lines(mut pending: std.bytes.Bytes, mut state: TuiState, mut stream: StreamState) -> bool {
+fn detect_term_surface() -> TermSurface needs { std.sys.Env } {
+    let raw = std.sys.Env.var("COLORFGBG").unwrap_or("")
+    if (raw.is_empty()) {
+        return .Unknown
+    }
+    let parts = raw.split(";")
+    if (parts.is_empty()) {
+        return .Unknown
+    }
+    let last = parts[parts.len() - 1].trim()
+    let val: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while (i < last.len()) {
+        let b = last.byte(i)
+        if (b >= '0' && b <= '9') {
+            val = val * 10 + (b - '0').to_u64()
+            digits += 1
+        } else {
+            break
+        }
+        i += 1
+    }
+    if (digits == 0) {
+        return .Unknown
+    }
+    if (val == 7 || (val >= 9 && val <= 15)) {
+        .Light
+    } else {
+        .Dark
+    }
+}
+
+fn extract_tui_lines(mut pending: std.bytes.Bytes, mut state: TuiState, mut stream: StreamState, now_ms: u64) -> bool {
     let view = pending.view_of()
     let start: u64 = 0
     let i: u64 = 0
@@ -84,6 +117,11 @@ fn extract_tui_lines(mut pending: std.bytes.Bytes, mut state: TuiState, mut stre
             let ev = parse_tui_event(line, mut stream)
             if (ev is .TurnEnd { .. }) {
                 turn_ended = true
+            }
+            if (ev is .ToolStart { .. }) {
+                tui_set_tool_clock(mut state, now_ms)
+            } else if (ev is .ToolEnd { .. }) {
+                tui_finish_tool_clock(mut state, now_ms)
             }
             tui_handle_event(mut state, ev)
             start = i + 1
@@ -208,6 +246,7 @@ fn shutdown_core(move child: std.sys.IoChild) needs { std.sys.Process } {
 }
 
 const CANCEL_DEADLINE_NS: u64 = 1500000000
+const ANIM_TICK_MS: u64 = 90
 
 fn run_persistent_turn(
     backend: str,
@@ -217,6 +256,8 @@ fn run_persistent_turn(
     move existing: Option<std.sys.IoChild>,
     mut out_pending: std.bytes.Bytes,
 ) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Clock, std.os.Libc, std.os.TermExitBridge } {
+    let turn_start_ms = std.sys.Clock.now() / 1000000
+    tui_start_turn_clock(mut state, turn_start_ms)
     write_raw_all(1, render_frame(state))
 
     let reused = existing is .Some(_)
@@ -297,12 +338,15 @@ fn run_persistent_turn(
     let turn_ended = false
     let eof_seen = false
     let read_failed = false
+    let last_tick_ms = turn_start_ms
 
     loop {
         let (cols, rows) = query_winsize()
         let dirty = tui_resize(mut state, cols, rows)
+        let now_ns = std.sys.Clock.now()
+        let now_ms = now_ns / 1000000
 
-        if (cancel_sent && std.sys.Clock.now() >= cancel_deadline_ns) {
+        if (cancel_sent && now_ns >= cancel_deadline_ns) {
             force_abort = true
             break
         }
@@ -363,7 +407,7 @@ fn run_persistent_turn(
         }
         if (n > 0) {
             out_pending.push_bytes(chunk.view_of())
-            if (extract_tui_lines(mut out_pending, mut state, mut stream)) {
+            if (extract_tui_lines(mut out_pending, mut state, mut stream, now_ms)) {
                 turn_ended = true
                 dirty = true
                 break
@@ -372,6 +416,13 @@ fn run_persistent_turn(
         } else if (!timed_out) {
             eof_seen = true
             break
+        }
+
+        if (state.busy && now_ms >= last_tick_ms + ANIM_TICK_MS) {
+            if (tui_tick(mut state, now_ms)) {
+                dirty = true
+            }
+            last_tick_ms = now_ms
         }
 
         if (dirty) {
@@ -734,7 +785,10 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
             .Some(v) => !v.is_empty()
             .None => false
         }
+        let term_env = std.sys.Env.var("TERM").unwrap_or("")
         state.use_color = !no_color
+        state.animate = !no_color && term_env != "dumb"
+        state.term_surface = detect_term_surface()
         let initial_cwd = state.cwd.clone()
         let live_native = native.clone()
         let history: Vec<ChatMessage> = []

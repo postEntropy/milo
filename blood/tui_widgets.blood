@@ -5,8 +5,8 @@ fn wg_fg_accent() -> str { "\x1b[38;2;196;84;28m" }        // #C4541C (pointer o
 fn wg_fg_primary() -> str { "\x1b[38;2;232;227;216m" }     // #E8E3D8
 fn wg_fg_secondary() -> str { "\x1b[38;2;80;128;128m" }    // #508080
 fn wg_fg_muted() -> str { "\x1b[38;2;125;115;115m" }       // #7D7373
-fn wg_bg_surface() -> str { "\x1b[48;2;124;117;104m" }     // #7C7568
-fn wg_bg_selected() -> str { "\x1b[48;2;62;58;52m" }       // #3E3A34 filled selection row
+fn wg_bg_surface() -> str { "\x1b[48;2;132;127;119m" }     // #847F77 calm neutral stone
+fn wg_bg_selected() -> str { "\x1b[48;2;75;70;63m" }       // #4B463F filled selection row
 fn wg_reset() -> str { "\x1b[0m" }
 
 fn wg_push_spaces(mut out: str, count: u64) {

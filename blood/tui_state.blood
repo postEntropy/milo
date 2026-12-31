@@ -9,6 +9,20 @@ pub enum PickerKind {
 }
 
 @derive(Copy)
+pub enum ToolStatus {
+    Running
+    Done
+    Failed
+}
+
+@derive(Copy)
+pub enum TermSurface {
+    Unknown
+    Dark
+    Light
+}
+
+@derive(Copy)
 pub enum TranscriptKind {
     User
     Assistant
@@ -21,6 +35,8 @@ pub enum TranscriptKind {
 pub struct TranscriptItem {
     kind: TranscriptKind
     text: str
+    tool_status: ToolStatus
+    tool_duration_ms: u64
 }
 
 pub enum TuiAction {
@@ -60,6 +76,16 @@ pub struct TuiState {
     active_assistant_index: Option<u64>
     active_thinking_index: Option<u64>
     active_tool: Option<str>
+    active_tool_index: Option<u64>
+    animate: bool
+    anim_frame: u64
+    turn_started_ms: u64
+    turn_elapsed_ms: u64
+    tool_started_ms: u64
+    tool_elapsed_ms: u64
+    context_tokens: u64
+    context_budget: u64
+    term_surface: TermSurface
     show_thinking: bool
     computer_use_enabled: bool
     computer_use_available: bool
@@ -376,6 +402,16 @@ pub fn new_tui_state(session_id: str, backend: str, cols: u64, rows: u64) -> Tui
         active_assistant_index: .None,
         active_thinking_index: .None,
         active_tool: .None,
+        active_tool_index: .None,
+        animate: true,
+        anim_frame: 0,
+        turn_started_ms: 0,
+        turn_elapsed_ms: 0,
+        tool_started_ms: 0,
+        tool_elapsed_ms: 0,
+        context_tokens: 0,
+        context_budget: 0,
+        term_surface: .Unknown,
         show_thinking: false,
         computer_use_enabled: false,
         computer_use_available: false,
@@ -582,8 +618,26 @@ pub fn history_next(mut state: TuiState) {
     }
 }
 
+fn make_item(move kind: TranscriptKind, text: str) -> TranscriptItem {
+    TranscriptItem {
+        kind,
+        text: text.clone(),
+        tool_status: .Done,
+        tool_duration_ms: 0,
+    }
+}
+
+fn make_running_tool_item(text: str) -> TranscriptItem {
+    TranscriptItem {
+        kind: .Tool,
+        text: text.clone(),
+        tool_status: .Running,
+        tool_duration_ms: 0,
+    }
+}
+
 pub fn push_item(mut state: TuiState, move kind: TranscriptKind, text: str) {
-    state.items.push(TranscriptItem { kind, text: text.clone() })
+    state.items.push(make_item(move kind, text))
 }
 
 pub fn tui_append_reasoning(mut state: TuiState, delta: str) {
@@ -591,6 +645,7 @@ pub fn tui_append_reasoning(mut state: TuiState, delta: str) {
         return
     }
     state.active_tool = .None
+    state.active_tool_index = .None
     match (state.active_thinking_index) {
         .Some(idx) => {
             if (idx < state.items.len()) {
@@ -601,7 +656,7 @@ pub fn tui_append_reasoning(mut state: TuiState, delta: str) {
         }
         .None => {
             let idx = state.items.len()
-            state.items.push(TranscriptItem { kind: .Thinking, text: delta.clone() })
+            state.items.push(make_item(.Thinking, delta))
             state.active_thinking_index = .Some(idx)
         }
     }
@@ -660,12 +715,143 @@ fn split_model_picker_id(id: str, fallback_provider: str) -> (str, str) {
     (fallback_provider.clone(), id.clone())
 }
 
+pub fn tui_start_turn_clock(mut state: TuiState, now_ms: u64) {
+    state.turn_started_ms = now_ms
+    state.turn_elapsed_ms = 0
+    state.tool_started_ms = 0
+    state.tool_elapsed_ms = 0
+    state.anim_frame = 0
+}
+
+pub fn tui_set_tool_clock(mut state: TuiState, now_ms: u64) {
+    state.tool_started_ms = now_ms
+    state.tool_elapsed_ms = 0
+}
+
+pub fn tui_finish_tool_clock(mut state: TuiState, now_ms: u64) {
+    let dur = if (state.tool_started_ms > 0 && now_ms >= state.tool_started_ms) {
+        now_ms - state.tool_started_ms
+    } else {
+        state.tool_elapsed_ms
+    }
+    let idx_opt: Option<u64> = match (state.active_tool_index) {
+        .Some(i) => .Some(i)
+        .None => {
+            let len = state.items.len()
+            if (len > 0 && state.items[len - 1].kind is .Tool) {
+                .Some(len - 1)
+            } else {
+                .None
+            }
+        }
+    }
+    if (idx_opt is .Some(idx) && idx < state.items.len() && state.items[idx].kind is .Tool) {
+        state.items[idx].tool_duration_ms = dur
+    }
+    state.tool_started_ms = 0
+    state.tool_elapsed_ms = 0
+    state.active_tool_index = .None
+}
+
+// Advances live animation frame and elapsed timers only when `state.busy` is true.
+// Returns true when the frame should be redrawn.
+pub fn tui_tick(mut state: TuiState, now_ms: u64) -> bool {
+    if (!state.busy) {
+        return false
+    }
+    if (state.turn_started_ms > 0 && now_ms >= state.turn_started_ms) {
+        state.turn_elapsed_ms = now_ms - state.turn_started_ms
+    }
+    if (state.active_tool is .Some(_) && state.tool_started_ms > 0 && now_ms >= state.tool_started_ms) {
+        state.tool_elapsed_ms = now_ms - state.tool_started_ms
+    }
+    if (state.animate) {
+        state.anim_frame += 1
+        return true
+    }
+    false
+}
+
+pub fn spinner_frame(frame: u64) -> str {
+    let idx = frame % 10
+    if (idx == 0) { "⠋" }
+    else if (idx == 1) { "⠙" }
+    else if (idx == 2) { "⠹" }
+    else if (idx == 3) { "⠸" }
+    else if (idx == 4) { "⠼" }
+    else if (idx == 5) { "⠴" }
+    else if (idx == 6) { "⠦" }
+    else if (idx == 7) { "⠧" }
+    else if (idx == 8) { "⠇" }
+    else { "⠏" }
+}
+
+// Matches src/core/sessions/format.ts `formatSeconds`: tenths under 10s, whole seconds after.
+pub fn format_elapsed_ms(ms: u64) -> str {
+    if (ms < 10000) {
+        let tenths = (ms + 50) / 100
+        let whole = tenths / 10
+        let frac = tenths % 10
+        "${whole}.${frac}s"
+    } else {
+        let secs = (ms + 500) / 1000
+        "${secs}s"
+    }
+}
+
+fn format_compact_tokens(tokens: u64) -> str {
+    if (tokens < 1000) {
+        return "${tokens}"
+    }
+    if (tokens < 10000) {
+        let tenths = (tokens + 50) / 100
+        let whole = tenths / 10
+        let frac = tenths % 10
+        if (frac == 0) {
+            return "${whole}k"
+        }
+        return "${whole}.${frac}k"
+    }
+    if (tokens < 1000000) {
+        let k = (tokens + 500) / 1000
+        return "${k}k"
+    }
+    let tenths_m = (tokens + 50000) / 100000
+    let whole_m = tenths_m / 10
+    let frac_m = tenths_m % 10
+    if (frac_m == 0) {
+        return "${whole_m}M"
+    }
+    "${whole_m}.${frac_m}M"
+}
+
+// Matches src/gateways/cli/footer.ts `formatContextStatus`.
+// Returns (formatted_text, percentage). When budget == 0, percentage is 0.
+pub fn format_context_meter(tokens: u64, budget: u64) -> (str, u64) {
+    if (tokens == 0) {
+        return ("", 0)
+    }
+    if (budget > 0) {
+        let pct = (tokens * 100 + budget / 2) / budget
+        let bucket = (tokens * 4 + budget / 2) / budget
+        let glyph = if (bucket == 0) { "○" }
+            else if (bucket == 1) { "◔" }
+            else if (bucket == 2) { "◑" }
+            else if (bucket == 3) { "◕" }
+            else { "●" }
+        ("${glyph} ${pct}%", pct)
+    } else {
+        ("${format_compact_tokens(tokens)} tok", 0)
+    }
+}
+
 pub fn tui_handle_event(mut state: TuiState, event: TuiEvent) {
     match (event) {
         .Session { id } => { state.session_id = id.clone() }
         .Ignore => {}
         .TextDelta { delta } => {
             state.active_tool = .None
+            state.active_tool_index = .None
             state.active_thinking_index = .None
             match (state.active_assistant_index) {
                 .Some(idx) => {
@@ -677,7 +863,7 @@ pub fn tui_handle_event(mut state: TuiState, event: TuiEvent) {
                 }
                 .None => {
                     let idx = state.items.len()
-                    state.items.push(TranscriptItem { kind: .Assistant, text: delta.clone() })
+                    state.items.push(make_item(.Assistant, delta))
                     state.active_assistant_index = .Some(idx)
                 }
             }
@@ -685,49 +871,78 @@ pub fn tui_handle_event(mut state: TuiState, event: TuiEvent) {
         .ToolStart { name } => {
             state.active_assistant_index = .None
             state.active_thinking_index = .None
+            let idx = state.items.len()
             state.active_tool = .Some(name.clone())
-            state.items.push(TranscriptItem { kind: .Tool, text: name.clone() })
+            state.active_tool_index = .Some(idx)
+            state.tool_elapsed_ms = 0
+            state.items.push(make_running_tool_item(name))
         }
         .ToolEnd { name, is_error } => {
-            state.active_tool = .None
-            if (is_error) {
-                let last_idx = state.items.len()
-                if (last_idx > 0 && state.items[last_idx - 1].kind is .Tool) {
-                    state.items[last_idx - 1].text = "${name} (error)"
-                } else {
-                    state.items.push(TranscriptItem { kind: .Tool, text: "${name} (error)" })
+            let status: ToolStatus = if (is_error) { .Failed } else { .Done }
+            let target: Option<u64> = match (state.active_tool_index) {
+                .Some(i) if i < state.items.len() && state.items[i].kind is .Tool => .Some(i)
+                _ => {
+                    let len = state.items.len()
+                    if (len > 0 && state.items[len - 1].kind is .Tool) {
+                        .Some(len - 1)
+                    } else {
+                        .None
+                    }
                 }
             }
+            if (target is .Some(idx)) {
+                state.items[idx].tool_status = status
+                if (state.items[idx].tool_duration_ms == 0 && state.tool_elapsed_ms > 0) {
+                    state.items[idx].tool_duration_ms = state.tool_elapsed_ms
+                }
+                if (is_error) {
+                    state.items[idx].text = "${name} (error)"
+                }
+            } else {
+                let item = make_item(.Tool, if (is_error) { "${name} (error)" } else { name.clone() })
+                item.tool_status = status
+                state.items.push(item)
+            }
+            state.active_tool = .None
+            state.active_tool_index = .None
+            state.tool_elapsed_ms = 0
         }
         .Invalid { message } => push_item(mut state, .Error, message)
         .Error { message } => {
             state.active_tool = .None
+            state.active_tool_index = .None
             state.active_assistant_index = .None
             state.active_thinking_index = .None
-            state.items.push(TranscriptItem { kind: .Error, text: message.clone() })
+            state.items.push(make_item(.Error, message))
         }
         .Aborted => {
+            if (state.active_tool_index is .Some(idx) && idx < state.items.len() && state.items[idx].kind is .Tool) {
+                state.items[idx].tool_status = .Failed
+            }
             state.active_tool = .None
+            state.active_tool_index = .None
             state.active_assistant_index = .None
             state.active_thinking_index = .None
-            state.items.push(TranscriptItem { kind: .Info, text: "Turn interrupted." })
+            state.items.push(make_item(.Info, "Turn interrupted."))
         }
         .Verification { ok, text } => {
             if (!text.is_empty()) {
                 let kind: TranscriptKind = if (ok) { .Info } else { .Error }
-                state.items.push(TranscriptItem { kind, text: text.clone() })
+                state.items.push(make_item(move kind, text))
             }
         }
         .TurnEnd { .. } => {
             state.active_tool = .None
+            state.active_tool_index = .None
             state.active_assistant_index = .None
             state.active_thinking_index = .None
         }
         .Done { pause_message, .. } => {
             state.active_tool = .None
+            state.active_tool_index = .None
             state.active_thinking_index = .None
             if (!pause_message.is_empty()) {
-                state.items.push(TranscriptItem { kind: .Info, text: pause_message.clone() })
+                state.items.push(make_item(.Info, pause_message))
             }
         }
     }
@@ -736,8 +951,12 @@ pub fn tui_handle_event(mut state: TuiState, event: TuiEvent) {
 pub fn tui_finish_turn(mut state: TuiState) {
     state.busy = false
     state.active_tool = .None
+    state.active_tool_index = .None
     state.active_assistant_index = .None
     state.active_thinking_index = .None
+    state.tool_started_ms = 0
+    state.tool_elapsed_ms = 0
+    state.turn_started_ms = 0
 }
 
 pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
@@ -859,7 +1078,7 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
                 state.session_id = ""
                 state.pending_clear = true
                 scroll_to_bottom(mut state.viewport)
-                state.items.push(TranscriptItem { kind: .Info, text: "Started a new Session." })
+                state.items.push(make_item(.Info, "Started a new Session."))
                 return .Redraw
             }
             if (trimmed == "/sessions") {
@@ -872,23 +1091,22 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
                 let effort = if (state.effort.is_empty()) { "(default)" } else { state.effort.clone() }
                 let mode = if (state.mode.is_empty()) { "ask" } else { state.mode.clone() }
                 let thinking = if (state.show_thinking) { "expanded" } else { "collapsed" }
-                state.items.push(TranscriptItem {
-                    kind: .Info,
-                    text: "Session: ${sid} · Provider: ${prov} · Model: ${model} · Effort: ${effort} · Mode: ${mode} · Thinking: ${thinking} · Status: ${if (state.busy) { "running" } else { "idle" }}",
-                })
+                state.items.push(make_item(.Info,
+                    "Session: ${sid} · Provider: ${prov} · Model: ${model} · Effort: ${effort} · Mode: ${mode} · Thinking: ${thinking} · Status: ${if (state.busy) { "running" } else { "idle" }}",
+                ))
                 return .Redraw
             }
             if (!state.native_settings && (trimmed == "/model" || trimmed.starts_with("/model ") || trimmed == "/effort" || trimmed.starts_with("/effort ") || trimmed == "/mode" || trimmed.starts_with("/mode ") || trimmed == "/yolo" || trimmed == "/folder" || trimmed.starts_with("/folder "))) {
-                state.items.push(TranscriptItem { kind: .Error, text: "This setting is unavailable for external backends." })
+                state.items.push(make_item(.Error, "This setting is unavailable for external backends."))
                 return .Redraw
             }
             if (trimmed == "/yolo") {
                 if (state.mode == "yolo") {
                     state.mode = "ask"
-                    state.items.push(TranscriptItem { kind: .Info, text: "Permission mode set to Ask (ask)." })
+                    state.items.push(make_item(.Info, "Permission mode set to Ask (ask)."))
                 } else {
                     state.mode = "yolo"
-                    state.items.push(TranscriptItem { kind: .Info, text: "Permission mode set to Unrestricted (yolo)." })
+                    state.items.push(make_item(.Info, "Permission mode set to Unrestricted (yolo)."))
                 }
                 return .Redraw
             }
@@ -897,15 +1115,15 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
                 if (arg.is_empty()) {
                     state.show_thinking = !state.show_thinking
                     let label = if (state.show_thinking) { "expanded" } else { "collapsed" }
-                    state.items.push(TranscriptItem { kind: .Info, text: "Thinking display set to ${label}." })
+                    state.items.push(make_item(.Info, "Thinking display set to ${label}."))
                 } else if (arg == "expanded" || arg == "on" || arg == "show") {
                     state.show_thinking = true
-                    state.items.push(TranscriptItem { kind: .Info, text: "Thinking display set to expanded." })
+                    state.items.push(make_item(.Info, "Thinking display set to expanded."))
                 } else if (arg == "collapsed" || arg == "off" || arg == "hide") {
                     state.show_thinking = false
-                    state.items.push(TranscriptItem { kind: .Info, text: "Thinking display set to collapsed." })
+                    state.items.push(make_item(.Info, "Thinking display set to collapsed."))
                 } else {
-                    state.items.push(TranscriptItem { kind: .Error, text: "Invalid thinking display \"${arg}\". Valid values: expanded, collapsed." })
+                    state.items.push(make_item(.Error, "Invalid thinking display \"${arg}\". Valid values: expanded, collapsed."))
                 }
                 return .Redraw
             }
@@ -919,14 +1137,11 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
                         return .SelectModel { provider: parts[0].clone(), model: parts[1].clone() }
                     }
                     if (parts.len() != 1) {
-                        state.items.push(TranscriptItem { kind: .Error, text: "Use /model <model> or /model <provider> <model>." })
+                        state.items.push(make_item(.Error, "Use /model <model> or /model <provider> <model>."))
                         return .Redraw
                     }
                     state.model = arg.clone()
-                    state.items.push(TranscriptItem {
-                        kind: .Info,
-                        text: "Model set to ${arg}.",
-                    })
+                    state.items.push(make_item(.Info, "Model set to ${arg}."))
                     return .Redraw
                 }
             }
@@ -945,21 +1160,12 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
                 let arg = if (trimmed.len() > 7) { trimmed[7..trimmed.len()].trim() } else { "" }
                 if (arg.is_empty()) {
                     let cur = if (state.effort.is_empty()) { "(default)" } else { state.effort.clone() }
-                    state.items.push(TranscriptItem {
-                        kind: .Info,
-                        text: "Reasoning effort: ${cur}. Valid values: low, medium, high.",
-                    })
+                    state.items.push(make_item(.Info, "Reasoning effort: ${cur}. Valid values: low, medium, high."))
                 } else if (arg == "low" || arg == "medium" || arg == "high") {
                     state.effort = arg.clone()
-                    state.items.push(TranscriptItem {
-                        kind: .Info,
-                        text: "Reasoning effort set to ${arg}.",
-                    })
+                    state.items.push(make_item(.Info, "Reasoning effort set to ${arg}."))
                 } else {
-                    state.items.push(TranscriptItem {
-                        kind: .Error,
-                        text: "Invalid reasoning effort \"${arg}\". Valid values: low, medium, high.",
-                    })
+                    state.items.push(make_item(.Error, "Invalid reasoning effort \"${arg}\". Valid values: low, medium, high."))
                 }
                 return .Redraw
             }
@@ -971,40 +1177,30 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
                         .Ok(pm) => permission_mode_label(pm)
                         .Err(_) => cur.clone()
                     }
-                    state.items.push(TranscriptItem {
-                        kind: .Info,
-                        text: "Permission mode: ${label} (${cur}). Valid values: ask, auto, yolo.",
-                    })
+                    state.items.push(make_item(.Info, "Permission mode: ${label} (${cur}). Valid values: ask, auto, yolo."))
                 } else {
                     match (parse_permission_mode(arg)) {
                         .Ok(pm) => {
                             let val = permission_mode_value(pm)
                             let label = permission_mode_label(pm)
                             state.mode = val.clone()
-                            state.items.push(TranscriptItem {
-                                kind: .Info,
-                                text: "Permission mode set to ${label} (${val}).",
-                            })
+                            state.items.push(make_item(.Info, "Permission mode set to ${label} (${val})."))
                         }
                         .Err(msg) => {
-                            state.items.push(TranscriptItem {
-                                kind: .Error,
-                                text: msg,
-                            })
+                            state.items.push(make_item(.Error, msg))
                         }
                     }
                 }
                 return .Redraw
             }
             if (trimmed == "/help") {
-                state.items.push(TranscriptItem {
-                    kind: .Info,
-                    text: "Commands: /model, /folder, /settings, /sessions, /effort, /mode, /yolo, /thinking, /status, /new, /clear, /exit, /help. Keys: Tab (complete command), Ctrl+T (toggle thinking), Ctrl+Y (copy last reply), mouse wheel / PageUp / PageDown scroll, Ctrl+A/E/U/K/W edit, Ctrl+C interrupt or exit, Ctrl+D exit.",
-                })
+                state.items.push(make_item(.Info,
+                    "Commands: /model, /folder, /settings, /sessions, /effort, /mode, /yolo, /thinking, /status, /new, /clear, /exit, /help. Keys: Tab (complete command), Ctrl+T (toggle thinking), Ctrl+Y (copy last reply), mouse wheel / PageUp / PageDown scroll, Ctrl+A/E/U/K/W edit, Ctrl+C interrupt or exit, Ctrl+D exit.",
+                ))
                 return .Redraw
             }
 
-            state.items.push(TranscriptItem { kind: .User, text: trimmed.clone() })
+            state.items.push(make_item(.User, trimmed))
             scroll_to_bottom(mut state.viewport)
             state.busy = true
             state.active_assistant_index = .None
@@ -1253,7 +1449,7 @@ fn push_ansi_reset(mut out: str) {
     out.push("\x1b[0m")
 }
 
-// Milo TUI palette (matches src/gateways/cli/theme.ts).
+// Milo TUI palette (matches src/gateways/cli/theme.ts) with adaptive composer surfaces.
 fn fg_accent() -> str { "\x1b[38;2;196;84;28m" }      // #C4541C
 fn fg_logo_top() -> str { "\x1b[38;2;196;84;28m" }    // #C4541C
 fn fg_logo_bot() -> str { "\x1b[38;2;185;92;50m" }    // #B95C32
@@ -1262,8 +1458,84 @@ fn fg_success() -> str { "\x1b[38;2;88;126;32m" }     // #587E20
 fn fg_warning() -> str { "\x1b[38;2;151;108;12m" }    // #976C0C
 fn fg_danger() -> str { "\x1b[38;2;218;57;47m" }      // #DA392F
 fn fg_muted() -> str { "\x1b[38;2;125;115;115m" }     // #7D7373
-fn bg_surface() -> str { "\x1b[48;2;124;117;104m" }   // #7C7568
-fn fg_surface_text() -> str { "\x1b[38;2;232;227;216m" } // #E8E3D8
+
+// Adaptive filled surfaces: warm parchment on light terminals, warm charcoal on dark,
+// clean neutral stone when terminal background is unknown.
+fn bg_surface_for(surface: TermSurface) -> str {
+    match (surface) {
+        .Light => "\x1b[48;2;236;231;223m"    // #ECE7DF soft warm parchment
+        .Dark => "\x1b[48;2;38;35;32m"        // #262320 rich warm charcoal
+        .Unknown => "\x1b[48;2;132;127;119m"  // #847F77 calm neutral stone
+    }
+}
+
+fn bg_surface_header_for(surface: TermSurface) -> str {
+    match (surface) {
+        .Light => "\x1b[48;2;228;223;214m"    // #E4DFD6
+        .Dark => "\x1b[48;2;48;44;40m"        // #302C28
+        .Unknown => "\x1b[48;2;118;113;105m"  // #767169
+    }
+}
+
+fn bg_selected_for(surface: TermSurface) -> str {
+    match (surface) {
+        .Light => "\x1b[48;2;222;215;203m"    // #DED7CB crisp filled row
+        .Dark => "\x1b[48;2;58;53;48m"        // #3A3530 crisp filled row
+        .Unknown => "\x1b[48;2;75;70;63m"     // #4B463F crisp filled row
+    }
+}
+
+fn fg_surface_muted_for(surface: TermSurface) -> str {
+    match (surface) {
+        .Light => "\x1b[38;2;115;106;96m"     // #736A60
+        .Dark => "\x1b[38;2;143;134;125m"     // #8F867D
+        .Unknown => "\x1b[38;2;234;229;220m"  // #EAE5DC
+    }
+}
+
+fn fg_surface_text_for(surface: TermSurface) -> str {
+    match (surface) {
+        .Light => "\x1b[38;2;36;32;29m"       // #24201D
+        .Dark => "\x1b[38;2;236;231;222m"     // #ECE7DE
+        .Unknown => "\x1b[38;2;245;242;236m"  // #F5F2EC
+    }
+}
+
+// Subtle left-to-right highlight sweep across status labels while waiting.
+fn push_shimmer_text(mut out: str, text: str, frame: u64, use_color: bool, animate: bool) {
+    if (!use_color || !animate) {
+        out.push(text)
+        return
+    }
+    let total = char_count(text)
+    if (total == 0) {
+        return
+    }
+    let sweep_len = total + 6
+    let center = frame % sweep_len
+    let idx: u64 = 0
+    let ci: u64 = 0
+    let len = text.len()
+    while (idx < len) {
+        let end = next_char_boundary(text, idx)
+        let ch = text[idx..end]
+        let dist = if (ci >= center) { ci - center } else { center - ci }
+        if (dist == 0) {
+            out.push("\x1b[39m\x1b[1m")
+            out.push(ch)
+            out.push("\x1b[22m")
+        } else if (dist == 1) {
+            out.push("\x1b[39m")
+            out.push(ch)
+        } else {
+            out.push(fg_muted())
+            out.push(ch)
+        }
+        idx = end
+        ci += 1
+    }
+    push_ansi_reset(mut out)
+}
 
 // Backend text is data. Only the renderer can issue terminal commands.
 fn display_text(text: str) -> str {
@@ -1289,34 +1561,43 @@ fn build_transcript_rows(state: TuiState, content_width: u64) -> Vec<str> {
         if (state.rows >= 10 && content_width >= 20) {
             rows.push("")
             let m1 = "   "
-            m1.push(fg_logo_top())
+            if (state.use_color) { m1.push(fg_logo_top()) }
             m1.push(" ▄▄█████▄")
-            push_ansi_reset(mut m1)
+            if (state.use_color) { push_ansi_reset(mut m1) }
             rows.push(m1)
             let m2 = "   "
-            m2.push(fg_logo_bot())
+            if (state.use_color) { m2.push(fg_logo_bot()) }
             m2.push("▄████████")
-            m2.push(fg_logo_top())
+            if (state.use_color) { m2.push(fg_logo_top()) }
             m2.push("▀")
-            push_ansi_reset(mut m2)
+            if (state.use_color) { push_ansi_reset(mut m2) }
             rows.push(m2)
             let m3 = "   "
-            m3.push(fg_logo_bot())
+            if (state.use_color) { m3.push(fg_logo_bot()) }
             m3.push("▀█████▀")
-            push_ansi_reset(mut m3)
+            if (state.use_color) { push_ansi_reset(mut m3) }
             rows.push(m3)
             rows.push("")
         }
         let welcome = "  "
-        welcome.push(fg_muted())
+        if (state.use_color) { welcome.push("\x1b[1m") }
         welcome.push(truncate_chars("What can I help with?", content_width))
-        push_ansi_reset(mut welcome)
+        if (state.use_color) { push_ansi_reset(mut welcome) }
         rows.push(welcome)
+
+        let cue = "  "
+        if (state.use_color) { cue.push(fg_muted()) }
+        cue.push(truncate_chars("Type a message or @file… · /help", content_width))
+        if (state.use_color) { push_ansi_reset(mut cue) }
+        rows.push(cue)
+        rows.push("")
         return rows
     }
 
     let wrap_w = if (content_width > 4) { content_width - 2 } else { 1 }
-    for item in state.items {
+    let idx: u64 = 0
+    while (idx < state.items.len()) {
+        let item = state.items[idx]
         match (item.kind) {
             .User => {
                 let wrapped = wrap_text(display_text(item.text), wrap_w)
@@ -1324,25 +1605,45 @@ fn build_transcript_rows(state: TuiState, content_width: u64) -> Vec<str> {
                 for line in wrapped {
                     let row = "  "
                     if (li == 0) {
-                        row.push(fg_accent())
-                        row.push("❯ ")
-                        row.push("\x1b[1m")
+                        if (state.use_color) {
+                            row.push(fg_accent())
+                            row.push("❯ ")
+                            row.push("\x1b[1m")
+                        } else {
+                            row.push("❯ ")
+                        }
                     } else {
                         row.push("  ")
                     }
                     row.push(line)
-                    push_ansi_reset(mut row)
+                    if (state.use_color) { push_ansi_reset(mut row) }
                     rows.push(row)
                     li += 1
                 }
                 rows.push("")
             }
             .Assistant => {
+                let is_streaming = state.busy && match (state.active_assistant_index) {
+                    .Some(ai) => ai == idx
+                    .None => false
+                }
                 let rendered = render_markdown_lines(item.text, wrap_w, state.use_color)
-                for line in rendered {
+                let line_count = rendered.len()
+                let li: u64 = 0
+                while (li < line_count) {
                     let row = "  "
-                    row.push(line)
+                    row.push(rendered[li])
+                    if (is_streaming && li + 1 == line_count) {
+                        if (state.use_color) {
+                            row.push(fg_accent())
+                            row.push("▍")
+                            push_ansi_reset(mut row)
+                        } else {
+                            row.push("▍")
+                        }
+                    }
                     rows.push(row)
+                    li += 1
                 }
                 rows.push("")
             }
@@ -1350,34 +1651,109 @@ fn build_transcript_rows(state: TuiState, content_width: u64) -> Vec<str> {
                 if (!state.show_thinking) {
                     let n = char_count(item.text)
                     let row = "  "
-                    row.push(fg_muted())
+                    if (state.use_color) { row.push(fg_muted()) }
                     row.push(truncate_chars("Thinking (${n} chars) — Ctrl+T to expand", wrap_w))
-                    push_ansi_reset(mut row)
+                    if (state.use_color) { push_ansi_reset(mut row) }
                     rows.push(row)
                     rows.push("")
                 } else {
                     let header = "  "
-                    header.push(fg_muted())
-                    header.push("Thinking (Ctrl+T to collapse):")
-                    push_ansi_reset(mut header)
+                    if (state.use_color) { header.push(fg_muted()) }
+                    header.push("│ Thinking (Ctrl+T to collapse)")
+                    if (state.use_color) { push_ansi_reset(mut header) }
                     rows.push(header)
-                    let wrapped = wrap_text(display_text(item.text), wrap_w)
+                    let body_w = if (wrap_w > 2) { wrap_w - 2 } else { 1 }
+                    let wrapped = wrap_text(display_text(item.text), body_w)
                     for line in wrapped {
                         let row = "  "
-                        row.push(fg_muted())
+                        if (state.use_color) { row.push(fg_muted()) }
+                        row.push("│ ")
                         row.push(line)
-                        push_ansi_reset(mut row)
+                        if (state.use_color) { push_ansi_reset(mut row) }
                         rows.push(row)
                     }
                     rows.push("")
                 }
             }
             .Tool => {
+                let is_active = state.busy && match (state.active_tool_index) {
+                    .Some(ti) => ti == idx
+                    .None => false
+                }
                 let row = "  "
-                row.push(fg_secondary())
-                row.push("· ")
-                row.push(truncate_chars(display_text(item.text), wrap_w))
-                push_ansi_reset(mut row)
+                if (item.tool_status is .Running && state.busy) {
+                    let glyph = if (state.animate) { spinner_frame(state.anim_frame) } else { "…" }
+                    let time_ms = if (is_active) { state.tool_elapsed_ms } else { 0 }
+                    let timer_str = if (time_ms > 0) { " · ${format_elapsed_ms(time_ms)}" } else { "" }
+                    let label_w = if (wrap_w > char_count(timer_str) + 2) {
+                        wrap_w - char_count(timer_str) - 2
+                    } else {
+                        1
+                    }
+                    let tool_label = truncate_chars(display_text(item.text), label_w)
+                    if (state.use_color) {
+                        row.push(fg_accent())
+                        row.push("${glyph} ")
+                        push_ansi_reset(mut row)
+                        row.push(fg_secondary())
+                        row.push(tool_label)
+                        if (!timer_str.is_empty()) {
+                            row.push(fg_muted())
+                            row.push(timer_str)
+                        }
+                        push_ansi_reset(mut row)
+                    } else {
+                        row.push("${glyph} ${tool_label}${timer_str}")
+                    }
+                } else if (item.tool_status is .Failed) {
+                    let timer_str = if (item.tool_duration_ms > 0) {
+                        " · ${format_elapsed_ms(item.tool_duration_ms)}"
+                    } else {
+                        ""
+                    }
+                    let label_w = if (wrap_w > char_count(timer_str) + 2) {
+                        wrap_w - char_count(timer_str) - 2
+                    } else {
+                        1
+                    }
+                    let tool_label = truncate_chars(display_text(item.text), label_w)
+                    if (state.use_color) {
+                        row.push(fg_danger())
+                        row.push("✗ ${tool_label}")
+                        if (!timer_str.is_empty()) {
+                            row.push(fg_muted())
+                            row.push(timer_str)
+                        }
+                        push_ansi_reset(mut row)
+                    } else {
+                        row.push("✗ ${tool_label}${timer_str}")
+                    }
+                } else {
+                    let timer_str = if (item.tool_duration_ms > 0) {
+                        " · ${format_elapsed_ms(item.tool_duration_ms)}"
+                    } else {
+                        ""
+                    }
+                    let label_w = if (wrap_w > char_count(timer_str) + 2) {
+                        wrap_w - char_count(timer_str) - 2
+                    } else {
+                        1
+                    }
+                    let tool_label = truncate_chars(display_text(item.text), label_w)
+                    if (state.use_color) {
+                        row.push(fg_success())
+                        row.push("✓ ")
+                        row.push(fg_secondary())
+                        row.push(tool_label)
+                        if (!timer_str.is_empty()) {
+                            row.push(fg_muted())
+                            row.push(timer_str)
+                        }
+                        push_ansi_reset(mut row)
+                    } else {
+                        row.push("✓ ${tool_label}${timer_str}")
+                    }
+                }
                 rows.push(row)
             }
             .Error => {
@@ -1385,14 +1761,14 @@ fn build_transcript_rows(state: TuiState, content_width: u64) -> Vec<str> {
                 let li: u64 = 0
                 for line in wrapped {
                     let row = "  "
-                    row.push(fg_danger())
+                    if (state.use_color) { row.push(fg_danger()) }
                     if (li == 0) {
                         row.push("! ")
                     } else {
                         row.push("  ")
                     }
                     row.push(line)
-                    push_ansi_reset(mut row)
+                    if (state.use_color) { push_ansi_reset(mut row) }
                     rows.push(row)
                     li += 1
                 }
@@ -1402,25 +1778,50 @@ fn build_transcript_rows(state: TuiState, content_width: u64) -> Vec<str> {
                 let wrapped = wrap_text(display_text(item.text), wrap_w)
                 for line in wrapped {
                     let row = "  "
-                    row.push(fg_muted())
+                    if (state.use_color) { row.push(fg_muted()) }
                     row.push(line)
-                    push_ansi_reset(mut row)
+                    if (state.use_color) { push_ansi_reset(mut row) }
                     rows.push(row)
                 }
                 rows.push("")
             }
         }
+        idx += 1
     }
 
-    if (state.busy && state.active_assistant_index is .None) {
-        let status = match (state.active_tool) {
-            .Some(tool) => "Running ${tool}…"
-            .None => "Thinking…"
+    if (state.busy && state.active_assistant_index is .None && state.active_tool is .None) {
+        let phase_label = if (state.active_thinking_index is .Some(_)) {
+            "Thinking…"
+        } else if (state.turn_elapsed_ms >= 2500) {
+            "Working…"
+        } else {
+            "Thinking…"
         }
+        let timer_str = if (state.turn_elapsed_ms > 0) {
+            " · ${format_elapsed_ms(state.turn_elapsed_ms)}"
+        } else {
+            ""
+        }
+        let glyph = if (state.animate) { spinner_frame(state.anim_frame) } else { "·" }
+        let label_w = if (wrap_w > char_count(timer_str) + 2) {
+            wrap_w - char_count(timer_str) - 2
+        } else {
+            1
+        }
+        let shown_label = truncate_chars(phase_label, label_w)
         let row = "  "
-        row.push(fg_warning())
-        row.push(truncate_chars(display_text(status), wrap_w))
-        push_ansi_reset(mut row)
+        if (state.use_color) {
+            row.push(fg_accent())
+            row.push("${glyph} ")
+            push_shimmer_text(mut row, shown_label, state.anim_frame, state.use_color, state.animate)
+            if (!timer_str.is_empty()) {
+                row.push(fg_muted())
+                row.push(timer_str)
+            }
+            push_ansi_reset(mut row)
+        } else {
+            row.push("${glyph} ${shown_label}${timer_str}")
+        }
         rows.push(row)
     }
 
@@ -1505,6 +1906,7 @@ fn render_slash_popup(
     cols: u64,
     max_rows: u64,
     use_color: bool,
+    surface: TermSurface,
 ) -> Vec<str> {
     let out: Vec<str> = []
     if (matches.is_empty() || max_rows == 0) {
@@ -1554,14 +1956,15 @@ fn render_slash_popup(
         let show_hint = popup_w >= tw + hw + 2
         let row = ""
         if (use_color) {
-            row.push(bg_surface())
-            row.push(fg_surface_text())
+            row.push(bg_surface_header_for(surface))
+            row.push(fg_surface_text_for(surface))
             row.push("  ")
             row.push("\x1b[1m")
             row.push(title)
             row.push("\x1b[22m")
             if (show_hint) {
                 push_spaces(mut row, popup_w - tw - hw)
+                row.push(fg_surface_muted_for(surface))
                 row.push(hint)
             } else if (popup_w > tw) {
                 push_spaces(mut row, popup_w - tw)
@@ -1598,33 +2001,40 @@ fn render_slash_popup(
 
         let row = ""
         if (use_color) {
-            row.push(bg_surface())
-            row.push("  ")
             if (is_sel) {
-                row.push("\x1b[7m\x1b[1m")
+                row.push(bg_selected_for(surface))
+                row.push("  ")
+                row.push(fg_accent())
                 row.push(prefix)
+                row.push(fg_surface_text_for(surface))
+                row.push("\x1b[1m")
                 row.push(lbl_trunc)
+                row.push("\x1b[22m")
                 push_spaces(mut row, pad_lbl)
                 if (hint_w > 0) {
+                    row.push(fg_surface_muted_for(surface))
                     row.push("  ")
                     row.push(hint_text)
                 }
                 push_spaces(mut row, tail_pad)
-                row.push("\x1b[22m\x1b[27m")
+                row.push("  ")
+                push_ansi_reset(mut row)
             } else {
-                row.push("\x1b[39m")
+                row.push(bg_surface_for(surface))
+                row.push("  ")
+                row.push(fg_surface_text_for(surface))
                 row.push(prefix)
                 row.push(lbl_trunc)
                 push_spaces(mut row, pad_lbl)
                 if (hint_w > 0) {
-                    row.push(fg_surface_text())
+                    row.push(fg_surface_muted_for(surface))
                     row.push("  ")
                     row.push(hint_text)
                 }
                 push_spaces(mut row, tail_pad)
+                row.push("  ")
+                push_ansi_reset(mut row)
             }
-            row.push("  ")
-            push_ansi_reset(mut row)
         } else {
             row.push("  ")
             row.push(prefix)
@@ -1654,7 +2064,25 @@ pub fn render_frame(state: TuiState) -> str {
     let out = "\x1b[?25l\x1b[H"
 
     // Row 1: header (compact Milo mark matching src/gateways/cli/components/milo-mark.tsx)
-    let dot_color = if (state.busy) { fg_warning() } else { fg_success() }
+    let pulse_step = (state.anim_frame / 4) % 4
+    let dot_glyph = if (!state.busy || !state.animate) {
+        "● "
+    } else if (pulse_step == 2) {
+        "◉ "
+    } else if (pulse_step == 3) {
+        "• "
+    } else {
+        "● "
+    }
+    let dot_color = if (!state.busy) {
+        fg_success()
+    } else if (!state.animate) {
+        fg_warning()
+    } else if (pulse_step == 0 || pulse_step == 2) {
+        fg_accent()
+    } else {
+        fg_warning()
+    }
     let mode_badge = if (!state.mode.is_empty() && state.mode != "ask") {
         let m_label = match (parse_permission_mode(state.mode)) {
             .Ok(pm) => permission_mode_label(pm)
@@ -1664,7 +2092,7 @@ pub fn render_frame(state: TuiState) -> str {
     } else {
         ""
     }
-    let header_left_plain = "● ▀▄ MILO${mode_badge}"
+    let header_left_plain = "${dot_glyph}▀▄ MILO${mode_badge}"
     let left_w = char_count(header_left_plain)
     let right_room = if (cols > left_w + 6) { cols - left_w - 6 } else { 0 }
     let right_text = if (right_room >= 4) { build_header_right(state, right_room) } else { "" }
@@ -1674,7 +2102,7 @@ pub fn render_frame(state: TuiState) -> str {
     out.push("  ")
     if (state.use_color) {
         out.push(dot_color)
-        out.push("● ")
+        out.push(dot_glyph)
         out.push(fg_logo_top())
         out.push("▀")
         out.push(fg_logo_bot())
@@ -1737,7 +2165,7 @@ pub fn render_frame(state: TuiState) -> str {
     let popup_rows: Vec<str> = if (slash_popup_open(state)) {
         let matches = slash_matches(state.input)
         let popup_cap = if (body_rows > 8) { 8 } else { body_rows }
-        render_slash_popup(matches, state.slash_index, cols, popup_cap, state.use_color)
+        render_slash_popup(matches, state.slash_index, cols, popup_cap, state.use_color, state.term_surface)
     } else {
         []
     }
@@ -1794,12 +2222,14 @@ pub fn render_frame(state: TuiState) -> str {
         r += 1
     }
 
-    // Composer box (padded mid-tone neutral surface matching src/gateways/cli/components/composer.tsx)
+    // Composer box (adaptive filled surface — light parchment / dark charcoal / neutral stone)
     let inner_w = if (cols > 4) { cols - 4 } else { cols }
+    let surf_bg = bg_surface_for(state.term_surface)
+    let surf_muted = fg_surface_muted_for(state.term_surface)
     if (use_padding_y) {
         out.push("\x1b[2K")
         if (state.use_color) {
-            out.push(bg_surface())
+            out.push(surf_bg)
             push_spaces(mut out, cols)
             push_ansi_reset(mut out)
         }
@@ -1812,13 +2242,13 @@ pub fn render_frame(state: TuiState) -> str {
         let prefix = if (line_idx == 0) { "› " } else { "  " }
         out.push("\x1b[2K")
         if (state.use_color) {
-            out.push(bg_surface())
+            out.push(surf_bg)
             out.push("  ")
             if (line_idx == 0) {
                 if (state.busy) {
-                    out.push("\x1b[39m\x1b[1m")
+                    out.push(surf_muted)
                 } else {
-                    out.push(fg_surface_text())
+                    out.push(fg_accent())
                     out.push("\x1b[1m")
                 }
                 out.push(prefix)
@@ -1836,7 +2266,7 @@ pub fn render_frame(state: TuiState) -> str {
             let placeholder = if (state.busy) { "Queue a message…" } else { "Type a message or @file…" }
             let p = truncate_chars(placeholder, text_w)
             if (state.use_color) {
-                out.push(fg_surface_text())
+                out.push(surf_muted)
             }
             out.push(p)
             drawn_w = char_count(p)
@@ -1863,7 +2293,7 @@ pub fn render_frame(state: TuiState) -> str {
     if (use_padding_y) {
         out.push("\x1b[2K")
         if (state.use_color) {
-            out.push(bg_surface())
+            out.push(surf_bg)
             push_spaces(mut out, cols)
             push_ansi_reset(mut out)
         }
@@ -1871,6 +2301,15 @@ pub fn render_frame(state: TuiState) -> str {
     }
 
     // Footer row (matching src/gateways/cli/footer.ts)
+    let (ctx_text, ctx_pct) = format_context_meter(state.context_tokens, state.context_budget)
+    let ctx_color = if (ctx_pct >= 90) {
+        fg_danger()
+    } else if (ctx_pct >= 70) {
+        fg_warning()
+    } else {
+        fg_muted()
+    }
+
     out.push("\x1b[2K")
     out.push("  ")
     if (!state.status_note.is_empty()) {
@@ -1878,13 +2317,31 @@ pub fn render_frame(state: TuiState) -> str {
         out.push(truncate_chars(state.status_note, content_w))
         if (state.use_color) { push_ansi_reset(mut out) }
     } else if (!scroll_label.is_empty()) {
+        let scroll_msg = "↓ ${scroll_label} · PageUp/PageDown"
         if (state.use_color) { out.push(fg_muted()) }
-        out.push(truncate_chars("${scroll_label} · PageUp/PageDown", content_w))
+        out.push(truncate_chars(scroll_msg, content_w))
         if (state.use_color) { push_ansi_reset(mut out) }
     } else if (state.busy) {
-        if (state.use_color) { out.push(fg_muted()) }
-        out.push(truncate_chars("Ctrl+C stop", content_w))
-        if (state.use_color) { push_ansi_reset(mut out) }
+        let left_busy = "Ctrl+C stop"
+        let left_bw = char_count(left_busy)
+        let ctx_w = char_count(ctx_text)
+        let show_ctx = ctx_w > 0 && content_w > left_bw + ctx_w + 2
+        if (state.use_color) {
+            out.push(fg_muted())
+            out.push(truncate_chars(left_busy, content_w))
+            if (show_ctx) {
+                push_spaces(mut out, content_w - left_bw - ctx_w)
+                out.push(ctx_color)
+                out.push(ctx_text)
+            }
+            push_ansi_reset(mut out)
+        } else {
+            out.push(truncate_chars(left_busy, content_w))
+            if (show_ctx) {
+                push_spaces(mut out, content_w - left_bw - ctx_w)
+                out.push(ctx_text)
+            }
+        }
     } else {
         let model_label = if (!state.model.is_empty()) {
             short_model_name(state.model)
@@ -1911,7 +2368,14 @@ pub fn render_frame(state: TuiState) -> str {
 
         let left_w_f = char_count(left_plain)
         let folder_w = char_count(folder_lbl)
-        let show_folder = folder_w > 0 && content_w > left_w_f + folder_w + 2
+        let ctx_w = char_count(ctx_text)
+
+        let show_ctx = ctx_w > 0 && content_w > left_w_f + ctx_w + 2
+        let right_sep: u64 = if (show_ctx && folder_w > 0) { 2 } else { 0 }
+        let show_folder = folder_w > 0 && content_w > left_w_f + (if (show_ctx) { ctx_w + right_sep } else { 0 }) + folder_w + 2
+        let right_total = (if (show_ctx) { ctx_w } else { 0 })
+            + (if (show_ctx && show_folder) { right_sep } else { 0 })
+            + (if (show_folder) { folder_w } else { 0 })
 
         if (state.use_color) {
             if (!state.model.is_empty()) {
@@ -1940,17 +2404,34 @@ pub fn render_frame(state: TuiState) -> str {
                 out.push(m_label)
                 push_ansi_reset(mut out)
             }
-            if (show_folder) {
-                push_spaces(mut out, content_w - left_w_f - folder_w)
-                out.push(fg_muted())
-                out.push(folder_lbl)
+            if (right_total > 0) {
+                push_spaces(mut out, content_w - left_w_f - right_total)
+                if (show_ctx) {
+                    out.push(ctx_color)
+                    out.push(ctx_text)
+                }
+                if (show_ctx && show_folder) {
+                    out.push("  ")
+                }
+                if (show_folder) {
+                    out.push(fg_muted())
+                    out.push(folder_lbl)
+                }
                 push_ansi_reset(mut out)
             }
         } else {
             out.push(truncate_chars(left_plain, content_w))
-            if (show_folder) {
-                push_spaces(mut out, content_w - left_w_f - folder_w)
-                out.push(folder_lbl)
+            if (right_total > 0) {
+                push_spaces(mut out, content_w - left_w_f - right_total)
+                if (show_ctx) {
+                    out.push(ctx_text)
+                }
+                if (show_ctx && show_folder) {
+                    out.push("  ")
+                }
+                if (show_folder) {
+                    out.push(folder_lbl)
+                }
             }
         }
     }
