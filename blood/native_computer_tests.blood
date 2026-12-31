@@ -497,6 +497,7 @@ test "validates element ref format and resolves bounds only for current valid ca
             focused: false,
             enabled: true,
             checked: false,
+            actions: [],
         },
         ComputerElement {
             ref_id: "c2",
@@ -511,6 +512,7 @@ test "validates element ref format and resolves bounds only for current valid ca
             focused: false,
             enabled: true,
             checked: false,
+            actions: [],
         },
         ComputerElement {
             ref_id: "c3",
@@ -525,6 +527,7 @@ test "validates element ref format and resolves bounds only for current valid ca
             focused: false,
             enabled: true,
             checked: false,
+            actions: [],
         },
     ]
     let bound = ComputerBoundState {
@@ -584,11 +587,11 @@ test "formats snapshot delta with accessibility element changes and focus shift"
         on_screen: true,
     }
     let prev_els: Vec<ComputerElement> = [
-        ComputerElement { ref_id: "c1", role: "entry", name: "Search", depth: 1, has_bounds: true, x: 10, y: 10, width: 200, height: 30, focused: true, enabled: true, checked: false },
+        ComputerElement { ref_id: "c1", role: "entry", name: "Search", depth: 1, has_bounds: true, x: 10, y: 10, width: 200, height: 30, focused: true, enabled: true, checked: false, actions: [] },
     ]
     let curr_els: Vec<ComputerElement> = [
-        ComputerElement { ref_id: "c1", role: "entry", name: "Search", depth: 1, has_bounds: true, x: 10, y: 10, width: 200, height: 30, focused: false, enabled: true, checked: false },
-        ComputerElement { ref_id: "c2", role: "push button", name: "Open", depth: 1, has_bounds: true, x: 220, y: 10, width: 80, height: 30, focused: true, enabled: true, checked: false },
+        ComputerElement { ref_id: "c1", role: "entry", name: "Search", depth: 1, has_bounds: true, x: 10, y: 10, width: 200, height: 30, focused: false, enabled: true, checked: false, actions: [] },
+        ComputerElement { ref_id: "c2", role: "push button", name: "Open", depth: 1, has_bounds: true, x: 220, y: 10, width: 80, height: 30, focused: true, enabled: true, checked: false, actions: [] },
     ]
     let prev = ComputerBoundState {
         window_id: "0xabc",
@@ -620,7 +623,7 @@ test "formats snapshot delta with accessibility element changes and focus shift"
 test "persists and reloads accessibility elements scoped to session" {
     provide { std.sys.MemFs } {
         let els: Vec<ComputerElement> = [
-            ComputerElement { ref_id: "c1", role: "push button", name: "Apply", depth: 1, has_bounds: true, x: 25, y: 35, width: 90, height: 32, focused: false, enabled: true, checked: false },
+            ComputerElement { ref_id: "c1", role: "push button", name: "Apply", depth: 1, has_bounds: true, x: 25, y: 35, width: 90, height: 32, focused: false, enabled: true, checked: false, actions: ["click", "press"] },
         ]
         let st = ComputerBoundState {
             window_id: "0x555",
@@ -648,6 +651,9 @@ test "persists and reloads accessibility elements scoped to session" {
         assert loaded.elements[0].x == 25
         assert loaded.elements[0].y == 35
         assert loaded.elements[0].has_bounds
+        assert loaded.elements[0].actions.len() == 2
+        assert loaded.elements[0].actions[0] == "click"
+        assert loaded.elements[0].actions[1] == "press"
     }
 }
 
@@ -693,6 +699,7 @@ test "rejects disabled element refs during resolution" {
             focused: false,
             enabled: false,
             checked: false,
+            actions: [],
         },
     ]
     let bound = ComputerBoundState {
@@ -730,11 +737,11 @@ test "counts duplicate element signatures as a multiset in snapshot deltas" {
         on_screen: true,
     }
     let one_btn: Vec<ComputerElement> = [
-        ComputerElement { ref_id: "c1", role: "push button", name: "OK", depth: 1, has_bounds: true, x: 10, y: 10, width: 80, height: 30, focused: false, enabled: true, checked: false },
+        ComputerElement { ref_id: "c1", role: "push button", name: "OK", depth: 1, has_bounds: true, x: 10, y: 10, width: 80, height: 30, focused: false, enabled: true, checked: false, actions: [] },
     ]
     let two_btns: Vec<ComputerElement> = [
-        ComputerElement { ref_id: "c1", role: "push button", name: "OK", depth: 1, has_bounds: true, x: 10, y: 10, width: 80, height: 30, focused: false, enabled: true, checked: false },
-        ComputerElement { ref_id: "c2", role: "push button", name: "OK", depth: 1, has_bounds: true, x: 100, y: 10, width: 80, height: 30, focused: false, enabled: true, checked: false },
+        ComputerElement { ref_id: "c1", role: "push button", name: "OK", depth: 1, has_bounds: true, x: 10, y: 10, width: 80, height: 30, focused: false, enabled: true, checked: false, actions: [] },
+        ComputerElement { ref_id: "c2", role: "push button", name: "OK", depth: 1, has_bounds: true, x: 100, y: 10, width: 80, height: 30, focused: false, enabled: true, checked: false, actions: [] },
     ]
     let prev_one = ComputerBoundState {
         window_id: "0xabc",
@@ -839,5 +846,235 @@ test "fails closed on missing pid, unmatched title, and ambiguous title in at-sp
         // Normalized exact title succeeds when whitespace/case differs unambiguously
         let .Ok(o5) = run_atspi_mock("10", "my   settings", "[{\"pid\":10,\"title\":\"Other\"},{\"pid\":10,\"title\":\"My Settings\"}]") else { assert false }
         assert o5.contains("\"name\": \"My Settings\"")
+    }
+}
+
+priv fn run_atspi_do_action_mock(
+    pid: str,
+    title: str,
+    nodes_json: str,
+    target_role: str,
+    target_name: str,
+    target_depth: str,
+    has_bounds: str,
+    tx: str,
+    ty: str,
+    tw: str,
+    th: str,
+    action_name: str,
+) -> Result<str, str> needs { std.sys.Process } {
+    let script = atspi_do_action_script()
+    let harness = "import json,sys,types\nscript=sys.argv[1]\npid=sys.argv[2]\ntitle=sys.argv[3]\nnodes=json.loads(sys.argv[4])\nargs=sys.argv[5:]\ncalls=[]\nclass Ext:\n def __init__(self,x,y,w,h): self.x=x; self.y=y; self.width=w; self.height=h\nclass Comp:\n def __init__(self,x,y,w,h): self._ext=Ext(x,y,w,h)\n def get_extents(self,ct): return self._ext\nclass Act:\n def __init__(self,names,ok=True,name_err=False): self._names=names; self._ok=ok; self._name_err=name_err\n def get_n_actions(self): return len(self._names)\n def get_action_name(self,i):\n  if self._name_err: raise RuntimeError('name read failed')\n  return self._names[i]\n def do_action(self,i):\n  calls.append(self._names[i])\n  return self._ok\nclass StateSet:\n def __init__(self,enabled=True,visible=True,focused=False): self._e=enabled; self._v=visible; self._f=focused\n def contains(self,s):\n  if s==0: return self._f\n  if s==1: return self._e\n  if s in (3,4): return self._v\n  return False\nclass Node:\n def __init__(self,pid,role,name,kids=None,enabled=True,visible=True,actions=None,action_ok=True,action_name_err=False,bounds=None,child_err=False):\n  self._pid=pid; self._role=role; self._name=name; self._kids=kids or []\n  self._st=StateSet(enabled=enabled,visible=visible)\n  self._act=Act(actions,action_ok,action_name_err) if actions is not None else None\n  self._comp=Comp(*bounds) if bounds is not None else None\n  self._child_err=child_err\n def get_process_id(self): return self._pid\n def get_role_name(self): return self._role\n def get_name(self): return self._name\n def get_state_set(self): return self._st\n def get_component_iface(self): return self._comp\n def get_action_iface(self): return self._act\n def get_child_count(self):\n  if self._child_err: raise RuntimeError('child boom')\n  return len(self._kids)\n def get_child_at_index(self,i): return self._kids[i]\ndef build(d):\n return Node(d.get('pid',10),d['role'],d.get('name',''),[build(k) for k in d.get('kids',[])],d.get('enabled',True),d.get('visible',True),d.get('actions'),d.get('action_ok',True),d.get('action_name_err',False),d.get('bounds'),d.get('child_err',False))\nwin=Node(int(pid) if pid.isdigit() else 0,'frame',title,[build(n) for n in nodes])\napp=Node(int(pid) if pid.isdigit() else 0,'application','app',[win])\ndesktop=Node(0,'desktop','desktop',[app])\nclass ST:\n FOCUSED=0; ENABLED=1; CHECKED=2; VISIBLE=3; SHOWING=4\nclass CT:\n SCREEN=0\natspi=types.SimpleNamespace(get_desktop=lambda _:desktop,StateType=ST,CoordType=CT)\ngi=types.ModuleType('gi')\ngi.require_version=lambda a,b:None\nrepo=types.ModuleType('gi.repository')\nrepo.Atspi=atspi\nsys.modules['gi']=gi\nsys.modules['gi.repository']=repo\nsys.argv=['atspi',pid,title]+args+['120','8']\nexec(compile(script,'atspi_do_action','exec'),{'__name__':'__main__'})\n"
+    let cmd = std.sys.command("python3")
+    cmd.args = ["-c", harness, script, pid.clone(), title.clone(), nodes_json.clone(), target_role.clone(), target_name.clone(), target_depth.clone(), has_bounds.clone(), tx.clone(), ty.clone(), tw.clone(), th.clone(), action_name.clone()]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err(std.text.from_utf8_lossy(output.stderr))
+        }
+        _ => {
+            return .Err("process failed to start")
+        }
+    }
+    .Ok(std.text.from_utf8_lossy(out.stdout))
+}
+
+priv fn run_atspi_menu_mock(
+    pid: str,
+    title: str,
+    tree_json: str,
+    popup_json: str,
+    menu_path_json: str,
+) -> Result<str, str> needs { std.sys.Process } {
+    let script = atspi_menu_script()
+    let harness = "import json,sys,types\nscript=sys.argv[1]\npid=sys.argv[2]\ntitle=sys.argv[3]\ntree=json.loads(sys.argv[4])\npopups=json.loads(sys.argv[5])\npath_json=sys.argv[6]\nclass Act:\n def __init__(self,names,ok=True): self._names=names; self._ok=ok\n def get_n_actions(self): return len(self._names)\n def get_action_name(self,i): return self._names[i]\n def do_action(self,i): return self._ok\nclass StateSet:\n def __init__(self,enabled=True,visible=True): self._e=enabled; self._v=visible\n def contains(self,s):\n  if s==1: return self._e\n  if s in (3,4): return self._v\n  return False\nclass Node:\n def __init__(self,pid,role,name,kids=None,enabled=True,visible=True,actions=None,action_ok=True,delay_polls=0):\n  self._pid=pid; self._role=role; self._name=name; self._kids=kids or []\n  self._st=StateSet(enabled=enabled,visible=visible)\n  self._act=Act(actions,action_ok) if actions is not None else None\n  self._delay=delay_polls; self._polls=0\n def get_process_id(self): return self._pid\n def get_role_name(self): return self._role\n def get_name(self): return self._name\n def get_state_set(self): return self._st\n def get_action_iface(self): return self._act\n def get_child_count(self):\n  if self._delay>0:\n   self._polls+=1\n   if self._polls<=self._delay: return 0\n  return len(self._kids)\n def get_child_at_index(self,i): return self._kids[i]\ndef build(d):\n return Node(d.get('pid',10),d['role'],d.get('name',''),[build(k) for k in d.get('kids',[])],d.get('enabled',True),d.get('visible',True),d.get('actions'),d.get('action_ok',True),d.get('delay_polls',0))\nwin=Node(10,'frame',title,[build(n) for n in tree])\napp_kids=[win]+[build(p) for p in popups]\napp=Node(10,'application','app',app_kids)\ndesktop=Node(0,'desktop','desktop',[app])\nclass ST:\n FOCUSED=0; ENABLED=1; CHECKED=2; VISIBLE=3; SHOWING=4\nclass CT:\n SCREEN=0\natspi=types.SimpleNamespace(get_desktop=lambda _:desktop,StateType=ST,CoordType=CT)\ngi=types.ModuleType('gi')\ngi.require_version=lambda a,b:None\nrepo=types.ModuleType('gi.repository')\nrepo.Atspi=atspi\nsys.modules['gi']=gi\nsys.modules['gi.repository']=repo\nsys.argv=['atspi',pid,title,path_json,'8']\nexec(compile(script,'atspi_menu','exec'),{'__name__':'__main__'})\n"
+    let cmd = std.sys.command("python3")
+    cmd.args = ["-c", harness, script, pid.clone(), title.clone(), tree_json.clone(), popup_json.clone(), menu_path_json.clone()]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err(std.text.from_utf8_lossy(output.stderr))
+        }
+        _ => {
+            return .Err("process failed to start")
+        }
+    }
+    .Ok(std.text.from_utf8_lossy(out.stdout))
+}
+
+test "parses AT-SPI actions into element tree and truncates long action names safely" {
+    let win = ComputerWindow {
+        window_id: "0xabc",
+        pid: 42,
+        app_name: "gtk-app",
+        title: "Editor",
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        on_screen: true,
+    }
+    let raw = "[{\"role\":\"push button\",\"name\":\"Run\",\"depth\":1,\"x\":10,\"y\":20,\"width\":80,\"height\":30,\"enabled\":true,\"actions\":[\"focus\",\"click\",\"ação-ação-ação-ação-ação-ação-ação\"]}]"
+    let .Ok(els) = parse_atspi_elements_json(raw, win, 10) else { assert false }
+    assert els.len() == 1
+    assert els[0].actions.len() == 3
+    assert els[0].actions[0] == "focus"
+    assert els[0].actions[1] == "click"
+    assert els[0].actions[2].ends_with("…")
+    assert els[0].actions[2].len() <= COMPUTER_ACTION_NAME_MAX_BYTES + 4
+
+    let formatted = format_computer_element_tree(els.view_of(), 1)
+    assert formatted.contains("actions=[focus, click, ")
+}
+
+test "validates computer_act menu_path segments and bounds" {
+    let c_ok = std.json.Cursor.new("{\"action\":\"menu\",\"menu_path\":[\" File \",\"Save As...\"]}")
+    let .Ok(segs) = parse_computer_menu_path(c_ok) else { assert false }
+    assert segs.len() == 2
+    assert segs[0] == "File"
+    assert segs[1] == "Save As..."
+
+    assert parse_computer_menu_path(std.json.Cursor.new("{\"action\":\"menu\"}")) is .Err(_)
+    assert parse_computer_menu_path(std.json.Cursor.new("{\"menu_path\":[]}")) is .Err(_)
+    assert parse_computer_menu_path(std.json.Cursor.new("{\"menu_path\":[\"   \"]}")) is .Err(_)
+    assert parse_computer_menu_path(std.json.Cursor.new("{\"menu_path\":\"File\"}")) is .Err(_)
+    assert parse_computer_menu_path(std.json.Cursor.new("{\"menu_path\":[123]}")) is .Err(_)
+
+    let too_deep = "{\"menu_path\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\",\"11\",\"12\",\"13\",\"14\",\"15\",\"16\",\"17\"]}"
+    assert parse_computer_menu_path(std.json.Cursor.new(too_deep)) is .Err(_)
+}
+
+test "parses AT-SPI action and menu result json and redacts password names" {
+    let .Ok(a_ok) = parse_atspi_action_result_json("{\"ok\":true,\"action\":\"click\",\"index\":0,\"role\":\"push button\",\"name\":\"Save\"}") else { assert false }
+    assert a_ok.contains("Invoked AT-SPI action \"click\" on push button \"Save\"")
+
+    let .Ok(pw_ok) = parse_atspi_action_result_json("{\"ok\":true,\"action\":\"activate\",\"index\":0,\"role\":\"password text\",\"name\":\"top-secret\"}") else { assert false }
+    assert pw_ok.contains("[redacted]")
+    assert !pw_ok.contains("top-secret")
+
+    assert parse_atspi_action_result_json("{\"ok\":false,\"error\":\"disabled\"}") is .Err(_)
+    assert parse_atspi_action_result_json("not-json") is .Err(_)
+
+    let .Ok(m_ok) = parse_atspi_menu_result_json("{\"ok\":true,\"invoked\":[\"File\",\"Save As...\"],\"action\":\"click\"}") else { assert false }
+    assert m_ok.contains("File > Save As...")
+    assert parse_atspi_menu_result_json("{\"ok\":true,\"invoked\":[],\"action\":\"click\"}") is .Err(_)
+}
+
+test "invokes AT-SPI DoAction and fails closed on missing, ambiguous, disabled, unsupported, and false return" {
+    provide { std.sys.SystemProcess } {
+        let nodes = "[{\"role\":\"push button\",\"name\":\"Save\",\"enabled\":true,\"actions\":[\"focus\",\"click\"],\"bounds\":[10,20,80,30]}]"
+        let .Ok(ok_default) = run_atspi_do_action_mock("10", "Editor", nodes, "push button", "Save", "1", "1", "10", "20", "80", "30", "") else { assert false }
+        assert ok_default.contains("\"action\": \"click\"")
+
+        let .Ok(ok_explicit) = run_atspi_do_action_mock("10", "Editor", nodes, "push button", "Save", "1", "1", "10", "20", "80", "30", "FOCUS") else { assert false }
+        assert ok_explicit.contains("\"action\": \"focus\"")
+
+        let .Err(e_unsup) = run_atspi_do_action_mock("10", "Editor", nodes, "push button", "Save", "1", "1", "10", "20", "80", "30", "expand") else { assert false }
+        assert e_unsup.contains("unsupported AT-SPI action")
+        assert e_unsup.contains("available: focus, click")
+
+        let .Err(e_missing) = run_atspi_do_action_mock("10", "Editor", nodes, "push button", "Delete", "1", "1", "10", "20", "80", "30", "") else { assert false }
+        assert e_missing.contains("element not found")
+
+        let dup_nodes = "[{\"role\":\"push button\",\"name\":\"OK\",\"enabled\":true,\"actions\":[\"click\"],\"bounds\":[10,20,80,30]},{\"role\":\"push button\",\"name\":\"OK\",\"enabled\":true,\"actions\":[\"click\"],\"bounds\":[10,20,80,30]}]"
+        let .Err(e_ambig) = run_atspi_do_action_mock("10", "Editor", dup_nodes, "push button", "OK", "1", "1", "10", "20", "80", "30", "") else { assert false }
+        assert e_ambig.contains("ambiguous live AT-SPI element match")
+
+        let dis_nodes = "[{\"role\":\"push button\",\"name\":\"Save\",\"enabled\":false,\"actions\":[\"click\"],\"bounds\":[10,20,80,30]}]"
+        let .Err(e_dis) = run_atspi_do_action_mock("10", "Editor", dis_nodes, "push button", "Save", "1", "1", "10", "20", "80", "30", "") else { assert false }
+        assert e_dis.contains("target element is disabled")
+
+        let no_act_nodes = "[{\"role\":\"label\",\"name\":\"Status\",\"enabled\":true,\"bounds\":[10,20,80,30]}]"
+        let .Err(e_noact) = run_atspi_do_action_mock("10", "Editor", no_act_nodes, "label", "Status", "1", "1", "10", "20", "80", "30", "") else { assert false }
+        assert e_noact.contains("does not expose any AT-SPI actions")
+
+        let false_nodes = "[{\"role\":\"push button\",\"name\":\"Save\",\"enabled\":true,\"actions\":[\"click\"],\"action_ok\":false,\"bounds\":[10,20,80,30]}]"
+        let .Err(e_false) = run_atspi_do_action_mock("10", "Editor", false_nodes, "push button", "Save", "1", "1", "10", "20", "80", "30", "") else { assert false }
+        assert e_false.contains("returned False")
+
+        let pw_nodes = "[{\"role\":\"password text\",\"name\":\"secret-value\",\"enabled\":true,\"actions\":[\"activate\"],\"bounds\":[10,20,80,30]}]"
+        let .Ok(pw_ok) = run_atspi_do_action_mock("10", "Editor", pw_nodes, "password text", "[redacted]", "1", "1", "10", "20", "80", "30", "") else { assert false }
+        assert pw_ok.contains("[redacted]")
+        assert !pw_ok.contains("secret-value")
+    }
+}
+
+test "navigates AT-SPI menus including sibling popups and fails closed on missing, ambiguous, disabled, or failed items" {
+    provide { std.sys.SystemProcess } {
+        let tree = "[{\"role\":\"menu bar\",\"name\":\"Main\",\"kids\":[{\"role\":\"menu\",\"name\":\"_File\",\"enabled\":true,\"actions\":[\"click\",\"open\"],\"kids\":[{\"role\":\"menu item\",\"name\":\"New\",\"enabled\":true,\"actions\":[\"click\"]}]},{\"role\":\"push button\",\"name\":\"Main Menu\",\"enabled\":true,\"actions\":[\"press\"]}]}]"
+        let popup = "[{\"role\":\"menu\",\"name\":\"File Popup\",\"kids\":[{\"role\":\"menu item\",\"name\":\"Save As...\",\"enabled\":true,\"actions\":[\"activate\"]},{\"role\":\"menu item\",\"name\":\"Disabled Item\",\"enabled\":false,\"actions\":[\"click\"]},{\"role\":\"menu item\",\"name\":\"Fail Item\",\"enabled\":true,\"actions\":[\"click\"],\"action_ok\":false}]}]"
+
+        let .Ok(m_sub) = run_atspi_menu_mock("10", "Editor", tree, popup, "[\"File\",\"Save As...\"]") else { assert false }
+        assert m_sub.contains("\"invoked\": [\"_File\", \"Save As...\"]")
+        assert m_sub.contains("\"action\": \"activate\"")
+
+        let .Ok(m_btn) = run_atspi_menu_mock("10", "Editor", tree, "[]", "[\"Main Menu\"]") else { assert false }
+        assert m_btn.contains("\"invoked\": [\"Main Menu\"]")
+
+        let .Err(e_missing) = run_atspi_menu_mock("10", "Editor", tree, popup, "[\"File\",\"Export\"]") else { assert false }
+        assert e_missing.contains("not found at step 2")
+        assert e_missing.contains("visible:")
+
+        let .Err(e_dis) = run_atspi_menu_mock("10", "Editor", tree, popup, "[\"File\",\"Disabled Item\"]") else { assert false }
+        assert e_dis.contains("is disabled at step 2")
+
+        let .Err(e_fail) = run_atspi_menu_mock("10", "Editor", tree, popup, "[\"File\",\"Fail Item\"]") else { assert false }
+        assert e_fail.contains("returned False")
+
+        let ambig_tree = "[{\"role\":\"menu bar\",\"name\":\"Main\",\"kids\":[{\"role\":\"menu\",\"name\":\"View\",\"enabled\":true,\"actions\":[\"open\"]},{\"role\":\"menu\",\"name\":\"View\",\"enabled\":true,\"actions\":[\"open\"]}]}]"
+        let .Err(e_ambig) = run_atspi_menu_mock("10", "Editor", ambig_tree, "[]", "[\"View\"]") else { assert false }
+        assert e_ambig.contains("ambiguous menu item")
+
+        // Lazy popup that is empty on initial polls appears on retry within deadline
+        let lazy_popup = "[{\"role\":\"menu\",\"name\":\"Lazy Popup\",\"delay_polls\":2,\"kids\":[{\"role\":\"menu item\",\"name\":\"Export\",\"enabled\":true,\"actions\":[\"click\"]}]}]"
+        let .Ok(m_lazy) = run_atspi_menu_mock("10", "Editor", tree, lazy_popup, "[\"File\",\"Export\"]") else { assert false }
+        assert m_lazy.contains("\"invoked\": [\"_File\", \"Export\"]")
+
+        // Another top-level frame window of the same PID is NEVER searched for menu commands
+        let other_frame = "[{\"role\":\"frame\",\"name\":\"Other Window\",\"kids\":[{\"role\":\"menu item\",\"name\":\"Delete\",\"enabled\":true,\"actions\":[\"click\"]}]}]"
+        let .Err(e_cross_win) = run_atspi_menu_mock("10", "Editor", tree, other_frame, "[\"File\",\"Delete\"]") else { assert false }
+        assert e_cross_win.contains("not found at step 2")
+
+        // Ambiguity across multiple popup menus fails closed
+        let two_popups = "[{\"role\":\"menu\",\"name\":\"P1\",\"kids\":[{\"role\":\"menu item\",\"name\":\"Save\",\"enabled\":true,\"actions\":[\"click\"]}]},{\"role\":\"menu\",\"name\":\"P2\",\"kids\":[{\"role\":\"menu item\",\"name\":\"Save\",\"enabled\":true,\"actions\":[\"click\"]}]}]"
+        let .Err(e_popup_ambig) = run_atspi_menu_mock("10", "Editor", tree, two_popups, "[\"File\",\"Save\"]") else { assert false }
+        assert e_popup_ambig.contains("ambiguous menu item")
+    }
+}
+
+test "fails closed on action name read error, incomplete traversal, invalid action_name, non-left clicks, and refused fallback" {
+    assert parse_computer_action_name(std.json.Cursor.new("{\"action\":\"click\",\"ref\":\"c1\"}")) is .Ok(.None)
+    let .Ok(.Some(an)) = parse_computer_action_name(std.json.Cursor.new("{\"action_name\":\"  toggle  \"}")) else { assert false }
+    assert an == "toggle"
+    assert parse_computer_action_name(std.json.Cursor.new("{\"action_name\":\"\"}")) is .Err(_)
+    assert parse_computer_action_name(std.json.Cursor.new("{\"action_name\":\"   \"}")) is .Err(_)
+    assert parse_computer_action_name(std.json.Cursor.new("{\"action_name\":null}")) is .Err(_)
+    assert parse_computer_action_name(std.json.Cursor.new("{\"action_name\":123}")) is .Err(_)
+    assert parse_computer_action_name(std.json.Cursor.new("{\"action_name\":true}")) is .Err(_)
+
+    assert should_try_implicit_atspi_do_action(.None, "left", 1)
+    assert !should_try_implicit_atspi_do_action(.None, "right", 1)
+    assert !should_try_implicit_atspi_do_action(.None, "middle", 1)
+    assert !should_try_implicit_atspi_do_action(.None, "left", 2)
+    assert should_try_implicit_atspi_do_action(.Some("click"), "right", 2)
+
+    assert can_fallback_from_atspi_outcome(.Unavailable("u"), false)
+    assert can_fallback_from_atspi_outcome(.NoActions("n"), false)
+    assert !can_fallback_from_atspi_outcome(.Unavailable("u"), true)
+    assert !can_fallback_from_atspi_outcome(.NoActions("n"), true)
+    // Even if an error message contains untrusted text claiming no actions, Refused never falls back
+    assert !can_fallback_from_atspi_outcome(.Refused("element does not expose any AT-SPI actions"), false)
+
+    provide { std.sys.SystemProcess } {
+        let err_name_nodes = "[{\"role\":\"push button\",\"name\":\"Save\",\"enabled\":true,\"actions\":[\"click\"],\"action_name_err\":true,\"bounds\":[10,20,80,30]}]"
+        let .Err(e_name) = run_atspi_do_action_mock("10", "Editor", err_name_nodes, "push button", "Save", "1", "1", "10", "20", "80", "30", "") else { assert false }
+        assert e_name.contains("failed to read action name")
+        assert !e_name.contains("action0")
+
+        let partial_nodes = "[{\"role\":\"push button\",\"name\":\"Save\",\"enabled\":true,\"actions\":[\"click\"],\"bounds\":[10,20,80,30]},{\"role\":\"panel\",\"name\":\"Broken\",\"child_err\":true}]"
+        let .Err(e_trunc) = run_atspi_do_action_mock("10", "Editor", partial_nodes, "push button", "Save", "1", "1", "10", "20", "80", "30", "") else { assert false }
+        assert e_trunc.contains("incomplete AT-SPI traversal")
     }
 }
