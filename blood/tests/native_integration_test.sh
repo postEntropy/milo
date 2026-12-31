@@ -3249,7 +3249,7 @@ try:
 
             st, raw = ios_req("POST", "/api/update-start", {"force": False}, ios_ua)
             us = json.loads(raw) if st == 200 else {}
-            check("iOS POST /api/update-start", st == 200 and bool(us.get("id")) and us.get("run", {}).get("phase") == "error", (st, raw[:200]))
+            check("iOS POST /api/update-start", st == 200 and bool(us.get("id")) and us.get("run", {}).get("phase") == "failed", (st, raw[:200]))
 
             st, raw = ios_req("POST", "/api/update-rollback", {}, ios_ua)
             ur = json.loads(raw) if st == 200 else {}

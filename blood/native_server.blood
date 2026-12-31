@@ -6886,13 +6886,14 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .PostIosUpdateStatus => {
-            let body = format_ios_update_overview_json(SERVER_VERSION, config.milo_home)
+            let root = upd_resolve_install_root(config.tools.root)
+            let body = upd_read_overview_json(SERVER_VERSION, root, config.milo_home, wall_now_ms())
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }
         .PostIosUpdateSummary => {
-            let mins = ios_load_update_check_interval(config.milo_home)
-            let body = "{\"version\":${std.json.encode(SERVER_VERSION)},\"commit\":null,\"branch\":null,\"active\":false,\"hasUpdate\":false,\"incoming\":0,\"canRollback\":false,\"checkIntervalMinutes\":${mins}}"
+            let root = upd_resolve_install_root(config.tools.root)
+            let body = upd_read_badge_summary_json(SERVER_VERSION, root, config.milo_home, wall_now_ms())
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }
@@ -7992,26 +7993,34 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .PostIosUpdateCheck => {
-            let env_root = std.sys.Env.var("MILO_INSTALL_ROOT")
-            let home_dir = std.sys.Env.var("HOME")
-            let root = match (resolve_update_install_root(env_root, home_dir, .None)) {
-                .Ok(r) => r
-                .Err(_) => config.milo_home.clone()
+            let root = upd_resolve_install_root(config.tools.root)
+            match (upd_check_for_updates(root, config.milo_home, wall_now_ms())) {
+                .Ok(res) => {
+                    let body = format_update_check_result_json(res)
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
             }
-            let body = format_ios_update_check_json(root, wall_now_ms())
-            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }
         .PostIosUpdatePreferences => {
             match (ios_parse_opt_u64_field(req.body, "checkIntervalMinutes")) {
                 .Ok(.Some(minutes)) => {
-                    match (ios_save_update_check_interval(config.milo_home, minutes)) {
-                        .Ok(_) => {
-                            let body = format_ios_update_preferences_json(SERVER_VERSION, config.milo_home, minutes)
-                            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
-                        }
-                        .Err(msg) => {
-                            let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                    if (!is_valid_update_check_interval(minutes)) {
+                        let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", upd_valid_intervals_message(), allow_origin))
+                    } else {
+                        match (ios_save_update_check_interval(config.milo_home, minutes)) {
+                            .Ok(_) => {
+                                let root = upd_resolve_install_root(config.tools.root)
+                                let summary = upd_read_badge_summary_json(SERVER_VERSION, root, config.milo_home, wall_now_ms())
+                                let body = "{\"checkIntervalMinutes\":${minutes},\"summary\":${summary}}"
+                                let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                            }
+                            .Err(msg) => {
+                                let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                            }
                         }
                     }
                 }
@@ -8025,12 +8034,20 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .PostIosUpdateStart => {
-            let body = format_ios_update_launch_json("update", wall_now_ms(), "Run `milo update` in a terminal to update the native daemon.")
+            let force = match (ios_parse_opt_bool_field(req.body, "force")) {
+                .Ok(.Some(f)) => f
+                _ => false
+            }
+            let root = upd_resolve_install_root(config.tools.root)
+            let snap = upd_perform_update(SERVER_VERSION, root, config.milo_home, force, wall_now_ms())
+            let body = format_update_launch_response_json(snap)
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }
         .PostIosUpdateRollback => {
-            let body = format_ios_update_launch_json("rollback", wall_now_ms(), "No rollback snapshot is available for the native daemon.")
+            let root = upd_resolve_install_root(config.tools.root)
+            let snap = upd_perform_rollback(root, config.milo_home, wall_now_ms())
+            let body = format_update_launch_response_json(snap)
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }

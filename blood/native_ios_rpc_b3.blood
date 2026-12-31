@@ -6,7 +6,7 @@ namespace milo_blood
 //   - Updates (4 endpoints)
 
 pub const IOS_MAX_SKILL_BYTES: u64 = 262144
-pub const IOS_DEFAULT_UPDATE_INTERVAL_MINUTES: u64 = 60
+pub const IOS_DEFAULT_UPDATE_INTERVAL_MINUTES: u64 = 15
 
 // --- Shared validation helpers ---
 
@@ -929,76 +929,4 @@ pub fn ios_save_update_check_interval(milo_home: str, minutes: u64) -> Result<()
         err => { return .Err("Failed to save update preferences: ${format_fs_error(err)}.") }
     }
     .Ok(())
-}
-
-pub fn format_ios_update_preferences_json(version: str, milo_home: str, minutes: u64) -> str {
-    let summary = "{\"version\":${std.json.encode(version)},\"commit\":null,\"branch\":null,\"active\":false,\"hasUpdate\":false,\"incoming\":0,\"canRollback\":false,\"checkIntervalMinutes\":${minutes}}"
-    "{\"checkIntervalMinutes\":${minutes},\"summary\":${summary}}"
-}
-
-pub fn format_ios_update_check_json(install_root: str, now_ms: u64) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let git_dir = "${mc_strip_trailing_slashes(install_root)}/.git"
-    let is_git = std.sys.Fs.exists(git_dir) catch {
-        std.sys.IoError { .. } => false
-    }
-    if (!is_git) {
-        return "{\"checkedAt\":${now_ms},\"branch\":null,\"currentCommit\":\"\",\"remoteCommit\":\"\",\"incoming\":0,\"upToDate\":true,\"diverged\":false,\"dirty\":false,\"detached\":false,\"commits\":[],\"canUpdate\":false,\"disabledReason\":\"Install root is not a git repository.\"}"
-    }
-    let branch_raw = match (run_git_readonly(install_root, ["rev-parse", "--abbrev-ref", "HEAD"])) {
-        .Ok(r) if r.exit_code == 0 => r.body.trim().clone()
-        _ => ""
-    }
-    let detached = branch_raw == "HEAD" || branch_raw.is_empty()
-    let branch_json = if (detached) { "null" } else { std.json.encode(branch_raw) }
-    let current = match (run_git_readonly(install_root, ["rev-parse", "--short", "HEAD"])) {
-        .Ok(r) if r.exit_code == 0 => r.body.trim().clone()
-        _ => ""
-    }
-    let dirty = match (run_git_readonly(install_root, ["status", "--porcelain"])) {
-        .Ok(r) if r.exit_code == 0 => !r.body.trim().is_empty()
-        _ => false
-    }
-    let remote = current.clone()
-    let incoming: u64 = 0
-    let diverged = false
-    let disabled_reason: Option<str> = .Some("Native runtime updates are managed from the terminal with `milo update`.")
-    let fetch_res = ios_run_git_write(install_root, ["fetch", "--quiet"])
-    if (fetch_res is .Ok(fr) && fr.exit_code == 0 && !detached) {
-        if (run_git_readonly(install_root, ["rev-parse", "--short", "@{u}"]) is .Ok(rr) && rr.exit_code == 0) {
-            remote = rr.body.trim().clone()
-        }
-        if (run_git_readonly(install_root, ["rev-list", "--count", "HEAD..@{u}"]) is .Ok(cr) && cr.exit_code == 0) {
-            incoming = try {
-                cr.body.trim().parse_u64()?
-            } catch {
-                std.Overflow { .. } => 0
-                std.Malformed { .. } => 0
-            }
-        }
-        if (run_git_readonly(install_root, ["rev-list", "--count", "@{u}..HEAD"]) is .Ok(ar) && ar.exit_code == 0) {
-            let ahead: u64 = try {
-                ar.body.trim().parse_u64()?
-            } catch {
-                std.Overflow { .. } => 0
-                std.Malformed { .. } => 0
-            }
-            diverged = ahead > 0 && incoming > 0
-        }
-    }
-    let up_to_date = incoming == 0 && !diverged
-    let dirty_s = if (dirty) { "true" } else { "false" }
-    let det_s = if (detached) { "true" } else { "false" }
-    let upd_s = if (up_to_date) { "true" } else { "false" }
-    let div_s = if (diverged) { "true" } else { "false" }
-    let reason_json = match (disabled_reason) {
-        .Some(r) => std.json.encode(r)
-        .None => "null"
-    }
-    "{\"checkedAt\":${now_ms},\"branch\":${branch_json},\"currentCommit\":${std.json.encode(current)},\"remoteCommit\":${std.json.encode(remote)},\"incoming\":${incoming},\"upToDate\":${upd_s},\"diverged\":${div_s},\"dirty\":${dirty_s},\"detached\":${det_s},\"commits\":[],\"canUpdate\":false,\"disabledReason\":${reason_json}}"
-}
-
-pub fn format_ios_update_launch_json(mode: str, now_ms: u64, error_msg: str) -> str {
-    let run_id = "${mode}-${now_ms}"
-    let run = "{\"id\":${std.json.encode(run_id)},\"mode\":${std.json.encode(mode)},\"phase\":\"error\",\"startedAt\":${now_ms},\"finishedAt\":${now_ms},\"durationMs\":0,\"percent\":0,\"currentStep\":null,\"label\":${std.json.encode(mode)},\"fromCommit\":null,\"toCommit\":null,\"branch\":null,\"incoming\":0,\"commits\":[],\"steps\":[],\"notes\":[],\"logs\":[],\"error\":${std.json.encode(error_msg)},\"logFile\":null,\"pid\":null,\"restartRequired\":false,\"serviceRestarted\":false,\"outcome\":\"error\",\"workerStale\":false}"
-    "{\"id\":${std.json.encode(run_id)},\"run\":${run}}"
 }

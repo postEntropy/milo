@@ -138,9 +138,6 @@ test "formats iOS crew, peek, models, skills, memory, palette, and update JSON" 
     assert mem_json.contains("\"hasMore\":false")
 
     assert format_ios_palette_json("", false) == "{\"palette\":\"peach\",\"sync\":false}"
-    let upd_json = format_ios_update_status_json("0.1.0")
-    assert upd_json.contains("\"active\":false")
-    assert upd_json.contains("\"incoming\":0")
 }
 
 test "parses iOS RPC body fields" {
@@ -220,12 +217,7 @@ test "preserves structured sibling entries when saving and removing auth secrets
     }
 }
 
-test "formats iOS update overview routines and task lists matching Swift decoders" {
-    let ov = format_ios_update_overview_json("1.2.3", "/opt/milo")
-    assert ov.contains("\"installed\":{\"version\":\"1.2.3\",\"installRoot\":\"/opt/milo\"")
-    assert ov.contains("\"service\":{\"kind\":\"manual\",\"installed\":false,\"running\":true,\"system\":false}")
-    assert ov.contains("\"canUpdate\":false")
-
+test "identifies empty routine and task list bodies" {
     assert is_ios_empty_routine_list_body("{}")
     assert is_ios_empty_routine_list_body("")
     assert !is_ios_empty_routine_list_body("{\"name\":\"Daily\"}")
@@ -850,16 +842,245 @@ test "batch 3 provider accounts, web token, computer status, browsers, profiles,
         let .Ok((jm, _)) = ios_job_status_json(home, "missing-job") else { assert false }
         assert jm == 404
 
-        // Update check (non-git dir), preferences, start, rollback
-        let uc = format_ios_update_check_json(home, 6000)
-        assert uc.contains("\"upToDate\":true")
+        // Update preferences persistence
         let .Ok(_) = ios_save_update_check_interval(home, 30) else { assert false }
         assert ios_load_update_check_interval(home) == 30
-        let up = format_ios_update_preferences_json("0.1.0", home, 30)
-        assert up.contains("\"checkIntervalMinutes\":30")
-        let us = format_ios_update_launch_json("update", 7000, "Run update in terminal.")
-        assert us.contains("\"phase\":\"error\"")
-        let ur = format_ios_update_launch_json("rollback", 8000, "No rollback snapshot.")
-        assert ur.contains("\"mode\":\"rollback\"")
+    }
+}
+
+test "parses systemd service state git metadata and commit lines for native updates" {
+    // systemctl is-active parsing
+    assert parse_systemctl_is_active_output(0, "active\n")
+    assert !parse_systemctl_is_active_output(3, "inactive\n")
+    assert !parse_systemctl_is_active_output(0, "activating\n")
+    assert !parse_systemctl_is_active_output(1, "")
+
+    let svc_active = UpdateServiceInfo {
+        kind: "systemd",
+        installed: true,
+        running: true,
+        system: false,
+        unit_name: "milo-blood.service",
+    }
+    assert format_update_service_info_json(svc_active) == "{\"kind\":\"systemd\",\"installed\":true,\"running\":true,\"system\":false}"
+
+    let svc_inactive = UpdateServiceInfo {
+        kind: "systemd",
+        installed: true,
+        running: false,
+        system: false,
+        unit_name: "milo.service",
+    }
+    assert format_update_service_info_json(svc_inactive) == "{\"kind\":\"systemd\",\"installed\":true,\"running\":false,\"system\":false}"
+
+    let svc_manual = UpdateServiceInfo {
+        kind: "manual",
+        installed: false,
+        running: true,
+        system: false,
+        unit_name: "",
+    }
+    assert format_update_service_info_json(svc_manual) == "{\"kind\":\"manual\",\"installed\":false,\"running\":true,\"system\":false}"
+
+    // git show head parsing
+    match (parse_git_head_lines("abc1234\nabc1234567890def\n2026-12-31T12:00:00Z\n")) {
+        .Some((s, f, d)) => {
+            assert s == "abc1234"
+            assert f == "abc1234567890def"
+            assert d == "2026-12-31T12:00:00Z"
+        }
+        .None => { assert false }
+    }
+    assert parse_git_head_lines("   \n") is .None
+
+    // git status --porcelain=v2 --branch parsing
+    let (b1, oid1, dirty1) = parse_git_status_branch("# branch.oid 0123456789abcdef\n# branch.head main\n")
+    assert b1 is .Some("main")
+    assert oid1 is .Some("0123456789abcdef")
+    assert !dirty1
+
+    let (b2, _, dirty2) = parse_git_status_branch("# branch.oid 0123456789abcdef\n# branch.head (detached)\n1 .M N... 100644 100644 100644 0 0 file.blood\n")
+    assert b2 is .Some("HEAD")
+    assert dirty2
+
+    // commit line parsing with optional conventional area prefix
+    let commits = parse_update_commit_list("a1b2c3d updates: add systemd detection\ne4f5g6h Plain commit message\n", 10)
+    assert commits.len() == 2
+    assert commits[0].hash == "a1b2c3d"
+    assert commits[0].area is .Some("updates")
+    assert commits[0].subject == "add systemd detection"
+    assert commits[1].hash == "e4f5g6h"
+    assert commits[1].area is .None
+    assert commits[1].subject == "Plain commit message"
+
+    // UTF-8-safe prefix and tail slicing (never splits 2-byte 'é')
+    assert upd_utf8_prefix("café!", 4) == "caf"
+    assert upd_utf8_prefix("café!", 5) == "café"
+    assert upd_utf8_tail("café!", 3) == "é!"
+    assert upd_utf8_tail("café!", 2) == "!"
+
+    // Check interval validation matches Node UPDATE_CHECK_INTERVAL_OPTIONS
+    assert is_valid_update_check_interval(0)
+    assert is_valid_update_check_interval(15)
+    assert is_valid_update_check_interval(30)
+    assert is_valid_update_check_interval(60)
+    assert is_valid_update_check_interval(360)
+    assert !is_valid_update_check_interval(5)
+    assert !is_valid_update_check_interval(120)
+    assert upd_valid_intervals_message().contains("0, 15, 30, 60, 360")
+
+    // Progress percentage calculation
+    let steps = upd_initial_steps("update")
+    assert upd_compute_percent("update", steps.view_of(), "succeeded") == 100
+    assert upd_compute_percent("update", steps.view_of(), "running") >= 2
+
+    // Service preference picks running unit even when earlier unit is installed-but-stopped
+    let candidates: [UpdateServiceInfo] = [svc_inactive, svc_active]
+    let picked = select_preferred_update_service(candidates)
+    assert picked.kind == "systemd"
+    assert picked.running
+    assert picked.unit_name == "milo-blood.service"
+    let empty_svcs: [UpdateServiceInfo] = []
+    let fallback_svc = select_preferred_update_service(empty_svcs)
+    assert fallback_svc.kind == "manual"
+    assert !fallback_svc.installed
+
+    // Safe rollback prevBinaryPath validation
+    assert upd_is_safe_prev_binary_path("/tmp/milo", "/tmp/milo/updates/releases/abc-1/milo-blood.prev")
+    assert !upd_is_safe_prev_binary_path("/tmp/milo", "/tmp/milo/updates/releases/../evil")
+    assert !upd_is_safe_prev_binary_path("/tmp/milo", "/etc/passwd")
+    assert !upd_is_safe_prev_binary_path("/tmp/milo", "/tmp/milo/updates/releases/")
+
+    // Stale worker detection prevents deadlocked active state
+    assert !upd_is_status_stale("running", .Some(1000), 2000, 60000)
+    assert upd_is_status_stale("running", .Some(1000), 70000, 60000)
+    assert upd_is_status_stale("restarting", .None, 70000, 60000)
+    assert !upd_is_status_stale("succeeded", .Some(1000), 999999, 60000)
+}
+
+test "persists update check cache and fails closed on non-git and missing rollback" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let home = "/tmp/milo-updates-test-memfs"
+        std.sys.Fs.make_dir_all(home)?
+
+        // Default interval matches Node (15 minutes)
+        assert ios_load_update_check_interval(home) == 15
+        assert ios_save_update_check_interval(home, 60) is .Ok(_)
+        assert ios_load_update_check_interval(home) == 60
+
+        // Non-git dir fails closed on install info, check, update, and rollback
+        let non_git = detect_install_version("0.2.0", home)
+        assert !non_git.is_git_repo
+        assert non_git.commit is .None
+        assert non_git.branch is .None
+
+        let non_git_check = upd_check_for_updates(home, home, 1000)
+        match (non_git_check) {
+            .Ok(r) => {
+                assert !r.can_update
+                assert r.up_to_date
+                assert r.disabled_reason is .Some(_)
+            }
+            .Err(_) => { assert false }
+        }
+
+        let failed_upd = upd_perform_update("0.2.0", home, home, false, 2000)
+        assert failed_upd.phase == "failed"
+        assert failed_upd.mode == "update"
+        assert failed_upd.error is .Some(_)
+        let upd_json = format_update_launch_response_json(failed_upd)
+        assert upd_json.contains("\"phase\":\"failed\"")
+
+        let failed_rb = upd_perform_rollback(home, home, 3000)
+        assert failed_rb.phase == "failed"
+        assert failed_rb.mode == "rollback"
+        match (failed_rb.error) {
+            .Some(msg) => { assert msg.contains("No previous Milo release") }
+            .None => { assert false }
+        }
+
+        // Overview JSON on non-git dir includes real interval & MiloApi.swift keys
+        let ov_json = upd_read_overview_json("0.2.0", home, home, 4000)
+        assert ov_json.contains("\"version\":\"0.2.0\"")
+        assert ov_json.contains("\"isGitRepo\":false")
+        assert ov_json.contains("\"canUpdate\":false")
+        assert ov_json.contains("\"canRollback\":false")
+        assert ov_json.contains("\"checkIntervalMinutes\":60")
+        assert ov_json.contains("\"service\":{")
+
+        // Missing prevBinaryPath invalidates rollback release
+        let missing_rel = UpdateReleaseSummary {
+            from_commit: "aaa1111",
+            to_commit: "bbb2222",
+            from_branch: .Some("main"),
+            to_branch: .Some("main"),
+            release: "bbb2222-1000",
+            prev_binary_path: "${home}/does-not-exist.bin",
+            binary_path: "${home}/milo-blood",
+        }
+        assert upd_save_rollback_release(home, missing_rel) is .Ok(_)
+        assert upd_load_rollback_release(home) is .None
+    }
+}
+
+test "detects real git repo commit branch dirty state and cached update summary" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let tmp = "/tmp/milo-updates-git-test"
+        let _ = upd_run_cmd("/bin/sh", ["-c", "rm -rf \"$$1\"", "rm-test-repo", tmp.clone()], .None, 5000)
+
+        let repo = "${tmp}/repo"
+        let milo_home = "${tmp}/home"
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.Fs.make_dir_all(milo_home)?
+
+        let init_script = "set -eu; cd \"$$1\"; git init -b main >/dev/null; git config user.email t@example.com; git config user.name Tester; echo hello > README.md; git add README.md; git commit -m 'init: seed repo' >/dev/null"
+        match (upd_run_cmd("/bin/sh", ["-c", init_script, "init-test-repo", repo.clone()], .None, 10000)) {
+            .Ok((0, _, _)) => {}
+            _ => { assert false }
+        }
+
+        let clean = detect_install_version("0.3.0", repo)
+        assert clean.is_git_repo
+        assert clean.branch is .Some("main")
+        assert clean.dirty is .Some(false)
+        let cur_commit = match (clean.commit) {
+            .Some(c) => c
+            .None => { assert false; "" }
+        }
+        assert !cur_commit.is_empty()
+        assert clean.full_commit is .Some(_)
+        assert clean.commit_date is .Some(_)
+
+        // Save check cache matching current commit -> badge summary reports hasUpdate: true, incoming: 2
+        let cache = UpdateCheckResult {
+            checked_at: 5000,
+            branch: .Some("main"),
+            current_commit: cur_commit.clone(),
+            remote_commit: "deadbee",
+            incoming: 2,
+            up_to_date: false,
+            diverged: false,
+            dirty: false,
+            detached: false,
+            commits: parse_update_commit_list("deadbee fix: first\ncafebab feat: second\n", 10),
+            can_update: true,
+            disabled_reason: .None,
+        }
+        assert upd_save_check_cache(milo_home, cache) is .Ok(_)
+        let summary = upd_read_badge_summary_json("0.3.0", repo, milo_home, 6000)
+        assert summary.contains("\"hasUpdate\":true")
+        assert summary.contains("\"incoming\":2")
+        assert summary.contains("\"branch\":\"main\"")
+        assert summary.contains("\"commit\":\"${cur_commit}\"")
+
+        // Dirty tree disables update in overview
+        std.sys.Fs.write("${repo}/README.md", std.bytes.of_str("modified\n"))?
+        let dirty = detect_install_version("0.3.0", repo)
+        assert dirty.dirty is .Some(true)
+        let ov_dirty = upd_read_overview_json("0.3.0", repo, milo_home, 7000)
+        assert ov_dirty.contains("\"canUpdate\":false")
+        assert ov_dirty.contains("uncommitted changes")
+
+        let _ = upd_run_cmd("/bin/sh", ["-c", "rm -rf \"$$1\"", "cleanup-test-repo", tmp], .None, 5000)
     }
 }
