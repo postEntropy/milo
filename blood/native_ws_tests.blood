@@ -395,3 +395,111 @@ test "replays persisted attachments and groups multi-round tool calls in ready a
     assert legacy_ready.contains("\"role\":\"assistant\",\"parts\":[{\"kind\":\"text\",\"text\":\"Hello!\"}]")
     assert !legacy_ready.contains("\"attachments\"")
 }
+
+test "truncates oversized tool previews on utf-8 boundaries and caps single ready chunks" {
+    let cfg = test_openai_config("http://127.0.0.1:1234/v1", .None)
+    let big_utf8 = ""
+    let ri: u64 = 0
+    while (ri < 1600) {
+        big_utf8.push("café — 日本語 ")
+        ri += 1
+    }
+    assert big_utf8.len() > WS_TOOL_PREVIEW_MAX_BYTES
+
+    let sess = NativeSession {
+        id: "calm-otter-8",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [
+            user_message("run tool"),
+            assistant_message("running", [
+                ToolCall { id: "big-1", name: "list_dir", raw_args: big_utf8.clone() },
+            ]),
+            tool_message([
+                ToolResult { id: "big-1", name: "list_dir", content: big_utf8.clone(), is_error: false },
+            ]),
+        ],
+        extra_json_fields: Map.new<str, str>(),
+    }
+
+    let encoded = ws_encode_wire_messages(sess.messages.view_of())
+    assert encoded.len() == 2
+    assert encoded[1].contains("… (truncated)")
+    assert encoded[1].len() < WS_READY_MAX_BYTES
+
+    // Every emitted chunk must stay valid UTF-8.
+    let chunks = ws_ready_chunks(sess, cfg, WS_READY_MAX_BYTES)
+    assert chunks.len() == 1
+    assert chunks[0].len() <= WS_READY_MAX_BYTES
+    let decoded = std.text.from_utf8_slice(std.bytes.of_str(chunks[0]).view_of()) catch {
+        _ => { assert false; return }
+    }
+    assert decoded.contains("… (truncated)")
+
+    // When a single grouped message still exceeds max_bytes with previews, chunks drop input/result previews.
+    let tight_chunks = ws_ready_chunks(sess, cfg, 1024)
+    assert tight_chunks.len() == 2
+    assert tight_chunks[1].len() <= 1024
+    assert !tight_chunks[1].contains("\"input\":")
+    assert !tight_chunks[1].contains("\"result\":")
+    assert tight_chunks[1].contains("\"callId\":\"big-1\"")
+}
+
+test "deduplicates repeated attachment ids across folded assistant rounds" {
+    let dup = WsFrameAttachment {
+        id: "shot-dup.png",
+        name: "shot-dup.png",
+        mime_type: "image/png",
+        size: 100,
+        image: true,
+    }
+    let other = WsFrameAttachment {
+        id: "shot-other.png",
+        name: "shot-other.png",
+        mime_type: "image/png",
+        size: 200,
+        image: true,
+    }
+    let r1 = assistant_message("round 1", [])
+    r1.attachments.push(dup.clone())
+    r1.attachments.push(other)
+    let r2 = assistant_message("round 2", [])
+    r2.attachments.push(WsFrameAttachment {
+        id: "shot-dup.png",
+        name: "shot-dup-copy.png",
+        mime_type: "image/png",
+        size: 999,
+        image: true,
+    })
+
+    let encoded = ws_encode_wire_messages([r1, r2])
+    assert encoded.len() == 1
+    assert encoded[0].contains("\"attachments\":[{\"id\":\"shot-dup.png\",\"name\":\"shot-dup.png\",\"mimeType\":\"image/png\",\"size\":100,\"image\":true},{\"id\":\"shot-other.png\",\"name\":\"shot-other.png\",\"mimeType\":\"image/png\",\"size\":200,\"image\":true}]")
+    assert !encoded[0].contains("shot-dup-copy.png")
+}
+
+test "marks unmatched tool calls as unknown and preserves orphan tool results" {
+    let msgs = [
+        assistant_message("starting", [
+            ToolCall { id: "missing-res", name: "list_dir", raw_args: "{\"path\":\".\"}" },
+        ]),
+        assistant_message("continuing", []),
+        tool_message([
+            ToolResult { id: "orphan-res", name: "read_file", content: "orphan body", is_error: false },
+            ToolResult { id: "missing-res", name: "list_dir", content: "late body", is_error: false },
+        ]),
+    ]
+
+    let encoded = ws_encode_wire_messages(msgs)
+    assert encoded.len() == 1
+    // Unmatched call is NOT falsely marked failed.
+    assert encoded[0].contains("\"callId\":\"missing-res\"")
+    assert encoded[0].contains("\"state\":\"unknown\"")
+    assert !encoded[0].contains("\"state\":\"failed\"")
+    // Orphan and out-of-order tool results are emitted instead of dropped silently.
+    assert encoded[0].contains("\"callId\":\"orphan-res\"")
+    assert encoded[0].contains("\"result\":\"orphan body\"")
+    assert encoded[0].contains("\"result\":\"late body\"")
+}

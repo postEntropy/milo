@@ -819,7 +819,34 @@ pub fn ws_permission_result_json(perm_id: str, allowed: bool) -> str {
     "{\"type\":\"permission-result\",\"id\":${std.json.encode(perm_id)},\"allowed\":${if (allowed) { "true" } else { "false" }}}"
 }
 
-fn ws_find_tool_result_after(messages: [ChatMessage], assistant_idx: u64, call_id: str) -> Option<ToolResult> {
+const WS_TOOL_PREVIEW_MAX_BYTES: u64 = 16384
+const WS_TOOL_TRUNCATED_SUFFIX: str = "… (truncated)"
+
+struct WsMatchedToolResult {
+    result: ToolResult
+    msg_idx: u64
+    res_idx: u64
+}
+
+fn ws_tool_result_key(msg_idx: u64, res_idx: u64) -> str {
+    "${msg_idx}:${res_idx}"
+}
+
+fn ws_truncate_tool_preview(text: str, max_bytes: u64) -> str {
+    if (max_bytes == 0 || text.is_empty()) {
+        return ""
+    }
+    if (text.len() <= max_bytes) {
+        return text.clone()
+    }
+    if (max_bytes <= WS_TOOL_TRUNCATED_SUFFIX.len()) {
+        return ws_truncate_utf8_bytes(text, max_bytes)
+    }
+    let head = ws_truncate_utf8_bytes(text, max_bytes - WS_TOOL_TRUNCATED_SUFFIX.len())
+    "${head}${WS_TOOL_TRUNCATED_SUFFIX}"
+}
+
+fn ws_find_tool_result_after(messages: [ChatMessage], assistant_idx: u64, call_id: str) -> Option<WsMatchedToolResult> {
     let j = assistant_idx + 1
     while (j < messages.len()) {
         let m = messages[j]
@@ -830,11 +857,15 @@ fn ws_find_tool_result_after(messages: [ChatMessage], assistant_idx: u64, call_i
         while (k < m.tool_results.len()) {
             let tr = m.tool_results[k]
             if (tr.id == call_id) {
-                return .Some(ToolResult {
-                    id: tr.id.clone(),
-                    name: tr.name.clone(),
-                    content: tr.content.clone(),
-                    is_error: tr.is_error,
+                return .Some(WsMatchedToolResult {
+                    result: ToolResult {
+                        id: tr.id.clone(),
+                        name: tr.name.clone(),
+                        content: tr.content.clone(),
+                        is_error: tr.is_error,
+                    },
+                    msg_idx: j,
+                    res_idx: k,
                 })
             }
             k += 1
@@ -844,21 +875,23 @@ fn ws_find_tool_result_after(messages: [ChatMessage], assistant_idx: u64, call_i
     .None
 }
 
-fn ws_tool_part_json(call: ToolCall, result: Option<ToolResult>) -> str {
+fn ws_tool_part_json(call: ToolCall, result: Option<ToolResult>, tool_preview_max: u64) -> str {
     let summary = summarize_permission_request(call.name, call.raw_args)
     let state = match (result) {
         .Some(tr) => if (tr.is_error) { "failed" } else { "done" }
-        .None => "failed"
+        .None => "unknown"
     }
     let out = "{\"kind\":\"tool\",\"tool\":{\"name\":${std.json.encode(call.name)},\"text\":${std.json.encode(summary)},\"state\":${std.json.encode(state)}"
     if (!call.id.is_empty()) {
         out.push(",\"callId\":${std.json.encode(call.id)}")
     }
-    if (!call.raw_args.is_empty()) {
-        out.push(",\"input\":${std.json.encode(call.raw_args)}")
+    if (tool_preview_max > 0 && !call.raw_args.is_empty()) {
+        let input_preview = ws_truncate_tool_preview(call.raw_args, tool_preview_max)
+        out.push(",\"input\":${std.json.encode(input_preview)}")
     }
-    if (result is .Some(tr) && !tr.content.is_empty()) {
-        out.push(",\"result\":${std.json.encode(tr.content)}")
+    if (tool_preview_max > 0 && result is .Some(tr) && !tr.content.is_empty()) {
+        let result_preview = ws_truncate_tool_preview(tr.content, tool_preview_max)
+        out.push(",\"result\":${std.json.encode(result_preview)}")
     }
     out.push("}}")
     out
@@ -868,8 +901,10 @@ fn ws_flush_assistant_wire(
     mut out: Vec<str>,
     mut parts: Vec<str>,
     mut attachments: Vec<WsFrameAttachment>,
+    mut att_ids: Set<str>,
 ) {
     if (parts.len() == 0 && attachments.len() == 0) {
+        att_ids = Set.new<str>()
         return
     }
     let msg_json = "{\"role\":\"assistant\",\"parts\":["
@@ -889,17 +924,20 @@ fn ws_flush_assistant_wire(
     out.push(msg_json)
     parts = []
     attachments = []
+    att_ids = Set.new<str>()
 }
 
-fn ws_encode_wire_messages(messages: [ChatMessage]) -> Vec<str> {
+fn ws_encode_wire_messages_with_limit(messages: [ChatMessage], tool_preview_max: u64) -> Vec<str> {
     let out: Vec<str> = []
     let asst_parts: Vec<str> = []
     let asst_attachments: Vec<WsFrameAttachment> = []
+    let asst_att_ids = Set.new<str>()
+    let consumed_tool_keys = Set.new<str>()
     let i: u64 = 0
     while (i < messages.len()) {
         let msg = messages[i]
         if (msg.role == "user") {
-            ws_flush_assistant_wire(mut out, mut asst_parts, mut asst_attachments)
+            ws_flush_assistant_wire(mut out, mut asst_parts, mut asst_attachments, mut asst_att_ids)
             if (!msg.content.is_empty() || msg.attachments.len() > 0) {
                 let user_json = "{\"role\":\"user\",\"parts\":["
                 if (!msg.content.is_empty()) {
@@ -919,31 +957,63 @@ fn ws_encode_wire_messages(messages: [ChatMessage]) -> Vec<str> {
             let ci: u64 = 0
             while (ci < msg.tool_calls.len()) {
                 let tc = msg.tool_calls[ci]
-                let tr = ws_find_tool_result_after(messages, i, tc.id)
-                asst_parts.push(ws_tool_part_json(tc, tr))
+                let matched = ws_find_tool_result_after(messages, i, tc.id)
+                let tr_opt: Option<ToolResult> = match (matched) {
+                    .Some(m) => {
+                        consumed_tool_keys.insert(ws_tool_result_key(m.msg_idx, m.res_idx))
+                        .Some(m.result)
+                    }
+                    .None => .None
+                }
+                asst_parts.push(ws_tool_part_json(tc, tr_opt, tool_preview_max))
                 ci += 1
             }
             let ai: u64 = 0
             while (ai < msg.attachments.len()) {
                 let att = msg.attachments[ai]
-                asst_attachments.push(WsFrameAttachment {
-                    id: att.id.clone(),
-                    name: att.name.clone(),
-                    mime_type: att.mime_type.clone(),
-                    size: att.size,
-                    image: att.image,
-                })
+                if (!asst_att_ids.contains(att.id)) {
+                    asst_att_ids.insert(att.id.clone())
+                    asst_attachments.push(WsFrameAttachment {
+                        id: att.id.clone(),
+                        name: att.name.clone(),
+                        mime_type: att.mime_type.clone(),
+                        size: att.size,
+                        image: att.image,
+                    })
+                }
                 ai += 1
             }
         } else if (msg.role == "tool") {
-            // Tool results are folded into the preceding assistant tool calls.
+            let k: u64 = 0
+            while (k < msg.tool_results.len()) {
+                if (!consumed_tool_keys.contains(ws_tool_result_key(i, k))) {
+                    let tr = msg.tool_results[k]
+                    let orphan_call = ToolCall {
+                        id: tr.id.clone(),
+                        name: tr.name.clone(),
+                        raw_args: "",
+                    }
+                    let orphan_res = ToolResult {
+                        id: tr.id.clone(),
+                        name: tr.name.clone(),
+                        content: tr.content.clone(),
+                        is_error: tr.is_error,
+                    }
+                    asst_parts.push(ws_tool_part_json(orphan_call, .Some(orphan_res), tool_preview_max))
+                }
+                k += 1
+            }
         } else {
-            ws_flush_assistant_wire(mut out, mut asst_parts, mut asst_attachments)
+            ws_flush_assistant_wire(mut out, mut asst_parts, mut asst_attachments, mut asst_att_ids)
         }
         i += 1
     }
-    ws_flush_assistant_wire(mut out, mut asst_parts, mut asst_attachments)
+    ws_flush_assistant_wire(mut out, mut asst_parts, mut asst_attachments, mut asst_att_ids)
     out
+}
+
+fn ws_encode_wire_messages(messages: [ChatMessage]) -> Vec<str> {
+    ws_encode_wire_messages_with_limit(messages, WS_TOOL_PREVIEW_MAX_BYTES)
 }
 
 fn ws_wire_messages_json(messages: [ChatMessage]) -> str {
@@ -988,7 +1058,8 @@ pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: 
     if (full.len() <= max_bytes) {
         return [full]
     }
-    let encoded_msgs = ws_encode_wire_messages(session.messages.view_of())
+    let encoded_msgs = ws_encode_wire_messages_with_limit(session.messages.view_of(), WS_TOOL_PREVIEW_MAX_BYTES)
+    let compact_msgs: Option<Vec<str>> = .None
     let prefix = "${ws_ready_prefix_json(session.id, config)},\"continues\":true,\"messages\":["
     let history_prefix = "{\"type\":\"history\",\"messages\":["
     let out: Vec<str> = []
@@ -998,11 +1069,19 @@ pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: 
         let frame = if (is_first) { prefix.clone() } else { history_prefix.clone() }
         let chunk_count: u64 = 0
         while (idx < encoded_msgs.len()) {
-            let item = encoded_msgs[idx]
+            let item = encoded_msgs[idx].clone()
             let sep_len: u64 = if (chunk_count > 0) { 1 } else { 0 }
             let projected = frame.len() + sep_len + item.len() + 2
             if (chunk_count > 0 && projected > max_bytes) {
                 break
+            }
+            if (chunk_count == 0 && projected > max_bytes) {
+                if (compact_msgs is .None) {
+                    compact_msgs = .Some(ws_encode_wire_messages_with_limit(session.messages.view_of(), 0))
+                }
+                if (compact_msgs is .Some(cm) && idx < cm.len()) {
+                    item = cm[idx].clone()
+                }
             }
             if (chunk_count > 0) {
                 frame.push(",")

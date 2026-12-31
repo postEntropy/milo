@@ -358,6 +358,8 @@ fn decode_args_raw(args_cursor: std.json.Cursor) -> Result<str, str> {
     }
 }
 
+const MAX_MESSAGE_ATTACHMENTS: u64 = 64
+
 fn decode_message_attachments(msg_cursor: std.json.Cursor) -> Result<Vec<WsFrameAttachment>, str> {
     let out: Vec<WsFrameAttachment> = []
     let att_opt = msg_cursor.opt_field("attachments") catch {
@@ -390,6 +392,9 @@ fn decode_message_attachments(msg_cursor: std.json.Cursor) -> Result<Vec<WsFrame
         let item = match (next) {
             .Some(c) => c
             .None => { break }
+        }
+        if (out.len() >= MAX_MESSAGE_ATTACHMENTS) {
+            return .Err("Message exceeds maximum attachment count (${MAX_MESSAGE_ATTACHMENTS}).")
         }
         let item_kind = item.kind() catch {
             std.json.Bad { .. } => {

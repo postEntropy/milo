@@ -449,4 +449,16 @@ test "round-trips message attachments and loads legacy messages without attachme
     // Malformed attachments field fails loudly instead of being swallowed.
     assert decode_session_json("{\"id\":\"calm-badger-5\",\"createdAt\":1,\"updatedAt\":1,\"version\":1,\"messages\":[{\"role\":\"assistant\",\"content\":[],\"attachments\":\"bad\"}]}") is .Err(_)
     assert decode_session_json("{\"id\":\"calm-badger-6\",\"createdAt\":1,\"updatedAt\":1,\"version\":1,\"messages\":[{\"role\":\"assistant\",\"content\":[],\"attachments\":[{\"name\":\"no-id\"}]}]}") is .Err(_)
+
+    // Exceeding the maximum attachment count per message fails loudly.
+    let too_many = ""
+    let ai: u64 = 0
+    while (ai < MAX_MESSAGE_ATTACHMENTS + 1) {
+        if (ai > 0) {
+            too_many.push(",")
+        }
+        too_many.push("{\"id\":\"att-${ai}.png\"}")
+        ai += 1
+    }
+    assert decode_session_json("{\"id\":\"calm-badger-7\",\"createdAt\":1,\"updatedAt\":1,\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Hi\",\"attachments\":[${too_many}]}]}") is .Err(_)
 }
