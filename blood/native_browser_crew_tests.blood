@@ -356,6 +356,9 @@ test "validates browser refs and action arguments honestly" {
         let dom_res = exec_browser_act("http://127.0.0.1:9222", BrowserActArgs { action: "click", target_id: "", url: "", ref_id: "e1", value: "" })
         assert dom_res.is_error
         assert dom_res.content.contains("CDP WebSocket")
+        assert dom_res.content.contains("Only argument syntax")
+        assert live_browser_html("https://example.com", "abc") is .Err(_)
+        assert live_browser_html("http://127.0.0.1:9222", "../bad") is .Err(_)
     }
 }
 
@@ -482,10 +485,10 @@ test "enforces strict 16 KiB total cap including header, URL, and truncation suf
     assert out_many.contains("truncated")
 }
 
-test "refuses unsafe target HTML fetches in production helper" {
+test "refuses non-loopback and non-HTTP CDP endpoints for DOM reads" {
     provide { std.sys.SystemProcess } {
-        assert fetch_safe_target_html("http://example.com/") is .Err(_)
-        assert fetch_safe_target_html("http://192.168.1.10/") is .Err(_)
-        assert fetch_safe_target_html("file:///etc/passwd") is .Err(_)
+        assert live_browser_html("http://example.com/", "abc") is .Err(_)
+        assert live_browser_html("http://192.168.1.10/", "abc") is .Err(_)
+        assert live_browser_html("file:///etc/passwd", "abc") is .Err(_)
     }
 }

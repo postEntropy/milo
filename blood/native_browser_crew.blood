@@ -129,7 +129,7 @@ priv fn browser_crew_tool_specs(
         specs.push(NativeToolSpec {
             kind: .BrowserSnapshot,
             name: "browser_snapshot",
-            description: "Inspect a browser target's title, URL, and target ID via CDP. Content is marked untrusted.",
+            description: "Inspect the live page DOM via CDP. Element refs are local to this snapshot. Content is marked untrusted.",
             parameters_json: "{\"type\":\"object\",\"properties\":{\"target_id\":{\"type\":\"string\",\"description\":\"Optional CDP target ID (defaults to the first page target).\"}},\"additionalProperties\":false}",
         })
     }
@@ -137,7 +137,7 @@ priv fn browser_crew_tool_specs(
         specs.push(NativeToolSpec {
             kind: .BrowserAct,
             name: "browser_act",
-            description: "Perform a tab action via CDP (activate, close, navigate) or validate a DOM element action (click, type, press, hover, select, scroll) using refs from browser_snapshot.",
+            description: "Perform a tab action via CDP (activate, close, navigate) or check DOM argument syntax only. DOM input is unavailable.",
             parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"activate\",\"close\",\"navigate\",\"click\",\"type\",\"press\",\"hover\",\"select\",\"scroll\"],\"description\":\"Action to execute.\"},\"target_id\":{\"type\":\"string\",\"description\":\"CDP target ID (for activate, close, or navigate).\"},\"url\":{\"type\":\"string\",\"description\":\"Destination URL (required for navigate).\"},\"ref\":{\"type\":\"string\",\"description\":\"Interactive element ref (e.g. e1) from browser_snapshot.\"},\"value\":{\"type\":\"string\",\"description\":\"Text value (for type/select) or key name (for press).\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
         })
     }
@@ -1560,22 +1560,43 @@ fn resolve_cdp_target(cdp_base: str, target_id: str) -> Result<CdpTarget, str> n
     .Ok(targets[0].clone())
 }
 
-fn fetch_safe_target_html(target_url: str) -> Result<str, str> needs { std.sys.Process } {
-    let clean_url = validate_fetch_url(target_url)?
-    let cfg = "url = \"${escape_curl_config_value(clean_url)}\"\nrequest = \"GET\"\nheader = \"Accept: text/html,application/xhtml+xml\"\n"
-    let raw = wt_run_curl_config(cfg, BROWSER_CDP_MAX_BYTES, BROWSER_CDP_TIMEOUT_SEC)?
-    let (http_status, ct, body) = wt_split_http_headers_and_body(raw)
-    if (http_status < 200 || http_status >= 300) {
-        return .Err("HTTP ${http_status}")
+// Use the selected loopback target, never a second HTTP request to the page.
+// DOM.getOuterHTML reads the rendered document without running page scripts.
+priv fn browser_dom_reader() -> str {
+    """
+    const [endpoint, limit] = process.argv.slice(1)
+    const fail = () => process.exit(1)
+    const ws = new WebSocket(endpoint)
+    ws.onerror = fail
+    ws.onclose = fail
+    const send = (id, method, params) => ws.send(JSON.stringify({id, method, params}))
+    ws.onopen = () => send(1, 'DOM.getDocument', {depth: 0})
+    ws.onmessage = ({data}) => {
+      const {id, result, error} = JSON.parse(data)
+      if (error) fail()
+      if (id === 1) send(2, 'DOM.getOuterHTML', {nodeId: result.root.nodeId})
+      if (id === 2) {
+        const html = result.outerHTML
+        if (!html || Buffer.byteLength(html) > Number(limit)) fail()
+        process.stdout.write(html, () => process.exit(0))
+      }
     }
-    let ct_lower = wt_url_ascii_lower(ct)
-    if (!ct_lower.is_empty() && !ct_lower.contains("html")) {
-        return .Err("Non-HTML content type: ${ct}")
+    """
+}
+
+priv fn live_browser_html(cdp_base: str, target_id: str) -> Result<str, str> needs { std.sys.Process } {
+    let base = validate_cdp_loopback_url(cdp_base)?
+    let id = validate_cdp_target_id(target_id)?
+    let endpoint = "ws://${base[7..base.len()]}/devtools/page/${cdp_percent_encode(id)}"
+    let cmd = std.sys.command("node")
+    cmd.args = ["-e", browser_dom_reader(), endpoint, "${BROWSER_CDP_MAX_BYTES}"]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = BROWSER_CDP_TIMEOUT_SEC * 1000000000
+    let out = std.sys.Process.run(cmd) catch {
+        _ => { return .Err("Live DOM unavailable. Check the CDP connection and Node.js 22+ runtime.") }
     }
-    if (body.trim().is_empty()) {
-        return .Err("Empty HTML body")
-    }
-    .Ok(body)
+    .Ok(std.text.from_utf8_lossy(out.stdout))
 }
 
 pub fn exec_browser_snapshot(cdp_base: str, target_id: str) -> ToolExecutionResult needs { std.sys.Process } {
@@ -1583,12 +1604,12 @@ pub fn exec_browser_snapshot(cdp_base: str, target_id: str) -> ToolExecutionResu
         .Ok(target) => target
         .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
     }
-    match (fetch_safe_target_html(t.url)) {
+    match (live_browser_html(cdp_base, t.id)) {
         .Ok(html) => {
             let snap = parse_browser_dom_snapshot(html)
             ToolExecutionResult { content: format_browser_dom_snapshot(t, snap), is_error: false }
         }
-        .Err(_) => ToolExecutionResult { content: format_browser_snapshot(t), is_error: false }
+        .Err(msg) => ToolExecutionResult { content: "${format_browser_snapshot(t)}\n${msg} Target metadata only.", is_error: false }
     }
 }
 
@@ -1655,37 +1676,9 @@ pub fn exec_browser_act(cdp_base: str, args: BrowserActArgs) -> ToolExecutionRes
             is_error: false,
         }
     } else {
-        let ref_trimmed = args.ref_id.trim()
-        let ref_note = if (ref_trimmed.is_empty()) { "" } else { " on ref ${ref_trimmed}" }
-        if (!ref_trimmed.is_empty()) {
-            match (resolve_cdp_target(base, target_id)) {
-                .Ok(t) => {
-                    match (fetch_safe_target_html(t.url)) {
-                        .Ok(html) => {
-                            let snap = parse_browser_dom_snapshot(html)
-                            match (resolve_browser_dom_ref(snap, ref_trimmed)) {
-                                .Ok(el) => {
-                                    if (el.disabled) {
-                                        return ToolExecutionResult {
-                                            content: "Element ref \"${el.ref_id}\" (${el.role} \"${el.name}\") is disabled and cannot receive \"${act}\".",
-                                            is_error: true,
-                                        }
-                                    }
-                                    ref_note = " on ref ${el.ref_id} (${el.role} \"${el.name}\")"
-                                }
-                                .Err(err) => {
-                                    return ToolExecutionResult { content: err, is_error: true }
-                                }
-                            }
-                        }
-                        .Err(_) => {}
-                    }
-                }
-                .Err(_) => {}
-            }
-        }
+        // Positional refs cannot safely be resolved against a later DOM.
         ToolExecutionResult {
-            content: "DOM action \"${act}\"${ref_note} is validated, but live DOM input dispatch requires a CDP WebSocket session or connected Browser Bridge extension.",
+            content: "DOM action ${act} was not executed. Only argument syntax was checked. Snapshot refs cannot be reused without a persistent CDP WebSocket session.",
             is_error: true,
         }
     }
