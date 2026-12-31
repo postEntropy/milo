@@ -661,3 +661,381 @@ pub fn exec_panel_tool(milo_home: str, root: str, raw_args: str) -> ToolExecutio
         is_error: false,
     }
 }
+
+// --- Live job agent tools (`job_status`, `job_wait`, `job_kill`, `job_input`) ---
+
+pub struct JobWaitArgs {
+    ids: Vec<str>
+    mode: JobWaitMode
+    timeout_ms: u64
+}
+
+pub struct JobInputArgs {
+    id: str
+    input: str
+    append_newline: bool
+    wait_ms: u64
+}
+
+pub fn job_status_tool_spec() -> NativeToolSpec {
+    NativeToolSpec {
+        kind: .JobStatus,
+        name: "job_status",
+        description: "How a background job is doing: its state, exit code, and output tail. Omit id to list running and recent jobs for this Session. Use job_wait when waiting for a job to finish.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"A job id, e.g. job_1. Omit to list every running or recent job for this Session.\"}},\"additionalProperties\":false}",
+    }
+}
+
+pub fn job_wait_tool_spec() -> NativeToolSpec {
+    NativeToolSpec {
+        kind: .JobWait,
+        name: "job_wait",
+        description: "Wait for one or more background jobs belonging to this Session to finish and return their state, exit code, and output tail.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"A single job id to wait on, e.g. job_1.\"},\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Job ids to wait on. Omit both id and ids to wait on all running jobs of this Session.\"},\"mode\":{\"type\":\"string\",\"enum\":[\"all\",\"any\"],\"description\":\"Wait until all target jobs finish (default) or any one finishes.\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":86400000,\"description\":\"Maximum time to wait in milliseconds (default 30000).\"}},\"additionalProperties\":false}",
+    }
+}
+
+pub fn job_kill_tool_spec() -> NativeToolSpec {
+    NativeToolSpec {
+        kind: .JobKill,
+        name: "job_kill",
+        description: "Stop a running background job belonging to this Session. Requires user confirmation.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"The job id to stop, e.g. job_1.\"}},\"required\":[\"id\"],\"additionalProperties\":false}",
+    }
+}
+
+pub fn job_input_tool_spec() -> NativeToolSpec {
+    NativeToolSpec {
+        kind: .JobInput,
+        name: "job_input",
+        description: "Send input to a running background job's stdin pipe, wait briefly for its response, and return the updated output.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"The running job id, e.g. job_1.\"},\"input\":{\"type\":\"string\",\"description\":\"Text to send to the job's stdin pipe.\"},\"appendNewline\":{\"type\":\"boolean\",\"description\":\"Append a newline (\\n) after input (default true).\"},\"waitMs\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"How long in ms to wait for output or exit after sending input (default 3000).\"}},\"required\":[\"id\",\"input\"],\"additionalProperties\":false}",
+    }
+}
+
+pub fn live_job_tool_specs(
+    allow_job_status: bool,
+    allow_job_wait: bool,
+    allow_job_kill: bool,
+    allow_job_input: bool,
+) -> Vec<NativeToolSpec> {
+    let specs: Vec<NativeToolSpec> = []
+    if (allow_job_status) {
+        specs.push(job_status_tool_spec())
+    }
+    if (allow_job_wait) {
+        specs.push(job_wait_tool_spec())
+    }
+    if (allow_job_kill) {
+        specs.push(job_kill_tool_spec())
+    }
+    if (allow_job_input) {
+        specs.push(job_input_tool_spec())
+    }
+    specs
+}
+
+fn require_job_session(session_id: str) -> Result<str, str> {
+    let scope = session_id.trim()
+    if (scope.is_empty()) {
+        return .Err("A valid Session is required to access jobs.")
+    }
+    .Ok(scope.clone())
+}
+
+fn push_unique_job_id(mut ids: Vec<str>, raw_id: str) -> Result<(), str> {
+    let tid = raw_id.trim()
+    if (tid.is_empty()) {
+        return .Err("Job id cannot be empty.")
+    }
+    let i: u64 = 0
+    while (i < ids.len()) {
+        if (ids[i] == tid) {
+            return .Ok(())
+        }
+        i += 1
+    }
+    ids.push(tid.clone())
+    .Ok(())
+}
+
+pub fn parse_job_status_args(session_id: str, raw_args: str) -> Result<str, str> {
+    let _ = require_job_session(session_id)?
+    let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
+    check_tool_object_args(args_text)?
+    let cur = std.json.Cursor.new(args_text)
+    let id_opt = cur.opt_str("id") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"id\" argument: expected a string.") }
+    }
+    match (id_opt) {
+        .Some(v) => .Ok(v.trim().clone())
+        .None => .Ok("")
+    }
+}
+
+pub fn parse_job_wait_args(session_id: str, raw_args: str) -> Result<JobWaitArgs, str> {
+    let _ = require_job_session(session_id)?
+    let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
+    check_tool_object_args(args_text)?
+    let cur = std.json.Cursor.new(args_text)
+    let ids: Vec<str> = []
+
+    let single_opt = cur.opt_str("id") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"id\" argument: expected a string.") }
+    }
+    if (single_opt is .Some(single_id)) {
+        push_unique_job_id(mut ids, single_id)?
+    }
+
+    let arr_opt = cur.opt_field("ids") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"ids\" argument.") }
+    }
+    if (arr_opt is .Some(raw_arr_cur)) {
+        let arr_cur = raw_arr_cur.clone()
+        let is_arr = match (arr_cur.kind() catch {
+            std.json.Bad { .. } => { return .Err("Invalid \"ids\" argument: expected an array of strings.") }
+        }) {
+            .Array => true
+            _ => false
+        }
+        if (!is_arr) {
+            return .Err("Invalid \"ids\" argument: expected an array of strings.")
+        }
+        loop {
+            let elem = arr_cur.next_elem() catch {
+                std.json.Bad { .. } => { return .Err("Invalid \"ids\" argument: expected an array of strings.") }
+            }
+            let item = match (elem) {
+                .Some(v) => v
+                .None => { break }
+            }
+            let entry = item.as_str() catch {
+                std.json.Bad { .. } => { return .Err("Invalid \"ids\" argument: each entry must be a string.") }
+            }
+            push_unique_job_id(mut ids, entry)?
+        }
+    }
+
+    let mode_opt = cur.opt_str("mode") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"mode\" argument: expected a string. Valid values: all, any.") }
+    }
+    let mode: JobWaitMode = match (mode_opt) {
+        .Some(raw_mode) => parse_job_wait_mode(raw_mode)?
+        .None => .All
+    }
+
+    let timeout_opt = cur.opt_u64("timeout_ms") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"timeout_ms\" argument: expected a non-negative integer.") }
+    }
+    let timeout_ms = match (timeout_opt) {
+        .Some(ms) => {
+            if (ms > JOBS_MAX_WAIT_TIMEOUT_MS) {
+                return .Err("Invalid \"timeout_ms\" argument: must be at most ${JOBS_MAX_WAIT_TIMEOUT_MS}.")
+            }
+            ms
+        }
+        .None => JOBS_DEFAULT_WAIT_TIMEOUT_MS
+    }
+
+    .Ok(JobWaitArgs { ids, mode, timeout_ms })
+}
+
+pub fn parse_job_kill_args(session_id: str, raw_args: str) -> Result<str, str> {
+    let _ = require_job_session(session_id)?
+    let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
+    check_tool_object_args(args_text)?
+    let cur = std.json.Cursor.new(args_text)
+    let id_opt = cur.opt_str("id") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"id\" argument: expected a string.") }
+    }
+    match (id_opt) {
+        .Some(v) if !v.trim().is_empty() => .Ok(v.trim().clone())
+        _ => .Err("Missing required \"id\" argument.")
+    }
+}
+
+pub fn parse_job_input_args(session_id: str, raw_args: str) -> Result<JobInputArgs, str> {
+    let _ = require_job_session(session_id)?
+    let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
+    check_tool_object_args(args_text)?
+    let cur = std.json.Cursor.new(args_text)
+    let id_opt = cur.opt_str("id") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"id\" argument: expected a string.") }
+    }
+    let id = match (id_opt) {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone()
+        _ => { return .Err("Missing required \"id\" argument.") }
+    }
+    let input_opt = cur.opt_str("input") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"input\" argument: expected a string.") }
+    }
+    let input = match (input_opt) {
+        .Some(v) => v
+        .None => { return .Err("Missing required \"input\" argument.") }
+    }
+    let append_opt = cur.opt_bool("appendNewline") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"appendNewline\" argument: expected a boolean.") }
+    }
+    let append_newline = append_opt ?? true
+    let wait_opt = cur.opt_u64("waitMs") catch {
+        std.json.Bad { .. } => { return .Err("Invalid \"waitMs\" argument: expected a non-negative integer.") }
+    }
+    let wait_ms = match (wait_opt) {
+        .Some(ms) => {
+            if (ms > JOBS_MAX_INPUT_WAIT_MS) {
+                return .Err("Invalid \"waitMs\" argument: must be at most ${JOBS_MAX_INPUT_WAIT_MS}.")
+            }
+            ms
+        }
+        .None => JOBS_DEFAULT_INPUT_WAIT_MS
+    }
+    .Ok(JobInputArgs { id, input, append_newline, wait_ms })
+}
+
+pub fn exec_job_status_tool(
+    mut mgr: LiveJobManager,
+    session_id: str,
+    raw_args: str,
+    now_ms: u64,
+) -> ToolExecutionResult needs { std.sys.Process } {
+    let target = match (parse_job_status_args(session_id, raw_args)) {
+        .Ok(id) => id
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    if (!target.is_empty()) {
+        return match (live_job_status(mut mgr, target, session_id, now_ms)) {
+            .Ok(snap) => ToolExecutionResult { content: format_live_job_summary(snap, 40), is_error: false }
+            .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+        }
+    }
+    let all = live_job_list(mut mgr, session_id, now_ms)
+    if (all.len() == 0) {
+        return ToolExecutionResult { content: "No background jobs.", is_error: false }
+    }
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while (i < all.len()) {
+        parts.push(format_live_job_summary(all[i], 8))
+        i += 1
+    }
+    ToolExecutionResult { content: std.text.join(parts, "\n\n"), is_error: false }
+}
+
+pub fn exec_job_wait_tool(
+    mut mgr: LiveJobManager,
+    session_id: str,
+    raw_args: str,
+) -> ToolExecutionResult needs { std.sys.Process, std.sys.Clock } {
+    let args = match (parse_job_wait_args(session_id, raw_args)) {
+        .Ok(a) => a
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let outcome = match (live_job_wait(mut mgr, args.ids.view_of(), session_id, args.mode, args.timeout_ms)) {
+        .Ok(o) => o
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    if (outcome.settled.len() == 0 && outcome.running.len() == 0) {
+        return ToolExecutionResult { content: "No running background jobs to wait for.", is_error: false }
+    }
+    let sections: Vec<str> = []
+    let i: u64 = 0
+    while (i < outcome.settled.len()) {
+        sections.push(format_live_job_summary(outcome.settled[i], 40))
+        i += 1
+    }
+    if (outcome.running.len() > 0) {
+        let heading = if (outcome.timed_out) { "Timed out while still running:" } else { "Still running:" }
+        sections.push(heading)
+        let j: u64 = 0
+        while (j < outcome.running.len()) {
+            sections.push(format_live_job_summary(outcome.running[j], 8))
+            j += 1
+        }
+    }
+    ToolExecutionResult { content: std.text.join(sections, "\n\n"), is_error: false }
+}
+
+pub fn exec_job_kill_tool(
+    mut mgr: LiveJobManager,
+    session_id: str,
+    raw_args: str,
+    now_ms: u64,
+) -> ToolExecutionResult needs { std.sys.Process } {
+    let target = match (parse_job_kill_args(session_id, raw_args)) {
+        .Ok(id) => id
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    match (live_job_kill(mut mgr, target, session_id, now_ms)) {
+        .Ok(snap) => ToolExecutionResult { content: "Stopped job ${snap.id}.", is_error: false }
+        .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+    }
+}
+
+pub fn exec_job_input_tool(
+    mut mgr: LiveJobManager,
+    session_id: str,
+    raw_args: str,
+    now_ms: u64,
+) -> ToolExecutionResult needs { std.sys.Process, std.sys.Clock } {
+    let args = match (parse_job_input_args(session_id, raw_args)) {
+        .Ok(a) => a
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    match (live_job_input(mut mgr, args.id, session_id, args.input, args.append_newline, false, args.wait_ms, now_ms)) {
+        .Ok(snap) => ToolExecutionResult { content: format_live_job_summary(snap, 40), is_error: false }
+        .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+    }
+}
+
+pub fn exec_unwired_live_job_tool(session_id: str, name: str, raw_args: str) -> ToolExecutionResult {
+    let err: Option<str> = if (name == "job_status") {
+        match (parse_job_status_args(session_id, raw_args)) { .Ok(_) => .None, .Err(m) => .Some(m) }
+    } else if (name == "job_wait") {
+        match (parse_job_wait_args(session_id, raw_args)) { .Ok(_) => .None, .Err(m) => .Some(m) }
+    } else if (name == "job_kill") {
+        match (parse_job_kill_args(session_id, raw_args)) { .Ok(_) => .None, .Err(m) => .Some(m) }
+    } else if (name == "job_input") {
+        match (parse_job_input_args(session_id, raw_args)) { .Ok(_) => .None, .Err(m) => .Some(m) }
+    } else {
+        .Some("Unknown job tool \"${name}\".")
+    }
+    match (err) {
+        .Some(msg) => ToolExecutionResult { content: msg, is_error: true }
+        .None => ToolExecutionResult {
+            content: "This turn has no live job manager wired for \"${name}\".",
+            is_error: true,
+        }
+    }
+}
+
+pub fn execute_live_job_tool(
+    mut mgr: LiveJobManager,
+    cfg: NativeToolConfig,
+    name: str,
+    raw_args: str,
+    now_ms: u64,
+) -> ToolExecutionResult needs { std.sys.Process, std.sys.Clock } {
+    if (name == "job_status") {
+        if (!cfg.allow_job_status) {
+            return ToolExecutionResult { content: "Tool \"job_status\" is not authorized.", is_error: true }
+        }
+        exec_job_status_tool(mut mgr, cfg.session_id, raw_args, now_ms)
+    } else if (name == "job_wait") {
+        if (!cfg.allow_job_wait) {
+            return ToolExecutionResult { content: "Tool \"job_wait\" is not authorized.", is_error: true }
+        }
+        exec_job_wait_tool(mut mgr, cfg.session_id, raw_args)
+    } else if (name == "job_kill") {
+        if (!cfg.allow_job_kill) {
+            return ToolExecutionResult { content: "Tool \"job_kill\" is not authorized.", is_error: true }
+        }
+        exec_job_kill_tool(mut mgr, cfg.session_id, raw_args, now_ms)
+    } else if (name == "job_input") {
+        if (!cfg.allow_job_input) {
+            return ToolExecutionResult { content: "Tool \"job_input\" is not authorized.", is_error: true }
+        }
+        exec_job_input_tool(mut mgr, cfg.session_id, raw_args, now_ms)
+    } else {
+        ToolExecutionResult { content: "Unknown job tool \"${name}\".", is_error: true }
+    }
+}
