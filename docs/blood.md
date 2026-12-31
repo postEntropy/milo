@@ -733,9 +733,49 @@ Recent parity work merged on `main` (PRs #20–#32), plus the remaining two Emai
 - **PR #30** (`7b4e46a9`): `email: add email-unread and email-message helpers with id validation`
 - **PR #31** (`3d969d9c`): `browser: persist extension-state.json atomically with strict parsing`
 - **PR #32** (`2bddf850`): `server: wire send_file/panel toggles and add missing web route aliases`
-- **Follow-up (`feat/email-unread-msg-routes`, uncommitted)**: Wired `POST /api/email-unread` and `POST /api/email-message` in `blood/native_server.blood` with route-matching, `405`, and invalid-input tests in `blood/native_server_tests.blood`.
+- **PR #33** (`95c765b8`): `email: wire /api/email-unread and /api/email-message routes and update parity log`
+- **PR #34**: `browser: implement browser_screenshot via cdp ws and extension bridge`
+- **PR #35**: `tools: expose job_status, job_wait, job_kill and job_input for live jobs`
+- **PR #36**: `compaction: wire llm summarization with retry and deterministic fallback into runner`
+- **PR #37**: `server: implement bot triggers crud, /api/hooks/<id>, crew-stop and ios_job_start`
+- **PR #38**: `cli: add skills available, find parser and safe local add parity`
+- **PR #39** (`3aafa16f`): `mcp: add streamable http and sse transport with session propagation`
+- **PR #40** (`67715782`): `updates: implement real systemd detection, git check, update, rebuild and rollback`
+- **PR #41** (`d78e560a`): `docs: update readme for native blood runtime and latest benchmarks`
+- **PR #42** (`d61801e5`): `install: add blood quick install script and document curl command`
 
 Validation (from `blood/`):
 - `BLOOD_TOOLCHAIN=local blood check`: `ok: check`
-- `BLOOD_DB=/tmp/final-email-routes.db BLOOD_TOOLCHAIN=local blood test`: `ok listed=0 picked=385 executed=385 passed=385 failed=0 skipped=0 refused=0`
+- `BLOOD_DB=/tmp/native-updates-v2.db BLOOD_TOOLCHAIN=local blood test`: `ok listed=0 picked=408 executed=408 passed=408 failed=0 skipped=0 refused=0`
+
+## 2026-12-31 · Paired benchmark rerun (`3aafa16f`)
+
+Fresh paired runs (`--runs 6`, 1 warmup discarded, median of 5 samples) against local loopback fixtures after merging PRs #20–#39:
+
+| Workload | Metric | Node baseline | Blood (`3aafa16f`) | Delta |
+| --- | --- | ---: | ---: | ---: |
+| One-shot direct text (`native`) | First output (ms) | 61.20 | 3.12 | -94.9% (19.6×) |
+| One-shot direct text (`native`) | CPU (ms) | 78.83 | 3.47 | -95.6% (22.7×) |
+| One-shot direct text (`native`) | Peak RSS (MiB) | 60.41 | 5.27 | -91.3% (11.5×) |
+| 3-round read-only agent | Elapsed (ms) | 181.46 | 5.10 | -97.2% (35.6×) |
+| 3-round read-only agent | CPU (ms) | 233.47 | 3.54 | -98.5% (66.0×) |
+| Interactive TUI (2 turns) | Prompt ready (ms) | 537.22 | 1.02 | -99.8% (526.7×) |
+| Interactive TUI (2 turns) | Idle RSS (MiB) | 150.10 | 4.13 | -97.2% (36.3×) |
+| Interactive TUI (2 turns) | CPU total (ms) | 1374.85 | 646.99 | -52.9% (2.1×) |
+| 06 · Config + system prompt | First output (ms) | 444.27 | 3.37 | -99.2% (131.8×) |
+| 06 · Config + system prompt | Peak RSS (MiB) | 133.95 | 6.46 | -95.2% (20.7×) |
+| 07 · Persistent 2-turn Session | Elapsed (ms) | 840.50 | 7.94 | -99.1% (105.9×) |
+| 07 · Persistent 2-turn Session | Peak RSS (MiB) | 128.90 | 6.44 | -95.0% (20.0×) |
+| 08 · 5-round write/edit/grep/shell | Elapsed (ms) | 245.58 | 13.86 | -94.4% (17.7×) |
+| 08 · 5-round write/edit/grep/shell | Peak RSS (MiB) | 97.43 | 7.85 | -91.9% (12.4×) |
+| 11 · Memory (`remember` + `recall`) | Elapsed (ms) | 832.50 | 8.71 | -99.0% (95.6×) |
+| 11 · Memory (`remember` + `recall`) | Peak RSS (MiB) | 133.50 | 6.52 | -95.1% (20.5×) |
+| 12 · MCP stdio (`init`+`list`+`call`) | Elapsed (ms) | 195.44 | 24.12 | -87.7% (8.1×) |
+| 12 · MCP stdio (`init`+`list`+`call`) | Peak RSS (MiB) | 94.04 | 17.82 | -81.1% (5.3×) |
+| Full server (`milo web` vs `serve`) | Startup (ms) | 319.17 | 1.24 | -99.6% (257.4×) |
+| Full server (`milo web` vs `serve`) | Idle RSS (MiB) | 103.03 | 5.93 | -94.2% (17.4×) |
+| Full server (`milo web` vs `serve`) | Warm RSS (MiB) | 107.44 | 6.41 | -94.0% (16.8×) |
+| Full server (`milo web` vs `serve`) | Status latency (ms) | 4.03 | 0.27 | -93.3% (14.9×) |
+
+Note: `blood_agent` finished in `5.10 ms` and its peak RSS sample (`0.16 MiB`) was subsampled, so it is omitted from the table above.
 
