@@ -368,3 +368,85 @@ test "rejects stale session save when disk version is newer" {
         assert on_disk.title is .Some("Newer")
     }
 }
+
+test "round-trips message attachments and loads legacy messages without attachments" {
+    provide { std.sys.MemFs } {
+        let dir = "/milo/sessions"
+        let .Ok(created) = session_create(dir, .Some("vivid-heron-1"), 1700000010000) else { assert false }
+
+        let shot = WsFrameAttachment {
+            id: "shot-42.png",
+            name: "shot-42.png",
+            mime_type: "image/png",
+            size: 8192,
+            image: true,
+        }
+        let doc = WsFrameAttachment {
+            id: "notes.txt",
+            name: "notes.txt",
+            mime_type: "text/plain",
+            size: 128,
+            image: false,
+        }
+
+        let u_msg = user_message("Look at this file.")
+        u_msg.attachments.push(doc)
+        let a_msg = assistant_message("Here is the screenshot.", [
+            ToolCall { id: "c1", name: "computer_screenshot", raw_args: "{}" },
+        ])
+        a_msg.attachments.push(shot)
+
+        let to_save = NativeSession {
+            id: created.id.clone(),
+            title: .Some("Screenshots"),
+            created_at: created.created_at,
+            updated_at: 1700000011000,
+            version: created.version,
+            messages: [
+                u_msg,
+                a_msg,
+                tool_message([ToolResult { id: "c1", name: "computer_screenshot", content: "Screenshot captured (shot-42.png).", is_error: false }]),
+                assistant_message("All done.", []),
+            ],
+            extra_json_fields: Map.new<str, str>(),
+        }
+        let .Ok(_) = session_save(dir, to_save) else { assert false }
+        let .Ok(loaded) = session_load(dir, "vivid-heron-1") else { assert false }
+        assert loaded.messages.len() == 4
+        assert loaded.messages[0].attachments.len() == 1
+        assert loaded.messages[0].attachments[0].id == "notes.txt"
+        assert !loaded.messages[0].attachments[0].image
+        assert loaded.messages[1].attachments.len() == 1
+        assert loaded.messages[1].attachments[0].id == "shot-42.png"
+        assert loaded.messages[1].attachments[0].name == "shot-42.png"
+        assert loaded.messages[1].attachments[0].mime_type == "image/png"
+        assert loaded.messages[1].attachments[0].size == 8192
+        assert loaded.messages[1].attachments[0].image
+        assert loaded.messages[3].attachments.len() == 0
+
+        let encoded = encode_session_json(loaded)
+        assert encoded.contains("\"attachments\":[{\"id\":\"shot-42.png\",\"name\":\"shot-42.png\",\"mimeType\":\"image/png\",\"size\":8192,\"image\":true}]")
+        assert !encoded.contains("\"attachments\":[]")
+    }
+
+    // Legacy JSON without attachments field loads cleanly with empty attachments.
+    let legacy_json = "{\"id\":\"calm-badger-3\",\"createdAt\":100,\"updatedAt\":200,\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hello\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hi!\"}]}]}"
+    let .Ok(legacy) = decode_session_json(legacy_json) else { assert false }
+    assert legacy.messages.len() == 2
+    assert legacy.messages[0].attachments.len() == 0
+    assert legacy.messages[1].attachments.len() == 0
+    assert !encode_session_json(legacy).contains("\"attachments\"")
+
+    // String content message with attachments also decodes cleanly.
+    let str_att_json = "{\"id\":\"calm-badger-4\",\"createdAt\":100,\"updatedAt\":200,\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":\"Check\",\"attachments\":[{\"id\":\"a1.png\"}]}]}"
+    let .Ok(str_att) = decode_session_json(str_att_json) else { assert false }
+    assert str_att.messages[0].attachments.len() == 1
+    assert str_att.messages[0].attachments[0].id == "a1.png"
+    assert str_att.messages[0].attachments[0].name == "a1.png"
+    assert str_att.messages[0].attachments[0].mime_type == "application/octet-stream"
+    assert !str_att.messages[0].attachments[0].image
+
+    // Malformed attachments field fails loudly instead of being swallowed.
+    assert decode_session_json("{\"id\":\"calm-badger-5\",\"createdAt\":1,\"updatedAt\":1,\"version\":1,\"messages\":[{\"role\":\"assistant\",\"content\":[],\"attachments\":\"bad\"}]}") is .Err(_)
+    assert decode_session_json("{\"id\":\"calm-badger-6\",\"createdAt\":1,\"updatedAt\":1,\"version\":1,\"messages\":[{\"role\":\"assistant\",\"content\":[],\"attachments\":[{\"name\":\"no-id\"}]}]}") is .Err(_)
+}

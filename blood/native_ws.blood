@@ -692,14 +692,6 @@ pub fn ws_event_frame_with_says_json(turn_id: str, event_json: str, says: str) -
     "{\"type\":\"event\",\"turnId\":${std.json.encode(turn_id)},\"event\":${event_json},\"says\":${std.json.encode(says)}}"
 }
 
-pub struct WsFrameAttachment {
-    id: str
-    name: str
-    mime_type: str
-    size: u64
-    image: bool
-}
-
 pub fn ws_frame_attachment_json(att: WsFrameAttachment) -> str {
     "{\"id\":${std.json.encode(att.id)},\"name\":${std.json.encode(att.name)},\"mimeType\":${std.json.encode(att.mime_type)},\"size\":${att.size},\"image\":${if (att.image) { "true" } else { "false" }}}"
 }
@@ -752,7 +744,8 @@ pub fn ws_extract_screenshot_filename(output: str) -> Option<str> {
     .None
 }
 
-// Screenshots belong only to the next provider request, never to Session history.
+// Raw base64 screenshot bytes belong only to the next provider request;
+// lightweight attachment metadata is persisted in Session history.
 fn screenshot_image_for_tool(milo_home: str, tool_name: str, output: str, is_error: bool) -> Result<Option<(EphemeralImage, WsFrameAttachment)>, str> needs { std.sys.Fs } {
     if (is_error || (tool_name != "computer_screenshot" && tool_name != "computer_open" && tool_name != "computer_snapshot" && tool_name != "computer_act" && tool_name != "computer_run")) {
         return .Ok(.None)
@@ -826,28 +819,142 @@ pub fn ws_permission_result_json(perm_id: str, allowed: bool) -> str {
     "{\"type\":\"permission-result\",\"id\":${std.json.encode(perm_id)},\"allowed\":${if (allowed) { "true" } else { "false" }}}"
 }
 
-fn ws_wire_message_json(msg: ChatMessage) -> Option<str> {
-    if (msg.role != "user" && msg.role != "assistant") {
-        return .None
+fn ws_find_tool_result_after(messages: [ChatMessage], assistant_idx: u64, call_id: str) -> Option<ToolResult> {
+    let j = assistant_idx + 1
+    while (j < messages.len()) {
+        let m = messages[j]
+        if (m.role != "tool") {
+            break
+        }
+        let k: u64 = 0
+        while (k < m.tool_results.len()) {
+            let tr = m.tool_results[k]
+            if (tr.id == call_id) {
+                return .Some(ToolResult {
+                    id: tr.id.clone(),
+                    name: tr.name.clone(),
+                    content: tr.content.clone(),
+                    is_error: tr.is_error,
+                })
+            }
+            k += 1
+        }
+        j += 1
     }
-    if (msg.content.is_empty()) {
-        return .None
+    .None
+}
+
+fn ws_tool_part_json(call: ToolCall, result: Option<ToolResult>) -> str {
+    let summary = summarize_permission_request(call.name, call.raw_args)
+    let state = match (result) {
+        .Some(tr) => if (tr.is_error) { "failed" } else { "done" }
+        .None => "failed"
     }
-    .Some("{\"role\":${std.json.encode(msg.role)},\"parts\":[{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}]}")
+    let out = "{\"kind\":\"tool\",\"tool\":{\"name\":${std.json.encode(call.name)},\"text\":${std.json.encode(summary)},\"state\":${std.json.encode(state)}"
+    if (!call.id.is_empty()) {
+        out.push(",\"callId\":${std.json.encode(call.id)}")
+    }
+    if (!call.raw_args.is_empty()) {
+        out.push(",\"input\":${std.json.encode(call.raw_args)}")
+    }
+    if (result is .Some(tr) && !tr.content.is_empty()) {
+        out.push(",\"result\":${std.json.encode(tr.content)}")
+    }
+    out.push("}}")
+    out
+}
+
+fn ws_flush_assistant_wire(
+    mut out: Vec<str>,
+    mut parts: Vec<str>,
+    mut attachments: Vec<WsFrameAttachment>,
+) {
+    if (parts.len() == 0 && attachments.len() == 0) {
+        return
+    }
+    let msg_json = "{\"role\":\"assistant\",\"parts\":["
+    let pi: u64 = 0
+    while (pi < parts.len()) {
+        if (pi > 0) {
+            msg_json.push(",")
+        }
+        msg_json.push(parts[pi])
+        pi += 1
+    }
+    msg_json.push("]")
+    if (attachments.len() > 0) {
+        msg_json.push(",\"attachments\":${ws_frame_attachments_array_json(attachments.view_of())}")
+    }
+    msg_json.push("}")
+    out.push(msg_json)
+    parts = []
+    attachments = []
+}
+
+fn ws_encode_wire_messages(messages: [ChatMessage]) -> Vec<str> {
+    let out: Vec<str> = []
+    let asst_parts: Vec<str> = []
+    let asst_attachments: Vec<WsFrameAttachment> = []
+    let i: u64 = 0
+    while (i < messages.len()) {
+        let msg = messages[i]
+        if (msg.role == "user") {
+            ws_flush_assistant_wire(mut out, mut asst_parts, mut asst_attachments)
+            if (!msg.content.is_empty() || msg.attachments.len() > 0) {
+                let user_json = "{\"role\":\"user\",\"parts\":["
+                if (!msg.content.is_empty()) {
+                    user_json.push("{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}")
+                }
+                user_json.push("]")
+                if (msg.attachments.len() > 0) {
+                    user_json.push(",\"attachments\":${ws_frame_attachments_array_json(msg.attachments.view_of())}")
+                }
+                user_json.push("}")
+                out.push(user_json)
+            }
+        } else if (msg.role == "assistant") {
+            if (!msg.content.is_empty()) {
+                asst_parts.push("{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}")
+            }
+            let ci: u64 = 0
+            while (ci < msg.tool_calls.len()) {
+                let tc = msg.tool_calls[ci]
+                let tr = ws_find_tool_result_after(messages, i, tc.id)
+                asst_parts.push(ws_tool_part_json(tc, tr))
+                ci += 1
+            }
+            let ai: u64 = 0
+            while (ai < msg.attachments.len()) {
+                let att = msg.attachments[ai]
+                asst_attachments.push(WsFrameAttachment {
+                    id: att.id.clone(),
+                    name: att.name.clone(),
+                    mime_type: att.mime_type.clone(),
+                    size: att.size,
+                    image: att.image,
+                })
+                ai += 1
+            }
+        } else if (msg.role == "tool") {
+            // Tool results are folded into the preceding assistant tool calls.
+        } else {
+            ws_flush_assistant_wire(mut out, mut asst_parts, mut asst_attachments)
+        }
+        i += 1
+    }
+    ws_flush_assistant_wire(mut out, mut asst_parts, mut asst_attachments)
+    out
 }
 
 fn ws_wire_messages_json(messages: [ChatMessage]) -> str {
+    let encoded_msgs = ws_encode_wire_messages(messages)
     let out = "["
-    let first = true
     let i: u64 = 0
-    while (i < messages.len()) {
-        if (ws_wire_message_json(messages[i]) is .Some(encoded)) {
-            if (!first) {
-                out.push(",")
-            }
-            first = false
-            out.push(encoded)
+    while (i < encoded_msgs.len()) {
+        if (i > 0) {
+            out.push(",")
         }
+        out.push(encoded_msgs[i])
         i += 1
     }
     out.push("]")
@@ -881,14 +988,7 @@ pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: 
     if (full.len() <= max_bytes) {
         return [full]
     }
-    let encoded_msgs: Vec<str> = []
-    let i: u64 = 0
-    while (i < session.messages.len()) {
-        if (ws_wire_message_json(session.messages[i]) is .Some(m)) {
-            encoded_msgs.push(m)
-        }
-        i += 1
-    }
+    let encoded_msgs = ws_encode_wire_messages(session.messages.view_of())
     let prefix = "${ws_ready_prefix_json(session.id, config)},\"continues\":true,\"messages\":["
     let history_prefix = "{\"type\":\"history\",\"messages\":["
     let out: Vec<str> = []
@@ -1723,6 +1823,7 @@ fn ws_run_agent_turn(
         }
 
         let calls = normalize_tool_calls(round.tool_calls.view_of())
+        let round_msg_idx = history.len()
         history.push(assistant_message(round.reply_text, calls.clone()))
         let results_idx = history.len()
         history.push(tool_message([]))
@@ -1844,7 +1945,8 @@ fn ws_run_agent_turn(
                 .Ok(.Some((img, att))) => {
                     pending_images.push(img)
                     turn_attachments.push(att.clone())
-                    tool_images.push(att)
+                    tool_images.push(att.clone())
+                    history[round_msg_idx].attachments.push(att)
                 }
                 .Ok(.None) => {}
                 .Err(msg) => {

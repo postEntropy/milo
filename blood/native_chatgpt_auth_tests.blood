@@ -118,8 +118,8 @@ test "resolves provider chatgpt with oauth chatgpt and emits ChatGPT-Account-Id 
         cfg.sessions_dir = "${home}/sessions"
 
         let msgs: Vec<ChatMessage> = [
-            ChatMessage { role: "system", content: "You are concise.", tool_calls: [], tool_results: [] },
-            ChatMessage { role: "user", content: "Hello", tool_calls: [], tool_results: [] },
+            ChatMessage { role: "system", content: "You are concise.", tool_calls: [], tool_results: [], attachments: [] },
+            ChatMessage { role: "user", content: "Hello", tool_calls: [], tool_results: [], attachments: [] },
         ]
         let req_body = build_request_body_with_tools(cfg, msgs.view_of(), [])
         assert req_body.contains("\"store\":false")

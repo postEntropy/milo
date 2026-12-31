@@ -883,6 +883,7 @@ test "serializes anthropic system prompt and preserves content_block_start input
         content: "You are Milo.",
         tool_calls: [],
         tool_results: [],
+        attachments: [],
     }
     let msgs: Vec<ChatMessage> = [sys_msg, user_message("hello")]
     let empty_tools: Vec<NativeToolSpec> = []

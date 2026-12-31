@@ -1087,6 +1087,7 @@ fn with_system_prompt(system_prompt: Option<str>, messages: [ChatMessage]) -> Ve
             content: msg.content.clone(),
             tool_calls: msg.tool_calls.clone(),
             tool_results: msg.tool_results.clone(),
+            attachments: clone_frame_attachments(msg.attachments.view_of()),
         })
         i += 1
     }
@@ -1103,6 +1104,7 @@ fn clone_chat_history(messages: [ChatMessage]) -> Vec<ChatMessage> {
             content: msg.content.clone(),
             tool_calls: msg.tool_calls.clone(),
             tool_results: msg.tool_results.clone(),
+            attachments: clone_frame_attachments(msg.attachments.view_of()),
         })
         i += 1
     }

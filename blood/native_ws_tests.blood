@@ -314,3 +314,84 @@ test "rejects RSV bits, reserved opcodes, and invalid control frames" {
     let cli_big_ping: Vec<u8> = [0x89, 0x80 | 126, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00]
     assert ws_decode_client_frame(cli_big_ping.view_of()) is .Err(_)
 }
+
+test "replays persisted attachments and groups multi-round tool calls in ready and history frames" {
+    provide { std.sys.MemFs } {
+        let dir = "/milo/ws-sessions"
+        let cfg = test_openai_config("http://127.0.0.1:1234/v1", .None)
+        let .Ok(created) = session_create(dir, .Some("steady-owl-7"), 1700000020000) else { assert false }
+
+        let shot = WsFrameAttachment {
+            id: "shot-77.png",
+            name: "shot-77.png",
+            mime_type: "image/png",
+            size: 2048,
+            image: true,
+        }
+        let round1 = assistant_message("Taking a screenshot first.", [
+            ToolCall { id: "tc-1", name: "computer_screenshot", raw_args: "{}" },
+            ToolCall { id: "tc-2", name: "list_dir", raw_args: "{\"path\":\"/missing\"}" },
+        ])
+        round1.attachments.push(shot)
+        let tool_only = assistant_message("", [
+            ToolCall { id: "tc-3", name: "list_dir", raw_args: "{\"path\":\".\"}" },
+        ])
+        let to_save = NativeSession {
+            id: created.id.clone(),
+            title: .None,
+            created_at: created.created_at,
+            updated_at: 1700000021000,
+            version: created.version,
+            messages: [
+                user_message("Show me the screen"),
+                round1,
+                tool_message([
+                    ToolResult { id: "tc-1", name: "computer_screenshot", content: "Screenshot captured (shot-77.png).", is_error: false },
+                    ToolResult { id: "tc-2", name: "list_dir", content: "Not found", is_error: true },
+                ]),
+                tool_only,
+                tool_message([
+                    ToolResult { id: "tc-3", name: "list_dir", content: "README.md", is_error: false },
+                ]),
+                assistant_message("Done inspecting.", []),
+            ],
+            extra_json_fields: Map.new<str, str>(),
+        }
+        let .Ok(_) = session_save(dir, to_save) else { assert false }
+        let .Ok(reloaded) = session_load(dir, "steady-owl-7") else { assert false }
+
+        let ready = ws_ready_frame_json(reloaded, cfg)
+        // Must contain exactly one user message and one grouped assistant message.
+        let encoded_msgs = ws_encode_wire_messages(reloaded.messages.view_of())
+        assert encoded_msgs.len() == 2
+        assert encoded_msgs[0].starts_with("{\"role\":\"user\",")
+        assert encoded_msgs[1].starts_with("{\"role\":\"assistant\",")
+
+        // Text before, tool calls/results, tool-only round, text after, and attachments are all present.
+        assert ready.contains("\"kind\":\"text\",\"text\":\"Taking a screenshot first.\"")
+        assert ready.contains("\"kind\":\"tool\",\"tool\":{\"name\":\"computer_screenshot\",\"text\":\"Capture the desktop screen\",\"state\":\"done\",\"callId\":\"tc-1\",\"input\":\"{}\",\"result\":\"Screenshot captured (shot-77.png).\"}")
+        assert ready.contains("\"kind\":\"tool\",\"tool\":{\"name\":\"list_dir\",\"text\":\"")
+        assert ready.contains("\"state\":\"failed\",\"callId\":\"tc-2\"")
+        assert ready.contains("\"result\":\"Not found\"")
+        assert ready.contains("\"callId\":\"tc-3\"")
+        assert ready.contains("\"result\":\"README.md\"")
+        assert ready.contains("\"kind\":\"text\",\"text\":\"Done inspecting.\"")
+        assert ready.contains("\"attachments\":[{\"id\":\"shot-77.png\",\"name\":\"shot-77.png\",\"mimeType\":\"image/png\",\"size\":2048,\"image\":true}]")
+
+        // Chunking a long multi-round session into history preserves the grouped assistant message.
+        let chunks = ws_ready_chunks(reloaded, cfg, 240)
+        assert chunks.len() == 2
+        assert chunks[0].contains("\"type\":\"ready\"")
+        assert chunks[0].contains("\"continues\":true")
+        assert chunks[1].starts_with("{\"type\":\"history\",\"messages\":[{\"role\":\"assistant\",")
+        assert chunks[1].contains("\"attachments\":[{\"id\":\"shot-77.png\"")
+    }
+
+    // Legacy session without attachments still serializes cleanly without an empty attachments field.
+    let cfg2 = test_openai_config("http://127.0.0.1:1234/v1", .None)
+    let legacy_raw = "{\"id\":\"noble-fox-2\",\"createdAt\":1,\"updatedAt\":2,\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hello!\"}]}]}"
+    let .Ok(legacy_sess) = decode_session_json(legacy_raw) else { assert false }
+    let legacy_ready = ws_ready_frame_json(legacy_sess, cfg2)
+    assert legacy_ready.contains("\"role\":\"assistant\",\"parts\":[{\"kind\":\"text\",\"text\":\"Hello!\"}]")
+    assert !legacy_ready.contains("\"attachments\"")
+}
