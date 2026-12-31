@@ -148,6 +148,12 @@ test "routes Web UI and API endpoints and rejects invalid methods and paths" {
     assert match_server_route("GET", "/api/email-status") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/email-seen") is .PostEmailSeen
     assert match_server_route("GET", "/api/email-seen") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/email-body") is .PostEmailBody
+    assert match_server_route("GET", "/api/email-body") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/email-sort") is .PostEmailSort
+    assert match_server_route("GET", "/api/email-sort") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/email-assist") is .PostEmailAssist
+    assert match_server_route("GET", "/api/email-assist") is .MethodNotAllowed { .. }
     assert match_server_route("POST", "/api/email-thread") is .PostEmailThread
     assert match_server_route("POST", "/api/email-label-create") is .PostWebEmailLabelCreate
     assert match_server_route("POST", "/api/email-label-delete") is .PostWebEmailLabelDelete
