@@ -7,16 +7,22 @@ test "resolves p2 tools and classifies risks correctly" {
         assert all_cfg.allow_bot_trigger
         assert all_cfg.allow_read_attachment
         assert all_cfg.allow_read_x_post
+        assert all_cfg.allow_send_file
+        assert all_cfg.allow_panel
 
         let .Ok(ro_cfg) = resolve_native_tool_config(.Some("readonly"), .Some("/work")) else { assert false }
         assert ro_cfg.allow_read_attachment
         assert ro_cfg.allow_read_x_post
         assert !ro_cfg.allow_bot_trigger
+        assert !ro_cfg.allow_send_file
+        assert !ro_cfg.allow_panel
     }
 
     assert classify_tool_risk("read_attachment") is .ReadOnly
     assert classify_tool_risk("read_x_post") is .ReadOnly
+    assert classify_tool_risk("panel") is .ReadOnly
     assert classify_tool_risk("bot_trigger") is .Write
+    assert classify_tool_risk("send_file") is .Write
 }
 
 test "cli export, devices, and trim work cleanly on MemFs" {
@@ -146,5 +152,170 @@ test "validates uploads before a turn and deduplicates attached IDs" {
         let empty = std.bytes.of_str("")
         std.sys.Fs.write("${home}/uploads/empty", empty) catch { _ => { assert false } }
         assert ws_prepare_uploads(home, "question", ["empty"]) is .Err(_)
+    }
+}
+
+test "send_file validates paths, MIME types, sizes, and returns honest missing-sink error" {
+    provide { std.sys.MemFs } {
+        let root = "/send-file-work"
+        std.sys.Fs.make_dir_all(root) catch { _ => { assert false } }
+        std.sys.Fs.write("${root}/chart.png", std.bytes.of_str("fakepng")) catch { _ => { assert false } }
+        std.sys.Fs.write("${root}/notes.txt", std.bytes.of_str("hello world")) catch { _ => { assert false } }
+        std.sys.Fs.make_dir_all("${root}/subdir") catch { _ => { assert false } }
+
+        // Valid image request metadata
+        let .Ok(img_req) = validate_send_file_request(root, "{\"path\":\"chart.png\",\"caption\":\"Latest chart\"}") else { assert false; return }
+        assert img_req.file_name == "chart.png"
+        assert img_req.mime_type == "image/png"
+        assert img_req.is_image
+        assert img_req.caption == "Latest chart"
+
+        // Valid non-image request metadata
+        let .Ok(txt_req) = validate_send_file_request(root, "{\"path\":\"notes.txt\"}") else { assert false; return }
+        assert txt_req.mime_type == "text/plain; charset=utf-8"
+        assert !txt_req.is_image
+
+        // Honest error: no chat attachment sink wired (never fake success)
+        let res = exec_send_file_tool(root, "{\"path\":\"chart.png\"}")
+        assert res.is_error
+        assert res.content.contains("no chat attachment sink")
+        assert res.content.contains("image/png")
+
+        // Invalid JSON / missing / wrong-type args
+        assert exec_send_file_tool(root, "not-json").is_error
+        assert exec_send_file_tool(root, "[]").is_error
+        assert exec_send_file_tool(root, "{}").is_error
+        assert exec_send_file_tool(root, "{\"path\":123}").is_error
+        assert exec_send_file_tool(root, "{\"path\":\"notes.txt\",\"caption\":42}").is_error
+        assert exec_send_file_tool(root, "{\"path\":\"notes.txt\",\"caption\":\"bad\\u0000\"}").is_error
+
+        // Traversal, absolute outside root, directory, and missing file
+        assert exec_send_file_tool(root, "{\"path\":\"../escape.txt\"}").is_error
+        assert exec_send_file_tool(root, "{\"path\":\"/etc/passwd\"}").is_error
+        assert exec_send_file_tool(root, "{\"path\":\"subdir\"}").is_error
+        assert exec_send_file_tool(root, "{\"path\":\"missing.txt\"}").is_error
+
+        // Missing root
+        assert exec_send_file_tool("", "{\"path\":\"notes.txt\"}").is_error
+    }
+}
+
+test "panel validates args, escapes XSS content, persists under MILO_HOME/panels, and handles close/browser" {
+    provide { std.sys.MemFs } {
+        let home = "/panel-home"
+        let root = "/panel-work"
+        std.sys.Fs.make_dir_all(root) catch { _ => { assert false } }
+        std.sys.Fs.write("${root}/report.html", std.bytes.of_str("<script>alert(1)</script><p>Hi</p>")) catch { _ => { assert false } }
+        std.sys.Fs.write("${root}/notes.md", std.bytes.of_str("# Title <img src=x onerror=alert(1)>")) catch { _ => { assert false } }
+        std.sys.Fs.make_dir_all("${root}/folder") catch { _ => { assert false } }
+
+        // Close action
+        let closed = exec_panel_tool(home, root, "{\"action\":\"close\"}")
+        assert !closed.is_error
+        assert closed.content.contains("\"close\":true")
+
+        // Browser action
+        let br = exec_panel_tool(home, root, "{\"browser\":true,\"title\":\"Sign <in>\"}")
+        assert !br.is_error
+        assert br.content.contains("\"browser\":true")
+        assert br.content.contains("Sign <in>")
+
+        // HTML file is framed inside sandboxed iframe with escaped srcdoc and strict CSP
+        let opened_html = exec_panel_tool(home, root, "{\"path\":\"report.html\",\"title\":\"Report <b>1</b>\"}")
+        assert !opened_html.is_error
+        assert opened_html.content.contains("\"persisted\":true")
+        assert opened_html.content.contains("\"url\":\"/panel/")
+        let cur = std.json.Cursor.new(opened_html.content)
+        let .Some(panel_cur) = (cur.opt_field("panel") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+        let .Some(panel_id) = (panel_cur.opt_str("id") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+        assert is_valid_upload_id(panel_id)
+        let .Ok(.Some(stored)) = ios_load_panel_html(home, panel_id) else { assert false; return }
+        assert stored.contains("Content-Security-Policy")
+        assert stored.contains("sandbox=\"\"")
+        assert stored.contains("Report &lt;b&gt;1&lt;/b&gt;")
+        assert !stored.contains("<script>alert(1)</script>")
+
+        // Text/Markdown file escapes HTML tags
+        let opened_md = exec_panel_tool("", root, "{\"path\":\"notes.md\"}")
+        assert !opened_md.is_error
+        assert opened_md.content.contains("\"persisted\":false")
+        let md_html = build_safe_panel_html("Notes", "text/plain; charset=utf-8", 35, std.bytes.of_str("# Title <img src=x onerror=alert(1)>").view_of())
+        assert md_html.contains("&lt;img src=x onerror=alert(1)&gt;")
+        assert !md_html.contains("<img src=x")
+
+        // Validation errors
+        assert exec_panel_tool(home, root, "not-json").is_error
+        assert exec_panel_tool(home, root, "[]").is_error
+        assert exec_panel_tool(home, root, "{}").is_error
+        assert exec_panel_tool(home, root, "{\"action\":\"invalid\"}").is_error
+        assert exec_panel_tool(home, root, "{\"action\":\"invalid\"}").content.contains("open, close")
+        assert exec_panel_tool(home, root, "{\"browser\":\"yes\"}").is_error
+        assert exec_panel_tool(home, root, "{\"path\":\"report.html\",\"title\":\"bad\\u0000\"}").is_error
+        assert exec_panel_tool(home, root, "{\"path\":\"../secret.txt\"}").is_error
+        assert exec_panel_tool(home, root, "{\"path\":\"/etc/passwd\"}").is_error
+        assert exec_panel_tool(home, root, "{\"path\":\"folder\"}").is_error
+        assert exec_panel_tool(home, root, "{\"path\":\"missing.html\"}").is_error
+        assert exec_panel_tool(home, "", "{\"path\":\"report.html\"}").is_error
+    }
+}
+
+test "panel isolates ids across workspaces, escapes srcdoc quotes, and reports persistence errors" {
+    provide { std.sys.MemFs } {
+        // Different workspaces opening the same relative path produce distinct panel IDs
+        let id_a = derive_panel_id("report.html", "/workspace-a/report.html")
+        let id_b = derive_panel_id("report.html", "/workspace-b/report.html")
+        assert id_a != id_b
+        assert is_valid_upload_id(id_a)
+        assert is_valid_upload_id(id_b)
+
+        // Quotes inside HTML content are escaped in srcdoc attribute
+        let home = "/panel-xss-home"
+        let root = "/panel-xss-work"
+        std.sys.Fs.make_dir_all(root) catch { _ => { assert false } }
+        std.sys.Fs.write("${root}/attr.html", std.bytes.of_str("\" onload=\"alert(1)")) catch { _ => { assert false } }
+        let opened = exec_panel_tool(home, root, "{\"path\":\"attr.html\"}")
+        assert !opened.is_error
+        let cur = std.json.Cursor.new(opened.content)
+        let .Some(panel_cur) = (cur.opt_field("panel") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+        let .Some(panel_id) = (panel_cur.opt_str("id") catch { std.json.Bad { .. } => .None }) else { assert false; return }
+        let .Ok(.Some(stored)) = ios_load_panel_html(home, panel_id) else { assert false; return }
+        assert stored.contains("srcdoc=\"&quot; onload=&quot;alert(1)\"")
+        assert !stored.contains("onload=\"alert(1)\"")
+
+        // Persistence failure when panels path is blocked by a regular file
+        let bad_home = "/panel-blocked-home"
+        std.sys.Fs.make_dir_all(bad_home) catch { _ => { assert false } }
+        std.sys.Fs.write("${bad_home}/panels", std.bytes.of_str("not a directory")) catch { _ => { assert false } }
+        let failed = exec_panel_tool(bad_home, root, "{\"path\":\"attr.html\"}")
+        assert failed.is_error
+        assert failed.content.contains("Could not create panels directory")
+    }
+}
+
+test "escape_html_text and build_safe_panel_html handle multi-byte UTF-8 and binary metadata safely" {
+    assert escape_html_text("a&b<c>d\"e'f") == "a&amp;b&lt;c&gt;d&quot;e&#39;f"
+    let utf8_text = "café résumé"
+    let (prefix, trunc) = safe_utf8_prefix(utf8_text, 4)
+    assert trunc
+    assert prefix == "caf"
+    let bin_html = build_safe_panel_html("doc.pdf", "application/pdf", 2048, std.bytes.of_str("%PDF").view_of())
+    assert bin_html.contains("Binary file ready for panel display")
+    assert bin_html.contains("application/pdf")
+}
+
+test "authorization checks gate send_file and panel in native tool config" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/auth-work") catch { _ => { assert false } }
+        let .Ok(cfg) = resolve_native_tool_config(.Some("send_file,panel"), .Some("/auth-work")) else { assert false; return }
+        assert cfg.allow_send_file
+        assert cfg.allow_panel
+        assert check_native_tool_enabled(cfg, "send_file") is .None
+        assert check_native_tool_enabled(cfg, "panel") is .None
+        let specs = active_native_tool_specs(cfg)
+        assert specs.len() == 2
+
+        let empty = empty_native_tool_config()
+        assert check_native_tool_enabled(empty, "send_file") is .Some(_)
+        assert check_native_tool_enabled(empty, "panel") is .Some(_)
     }
 }
