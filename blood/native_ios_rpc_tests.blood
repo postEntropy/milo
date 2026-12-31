@@ -244,9 +244,12 @@ test "identifies empty routine and task list bodies" {
     ]
     let rtn_json = format_ios_routines_array_json(routines.view_of())
     assert rtn_json.starts_with("[{\"id\":\"rtn-1\"")
+    assert rtn_json.contains("\"when\":{\"kind\":\"every\",\"minutes\":60}")
+    assert rtn_json.contains("\"target\":{\"gateway\":\"none\"}")
     assert rtn_json.contains("\"whenLabel\":\"every 1h\"")
     assert rtn_json.contains("\"allow\":[\"read_file\"]")
-    assert rtn_json.contains("\"lastResult\":\"All good\"")
+    assert rtn_json.contains("\"lastResult\":\"ok\"")
+    assert !rtn_json.contains("\"lastResult\":\"All good\"")
 
     let lists: Vec<TaskList> = [
         TaskList {
@@ -393,6 +396,7 @@ test "formats iOS analytics reports, turns, details, and session traces" {
 
     let .Some(detail) = format_ios_analytics_detail_json(traces.view_of(), "tr-1") else { assert false }
     assert detail.contains("\"event\":{\"id\":\"tr-1\"")
+    assert detail.contains("\"related\":[]")
     assert format_ios_analytics_detail_json(traces.view_of(), "missing") is .None
 
     let st = format_ios_session_traces_json(traces.view_of(), "sess-a")
@@ -496,6 +500,10 @@ test "ios project action browse tree file rules round trip" {
         assert file_body.contains("\"from\":1")
         assert file_body.contains("\"next\":3")
         assert file_body.contains("line1")
+
+        let .Ok((code_eof, eof_body)) = ios_project_file_json(home, "demo", "README.md", 1, 100) else { assert false }
+        assert code_eof == 200
+        assert !eof_body.contains("\"next\":")
 
         let .Ok((code_rules, rules_body)) = ios_project_rules_json(home, "demo") else { assert false }
         assert code_rules == 200
@@ -1186,5 +1194,162 @@ test "overview JSON includes every field required by web Settings and iOS Settin
 
         // Live includes skills, browser, computer
         assert ov.contains("\"permissionMode\":\"ask\",\"skills\":[],\"browser\":false,\"computer\":false")
+    }
+}
+
+test "web rpc shape parity for routines, save-config, profiles, triggers, mcp, and overview" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let home = "/tmp/milo-web-rpc-shapes"
+        std.sys.Fs.make_dir_all("${home}/routines")?
+        std.sys.Fs.make_dir_all("${home}/browser-profiles/chrome")?
+        std.sys.Fs.write_atomic("${home}/routines/icons.json", std.bytes.of_str("{\"rtn-cron\":\"rocket\"}").view_of())?
+        std.sys.Fs.write_atomic("${home}/browser-profiles/chrome/Preferences", std.bytes.of_str("hello").view_of())?
+
+        // 1. Routines: parsed when, target none, lastResult status, saved icon
+        let routines: Vec<RoutineRecord> = [
+            RoutineRecord {
+                id: "rtn-cron",
+                name: "Morning",
+                schedule: "30 9 * * 1,3,5",
+                prompt: "Check inbox",
+                enabled: true,
+                allow_tools: [],
+                last_run_at: .Some(1000),
+                last_status: "error",
+                last_summary: "Timed out",
+                created_at: 100,
+                updated_at: 1000,
+            },
+            RoutineRecord {
+                id: "rtn-sec",
+                name: "Fast",
+                schedule: "every 30s",
+                prompt: "Ping",
+                enabled: true,
+                allow_tools: [],
+                last_run_at: .None,
+                last_status: "",
+                last_summary: "",
+                created_at: 100,
+                updated_at: 100,
+            },
+        ]
+        let rtn_json = format_ios_routines_array_json_with_home(routines.view_of(), home)
+        assert compact_json(rtn_json) is .Ok(_)
+        assert rtn_json.contains("\"icon\":\"rocket\"")
+        assert rtn_json.contains("\"when\":{\"kind\":\"at\",\"time\":\"09:30\",\"days\":[1,3,5]}")
+        assert rtn_json.contains("\"target\":{\"gateway\":\"none\"}")
+        assert rtn_json.contains("\"lastResult\":\"error\"")
+        assert rtn_json.contains("\"when\":{\"kind\":\"every\",\"minutes\":0.5}")
+        assert rtn_json.contains("\"lastResult\":null")
+
+        // 2. Profiles: { id, name, dir, bytes }
+        let pr = format_ios_profiles_json(home)
+        assert compact_json(pr) is .Ok(_)
+        assert pr.contains("\"id\":\"chrome\"")
+        assert pr.contains("\"name\":\"chrome\"")
+        assert pr.contains("\"dir\":\"${home}/browser-profiles/chrome\"")
+        assert pr.contains("\"bytes\":5")
+        assert !pr.contains("browserName")
+        assert !pr.contains("profileDir")
+
+        // 3. Triggers: webhook emits /api/hooks/<id>
+        let trig = IosBotTrigger {
+            id: "trg-hook",
+            bot_id: "bot-1",
+            name: "Hook",
+            enabled: true,
+            source_kind: "webhook",
+            source_path: "",
+            source_account: "",
+            prompt: "Handle event",
+            mode: "ask",
+            silent: false,
+            created_at: 1000,
+            last_fired_at: 0,
+            has_last_fired: false,
+            consecutive_errors: 0,
+            last_error: "",
+            auto_paused_reason: "",
+            runs: [],
+        }
+        let trig_json = ios_format_trigger_view_json(trig)
+        assert trig_json.contains("\"path\":\"/api/hooks/trg-hook\"")
+
+        // 4. MCP report states: failed (not error), idle (not disabled)
+        std.sys.Fs.write_atomic(
+            "${home}/mcp.json",
+            std.bytes.of_str("{\"servers\":{\"off-srv\":{\"command\":\"echo\",\"enabled\":false},\"bad-srv\":{\"command\":\"false\",\"enabled\":true}}}").view_of(),
+        )?
+        let empty_tools: Vec<McpToolEntry> = []
+        let warns: Vec<str> = ["Server bad-srv failed to start"]
+        let mcp_json = format_ios_mcp_report_json(home, empty_tools.view_of(), warns.view_of())
+        assert mcp_json.contains("\"name\":\"off-srv\"")
+        assert mcp_json.contains("\"state\":\"idle\"")
+        assert !mcp_json.contains("\"state\":\"disabled\"")
+        assert mcp_json.contains("\"name\":\"bad-srv\"")
+        assert mcp_json.contains("\"state\":\"failed\"")
+        assert !mcp_json.contains("\"state\":\"error\"")
+
+        // 5. save-config persists all supported SettingsConfig fields & overview reads them back
+        let cfg = NativeConfig {
+            provider: .OpenAI,
+            provider_id: "openai",
+            base_url: "https://api.openai.com/v1",
+            model: "gpt-5.4",
+            reasoning_effort: .Some("medium"),
+            api_key: .None,
+            oauth: .None,
+            chatgpt_account_id: .None,
+            is_http: true,
+            tools: empty_native_tool_config(),
+            system_prompt: .None,
+            use_sessions: true,
+            sessions_dir: "${home}/sessions",
+            milo_home: home.clone(),
+            permission_mode: .Ask,
+            from_milo_config: false,
+            max_tokens: .Some(4096),
+            max_steps: .Some(25),
+        }
+        let state = init_server_settings_state(cfg, "127.0.0.1", 4321)
+        let patch = "{\"config\":{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4\",\"reasoningEffort\":\"high\",\"maxTokens\":8192,\"maxSteps\":40,\"memory\":{\"derive\":true},\"sessions\":{\"compactAt\":0.8,\"contextWindow\":200000,\"keepTurns\":6},\"display\":{\"tools\":\"name\",\"thinking\":\"collapsed\",\"genui\":true},\"palette\":\"ocean\",\"gateways\":{\"telegram\":{\"enabled\":true}},\"web\":{\"enabled\":true,\"host\":\"0.0.0.0\",\"port\":9000},\"google\":{\"enabled\":true},\"permissions\":{\"mode\":\"auto\",\"allow\":[\"bash\"],\"deny\":[\"rm\"],\"jevThreshold\":0.5,\"jevTimeoutMs\":3000},\"classifier\":{\"backend\":\"openai\"},\"browser\":{\"enabled\":true,\"engine\":\"chromium\",\"chromePath\":null,\"headless\":false,\"profileDir\":null,\"cdpUrl\":null,\"keepSnapshots\":5},\"computer\":{\"enabled\":true},\"search\":{\"kind\":\"tavily\"}}}"
+        assert parse_ios_save_config_patch(patch, mut cfg, mut state) is .Ok(())
+        assert state.provider_id == "anthropic"
+        assert cfg.model == "claude-sonnet-4"
+        assert state.reasoning_effort == "high"
+        assert state.max_tokens == 8192
+        assert state.max_steps == 40
+        assert state.memory_derive
+        assert state.compaction.compact_at_pct == 80
+        assert state.compaction.context_window == 200000
+        assert state.compaction.keep_turns == 6
+        assert cfg.permission_mode is .Auto
+        assert cfg.tools.allow_browser_open
+        assert cfg.tools.allow_computer_screenshot
+
+        // Overview reflects persisted config & connected google account
+        std.sys.Fs.write_atomic(
+            "${home}/auth.json",
+            std.bytes.of_str("{\"google\":{\"email\":\"me@example.com\",\"access\":\"modify\",\"accessToken\":\"tok\",\"refreshToken\":\"rtok\",\"expiresAt\":9999999999999}}").view_of(),
+        )?
+        let mem = MemoryStore { version: 1, next_seq: 1, entries: [] }
+        let empty_warns: Vec<str> = []
+        let ov = format_ios_overview_json_with_mcp(
+            cfg,
+            state,
+            mem,
+            empty_tools.view_of(),
+            empty_warns.view_of(),
+            "0.1.0",
+        )
+        assert compact_json(ov) is .Ok(_)
+        assert ov.contains("\"display\":{\"tools\":\"name\",\"thinking\":\"collapsed\",\"genui\":true}")
+        assert ov.contains("\"gateways\":{\"telegram\":{\"enabled\":true}}")
+        assert ov.contains("\"search\":{\"kind\":\"tavily\"}")
+        assert ov.contains("\"palette\":\"ocean\"")
+        assert ov.contains("\"classifier\":{\"backend\":\"openai\"}")
+        assert ov.contains("\"allow\":[\"bash\"],\"deny\":[\"rm\"],\"jevThreshold\":0.5,\"jevTimeoutMs\":3000")
+        assert ov.contains("\"google\":{\"kind\":\"connected\",\"email\":\"me@example.com\",\"access\":\"modify\"")
     }
 }

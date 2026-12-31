@@ -847,9 +847,9 @@ pub fn ios_project_file_json(
             i += 1
         }
     }
-    let next_json = if (end_idx < total) { "${end_idx + 1}" } else { "null" }
+    let next_field = if (end_idx < total) { ",\"next\":${end_idx + 1}" } else { "" }
     let name = ios_path_basename(display)
-    .Ok((200, "{\"rel\":${std.json.encode(display)},\"name\":${std.json.encode(name)},\"size\":${st.len},\"text\":${std.json.encode(page_text)},\"from\":${from},\"total\":${total},\"next\":${next_json}}"))
+    .Ok((200, "{\"rel\":${std.json.encode(display)},\"name\":${std.json.encode(name)},\"size\":${st.len},\"text\":${std.json.encode(page_text)},\"from\":${from},\"total\":${total}${next_field}}"))
 }
 
 pub fn ios_project_rules_json(milo_home: str, id: str) -> Result<(u64, str), str> needs { std.sys.Fs } {
@@ -1764,12 +1764,17 @@ pub fn ios_format_trigger_view_json(t: IosBotTrigger) -> str {
     } else {
         t.source_kind.clone()
     }
+    let source_path_json = if (t.source_kind == "webhook") {
+        std.json.encode("/api/hooks/${t.id}")
+    } else {
+        ios_json_opt_str_or_null(t.source_path)
+    }
     let runs_json = ios_encode_trigger_runs_json(t.runs.view_of())
     let out = "{\"id\":${std.json.encode(t.id)}"
     out.push(",\"botId\":${std.json.encode(t.bot_id)}")
     out.push(",\"name\":${std.json.encode(t.name)}")
     out.push(",\"enabled\":${en}")
-    out.push(",\"source\":{\"kind\":${std.json.encode(t.source_kind)},\"path\":${ios_json_opt_str_or_null(t.source_path)},\"account\":${ios_json_opt_str_or_null(t.source_account)}}")
+    out.push(",\"source\":{\"kind\":${std.json.encode(t.source_kind)},\"path\":${source_path_json},\"account\":${ios_json_opt_str_or_null(t.source_account)}}")
     out.push(",\"prompt\":${ios_json_opt_str_or_null(t.prompt)}")
     out.push(",\"mode\":${std.json.encode(t.mode)}")
     out.push(",\"silent\":${si}")
