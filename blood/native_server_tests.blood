@@ -838,3 +838,163 @@ test "crew-stop cancels active runs and returns 404 when idle or unknown" {
         assert c_after == 404
     }
 }
+
+test "web server routes match extension-status and panel-ticket contracts" {
+    assert match_server_route("POST", "/api/extension-status") is .PostIosExtensionStatus
+    assert match_server_route("GET", "/api/extension-status") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/panel-ticket") is .PostIosPanelTicket
+    assert match_server_route("GET", "/api/panel-ticket") is .MethodNotAllowed { .. }
+
+    let disc = BrowserBridgeStatus {
+        state: .Disconnected,
+        protocol_version: 1,
+        mode: "isolated",
+    }
+    let disc_json = format_extension_status_json(disc)
+    assert disc_json.contains("\"status\":{\"state\":\"disconnected\"")
+    assert !disc_json.contains("\"updateBrowser\"")
+
+    let conn = BrowserBridgeStatus {
+        state: .Connected { browser: "firefox", extension_version: "0.2.0" },
+        protocol_version: 1,
+        mode: "extension",
+    }
+    let conn_json = format_extension_status_json(conn)
+    assert conn_json.contains("\"status\":{\"state\":\"connected\"")
+    assert conn_json.contains("\"updateBrowser\":\"firefox\"")
+    assert conn_json.contains("\"installedVersion\":\"0.2.0\"")
+}
+
+test "format_memory_notes_page_json filters by query and paginates by offset" {
+    let entries: Vec<MemoryEntry> = [
+        MemoryEntry { id: "m1", text: "Prefers Rust", category: "preference", tags: [], embedding: [], created_at: 100, updated_at: 100 },
+        MemoryEntry { id: "m2", text: "Uses Blood language", category: "fact", tags: [], embedding: [], created_at: 200, updated_at: 200 },
+        MemoryEntry { id: "m3", text: "Likes Rust tooling", category: "preference", tags: [], embedding: [], created_at: 300, updated_at: 300 },
+    ]
+    let store = MemoryStore { version: 1, next_seq: 4, entries }
+    let filtered = format_memory_notes_page_json(store, "rust", 0)
+    assert filtered.contains("\"id\":\"m1\"")
+    assert !filtered.contains("\"id\":\"m2\"")
+    assert filtered.contains("\"id\":\"m3\"")
+    assert filtered.contains("\"hasMore\":false")
+
+    let paged = format_memory_notes_page_json(store, "rust", 1)
+    assert !paged.contains("\"id\":\"m1\"")
+    assert paged.contains("\"id\":\"m3\"")
+}
+
+test "filter_analytics_traces_by_event filters ok and error turns" {
+    let traces: Vec<TurnTrace> = [
+        TurnTrace {
+            id: "t1",
+            session_id: "s1",
+            provider: "openai",
+            model: "gpt-4o",
+            started_at: 1000,
+            duration_ms: 200,
+            input_tokens: 10,
+            output_tokens: 20,
+            tool_calls: 0,
+            status: "ok",
+        },
+        TurnTrace {
+            id: "t2",
+            session_id: "s1",
+            provider: "openai",
+            model: "gpt-4o",
+            started_at: 2000,
+            duration_ms: 300,
+            input_tokens: 5,
+            output_tokens: 0,
+            tool_calls: 1,
+            status: "error",
+        },
+    ]
+    let all = filter_analytics_traces_by_event(traces.view_of(), "")
+    assert all.len() == 2
+    let errs = filter_analytics_traces_by_event(traces.view_of(), "error")
+    assert errs.len() == 1
+    assert errs[0].id == "t2"
+    let oks = filter_analytics_traces_by_event(traces.view_of(), "ok")
+    assert oks.len() == 1
+    assert oks[0].id == "t1"
+}
+
+test "secret responses include saved/removed and web gateway metadata" {
+    let s_other = format_save_secret_response_json("providers", "openai", "sk-test")
+    assert s_other == "{\"saved\":true}"
+
+    let s_web = format_save_secret_response_json("gateways", "web", " my-token ")
+    assert s_web == "{\"saved\":true,\"token\":\"my-token\",\"source\":\"saved\",\"applyToClient\":true}"
+
+    provide { std.sys.MemFs, std.sys.SystemEnv } {
+        let r_other = format_remove_secret_response_json("providers", "openai", true, "/tmp/milo-secret-resp-test")
+        assert r_other == "{\"removed\":true}"
+        let r_web = format_remove_secret_response_json("gateways", "web", true, "/tmp/milo-secret-resp-test")
+        assert r_web.contains("\"removed\":true")
+        assert r_web.contains("\"applyToClient\":true")
+        assert r_web.contains("\"source\":")
+        assert r_web.contains("\"token\":")
+    }
+}
+
+test "panel ticket verifies matching panel id and rejects expired or mismatched tickets" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-panel-ticket-test"
+        let dir = panel_tickets_dir(home)
+        let _ = std.sys.Fs.make_dir_all(dir) catch { _ => { assert false } }
+        let ticket = "0123456789abcdef0123456789abcdef"
+        assert write_text_atomic("${dir}/${ticket}.json", "{\"panelId\":\"pnl-1\",\"expiresAt\":5000}") is .Ok(_)
+        assert verify_panel_ticket(home, "pnl-1", ticket, 4000)
+        assert !verify_panel_ticket(home, "pnl-2", ticket, 4000)
+        assert !verify_panel_ticket(home, "pnl-1", ticket, 5001)
+    }
+}
+
+test "format_session_export_response_json writes markdown file and returns path name content" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-export-test"
+        let sess = NativeSession {
+            id: "sess-exp-1",
+            title: .Some("Demo"),
+            created_at: 1000,
+            updated_at: 2000,
+            version: 1,
+            messages: [
+                ChatMessage { role: "user", content: "hello", tool_calls: [], tool_results: [] },
+            ],
+            extra_json_fields: Map.new<str, str>(),
+        }
+        let .Ok(body) = format_session_export_response_json(home, sess) else { assert false; return }
+        assert body.contains("\"path\":\"/tmp/milo-export-test/exports/sess-exp-1.md\"")
+        assert body.contains("\"name\":\"sess-exp-1.md\"")
+        assert body.contains("\"content\":")
+        let saved = match (read_optional_regular_text("/tmp/milo-export-test/exports/sess-exp-1.md", 65536)) {
+            .Ok(.Some(s)) => s
+            _ => ""
+        }
+        assert saved.contains("hello")
+    }
+}
+
+test "search_session_history_json encodes hit timestamp as ISO8601 UTC" {
+    provide { std.sys.MemFs } {
+        let sdir = "/tmp/milo-hist-iso-test/sessions"
+        let _ = std.sys.Fs.make_dir_all(sdir) catch { _ => { assert false } }
+        let sess = NativeSession {
+            id: "sess-iso-1",
+            title: .Some("ISO"),
+            created_at: 1700000000000,
+            updated_at: 1700000000000,
+            version: 1,
+            messages: [
+                ChatMessage { role: "user", content: "needle phrase here", tool_calls: [], tool_results: [] },
+            ],
+            extra_json_fields: Map.new<str, str>(),
+        }
+        assert session_save(sdir, sess) is .Ok(_)
+        let .Ok((code, body)) = search_session_history_json(sdir, "needle", 10) else { assert false; return }
+        assert code == 200
+        assert body.contains("\"at\":\"2023-11-14T22:13:20")
+    }
+}
