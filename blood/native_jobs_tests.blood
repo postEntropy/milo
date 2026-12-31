@@ -218,3 +218,258 @@ test "evicts completed jobs by serialized byte size and preserves active records
     assert actual == expected
     assert bounded_jobs_json(jobs.view_of(), expected.len() - 1) is .Err(_)
 }
+
+test "buffers live job stdout and stderr with UTF-8 safe truncation and bounded retention" {
+    assert parse_job_wait_mode("all") is .Ok(.All)
+    assert parse_job_wait_mode("ANY") is .Ok(.Any)
+    assert parse_job_wait_mode("bogus") is .Err(_)
+
+    let snap = LiveJobSnapshot {
+        id: "job_1",
+        command: "demo",
+        cwd: "",
+        session_id: "sess-a",
+        state: .Running,
+        pid: 42,
+        exit_code: .None,
+        signal: .None,
+        started_at: 100,
+        ended_at: .None,
+        lines: [],
+        partial: "",
+        stderr_tail: "",
+        stdin_open: true,
+        output_truncated: false,
+    }
+    append_job_stdout_chunk(mut snap, std.bytes.of_str("step 1\rstep 2\r\n  \nlast").view_of())
+    assert snap.lines.len() == 2
+    assert snap.lines[0] == "step 1"
+    assert snap.lines[1] == "step 2"
+    assert snap.partial == "last"
+    flush_job_output_partial(mut snap)
+    assert snap.lines.len() == 3
+    assert snap.lines[2] == "last"
+
+    // Fill beyond JOBS_MAX_LINES and ensure oldest lines are dropped.
+    let i: u64 = 0
+    while (i < JOBS_MAX_LINES + 10) {
+        append_job_stdout_chunk(mut snap, std.bytes.of_str("line-${i}\n").view_of())
+        i += 1
+    }
+    assert snap.lines.len() == JOBS_MAX_LINES
+    assert snap.output_truncated
+    assert snap.lines[snap.lines.len() - 1] == "line-${JOBS_MAX_LINES + 9}"
+
+    // Long multi-byte UTF-8 stdout line stays valid UTF-8 and within JOBS_MAX_LINE_BYTES.
+    let long_utf8 = ""
+    let k: u64 = 0
+    while (k < 150) {
+        long_utf8.push("🚀")
+        k += 1
+    }
+    long_utf8.push("\n")
+    append_job_stdout_chunk(mut snap, std.bytes.of_str(long_utf8).view_of())
+    let last_line = snap.lines[snap.lines.len() - 1]
+    assert last_line.len() <= JOBS_MAX_LINE_BYTES
+    let decoded = std.text.from_utf8_slice(std.bytes.of_str(last_line).view_of()) catch {
+        std.Malformed => { assert false; "" }
+    }
+    assert decoded == last_line
+
+    // Long multi-byte UTF-8 stderr retains a valid UTF-8 tail within JOBS_MAX_STDERR_BYTES.
+    let long_err = ""
+    let e: u64 = 0
+    while (e < 1400) {
+        long_err.push("éé")
+        e += 1
+    }
+    append_job_stderr_chunk(mut snap, std.bytes.of_str(long_err).view_of())
+    assert snap.stderr_tail.len() <= JOBS_MAX_STDERR_BYTES
+    let err_decoded = std.text.from_utf8_slice(std.bytes.of_str(snap.stderr_tail).view_of()) catch {
+        std.Malformed => { assert false; "" }
+    }
+    assert err_decoded == snap.stderr_tail
+
+    let summary = format_live_job_summary(snap, 5)
+    assert summary.contains("job_1 [running (pid 42)]")
+    assert summary.contains("[output truncated]")
+}
+
+test "runs concurrent live jobs with any and all waits, session scoping, and concurrency cap" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let mgr = live_jobs_new(2)
+        // Empty session or empty command fails closed.
+        assert live_job_start(mut mgr, "echo hi", "", "   ", 100) is .Err(_)
+        assert live_job_start(mut mgr, "   ", "", "sess-a", 100) is .Err(_)
+
+        let .Ok(fast) = live_job_start(mut mgr, "echo fast-out", "", "sess-a", 100) else { assert false }
+        let .Ok(slow) = live_job_start(mut mgr, "sleep 0.2; echo slow-out", "", "sess-a", 101) else { assert false }
+        assert fast.pid > 0
+        assert slow.pid > 0
+        assert live_jobs_running_count(mgr) == 2
+
+        // Third concurrent job is refused at cap.
+        assert live_job_start(mut mgr, "echo blocked", "", "sess-a", 102) is .Err(_)
+
+        // Cross-session and empty session access fail closed.
+        assert live_job_list(mut mgr, "", 103).len() == 0
+        assert live_job_list(mut mgr, "sess-b", 103).len() == 0
+        assert live_job_status(mut mgr, fast.id, "sess-b", 103) is .Err(_)
+        let single_fast: Vec<str> = [fast.id.clone()]
+        assert live_job_wait(mut mgr, single_fast.view_of(), "sess-b", .All, 500) is .Err(_)
+
+        // Missing job fails closed.
+        let missing_ids: Vec<str> = ["job_9999"]
+        assert live_job_wait(mut mgr, missing_ids.view_of(), "sess-a", .All, 500) is .Err(_)
+
+        // Wait with .Any settles the fast job first.
+        let both: Vec<str> = [fast.id.clone(), slow.id.clone()]
+        let .Ok(any_out) = live_job_wait(mut mgr, both.view_of(), "sess-a", .Any, 5000) else { assert false }
+        assert !any_out.timed_out
+        assert any_out.settled.len() >= 1
+
+        // Wait with .All settles both jobs and captures output.
+        let .Ok(all_out) = live_job_wait(mut mgr, both.view_of(), "sess-a", .All, 5000) else { assert false }
+        assert !all_out.timed_out
+        assert all_out.running.len() == 0
+        assert all_out.settled.len() == 2
+        assert live_jobs_running_count(mgr) == 0
+
+        let .Ok(fast_final) = live_job_status(mut mgr, fast.id, "sess-a", 500) else { assert false }
+        assert fast_final.state is .Done
+        assert fast_final.exit_code is .Some(0)
+        assert format_live_job_summary(fast_final, 10).contains("fast-out")
+
+        let .Ok(slow_final) = live_job_status(mut mgr, slow.id, "sess-a", 500) else { assert false }
+        assert slow_final.state is .Done
+        assert slow_final.exit_code is .Some(0)
+        assert format_live_job_summary(slow_final, 10).contains("slow-out")
+
+        let _ = live_job_close_all(move mgr, 600)
+    }
+}
+
+test "sends input to a running pipe job, handles closed stdin, and captures nonzero exit" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let mgr = live_jobs_new(4)
+        let .Ok(cat_job) = live_job_start(mut mgr, "cat", "", "sess-io", 100) else { assert false }
+        assert cat_job.stdin_open
+
+        // Sending input to a missing or cross-session job fails closed.
+        assert live_job_input(mut mgr, "missing", "sess-io", "hi", true, false, 100, 101) is .Err(_)
+        assert live_job_input(mut mgr, cat_job.id, "other-sess", "hi", true, false, 100, 101) is .Err(_)
+
+        let .Ok(after_in) = live_job_input(mut mgr, cat_job.id, "sess-io", "hello pipe", true, false, 1000, 110) else { assert false }
+        assert after_in.state is .Running
+        assert format_live_job_summary(after_in, 10).contains("hello pipe")
+
+        // Closing stdin sends EOF and makes subsequent writes fail cleanly.
+        assert live_job_close_stdin(mut mgr, cat_job.id, "sess-io") is .Ok(_)
+        assert live_job_input(mut mgr, cat_job.id, "sess-io", "after eof", true, false, 100, 120) is .Err(_)
+
+        let cat_ids: Vec<str> = [cat_job.id.clone()]
+        let .Ok(done_cat) = live_job_wait(mut mgr, cat_ids.view_of(), "sess-io", .All, 5000) else { assert false }
+        assert !done_cat.timed_out
+        assert done_cat.settled.len() == 1
+        assert done_cat.settled[0].state is .Done
+        assert done_cat.settled[0].exit_code is .Some(0)
+
+        // Non-zero exit code settles as Error with stderr captured.
+        let .Ok(fail_job) = live_job_start(mut mgr, "echo boom >&2; exit 7", "", "sess-io", 200) else { assert false }
+        let fail_ids: Vec<str> = [fail_job.id.clone()]
+        let .Ok(done_fail) = live_job_wait(mut mgr, fail_ids.view_of(), "sess-io", .All, 5000) else { assert false }
+        assert done_fail.settled.len() == 1
+        assert done_fail.settled[0].state is .Error
+        assert done_fail.settled[0].exit_code is .Some(7)
+        assert done_fail.settled[0].stderr_tail.contains("boom")
+
+        let _ = live_job_close_all(move mgr, 300)
+    }
+}
+
+test "times out waiting on a slow job and kills it cleanly without zombies" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let mgr = live_jobs_new(4)
+        let .Ok(sleeper) = live_job_start(mut mgr, "sleep 10", "", "sess-k", 100) else { assert false }
+        let ids: Vec<str> = [sleeper.id.clone()]
+
+        let .Ok(timed) = live_job_wait(mut mgr, ids.view_of(), "sess-k", .All, 80) else { assert false }
+        assert timed.timed_out
+        assert timed.running.len() == 1
+        assert timed.settled.len() == 0
+
+        // Cross-session kill is refused.
+        assert live_job_kill(mut mgr, sleeper.id, "other-sess", 200) is .Err(_)
+
+        let .Ok(killed) = live_job_kill(mut mgr, sleeper.id, "sess-k", 210) else { assert false }
+        assert killed.state is .Killed
+        assert killed.pid == 0
+        assert !killed.stdin_open
+        assert live_jobs_running_count(mgr) == 0
+
+        // Killing an already settled job fails closed.
+        assert live_job_kill(mut mgr, sleeper.id, "sess-k", 220) is .Err(_)
+
+        // Starting another sleeper and calling close_all stops and reaps it cleanly.
+        let .Ok(sleeper2) = live_job_start(mut mgr, "sleep 10", "", "sess-k", 230) else { assert false }
+        let final_jobs = live_job_close_all(move mgr, 240)
+        assert final_jobs.len() == 2
+        assert final_jobs[1].id == sleeper2.id
+        assert final_jobs[1].state is .Killed
+    }
+}
+
+test "waits cleanly when a job closes stdout early and clamps extreme timeouts" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let mgr = live_jobs_new(4)
+        let .Ok(closed_out) = live_job_start(mut mgr, "exec 1>&-; sleep 0.15", "", "sess-eof", 100) else { assert false }
+        let ids: Vec<str> = [closed_out.id.clone()]
+
+        // Huge timeout must clamp safely without overflowing deadline arithmetic.
+        let .Ok(res) = live_job_wait(mut mgr, ids.view_of(), "sess-eof", .All, 9999999999999999) else { assert false }
+        assert !res.timed_out
+        assert res.settled.len() == 1
+        assert res.settled[0].state is .Done
+        assert res.settled[0].exit_code is .Some(0)
+
+        let _ = live_job_close_all(move mgr, 200)
+    }
+}
+
+test "drains all output chunks on exit without dropping the tail line" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let mgr = live_jobs_new(4)
+        // Emit > 120KB of output (well over 16 read chunks) ending with a sentinel line.
+        let cmd = "i=0; while [ $$i -lt 300 ]; do printf 'chunk-%03d %0400d\\n' $$i 0; i=$$((i+1)); done; echo FINAL-TAIL-MARKER"
+        let .Ok(chatty) = live_job_start(mut mgr, cmd, "", "sess-tail", 100) else { assert false }
+        let ids: Vec<str> = [chatty.id.clone()]
+        let .Ok(res) = live_job_wait(mut mgr, ids.view_of(), "sess-tail", .All, 5000) else { assert false }
+        assert !res.timed_out
+        assert res.settled.len() == 1
+        assert res.settled[0].state is .Done
+        assert res.settled[0].exit_code is .Some(0)
+        assert format_live_job_summary(res.settled[0], 5).contains("FINAL-TAIL-MARKER")
+
+        let _ = live_job_close_all(move mgr, 200)
+    }
+}
+
+test "returns from live_job_input on target idle even while another concurrent job is noisy" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let mgr = live_jobs_new(4)
+        let .Ok(noisy) = live_job_start(mut mgr, "i=0; while [ $$i -lt 80 ]; do echo noise-$$i; sleep 0.05; i=$$((i+1)); done", "", "sess-iso", 100) else { assert false }
+        let .Ok(cat_job) = live_job_start(mut mgr, "cat", "", "sess-iso", 101) else { assert false }
+
+        let start_ns = std.sys.Clock.now()
+        // Wait budget is 3000ms, but idle is 350ms; noisy sibling must not keep resetting cat_job's idle timer.
+        let .Ok(after_in) = live_job_input(mut mgr, cat_job.id, "sess-iso", "target-echo", true, false, 3000, 110) else { assert false }
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1000000
+        assert after_in.state is .Running
+        assert format_live_job_summary(after_in, 10).contains("target-echo")
+        assert elapsed_ms < 2000
+
+        let _ = live_job_kill(mut mgr, cat_job.id, "sess-iso", 200)
+        let _ = live_job_kill(mut mgr, noisy.id, "sess-iso", 201)
+        let _ = live_job_close_all(move mgr, 210)
+    }
+}
