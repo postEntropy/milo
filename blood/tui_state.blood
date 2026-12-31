@@ -1833,7 +1833,7 @@ pub fn render_frame(state: TuiState) -> str {
 
         let drawn_w: u64 = 0
         if (state.input.is_empty() && line_idx == 0) {
-            let placeholder = if (state.busy) { "Streaming…" } else { "Type a message…" }
+            let placeholder = if (state.busy) { "Queue a message…" } else { "Type a message or @file…" }
             let p = truncate_chars(placeholder, text_w)
             if (state.use_color) {
                 out.push(fg_surface_text())
@@ -1883,7 +1883,7 @@ pub fn render_frame(state: TuiState) -> str {
         if (state.use_color) { push_ansi_reset(mut out) }
     } else if (state.busy) {
         if (state.use_color) { out.push(fg_muted()) }
-        out.push(truncate_chars("Streaming · Ctrl+C stop", content_w))
+        out.push(truncate_chars("Ctrl+C stop", content_w))
         if (state.use_color) { push_ansi_reset(mut out) }
     } else {
         let model_label = if (!state.model.is_empty()) {
