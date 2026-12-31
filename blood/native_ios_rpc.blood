@@ -516,16 +516,23 @@ pub fn ios_format_routine_when_json(schedule: str) -> str {
     "{\"kind\":\"every\",\"minutes\":60}"
 }
 
-fn ios_load_routine_icons_map(milo_home: str) -> Map<str, str> needs { std.sys.Fs } {
+fn ios_routine_icons_path(milo_home: str) -> str {
     let trimmed = milo_home.trim()
     if (trimmed.is_empty()) {
-        return Map.new<str, str>()
+        return ""
     }
     let base = mc_strip_trailing_slashes(trimmed)
-    let icons_path = if (base == "/") {
+    if (base == "/") {
         "/routines/icons.json"
     } else {
         "${base}/routines/icons.json"
+    }
+}
+
+fn ios_load_routine_icons_map(milo_home: str) -> Map<str, str> needs { std.sys.Fs } {
+    let icons_path = ios_routine_icons_path(milo_home)
+    if (icons_path.is_empty()) {
+        return Map.new<str, str>()
     }
     match (read_optional_regular_text(icons_path, AUTOMATION_STORE_MAX_BYTES)) {
         .Ok(.Some(raw)) => {
@@ -540,6 +547,55 @@ fn ios_load_routine_icons_map(milo_home: str) -> Map<str, str> needs { std.sys.F
         }
         _ => Map.new<str, str>()
     }
+}
+
+pub fn ios_save_routine_icon(milo_home: str, id: str, icon_opt: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let clean_home = milo_home.trim()
+    if (clean_home.is_empty()) {
+        return .Err("MILO_HOME is required to save routine icons.")
+    }
+    let clean_id = id.trim()
+    if (!is_valid_automation_id(clean_id)) {
+        return .Err("Invalid routine id \"${clean_id}\".")
+    }
+    let validated: Option<str> = match (icon_opt) {
+        .None => .None
+        .Some(raw) => {
+            let ic = raw.trim()
+            if (ic.is_empty()) {
+                .None
+            } else if (!cli_is_valid_project_icon(ic)) {
+                return .Err("Unknown icon \"${ic}\". Valid icons: ${cli_valid_project_icons()}.")
+            } else {
+                .Some(ic.clone())
+            }
+        }
+    }
+    let icons_path = ios_routine_icons_path(clean_home)
+    let base = mc_strip_trailing_slashes(clean_home)
+    let routines_dir = if (base == "/") { "/routines" } else { "${base}/routines" }
+    std.sys.Fs.make_dir_all(routines_dir) catch {
+        std.sys.IoError { kind, path } => { return .Err("Failed to create routines directory ${path}: ${kind}.") }
+    }
+    let icons = ios_load_routine_icons_map(clean_home)
+    let next_icons = Map.new<str, str>()
+    for (k, v) in icons.entries() {
+        if (k != clean_id && !v.trim().is_empty()) {
+            next_icons.insert(k.clone(), v.trim().clone())
+        }
+    }
+    if (validated is .Some(ic)) {
+        next_icons.insert(clean_id.clone(), ic)
+    }
+    let encoded = "{"
+    let first = true
+    for (k, v) in next_icons.entries() {
+        if (!first) { encoded.push(",") }
+        first = false
+        encoded.push("${std.json.encode(k)}:${std.json.encode(v)}")
+    }
+    encoded.push("}\n")
+    write_text_atomic(icons_path, encoded)
 }
 
 fn format_ios_routines_array_json_with_icons(routines: [RoutineRecord], icons: Map<str, str>) -> str {
@@ -2502,6 +2558,381 @@ pub fn format_ios_session_traces_json(traces: [TurnTrace], session_id: str) -> s
 
 // --- Routines & Task Lists iOS helpers ---
 
+fn ios_validate_routine_icon(body: str) -> Result<(bool, Option<str>), str> {
+    let compacted = compact_json(body)?
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Request body must be valid JSON.") }
+    }
+    if (!(kind is .Object)) {
+        return .Err("Request body must be a JSON object.")
+    }
+    let icon_field = cur.opt_field("icon") catch {
+        std.json.Bad { .. } => { return .Err("Field \"icon\" must be a string or null.") }
+    }
+    match (icon_field) {
+        .None => .Ok((false, .None))
+        .Some(ic) => {
+            let ik = ic.kind() catch {
+                std.json.Bad { .. } => { return .Err("Field \"icon\" must be a string or null.") }
+            }
+            match (ik) {
+                .Null => .Ok((true, .None))
+                .Str => {
+                    let s = ic.as_str() catch {
+                        std.json.Bad { .. } => { return .Err("Field \"icon\" must be a string or null.") }
+                    }
+                    let trimmed = s.trim()
+                    if (trimmed.is_empty()) {
+                        .Ok((true, .None))
+                    } else if (!cli_is_valid_project_icon(trimmed)) {
+                        .Err("Unknown icon \"${trimmed}\". Valid icons: ${cli_valid_project_icons()}.")
+                    } else {
+                        .Ok((true, .Some(trimmed.clone())))
+                    }
+                }
+                _ => .Err("Field \"icon\" must be a string or null.")
+            }
+        }
+    }
+}
+
+fn ios_validate_routine_target(body: str) -> Result<(), str> {
+    let compacted = compact_json(body)?
+    let cur = std.json.Cursor.new(compacted)
+    let target_field = cur.opt_field("target") catch {
+        std.json.Bad { .. } => { return .Err("Field \"target\" must be a JSON object.") }
+    }
+    let t_cur = match (target_field) {
+        .None => { return .Ok(()) }
+        .Some(c) => c
+    }
+    let tk = t_cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Field \"target\" must be a JSON object.") }
+    }
+    if (!(tk is .Object)) {
+        return .Err("Field \"target\" must be a JSON object.")
+    }
+    let gw_raw = (t_cur.opt_str("gateway") catch {
+        std.json.Bad { .. } => { return .Err("Field \"target.gateway\" must be a string.") }
+    }).unwrap_or("")
+    let gw = ascii_lower_str(gw_raw.trim())
+    if (gw != "none" && gw != "web" && gw != "telegram" && gw != "discord") {
+        return .Err("Invalid delivery target gateway \"${gw_raw.trim()}\". Valid gateways: none, web, telegram, discord.")
+    }
+    if (gw != "none") {
+        let chat_id = (t_cur.opt_str("chatId") catch {
+            std.json.Bad { .. } => { return .Err("Field \"target.chatId\" must be a string.") }
+        }).unwrap_or("").trim().clone()
+        if (chat_id.is_empty()) {
+            return .Err("A chatId is required for gateway \"${gw}\".")
+        }
+    }
+    .Ok(())
+}
+
+fn ios_split_csv_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i <= raw.len()) {
+        if (i == raw.len() || raw.byte(i) == ',') {
+            if (i > start) {
+                let tok = raw[start..i].trim()
+                if (!tok.is_empty()) {
+                    out.push(tok.clone())
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn ios_parse_str_or_num_list(body: str, field: str) -> Result<(bool, Vec<str>), str> {
+    let raw_opt = ios_extract_raw_json_field(body, field)
+    let raw = match (raw_opt) {
+        .None => { return .Ok((false, [])) }
+        .Some(r) => r.trim().clone()
+    }
+    if (raw == "null") {
+        return .Ok((true, []))
+    }
+    if (raw.starts_with("\"")) {
+        let s = parse_ios_opt_str_field(body, field)?.unwrap_or("")
+        return .Ok((true, ios_split_csv_tokens(s)))
+    }
+    if (!raw.starts_with("[") || !raw.ends_with("]")) {
+        return .Err("Field \"${field}\" must be an array or string.")
+    }
+    let inner = raw[1..raw.len() - 1].trim()
+    let out: Vec<str> = []
+    if (inner.is_empty()) {
+        return .Ok((true, out))
+    }
+    let in_str = false
+    let esc = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i <= inner.len()) {
+        let at_end = i == inner.len()
+        let b: u8 = if (at_end) { ',' } else { inner.byte(i) }
+        if (!at_end && in_str) {
+            if (esc) {
+                esc = false
+            } else if (b == '\\') {
+                esc = true
+            } else if (b == '"') {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if (!at_end && b == '"') {
+            in_str = true
+            i += 1
+            continue
+        }
+        if (at_end || b == ',') {
+            let elem = inner[start..i].trim()
+            if (elem.is_empty()) {
+                return .Err("Field \"${field}\" contains an empty entry.")
+            }
+            if (elem.starts_with("\"")) {
+                let wrap = "{\"v\":${elem}}"
+                let cur = std.json.Cursor.new(wrap)
+                let val = (cur.opt_str("v") catch {
+                    std.json.Bad { .. } => { return .Err("Field \"${field}\" contains an invalid string.") }
+                }).unwrap_or("").trim().clone()
+                if (!val.is_empty()) {
+                    out.push(val)
+                }
+            } else if (ios_parse_plain_u64(elem) is .Some(_)) {
+                out.push(elem.clone())
+            } else {
+                return .Err("Field \"${field}\" must contain only strings or whole numbers.")
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .Ok((true, out))
+}
+
+fn ios_parse_routine_time(raw: str) -> Result<(u64, u64), str> {
+    let t = raw.trim()
+    if (t.is_empty()) {
+        return .Err("A clock time like \"08:00\" is required.")
+    }
+    let colon_pos: Option<u64> = .None
+    let i: u64 = 0
+    while (i < t.len()) {
+        if (t.byte(i) == ':') {
+            if (colon_pos is .Some(_)) {
+                return .Err("Invalid time \"${t}\". Use HH:MM (24-hour).")
+            }
+            colon_pos = .Some(i)
+        }
+        i += 1
+    }
+    let hh_str = ""
+    let mm_str = "00"
+    match (colon_pos) {
+        .Some(cp) => {
+            hh_str = t[0..cp].clone()
+            mm_str = t[cp + 1..t.len()].clone()
+            if (hh_str.is_empty() || hh_str.len() > 2 || mm_str.len() != 2) {
+                return .Err("Invalid time \"${t}\". Use HH:MM (24-hour).")
+            }
+        }
+        .None => {
+            if (t.len() == 1 || t.len() == 2) {
+                hh_str = t.clone()
+                mm_str = "00"
+            } else if (t.len() == 3 || t.len() == 4) {
+                let split = t.len() - 2
+                hh_str = t[0..split].clone()
+                mm_str = t[split..t.len()].clone()
+            } else {
+                return .Err("Invalid time \"${t}\". Use HH:MM (24-hour).")
+            }
+        }
+    }
+    let hh = match (ios_parse_plain_u64(hh_str)) {
+        .Some(h) if h <= 23 => h
+        _ => { return .Err("Invalid hour in time \"${t}\". Use 00-23.") }
+    }
+    let mm = match (ios_parse_plain_u64(mm_str)) {
+        .Some(m) if m <= 59 => m
+        _ => { return .Err("Invalid minute in time \"${t}\". Use 00-59.") }
+    }
+    .Ok((hh, mm))
+}
+
+fn ios_parse_routine_day_token(tok: str) -> Option<u64> {
+    let clean = ascii_lower_str(tok.trim())
+    if (clean.is_empty()) {
+        return .None
+    }
+    if (ios_parse_plain_u64(clean) is .Some(n)) {
+        if (n <= 6) { return .Some(n) }
+        if (n == 7) { return .Some(0) }
+        return .None
+    }
+    if (clean == "sun" || clean == "sunday" || clean == "dom" || clean == "domingo") { return .Some(0) }
+    if (clean == "mon" || clean == "monday" || clean == "seg" || clean == "segunda") { return .Some(1) }
+    if (clean == "tue" || clean == "tues" || clean == "tuesday" || clean == "ter" || clean == "terca") { return .Some(2) }
+    if (clean == "wed" || clean == "wednesday" || clean == "qua" || clean == "quarta") { return .Some(3) }
+    if (clean == "thu" || clean == "thur" || clean == "thurs" || clean == "thursday" || clean == "qui" || clean == "quinta") { return .Some(4) }
+    if (clean == "fri" || clean == "friday" || clean == "sex" || clean == "sexta") { return .Some(5) }
+    if (clean == "sat" || clean == "saturday" || clean == "sab" || clean == "sabado") { return .Some(6) }
+    .None
+}
+
+fn ios_parse_routine_month_token(tok: str) -> Option<u64> {
+    let clean = ascii_lower_str(tok.trim())
+    if (clean.is_empty()) {
+        return .None
+    }
+    if (ios_parse_plain_u64(clean) is .Some(n)) {
+        if (n >= 1 && n <= 12) { return .Some(n) }
+        return .None
+    }
+    if (clean == "jan" || clean == "january" || clean == "janeiro") { return .Some(1) }
+    if (clean == "feb" || clean == "fev" || clean == "february" || clean == "fevereiro") { return .Some(2) }
+    if (clean == "mar" || clean == "march" || clean == "marco") { return .Some(3) }
+    if (clean == "apr" || clean == "abr" || clean == "april" || clean == "abril") { return .Some(4) }
+    if (clean == "may" || clean == "mai" || clean == "maio") { return .Some(5) }
+    if (clean == "jun" || clean == "june" || clean == "junho") { return .Some(6) }
+    if (clean == "jul" || clean == "july" || clean == "julho") { return .Some(7) }
+    if (clean == "aug" || clean == "ago" || clean == "august" || clean == "agosto") { return .Some(8) }
+    if (clean == "sep" || clean == "set" || clean == "september" || clean == "setembro") { return .Some(9) }
+    if (clean == "oct" || clean == "out" || clean == "october" || clean == "outubro") { return .Some(10) }
+    if (clean == "nov" || clean == "november" || clean == "novembro") { return .Some(11) }
+    if (clean == "dec" || clean == "dez" || clean == "december" || clean == "dezembro") { return .Some(12) }
+    .None
+}
+
+fn ios_sort_dedup_u64(vals: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while (i < vals.len()) {
+        let v = vals[i]
+        i += 1
+        let exists = false
+        let j: u64 = 0
+        while (j < out.len()) {
+            if (out[j] == v) {
+                exists = true
+                break
+            }
+            j += 1
+        }
+        if (exists) { continue }
+        let inserted = false
+        let pos: u64 = 0
+        while (pos < out.len()) {
+            if (v < out[pos]) {
+                out.push(out[out.len() - 1])
+                let k = out.len() - 2
+                while (k > pos) {
+                    out[k] = out[k - 1]
+                    k -= 1
+                }
+                out[pos] = v
+                inserted = true
+                break
+            }
+            pos += 1
+        }
+        if (!inserted) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+fn ios_join_u64_csv(vals: [u64]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while (i < vals.len()) {
+        if (i > 0) { out.push(",") }
+        out.push("${vals[i]}")
+        i += 1
+    }
+    out
+}
+
+fn ios_days_in_month_max(month: u64) -> u64 {
+    if (month == 2) { return 29 }
+    if (month == 4 || month == 6 || month == 9 || month == 11) { return 30 }
+    31
+}
+
+fn ios_routine_schedule_fits(dom: [u64], months: [u64]) -> bool {
+    if (dom.len() == 0 || months.len() == 0) {
+        return true
+    }
+    let mi: u64 = 0
+    while (mi < months.len()) {
+        let max_d = ios_days_in_month_max(months[mi])
+        let di: u64 = 0
+        while (di < dom.len()) {
+            if (dom[di] <= max_d) {
+                return true
+            }
+            di += 1
+        }
+        mi += 1
+    }
+    false
+}
+
+fn ios_build_cron_from_parts(at_raw: str, days: [str], dom: [str], months: [str]) -> Result<str, str> {
+    if (days.len() > 0 && dom.len() > 0) {
+        return .Err("Set either weekdays (days) or days of the month (dayOfMonth), not both.")
+    }
+    let (hh, mm) = ios_parse_routine_time(at_raw)?
+    let day_nums: Vec<u64> = []
+    let i: u64 = 0
+    while (i < days.len()) {
+        match (ios_parse_routine_day_token(days[i])) {
+            .Some(d) => day_nums.push(d)
+            .None => { return .Err("Invalid day \"${days[i]}\". Use mon-sun or 0-7.") }
+        }
+        i += 1
+    }
+    let dom_nums: Vec<u64> = []
+    let j: u64 = 0
+    while (j < dom.len()) {
+        match (ios_parse_plain_u64(dom[j])) {
+            .Some(d) if d >= 1 && d <= 31 => dom_nums.push(d)
+            _ => { return .Err("Invalid day of month \"${dom[j]}\". Use 1-31.") }
+        }
+        j += 1
+    }
+    let month_nums: Vec<u64> = []
+    let k: u64 = 0
+    while (k < months.len()) {
+        match (ios_parse_routine_month_token(months[k])) {
+            .Some(m) => month_nums.push(m)
+            .None => { return .Err("Invalid month \"${months[k]}\". Use jan-dec or 1-12.") }
+        }
+        k += 1
+    }
+    let sorted_days = ios_sort_dedup_u64(day_nums.view_of())
+    let sorted_dom = ios_sort_dedup_u64(dom_nums.view_of())
+    let sorted_months = ios_sort_dedup_u64(month_nums.view_of())
+    if (!ios_routine_schedule_fits(sorted_dom.view_of(), sorted_months.view_of())) {
+        return .Err("Those days do not exist in the selected month.")
+    }
+    let dom_field = if (sorted_dom.len() > 0) { ios_join_u64_csv(sorted_dom.view_of()) } else { "*" }
+    let mon_field = if (sorted_months.len() > 0) { ios_join_u64_csv(sorted_months.view_of()) } else { "*" }
+    let dow_field = if (sorted_days.len() > 0) { ios_join_u64_csv(sorted_days.view_of()) } else { "*" }
+    .Ok("${mm} ${hh} ${dom_field} ${mon_field} ${dow_field}")
+}
+
 pub fn ios_routine_update(
     routines: [RoutineRecord],
     id: str,
@@ -2514,6 +2945,46 @@ pub fn ios_routine_update(
     let every_opt = parse_ios_opt_str_field(body, "every")?
     let at_opt = parse_ios_opt_str_field(body, "at")?
     let enabled_opt = ios_parse_opt_bool_field(body, "enabled")?
+    let _ = ios_parse_opt_bool_field(body, "silent")?
+    let _ = ios_validate_routine_icon(body)?
+    ios_validate_routine_target(body)?
+    let (has_days, days_list) = ios_parse_str_or_num_list(body, "days")?
+    let (has_dom, dom_list) = ios_parse_str_or_num_list(body, "dayOfMonth")?
+    let (has_month, month_list) = ios_parse_str_or_num_list(body, "month")?
+
+    let has_every = match (every_opt) {
+        .Some(ev) => !ev.trim().is_empty()
+        .None => false
+    }
+    let has_at = match (at_opt) {
+        .Some(a) => !a.trim().is_empty()
+        .None => false
+    }
+    let has_when_parts = has_every || has_at || has_days || has_dom || has_month
+    let built_schedule: Option<str> = match (schedule_opt) {
+        .Some(s) if !s.trim().is_empty() => .Some(s.trim().clone())
+        _ => {
+            if (!has_when_parts) {
+                .None
+            } else if (has_every && has_at) {
+                return .Err("Set either an interval (every) or a clock time (at), not both.")
+            } else if (has_every) {
+                if (days_list.len() > 0 || dom_list.len() > 0 || month_list.len() > 0) {
+                    return .Err("Days, dayOfMonth, and month require a clock time (at).")
+                }
+                let ev = every_opt.unwrap_or("").trim().clone()
+                match (parse_routine_interval_ms(ev)) {
+                    .Ok(.Some(_)) => .Some(ev)
+                    _ => { return .Err("Invalid interval \"${ev}\". Use something like \"2h\" or \"30m\".") }
+                }
+            } else if (has_at) {
+                let a = at_opt.unwrap_or("").trim().clone()
+                .Some(ios_build_cron_from_parts(a, days_list.view_of(), dom_list.view_of(), month_list.view_of())?)
+            } else {
+                return .Err("Set a time: an interval like \"2h\", or a clock time like \"08:00\" with optional days, a day of the month, or a month.")
+            }
+        }
+    }
 
     let out: Vec<RoutineRecord> = []
     let found = false
@@ -2531,15 +3002,9 @@ pub fn ios_routine_update(
                 .Some(p) if !p.trim().is_empty() => p.trim().clone()
                 _ => r.prompt.clone()
             }
-            let next_schedule = match (schedule_opt) {
-                .Some(s) if !s.trim().is_empty() => s.trim().clone()
-                _ => match (every_opt) {
-                    .Some(ev) if !ev.trim().is_empty() => ev.trim().clone()
-                    _ => match (at_opt) {
-                        .Some(a) if !a.trim().is_empty() => a.trim().clone()
-                        _ => r.schedule.clone()
-                    }
-                }
+            let next_schedule = match (built_schedule) {
+                .Some(s) => s.clone()
+                .None => r.schedule.clone()
             }
             let next_enabled = match (enabled_opt) {
                 .Some(e) => e
@@ -2590,6 +3055,21 @@ pub fn ios_routine_update(
         return .Err("Routine \"${id}\" not found.")
     }
     .Ok(out)
+}
+
+pub fn ios_routine_update_with_home(
+    milo_home: str,
+    routines: [RoutineRecord],
+    id: str,
+    body: str,
+    now_ms: u64,
+) -> Result<Vec<RoutineRecord>, str> needs { std.sys.Fs } {
+    let (has_icon, icon_opt) = ios_validate_routine_icon(body)?
+    let updated = ios_routine_update(routines, id, body, now_ms)?
+    if (has_icon) {
+        ios_save_routine_icon(milo_home, id, icon_opt)?
+    }
+    .Ok(updated)
 }
 
 pub fn ios_routine_set_enabled(
