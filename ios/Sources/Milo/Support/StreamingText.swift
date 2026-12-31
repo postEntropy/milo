@@ -1,14 +1,18 @@
 import SwiftUI
 
 /// How long a block takes to come all the way in.
-private let blockArrival: TimeInterval = 0.55
+private let blockArrival: TimeInterval = 0.36
 /// Updates closer together than this belong to the block already open: the stream hands the
 /// reply over in small pieces, and a block is what the eye reads as one thing landing. This is
 /// the size knob — a longer window means bigger, calmer pieces and fewer of them.
-private let blockWindow: TimeInterval = 0.3
+private let blockWindow: TimeInterval = 0.14
 /// A block never starts from nothing: coming in from full transparency reads as a typewriter,
 /// and a reply nobody can read until it has settled is the thing this is here to avoid.
-private let blockFloor: Double = 0.5
+private let blockFloor: Double = 0.35
+/// Subtle vertical lift and blur cleared as each block settles, giving incoming prose a soft
+/// liquid arrival instead of a flat opacity ramp.
+private let blockLift: CGFloat = 2.0
+private let blockBlur: CGFloat = 1.8
 /// Marks which block a character arrived in. The layout is drawn a run at a time, so a
 /// boundary in the words is what lets a block that is still landing be settled apart from the
 /// characters already written beside it on the same line. The mark is never read back — the
@@ -49,33 +53,41 @@ struct StreamingText: View {
     /// one to fade for. Left running it is a redraw of the whole answer sixty times a second
     /// in the background, which is where the app was when the watchdog took it.
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        // The words drawn are the words this view was handed, cut at each block's start so
-        // the renderer can settle a block apart from what is already written. The cut is made
-        // here, on the way in, rather than kept in a state of its own: a copy in `@State` is a
-        // second place the words could come from, and an update it missed left a shorter
-        // answer on screen than the one that had arrived.
-        let marked = Self.marking(attributed, arrivals: arrivals)
-        TimelineView(
-            .animation(minimumInterval: 1.0 / 60.0, paused: arrivals.isEmpty || scenePhase != .active)
-        ) { timeline in
-            Text(marked)
+        if reduceMotion {
+            Text(attributed)
                 .font(font)
                 .lineSpacing(MiloTheme.leading)
                 .foregroundStyle(tone)
-                .textRenderer(StreamingTextRenderer(arrivals: arrivals, now: timeline.date))
-        }
-        .onChange(of: attributed) { before, after in
-            let now = Date()
-            let head = Self.shared(before, after)
-            arrivals = Self.arriving(arrivals, head: head, now: now)
-        }
-        // The last block's own landing, which is when it has settled. Blocks that have already
-        // settled are dropped here rather than drawn at a floor forever.
-        .task(id: arrivals.last?.at) {
-            try? await Task.sleep(for: .seconds(blockArrival))
-            arrivals = Self.fading(arrivals, now: Date())
+        } else {
+            // The words drawn are the words this view was handed, cut at each block's start so
+            // the renderer can settle a block apart from what is already written. The cut is made
+            // here, on the way in, rather than kept in a state of its own: a copy in `@State` is a
+            // second place the words could come from, and an update it missed left a shorter
+            // answer on screen than the one that had arrived.
+            let marked = Self.marking(attributed, arrivals: arrivals)
+            TimelineView(
+                .animation(minimumInterval: 1.0 / 60.0, paused: arrivals.isEmpty || scenePhase != .active)
+            ) { timeline in
+                Text(marked)
+                    .font(font)
+                    .lineSpacing(MiloTheme.leading)
+                    .foregroundStyle(tone)
+                    .textRenderer(StreamingTextRenderer(arrivals: arrivals, now: timeline.date))
+            }
+            .onChange(of: attributed) { before, after in
+                let now = Date()
+                let head = Self.shared(before, after)
+                arrivals = Self.arriving(arrivals, head: head, now: now)
+            }
+            // The last block's own landing, which is when it has settled. Blocks that have already
+            // settled are dropped here rather than drawn at a floor forever.
+            .task(id: arrivals.last?.at) {
+                try? await Task.sleep(for: .seconds(blockArrival))
+                arrivals = Self.fading(arrivals, now: Date())
+            }
         }
     }
 
@@ -154,10 +166,17 @@ private struct StreamingTextRenderer: TextRenderer {
                         context.draw(slice)
                         continue
                     }
-                    // The block's own climb: it lands already partway in and fades the rest of
-                    // the way, so it reads as settling rather than typing into place.
+                    // Cubic ease-out: fast initial appearance that gently cushions into place,
+                    // combining opacity, a subtle vertical lift, and clearing blur.
+                    let remaining = 1 - arrived
+                    let eased = 1 - (remaining * remaining * remaining)
+                    let tail = 1 - eased
                     var piece = context
-                    piece.opacity *= blockFloor + (1 - blockFloor) * arrived
+                    piece.opacity *= blockFloor + (1 - blockFloor) * eased
+                    if tail > 0.01 {
+                        piece.translateBy(x: 0, y: blockLift * tail)
+                        piece.addFilter(.blur(radius: blockBlur * tail))
+                    }
                     piece.draw(slice)
                 }
             }

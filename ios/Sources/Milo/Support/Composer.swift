@@ -150,11 +150,13 @@ struct Composer: View {
             // work session: a plan is about the folder the turn is working in.
             if role == .session, work, model.planMode {
                 planBanner
+                    .transition(.opacity.combined(with: .offset(y: 6)))
             }
 
             if let quote {
                 quoteStrip(quote)
                     .padding(.horizontal, MiloTheme.margin)
+                    .transition(.opacity.combined(with: .offset(y: 6)))
             }
 
             // What `/` offers, above the field: the browser's own palette, drawn from the
@@ -178,8 +180,11 @@ struct Composer: View {
             VStack(spacing: MiloTheme.Space.one) {
                 if !drafts.isEmpty {
                     DraftStrip(drafts: drafts) { draft in
-                        drafts.removeAll { $0.id == draft.id }
+                        withAnimation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.16)) {
+                            drafts.removeAll { $0.id == draft.id }
+                        }
                     }
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
                 }
 
                 if work {
@@ -209,7 +214,11 @@ struct Composer: View {
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: !palette.isEmpty)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: !mentionOptions.isEmpty)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: drafts.isEmpty)
+        .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.14), value: drafts.isEmpty)
+        .animation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.12), value: quote != nil)
+        .animation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.12), value: model.planMode)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: role == .session && model.busy)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: canSend)
         .onChange(of: draft) { oldValue, newValue in
             pickedMentions = PickedMention.adjust(from: oldValue, to: newValue, current: pickedMentions)
         }
@@ -487,11 +496,13 @@ struct Composer: View {
                             .frame(width: 36, height: 36)
                     }
                     .buttonStyle(PressableStyle())
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.8).combined(with: .opacity))
                     .accessibilityLabel("Turn actions")
                     .accessibilityHint("Choose whether to steer, queue, or stop the turn.")
                 }
                 busyControl
             }
+            .transition(reduceMotion ? .opacity : .scale(scale: 0.85).combined(with: .opacity))
         } else {
             MiloIconButton(
                 systemName: "paperplane.fill",
@@ -502,6 +513,7 @@ struct Composer: View {
                 action: { send(.queue) }
             )
             .padding(.trailing, MiloTheme.Space.one)
+            .transition(reduceMotion ? .opacity : .scale(scale: 0.85).combined(with: .opacity))
             .accessibilityLabel("Send")
         }
     }
@@ -655,7 +667,8 @@ struct Composer: View {
                 }
                 .scaleEffect(pressed ? 0.97 : 1)
                 .opacity(pressed ? 0.85 : 1)
-                .animation(.snappy(duration: 0.18), value: pressed)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: pressed)
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.85).combined(with: .opacity))
                 .accessibilityAddTraits(.isButton)
                 .accessibilityLabel("Steer")
                 .accessibilityHint("Send guidance to the running turn.")
@@ -664,6 +677,7 @@ struct Composer: View {
         } else {
             Button(action: model.stop) { stopGlyph }
                 .buttonStyle(PressableStyle())
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.85).combined(with: .opacity))
                 .accessibilityLabel("Stop")
         }
     }

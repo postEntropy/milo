@@ -3179,7 +3179,7 @@ final class AppModel {
             pending = (id, request, expiresAt)
         case .permissionResult(let id, _):
             if pending?.id == id { pending = nil }
-        case .turnEnd(_, let status, let raw, let rawNoOutput, let sources, let says):
+        case .turnEnd(_, let status, let raw, let rawNoOutput, let sources, let says, let attachments):
             busy = false
             justSteeredText = nil
             // A plan turn has something to approve only when it actually put words on
@@ -3220,6 +3220,11 @@ final class AppModel {
                 if let rawNoOutput { messages[index].rawNoOutput = rawNoOutput }
                 if let sources { messages[index].sources = sources }
                 if let says { messages[index].status = says }
+                if let attachments, !attachments.isEmpty {
+                    let existing = Set(messages[index].attachments.map(\.id))
+                    let fresh = attachments.filter { !existing.contains($0.id) }
+                    if !fresh.isEmpty { messages[index].attachments.append(contentsOf: fresh) }
+                }
                 saidWhy = messages[index].status != nil
                 answered = messages[index].prose
             }
@@ -3255,6 +3260,20 @@ final class AppModel {
                 messages[index].actions = result.actions
                 messages[index].cards = result.cards
                 messages[index].routine = result.routine
+            } else if result.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      (result.markdown ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      result.actions == nil,
+                      result.cards == nil,
+                      result.routine == nil,
+                      let attachments = result.attachments,
+                      !attachments.isEmpty,
+                      let lastAssistant = messages.lastIndex(where: { !$0.isUser }) {
+                // Attach media-only delivery frames to the preceding assistant message so
+                // attachments render inside the turn above its action toolbar rather than
+                // as a separate empty row underneath it.
+                let existing = Set(messages[lastAssistant].attachments.map(\.id))
+                let fresh = attachments.filter { !existing.contains($0.id) }
+                if !fresh.isEmpty { messages[lastAssistant].attachments.append(contentsOf: fresh) }
             } else {
                 messages.append(
                     Message(

@@ -22,6 +22,21 @@ struct SettlesIn: Transition {
     }
 }
 
+/// The person's own message launching out of the composer into the thread: a crisp upward
+/// spring with a gentle scale and blur clear anchored at the trailing edge where the send
+/// control sits.
+struct UserMessageArrival: Transition {
+    static let motion: Animation = .spring(duration: 0.38, bounce: 0.16)
+
+    func body(content: Content, phase: TransitionPhase) -> some View {
+        content
+            .opacity(phase.isIdentity ? 1 : 0)
+            .scaleEffect(phase.isIdentity ? 1 : 0.9, anchor: .bottomTrailing)
+            .blur(radius: phase.isIdentity ? 0 : 4)
+            .offset(y: phase.isIdentity ? 0 : 28)
+    }
+}
+
 /// One thread giving way to another: the words a session is opened from cross-fade with the
 /// ones the handshake brought, rising a little as they land. Slower and quieter than
 /// `SettlesIn` — this is a whole conversation arriving at once, not a message into one.
@@ -161,7 +176,7 @@ struct MessageRow: View, Equatable {
                     // Images sit outside the user's bubble so they read cleanly without a
                     // coloured frame around them, matching the composer's own preview.
                     if !imageDrafts.isEmpty {
-                        DraftAttachments(items: imageDrafts, alignment: .trailing)
+                        DraftAttachments(items: imageDrafts, alignment: .trailing, sending: message.status == "Sending…")
                     }
                     if !imageAttachments.isEmpty {
                         Attachments(items: imageAttachments, alignment: .trailing)
@@ -267,8 +282,10 @@ struct MessageRow: View, Equatable {
                     if foot, !drawingADraft {
                         if message.waitPhase == .thinking {
                             WaitLine(label: "Thinking", icon: "brain", dots: false)
+                                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .leading)))
                         } else if message.waitPhase == .waitingResponse {
                             WaitLine(label: "Waiting for response", dots: true)
+                                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .leading)))
                         }
                     }
                     if foot, let error = message.error {
@@ -320,6 +337,7 @@ struct MessageRow: View, Equatable {
                     // nothing here to quote, fork or ask again.
                     if foot, !message.streaming, !message.prose.isEmpty, message.routine == nil {
                         MessageToolbar(message: message, turn: turn, regenerate: regenerate, onQuote: onQuote, readOnly: readOnly, canQuoteMessage: canQuoteMessage)
+                            .transition(.opacity.combined(with: .offset(y: 4)))
                     }
                 }
                 // The buttons a command drew, under its cards or its words: the pages of
@@ -340,6 +358,8 @@ struct MessageRow: View, Equatable {
             // animates here, told from the number of parts. Words growing inside a piece are
             // not: those fade in line by line where they are drawn.
             .animation(SettlesIn.motion, value: message.parts.count)
+            .animation(.smooth(duration: 0.24), value: message.waitPhase)
+            .animation(.smooth(duration: 0.26), value: message.streaming)
         }
     }
 
@@ -894,13 +914,9 @@ struct Attachments: View {
         AsyncImage(url: url) { phase in
             switch phase {
             case .success(let image):
-                Button { openGallery(at: item) } label: {
-                    image
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                RevealingAttachmentImage(image: image) {
+                    openGallery(at: item)
                 }
-                .buttonStyle(PressableStyle())
                 .matchedTransitionSource(id: item.id, in: zoom)
                 .accessibilityLabel(item.name.isEmpty ? "Picture" : item.name)
                 .accessibilityHint("Opens the picture to zoom")
@@ -909,10 +925,12 @@ struct Attachments: View {
                     .fill(MiloTheme.surface)
                     .frame(height: 160)
                     .overlay { ProgressView().controlSize(.small) }
+                    .transition(.opacity)
             case .failure:
                 Text("That picture could not be shown.")
                     .font(MiloTheme.Text.small)
                     .foregroundStyle(MiloTheme.muted)
+                    .transition(.opacity)
             @unknown default:
                 EmptyView()
             }
@@ -926,6 +944,35 @@ struct Attachments: View {
         if count < 1024 { return "\(count) B" }
         if count < 1024 * 1024 { return "\(Int((Double(count) / 1024).rounded())) KB" }
         return String(format: "%.1f MB", Double(count) / (1024 * 1024))
+    }
+}
+
+private struct RevealingAttachmentImage: View {
+    let image: Image
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var revealed = false
+
+    var body: some View {
+        Button(action: action) {
+            image
+                .resizable()
+                .scaledToFit()
+                .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                .opacity(revealed || reduceMotion ? 1 : 0)
+                .scaleEffect(revealed || reduceMotion ? 1 : 0.96)
+                .onAppear {
+                    guard !revealed else { return }
+                    if reduceMotion {
+                        revealed = true
+                    } else {
+                        withAnimation(.smooth(duration: 0.28)) {
+                            revealed = true
+                        }
+                    }
+                }
+        }
+        .buttonStyle(PressableStyle())
     }
 }
 

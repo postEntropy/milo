@@ -79,6 +79,7 @@ struct ChatView: View {
     /// scroll into view instead of landing behind the composer.
     @State private var settlingEnd = false
     @State private var settleTask: Task<Void, Never>?
+    @State private var followTask: Task<Void, Never>?
     /// How wide the screen is, so the panel can take a share of it rather than a fixed number
     /// of points — the same column on a phone and on a tablet.
     @State private var screenWidth: CGFloat = 0
@@ -106,6 +107,7 @@ struct ChatView: View {
         /// The thread's own box, what the words in it take before the room is added, and
         /// where the send's own message sits inside it: what the room is measured from.
         var bare: CGFloat = 0
+        var lastFollowedBare: CGFloat = 0
         var threadHeight: CGFloat = 0
         var viewportHeight: CGFloat = 0
         var sentTop: CGFloat?
@@ -803,7 +805,10 @@ struct ChatView: View {
                 } else if model.sessionId == origin { composing = true }
             }
         } else {
-            guard model.queueDraft(outgoing, intent: intent, drafts: attached, mentions: mentionRefs) else { return }
+            let queued = withAnimation(reduceMotion ? nil : UserMessageArrival.motion) {
+                model.queueDraft(outgoing, intent: intent, drafts: attached, mentions: mentionRefs)
+            }
+            guard queued else { return }
             draft = ""
             pickedMentions = []
             quote = nil
@@ -823,7 +828,10 @@ struct ChatView: View {
         guard sent != id else { return }
         settleTask?.cancel()
         settleTask = nil
+        followTask?.cancel()
+        followTask = nil
         settlingEnd = false
+        book.lastFollowedBare = 0
         // The first message in a session is already at the top of the thread; opening extra
         // room or calling scrollTo while the keyboard drops would only fight the scroll box.
         if model.messages.count == 1 {
@@ -957,10 +965,13 @@ struct ChatView: View {
                                 // a longer step from the one before it: the rhythm the rows
                                 // had when a turn was always one row.
                                 .padding(.top, index > 0 && piece.head ? MiloTheme.Space.three : 0)
-                                // A send is what draws this: the words rise into the thread, and
-                                // everything else that lands in it is simply there — see
-                                // `SettlesIn`.
-                                .transition(SettlesIn())
+                                // A send is what draws this: the user's bubble launches up out of
+                                // the composer, while assistant parts settle gently in place.
+                                .transition(
+                                    piece.message.isUser
+                                        ? (reduceMotion ? AnyTransition.opacity : AnyTransition(UserMessageArrival()))
+                                        : (reduceMotion ? AnyTransition.opacity : AnyTransition(SettlesIn()))
+                                )
                                 // Named so a send can put these words at the top of the thread — and,
                                 // for the message the send just put in, told where it sits in the
                                 // thread, which is what the room under the words is measured from.
@@ -1000,8 +1011,10 @@ struct ChatView: View {
                         .onGeometryChange(for: CGFloat.self) { geometry in
                             geometry.frame(in: .named(Self.threadSpace)).minY
                         } action: { _, top in
+                            let grew = top > book.bare + 0.5
                             book.bare = top
                             sizeRoom(proxy)
+                            if grew { followStreamEnd(proxy) }
                         }
                 }
                 .padding(.horizontal, MiloTheme.margin)
@@ -1099,6 +1112,8 @@ struct ChatView: View {
                     book.moving = true
                     following = false
                     placed = true
+                    followTask?.cancel()
+                    followTask = nil
                     settleTask?.cancel()
                     settleTask = nil
                     settlingEnd = false
@@ -1278,6 +1293,7 @@ struct ChatView: View {
             // before the scroll starts, so incoming reply growth cannot pull against it.
             book.moving = false
             following = true
+            book.lastFollowedBare = book.bare
             withAnimation(.smooth(duration: 0.3)) { proxy.scrollTo(Self.threadEnd, anchor: .bottom) }
         } label: {
             Image(systemName: "arrow.down")
@@ -1291,6 +1307,28 @@ struct ChatView: View {
         .allowsHitTesting(showJump)
         .accessibilityHidden(!showJump)
         .animation(.smooth(duration: 0.22), value: showJump)
+    }
+
+    /// Smoothly keeps the latest streamed lines pinned above the composer while the person
+    /// is following the end. Coalesced briefly so rapid token arrivals glide down as one
+    /// continuous motion rather than restarting a scroll animation on every token.
+    private func followStreamEnd(_ proxy: ScrollViewProxy) {
+        guard following, !book.moving, (model.busy || settlingEnd), room <= 1, !model.messages.isEmpty else { return }
+        guard book.bare > book.lastFollowedBare + 2 else { return }
+        guard followTask == nil else { return }
+        followTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            defer { followTask = nil }
+            guard !Task.isCancelled, following, !book.moving, room <= 1, !model.messages.isEmpty else { return }
+            book.lastFollowedBare = book.bare
+            if reduceMotion {
+                proxy.scrollTo(Self.threadEnd, anchor: .bottom)
+            } else {
+                withAnimation(.smooth(duration: 0.22)) {
+                    proxy.scrollTo(Self.threadEnd, anchor: .bottom)
+                }
+            }
+        }
     }
 
     /// Sizes the room beneath the thread so the message a send just put in can sit at the
