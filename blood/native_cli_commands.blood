@@ -2357,35 +2357,413 @@ fn cli_update_run_cmd(
     .Ok((0, output.stdout.clone(), output.stderr.clone()))
 }
 
-pub fn cli_update_command(sub_args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let check_only = parse_update_args(sub_args)?
+struct UpdateCliProgress {
+    started_ns: u64
+    step_started_ns: u64
+    step_failure: str
+    step_active: bool
+    color: bool
+    animate: bool
+    cursor_hidden: bool
+    cols: u64
+    frame: u64
+}
+
+fn upd_cli_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+fn upd_cli_elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if (end_ns >= start_ns) {
+        (end_ns - start_ns) / 1000000
+    } else {
+        0
+    }
+}
+
+fn upd_cli_query_cols(is_tty: bool) -> u64 needs { std.os.Libc } {
+    if (!is_tty) {
+        return 80
+    }
+    let ws = std.os.term_winsize(1) catch {
+        std.os.Errno { .. } => { return 80 }
+    }
+    if (ws.cols > 0) { ws.cols.to_u64() } else { 80 }
+}
+
+fn upd_cli_write_out_raw(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+fn upd_cli_write_out_line(mut p: UpdateCliProgress, text: str) needs { std.sys.Stdio } {
+    upd_cli_clear(mut p)
+    upd_cli_write_out_raw("${text}\n")
+}
+
+fn upd_cli_write_err_line(mut p: UpdateCliProgress, text: str) needs { std.sys.Stdio } {
+    upd_cli_clear(mut p)
+    std.sys.Stdio.eprintln(text)
+}
+
+fn upd_cli_clear(mut p: UpdateCliProgress) needs { std.sys.Stdio } {
+    if (p.animate && p.step_active) {
+        upd_cli_write_out_raw(UPDATE_LINE_CLEAR)
+    }
+}
+
+fn upd_cli_restore_cursor(mut p: UpdateCliProgress) needs { std.sys.Stdio } {
+    if (p.cursor_hidden) {
+        upd_cli_write_out_raw("${UPDATE_LINE_CLEAR}${UPDATE_CURSOR_SHOW}")
+        p.cursor_hidden = false
+    } else if (p.animate && p.step_active) {
+        upd_cli_write_out_raw(UPDATE_LINE_CLEAR)
+    }
+}
+
+fn upd_cli_step_start(mut p: UpdateCliProgress, label: str, failure: str) needs { std.sys.Clock, std.sys.Stdio } {
+    upd_cli_clear(mut p)
+    p.step_started_ns = upd_cli_now_ns()
+    p.step_failure = failure.clone()
+    p.step_active = true
+    p.frame = 0
+    if (p.animate) {
+        if (!p.cursor_hidden) {
+            upd_cli_write_out_raw(UPDATE_CURSOR_HIDE)
+            p.cursor_hidden = true
+        }
+        upd_cli_write_out_raw(format_update_spinner_frame(p.frame, label, p.cols))
+        p.frame += 1
+    }
+}
+
+fn upd_cli_step_stop(mut p: UpdateCliProgress) needs { std.sys.Stdio } {
+    upd_cli_clear(mut p)
+    p.step_active = false
+    p.step_failure = ""
+    if (p.cursor_hidden) {
+        upd_cli_write_out_raw(UPDATE_CURSOR_SHOW)
+        p.cursor_hidden = false
+    }
+}
+
+fn upd_cli_step_row(mut p: UpdateCliProgress, label: str, ok: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    if (!p.step_active) {
+        return
+    }
+    let dur_ms = upd_cli_elapsed_ms(p.step_started_ns, upd_cli_now_ns())
+    upd_cli_step_stop(mut p)
+    upd_cli_write_out_raw("${format_update_step_row(label, ok, dur_ms, p.cols, p.color)}\n")
+}
+
+fn upd_cli_step_done(mut p: UpdateCliProgress, label: str) needs { std.sys.Clock, std.sys.Stdio } {
+    upd_cli_step_row(mut p, label, true)
+}
+
+fn upd_cli_step_fail(mut p: UpdateCliProgress) needs { std.sys.Clock, std.sys.Stdio } {
+    if (p.step_active) {
+        let label = p.step_failure.clone()
+        upd_cli_step_row(mut p, label, false)
+    }
+}
+
+fn upd_cli_append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let i: u64 = 0
+    while (i < src.len()) {
+        dst.push(src[i])
+        i += 1
+    }
+}
+
+fn upd_cli_run_cmd_spinner(
+    mut p: UpdateCliProgress,
+    label: str,
+    program: str,
+    args: [str],
+    timeout_ms: u64,
+) -> Result<(i64, str, str), str> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if (!p.animate) {
+        return cli_update_run_cmd(program, args, timeout_ms)
+    }
+    let argv: Vec<str> = []
+    let i: u64 = 0
+    while (i < args.len()) {
+        argv.push(args[i].clone())
+        i += 1
+    }
+    let cmd = std.sys.command(program)
+    cmd.args = argv
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        err => {
+            return .Err("Failed to run ${program}: ${format_fs_error(err)}.")
+        }
+    }
+    let stdout_buf: Vec<u8> = []
+    let stderr_buf: Vec<u8> = []
+    let scratch = std.bytes.Bytes.new()
+    let deadline_ns = upd_cli_now_ns() + timeout_ms * 1000000
+    let tick_ns: u64 = UPDATE_SPINNER_INTERVAL_MS * 1000000
+    let next_draw_ns = upd_cli_now_ns() + tick_ns
+
+    while (true) {
+        scratch.clear()
+        let n = child.read_stdout_within(mut scratch, tick_ns) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if (n > 0) {
+            upd_cli_append_bytes(mut stdout_buf, scratch.view_of())
+        }
+        let ereads: u64 = 0
+        while (ereads < 16) {
+            scratch.clear()
+            let en = child.read_stderr_within(mut scratch, 0) catch {
+                std.sys.IoError { .. } => 0
+            }
+            if (en == 0) {
+                break
+            }
+            upd_cli_append_bytes(mut stderr_buf, scratch.view_of())
+            ereads += 1
+        }
+        let exited: Option<std.sys.Exit> = child.try_wait() catch {
+            std.sys.IoError { .. } => .Some(.Unknown)
+        }
+        match (exited) {
+            .Some(exit_status) => {
+                let passes: u64 = 0
+                while (passes < 32) {
+                    scratch.clear()
+                    let dn = child.read_stdout_within(mut scratch, 0) catch {
+                        std.sys.IoError { .. } => 0
+                    }
+                    if (dn > 0) {
+                        upd_cli_append_bytes(mut stdout_buf, scratch.view_of())
+                    }
+                    scratch.clear()
+                    let den = child.read_stderr_within(mut scratch, 0) catch {
+                        std.sys.IoError { .. } => 0
+                    }
+                    if (den > 0) {
+                        upd_cli_append_bytes(mut stderr_buf, scratch.view_of())
+                    }
+                    if (dn == 0 && den == 0) {
+                        break
+                    }
+                    passes += 1
+                }
+                let final_status = child.close_exit() catch {
+                    std.sys.IoError { .. } => exit_status
+                }
+                let code: i64 = match (final_status) {
+                    .Code { code } => code.to_i64()
+                    .Signal { number } => -(number.to_i64())
+                    .Unknown => -1
+                }
+                let out_s = std.sys.decode_utf8_lossy(stdout_buf)
+                let err_s = std.sys.decode_utf8_lossy(stderr_buf)
+                return .Ok((code, out_s, err_s))
+            }
+            .None => {}
+        }
+        let now_ns = upd_cli_now_ns()
+        if (now_ns >= deadline_ns) {
+            child.abort()
+            return .Err("${program} timed out after ${timeout_ms}ms.")
+        }
+        if (now_ns >= next_draw_ns) {
+            upd_cli_write_out_raw(format_update_spinner_frame(p.frame, label, p.cols))
+            p.frame += 1
+            next_draw_ns = now_ns + tick_ns
+        }
+    }
+    child.abort()
+    .Err("${program} did not complete.")
+}
+
+fn upd_cli_error_tail(stdout: str, stderr: str, code: i64) -> str {
+    let raw = if (!stderr.trim().is_empty()) { stderr.trim() } else { stdout.trim() }
+    if (raw.is_empty()) {
+        return "exit code ${code}"
+    }
+    let lines = upd_split_lines(raw)
+    let non_empty: Vec<str> = []
+    let i: u64 = 0
+    while (i < lines.len()) {
+        if (!lines[i].trim().is_empty()) {
+            non_empty.push(lines[i].clone())
+        }
+        i += 1
+    }
+    if (non_empty.len() == 0) {
+        return "exit code ${code}"
+    }
+    let start = if (non_empty.len() > 3) { non_empty.len() - 3 } else { 0 }
+    let out = ""
+    let j = start
+    while (j < non_empty.len()) {
+        if (j > start) { out.push("\n") }
+        out.push(non_empty[j].clone())
+        j += 1
+    }
+    out
+}
+
+fn upd_cli_git_short_rev(root: str, rev: str) -> Option<str> needs { std.sys.Process } {
+    match (cli_update_run_cmd("git", ["-C", root.clone(), "rev-parse", "--short", rev.clone()], 15000)) {
+        .Ok((0, out, _)) => {
+            let s = out.trim()
+            if (s.is_empty()) { .None } else { .Some(s.clone()) }
+        }
+        _ => .None
+    }
+}
+
+fn upd_cli_fail(mut p: UpdateCliProgress, message: str) needs { std.sys.Clock, std.sys.Stdio } {
+    upd_cli_step_fail(mut p)
+    let total_ms = upd_cli_elapsed_ms(p.started_ns, upd_cli_now_ns())
+    upd_cli_write_err_line(mut p, format_update_failure(message, false, total_ms))
+    upd_cli_restore_cursor(mut p)
+}
+
+pub fn cli_update_command(sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let check_only = match (parse_update_args(sub_args)) {
+        .Ok(v) => v
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let is_tty = std.sys.Stdio.is_tty(1)
+    let term = std.sys.Env.var("TERM")
+    let no_color = std.sys.Env.var("NO_COLOR")
+    let color = update_progress_color_enabled(is_tty, term, no_color)
+    let cols = upd_cli_query_cols(is_tty)
+    let progress = UpdateCliProgress {
+        started_ns: upd_cli_now_ns(),
+        step_started_ns: 0,
+        step_failure: "",
+        step_active: false,
+        color,
+        animate: color,
+        cursor_hidden: false,
+        cols,
+        frame: 0,
+    }
+    defer upd_cli_restore_cursor(mut progress)
+
+    upd_cli_write_out_line(mut progress, format_update_title(false, progress.color))
+
     let env_root = std.sys.Env.var("MILO_INSTALL_ROOT")
     let home_dir = std.sys.Env.var("HOME")
     let exe_path = cli_update_resolve_self_exe()
-    let root = resolve_update_install_root(env_root, home_dir, exe_path)?
-
-    if (check_only) {
-        let (fetch_code, _fout, ferr) = cli_update_run_cmd("git", ["-C", root.clone(), "fetch", "--quiet"], 60000)?
-        if (fetch_code != 0) {
-            let detail = ferr.trim()
-            let reason = if (detail.is_empty()) { "exit ${fetch_code}" } else { detail }
-            return .Err("git fetch failed: ${reason}")
+    let root = match (resolve_update_install_root(env_root, home_dir, exe_path)) {
+        .Ok(r) => r
+        .Err(msg) => {
+            upd_cli_fail(mut progress, msg)
+            return 1
         }
-        let (cnt_code, cout, cerr) = cli_update_run_cmd("git", ["-C", root, "rev-list", "--count", "HEAD..@{u}"], 30000)?
-        if (cnt_code != 0) {
-            let detail = cerr.trim()
-            let reason = if (detail.is_empty()) { "exit ${cnt_code}" } else { detail }
-            return .Err("git rev-list failed: ${reason}")
-        }
-        let count = cli_parse_bounded_u64(cout, 0, 1000000, "commit count")?
-        return .Ok(format_update_check_output(count))
     }
 
-    let (pull_code, pout, perr) = cli_update_run_cmd("git", ["-C", root.clone(), "pull", "--ff-only"], 120000)?
-    if (pull_code != 0) {
-        let detail = if (!perr.trim().is_empty()) { perr.trim() } else { pout.trim() }
-        let reason = if (detail.is_empty()) { "exit ${pull_code}" } else { detail }
-        return .Err("git pull --ff-only failed: ${reason}")
+    let before_short = upd_cli_git_short_rev(root.clone(), "HEAD").unwrap_or("HEAD")
+
+    upd_cli_step_start(mut progress, "Fetching changes", "Failed to fetch changes")
+    let (fetch_code, fout, ferr) = match (upd_cli_run_cmd_spinner(
+        mut progress,
+        "Fetching changes",
+        "git",
+        ["-C", root.clone(), "fetch", "--quiet"],
+        60000,
+    )) {
+        .Ok(res) => res
+        .Err(msg) => {
+            upd_cli_fail(mut progress, msg)
+            return 1
+        }
+    }
+    if (fetch_code != 0) {
+        let detail = upd_cli_error_tail(fout, ferr, fetch_code)
+        upd_cli_fail(mut progress, "git fetch failed: ${detail}")
+        return 1
+    }
+
+    let (cnt_code, cout, cerr) = match (cli_update_run_cmd("git", ["-C", root.clone(), "rev-list", "--count", "HEAD..@{u}"], 30000)) {
+        .Ok(res) => res
+        .Err(msg) => {
+            upd_cli_fail(mut progress, msg)
+            return 1
+        }
+    }
+    if (cnt_code != 0) {
+        let detail = upd_cli_error_tail(cout, cerr, cnt_code)
+        upd_cli_fail(mut progress, "git rev-list failed: ${detail}")
+        return 1
+    }
+    let count = match (cli_parse_bounded_u64(cout, 0, 1000000, "commit count")) {
+        .Ok(c) => c
+        .Err(msg) => {
+            upd_cli_fail(mut progress, msg)
+            return 1
+        }
+    }
+    let remote_short = upd_cli_git_short_rev(root.clone(), "@{u}").unwrap_or(before_short.clone())
+    let commit_list = if (count > 0) {
+        match (cli_update_run_cmd("git", ["-C", root.clone(), "log", "--oneline", "-n", "20", "HEAD..@{u}"], 30000)) {
+            .Ok((0, lout, _)) => lout.trim().clone()
+            _ => ""
+        }
+    } else {
+        ""
+    }
+
+    if (check_only) {
+        upd_cli_step_stop(mut progress)
+        if (count == 0) {
+            upd_cli_write_out_line(mut progress, format_update_current(before_short, progress.color))
+        } else {
+            upd_cli_write_out_line(mut progress, format_update_range(before_short, remote_short, count, "",))
+            let block = format_update_commits_block(commit_list, count, progress.color)
+            if (!block.is_empty()) {
+                upd_cli_write_out_raw(block)
+            }
+        }
+        return 0
+    }
+
+    upd_cli_write_out_line(mut progress, format_update_range(before_short, remote_short, count, ""))
+    upd_cli_step_done(mut progress, "Fetched changes")
+
+    if (count > 0) {
+        upd_cli_step_start(mut progress, "Preparing release", "Failed to prepare release")
+        let (pull_code, pout, perr) = match (upd_cli_run_cmd_spinner(
+            mut progress,
+            "Preparing release",
+            "git",
+            ["-C", root.clone(), "pull", "--ff-only"],
+            120000,
+        )) {
+            .Ok(res) => res
+            .Err(msg) => {
+                upd_cli_fail(mut progress, msg)
+                return 1
+            }
+        }
+        if (pull_code != 0) {
+            let detail = upd_cli_error_tail(pout, perr, pull_code)
+            upd_cli_fail(mut progress, "git pull --ff-only failed: ${detail}")
+            return 1
+        }
+        upd_cli_step_done(mut progress, "Prepared release")
     }
 
     let cli_dir = cli_join_path(root, "blood")
@@ -2395,43 +2773,79 @@ pub fn cli_update_command(sub_args: [str]) -> Result<str, str> needs { std.sys.E
     let local_flag = if (has_local_blood) { "1" } else { "0" }
     let local_bin_dir = cli_join_path(root, ".tools/blood/bin")
     let build_script = "set -eu; db=\"$$1\"; trap 'rm -rf \"$$db\"' EXIT; cd \"$$2\"; if [ \"$$4\" = \"1\" ]; then export BLOOD_TOOLCHAIN=local; export PATH=\"$$5:/usr/lib/swift/usr/bin:$$PATH\"; fi; export BLOOD_DB=\"$$db\"; \"$$3\" build --release -o milo-blood"
-    let (build_code, bout, berr) = cli_update_run_cmd(
+    upd_cli_step_start(mut progress, "Building Milo", "Failed to build Milo")
+    let (build_code, bout, berr) = match (upd_cli_run_cmd_spinner(
+        mut progress,
+        "Building Milo",
         "/bin/sh",
         ["-c", build_script, "milo-update-build", CLI_UPDATE_DB_DIR, cli_dir.clone(), blood_bin, local_flag, local_bin_dir],
         300000,
-    )?
-    if (build_code != 0) {
-        let detail = if (!berr.trim().is_empty()) { berr.trim() } else { bout.trim() }
-        let reason = if (detail.is_empty()) { "exit ${build_code}" } else { detail }
-        return .Err("Blood build failed: ${reason}")
+    )) {
+        .Ok(res) => res
+        .Err(msg) => {
+            upd_cli_fail(mut progress, msg)
+            return 1
+        }
     }
+    if (build_code != 0) {
+        let detail = upd_cli_error_tail(bout, berr, build_code)
+        upd_cli_fail(mut progress, "Blood build failed: ${detail}")
+        return 1
+    }
+    upd_cli_step_done(mut progress, "Built Milo")
 
     let built_bin = cli_join_path(cli_dir, "milo-blood")
+    upd_cli_step_start(mut progress, "Activating release", "Failed to activate release")
     match (home_dir) {
         .Some(h) if !h.trim().is_empty() => {
             let link_dir = cli_join_path(h.trim(), ".local/bin")
             let link_path = cli_join_path(link_dir, "milo")
             let backup_path = cli_join_path(link_dir, "milo-node")
             let link_script = "set -eu; mkdir -p \"$$1\"; target=\"$$2\"; link=\"$$3\"; backup=\"$$4\"; if [ -e \"$$link\" ] && [ ! -L \"$$link\" ]; then mv \"$$link\" \"$$backup\"; fi; ln -sfn \"$$target\" \"$$link\""
-            let (link_code, _lout, lerr) = cli_update_run_cmd(
+            let (link_code, lout, lerr) = match (upd_cli_run_cmd_spinner(
+                mut progress,
+                "Activating release",
                 "/bin/sh",
                 ["-c", link_script, "milo-update-link", link_dir, built_bin, link_path, backup_path],
                 10000,
-            )?
+            )) {
+                .Ok(res) => res
+                .Err(msg) => {
+                    upd_cli_fail(mut progress, msg)
+                    return 1
+                }
+            }
             if (link_code != 0) {
-                let detail = lerr.trim()
-                let reason = if (detail.is_empty()) { "exit ${link_code}" } else { detail }
-                return .Err("Failed to update milo symlink: ${reason}")
+                let detail = upd_cli_error_tail(lout, lerr, link_code)
+                upd_cli_fail(mut progress, "Failed to update milo symlink: ${detail}")
+                return 1
             }
         }
         _ => {}
     }
+    upd_cli_step_done(mut progress, "Activated release")
 
-    let service_note = match (run_systemctl_user(["try-restart", SYSTEMD_USER_UNIT_NAME])) {
-        .Ok(0) => " Restarted milo-blood.service."
-        _ => ""
+    upd_cli_step_start(mut progress, "Checking service", "Failed to check service")
+    match (run_systemctl_user(["try-restart", SYSTEMD_USER_UNIT_NAME])) {
+        .Ok(0) => {
+            upd_cli_step_done(mut progress, "Verified service health")
+        }
+        _ => {
+            upd_cli_step_stop(mut progress)
+            upd_cli_write_out_line(mut progress, format_update_note("If `milo serve` is running, restart it to load the installed build.", progress.color))
+        }
     }
-    .Ok("Updated milo-blood from ${root}.${service_note}\n")
+
+    let action = if (count > 0) { "Updated" } else { "Rebuilt" }
+    let total_ms = upd_cli_elapsed_ms(progress.started_ns, upd_cli_now_ns())
+    upd_cli_write_out_line(mut progress, format_update_finish(action, total_ms, progress.color))
+    if (count > 0 && !commit_list.is_empty()) {
+        let block = format_update_commits_block(commit_list, count, progress.color)
+        if (!block.is_empty()) {
+            upd_cli_write_out_raw(block)
+        }
+    }
+    0
 }
 
 // --- dispatch ---
@@ -2565,7 +2979,7 @@ pub fn cli_prune_memory_command(milo_home: str, sub_args: [str]) -> Result<str, 
     .Ok("Pruned ${removed} memory ${noun}.\n")
 }
 
-pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.os.Libc } {
     if (cli_has_help_flag(sub_args)) {
         match (cli_subcommand_help(name)) {
             .Some(help) => {
@@ -2592,18 +3006,7 @@ pub fn run_cli_subcommand(name: str, sub_args: [str]) -> u8 needs { std.sys.Env,
         }
     }
     if (name == "update") {
-        return match (cli_update_command(sub_args)) {
-            .Ok(out) => {
-                std.sys.Stdio.write_out(out) catch {
-                    std.sys.IoError { .. } => { return 1 }
-                }
-                0
-            }
-            .Err(msg) => {
-                std.sys.Stdio.eprintln(msg)
-                1
-            }
-        }
+        return cli_update_command(sub_args)
     }
     let home_dir = match (milo_home_dir()) {
         .Ok(h) => h
