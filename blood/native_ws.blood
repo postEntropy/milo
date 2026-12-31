@@ -1669,7 +1669,12 @@ fn ws_run_agent_turn(
             _ => {
                 match (gateway_run_round_curl(config, body, .Some((raw_fd_of(fd), turn_id.clone())))) {
                     .Ok(r) => r
-                    .Err(msg) => failed_round_outcome(msg, false)
+                    .Err(msg) => {
+                        if (is_ws_stream_disconnect_error(msg)) {
+                            return (session, pool, mcp_reg, true)
+                        }
+                        failed_round_outcome(msg, false)
+                    }
                 }
             }
         }

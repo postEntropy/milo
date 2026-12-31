@@ -1326,6 +1326,10 @@ pub fn gateway_tool_config(base: NativeToolConfig, is_private: bool) -> NativeTo
     next
 }
 
+pub fn is_ws_stream_disconnect_error(msg: str) -> bool {
+    msg.starts_with("Client disconnected while streaming")
+}
+
 fn forward_ws_stream_events(events: [ProviderEvent], target: Option<(i32, str)>) -> Result<bool, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let wrote_text = false
     if (target is .Some(pair)) {
@@ -1344,7 +1348,9 @@ fn forward_ws_stream_events(events: [ProviderEvent], target: Option<(i32, str)>)
                     }
                 }
                 .Usage { .. } => {
-                    let _ = ws_raw_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(event)))
+                    if (!ws_raw_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(event)))) {
+                        return .Err("Client disconnected while streaming usage.")
+                    }
                 }
                 _ => {}
             }
