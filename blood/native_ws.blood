@@ -254,6 +254,123 @@ pub fn ws_encode_close(code: u16, reason: str) -> Vec<u8> {
     ws_encode_frame(WS_OP_CLOSE, payload.view_of())
 }
 
+/// Encodes a single client -> server RFC 6455 frame with the required 4-byte mask.
+pub fn ws_encode_client_frame(opcode: u8, payload: [u8], m0: u8, m1: u8, m2: u8, m3: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push((0x80 | (opcode.to_u64() & 0x0F)).to_u8())
+    let len = payload.len()
+    if (len < 126) {
+        out.push((0x80 | len).to_u8())
+    } else if (len <= 65535) {
+        out.push(0x80 | 126)
+        out.push(((len >> 8) & 0xFF).to_u8())
+        out.push((len & 0xFF).to_u8())
+    } else {
+        out.push(0x80 | 127)
+        let shift: u64 = 56
+        while (true) {
+            out.push(((len >> shift) & 0xFF).to_u8())
+            if (shift == 0) {
+                break
+            }
+            shift -= 8
+        }
+    }
+    out.push(m0)
+    out.push(m1)
+    out.push(m2)
+    out.push(m3)
+    let i: u64 = 0
+    while (i < len) {
+        let mk = i & 3
+        let mb: u64 = if (mk == 0) { m0.to_u64() } else if (mk == 1) { m1.to_u64() } else if (mk == 2) { m2.to_u64() } else { m3.to_u64() }
+        out.push((payload[i].to_u64() ^ mb).to_u8())
+        i += 1
+    }
+    out
+}
+
+pub fn ws_encode_client_text(text: str, m0: u8, m1: u8, m2: u8, m3: u8) -> Vec<u8> {
+    let raw = std.bytes.of_str(text)
+    ws_encode_client_frame(WS_OP_TEXT, raw.view_of(), m0, m1, m2, m3)
+}
+
+pub fn ws_encode_client_pong(payload: [u8], m0: u8, m1: u8, m2: u8, m3: u8) -> Vec<u8> {
+    ws_encode_client_frame(WS_OP_PONG, payload, m0, m1, m2, m3)
+}
+
+pub fn ws_encode_client_close(code: u16, reason: str, m0: u8, m1: u8, m2: u8, m3: u8) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    let c = code.to_u64()
+    payload.push(((c >> 8) & 0xFF).to_u8())
+    payload.push((c & 0xFF).to_u8())
+    let r = std.bytes.of_str(reason)
+    let max_reason = if (r.len() > 123) { 123 } else { r.len() }
+    let i: u64 = 0
+    while (i < max_reason) {
+        payload.push(r[i])
+        i += 1
+    }
+    ws_encode_client_frame(WS_OP_CLOSE, payload.view_of(), m0, m1, m2, m3)
+}
+
+/// Decodes a single server -> client RFC 6455 frame from `rx`.
+/// Rejects masked server frames per RFC 6455 §5.1. Returns `.Ok(.None)` when more bytes are needed.
+pub fn ws_decode_server_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
+    let avail = rx.len()
+    if (avail < 2) {
+        return .Ok(.None)
+    }
+    let b0 = rx[0].to_u64()
+    let b1 = rx[1].to_u64()
+    let fin = (b0 & 0x80) != 0
+    let opcode = (b0 & 0x0F).to_u8()
+    let masked = (b1 & 0x80) != 0
+    if (masked) {
+        return .Err("Server WebSocket frame must not be masked.")
+    }
+    let len7 = b1 & 0x7F
+    let header_len: u64 = 2
+    let payload_len: u64 = len7
+    if (len7 == 126) {
+        if (avail < 4) {
+            return .Ok(.None)
+        }
+        payload_len = (rx[2].to_u64() << 8) | rx[3].to_u64()
+        header_len = 4
+    } else if (len7 == 127) {
+        if (avail < 10) {
+            return .Ok(.None)
+        }
+        if ((rx[2].to_u64() & 0x80) != 0) {
+            return .Err("Invalid 64-bit WebSocket payload length.")
+        }
+        payload_len = (rx[2].to_u64() << 56)
+            | (rx[3].to_u64() << 48)
+            | (rx[4].to_u64() << 40)
+            | (rx[5].to_u64() << 32)
+            | (rx[6].to_u64() << 24)
+            | (rx[7].to_u64() << 16)
+            | (rx[8].to_u64() << 8)
+            | rx[9].to_u64()
+        header_len = 10
+    }
+    if (payload_len > WS_MAX_FRAME_BYTES) {
+        return .Err("WebSocket frame exceeds maximum size.")
+    }
+    let total_len = header_len + payload_len
+    if (avail < total_len) {
+        return .Ok(.None)
+    }
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while (i < payload_len) {
+        payload.push(rx[header_len + i])
+        i += 1
+    }
+    .Ok(.Some((WsFrame { fin, opcode, payload }, total_len)))
+}
+
 /// Decodes a single client -> server RFC 6455 frame from `rx`.
 /// Enforces masking bit per RFC 6455 §5.1. Returns `.Ok(.None)` when more bytes are needed.
 pub fn ws_decode_client_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
@@ -319,7 +436,7 @@ pub fn ws_decode_client_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
     .Ok(.Some((WsFrame { fin, opcode, payload }, total_len)))
 }
 
-fn ws_drop_prefix(mut buf: Vec<u8>, count: u64) {
+pub fn ws_drop_prefix(mut buf: Vec<u8>, count: u64) {
     if (count == 0) {
         return
     }
@@ -336,7 +453,7 @@ fn ws_drop_prefix(mut buf: Vec<u8>, count: u64) {
     buf = next
 }
 
-fn ws_send_bytes(fd: view std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+pub fn ws_send_bytes(fd: view std.os.Fd, data: [u8]) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let total = data.len()
     if (total == 0) {
         return true
