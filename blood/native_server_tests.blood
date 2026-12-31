@@ -998,3 +998,177 @@ test "search_session_history_json encodes hit timestamp as ISO8601 UTC" {
         assert body.contains("\"at\":\"2023-11-14T22:13:20")
     }
 }
+
+test "resolve_default_web_dist honors env override and auto-detects workspace and home dist" {
+    provide { std.sys.MemFs } {
+        let ws = "/tmp/milo-ws-detect"
+        let home = "/tmp/milo-home-detect"
+        let env_dir = "/tmp/milo-env-detect"
+        std.sys.Fs.make_dir_all("${ws}/web/dist") catch { _ => { assert false } }
+        std.sys.Fs.make_dir_all("${home}/.local/share/milo/web/dist") catch { _ => { assert false } }
+        std.sys.Fs.make_dir_all(env_dir) catch { _ => { assert false } }
+
+        // Neither has index.html yet -> None.
+        assert resolve_default_web_dist(.None, ws, .Some(home.clone())) is .None
+
+        // Home fallback detected when workspace dist has no index.html.
+        std.sys.Fs.write_atomic("${home}/.local/share/milo/web/dist/index.html", std.bytes.of_str("<!DOCTYPE html>").view_of()) catch { _ => { assert false } }
+        match (resolve_default_web_dist(.None, ws, .Some(home.clone()))) {
+            .Some(p) => { assert p == "${home}/.local/share/milo/web/dist" }
+            .None => { assert false }
+        }
+
+        // Workspace dist takes precedence over home when index.html exists.
+        std.sys.Fs.write_atomic("${ws}/web/dist/index.html", std.bytes.of_str("<!DOCTYPE html>").view_of()) catch { _ => { assert false } }
+        match (resolve_default_web_dist(.None, ws, .Some(home.clone()))) {
+            .Some(p) => { assert p == "${ws}/web/dist" }
+            .None => { assert false }
+        }
+
+        // Explicit MILO_WEB_DIST overrides both when valid, and fails closed when missing index.html.
+        assert resolve_default_web_dist(.Some(env_dir.clone()), ws, .Some(home.clone())) is .None
+        std.sys.Fs.write_atomic("${env_dir}/index.html", std.bytes.of_str("<!DOCTYPE html>").view_of()) catch { _ => { assert false } }
+        match (resolve_default_web_dist(.Some(env_dir.clone()), ws, .Some(home.clone()))) {
+            .Some(p) => { assert p == env_dir }
+            .None => { assert false }
+        }
+
+        // Blank MILO_WEB_DIST falls through to auto-detect.
+        match (resolve_default_web_dist(.Some("   "), ws, .Some(home.clone()))) {
+            .Some(p) => { assert p == "${ws}/web/dist" }
+            .None => { assert false }
+        }
+    }
+}
+
+test "parse_run_id_body validates id and runId and rejects malformed or traversal inputs" {
+    match (parse_run_id_body("{\"id\":\"rtn-1-1700000000\"}")) {
+        .Ok(v) => { assert v == "rtn-1-1700000000" }
+        .Err(_) => { assert false }
+    }
+    match (parse_run_id_body("{\"runId\":\"sess-abc-123\"}")) {
+        .Ok(v) => { assert v == "sess-abc-123" }
+        .Err(_) => { assert false }
+    }
+    assert parse_run_id_body("{}") is .Err(_)
+    assert parse_run_id_body("") is .Err(_)
+    assert parse_run_id_body("{\"id\":\"   \"}") is .Err(_)
+    assert parse_run_id_body("{\"id\":\"../secret\"}") is .Err(_)
+    assert parse_run_id_body("{\"id\":\"a/b\"}") is .Err(_)
+    assert parse_run_id_body("{\"id\":\"bad id\"}") is .Err(_)
+}
+
+test "resolve_run_status_data loads sessions, routine runs, trigger runs, and returns 404 when missing" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-run-lookup-test"
+        let sdir = "${home}/sessions"
+        std.sys.Fs.make_dir_all(sdir) catch { _ => { assert false } }
+        std.sys.Fs.make_dir_all("${home}/routines") catch { _ => { assert false } }
+        std.sys.Fs.make_dir_all("${home}/crew") catch { _ => { assert false } }
+
+        // Missing run -> honest 404.
+        match (resolve_run_status_data(home, sdir, "missing-run")) {
+            .Err((status, msg)) => {
+                assert status == 404
+                assert msg == "No such run."
+            }
+            .Ok(_) => { assert false }
+        }
+
+        // Session JSON lookup omits opening user prompt and preserves tool call state/result.
+        let sess = NativeSession {
+            id: "sess-run-1",
+            title: .Some("Run"),
+            created_at: 1000,
+            updated_at: 2000,
+            version: 1,
+            messages: [
+                ChatMessage { role: "user", content: "Run prompt", tool_calls: [], tool_results: [] },
+                ChatMessage {
+                    role: "assistant",
+                    content: "Checking now.",
+                    tool_calls: [ToolCall { id: "c1", name: "read_file", raw_args: "{\"path\":\"a.txt\"}" }],
+                    tool_results: [],
+                },
+                ChatMessage {
+                    role: "tool",
+                    content: "",
+                    tool_calls: [],
+                    tool_results: [ToolResult { id: "c1", name: "read_file", content: "file body", is_error: false }],
+                },
+            ],
+            extra_json_fields: Map.new<str, str>(),
+        }
+        assert session_save(sdir, sess) is .Ok(_)
+        match (resolve_run_status_data(home, sdir, "sess-run-1")) {
+            .Ok((msgs, failure)) => {
+                assert failure is .None
+                assert !msgs.contains("Run prompt")
+                assert msgs.contains("Checking now.")
+                assert msgs.contains("\"name\":\"read_file\"")
+                assert msgs.contains("\"state\":\"done\"")
+                assert msgs.contains("\"result\":\"file body\"")
+            }
+            .Err(_) => { assert false }
+        }
+
+        // Saved routine run lookup (<id>-<last_run_at>) returns summary and error failure when failed.
+        let rtn = RoutineRecord {
+            id: "rtn-daily",
+            name: "Daily check",
+            schedule: "every 1d",
+            prompt: "check things",
+            enabled: true,
+            allow_tools: [],
+            last_run_at: .Some(1700000000000),
+            last_status: "error",
+            last_summary: "Disk almost full",
+            created_at: 1000,
+            updated_at: 1700000000000,
+        }
+        assert routines_save(routines_store_path(home), [rtn]) is .Ok(_)
+        match (resolve_run_status_data(home, sdir, "rtn-daily-1700000000000")) {
+            .Ok((msgs, failure)) => {
+                assert msgs.contains("Disk almost full")
+                assert failure == .Some("Disk almost full")
+            }
+            .Err(_) => { assert false }
+        }
+
+        // Saved crew trigger run lookup.
+        let runs_json = "[{\"id\":\"trg-run-42\",\"startedAt\":1700000001000,\"finishedAt\":1700000002000,\"eventKey\":\"e1\",\"eventSummary\":\"push\",\"result\":\"ok\",\"report\":\"All green\"}]"
+        let triggers_json = "[{\"id\":\"trg-1\",\"botId\":\"bot-1\",\"name\":\"CI\",\"runsJson\":${std.json.encode(runs_json)}}]"
+        std.sys.Fs.write_atomic("${home}/crew/triggers.json", std.bytes.of_str(triggers_json).view_of()) catch { _ => { assert false } }
+        match (resolve_run_status_data(home, sdir, "trg-run-42")) {
+            .Ok((msgs, failure)) => {
+                assert failure is .None
+                assert msgs.contains("All green")
+                assert msgs.contains("\"at\":1700000002000")
+            }
+            .Err(_) => { assert false }
+        }
+    }
+}
+
+test "format_ios_routines_array_json_with_home attaches saved routine icons" {
+    provide { std.sys.MemFs } {
+        let home = "/tmp/milo-rtn-icon-server-test"
+        std.sys.Fs.make_dir_all("${home}/routines") catch { _ => { assert false } }
+        std.sys.Fs.write_atomic("${home}/routines/icons.json", std.bytes.of_str("{\"rtn-1\":\"sun\"}").view_of()) catch { _ => { assert false } }
+        let rtn = RoutineRecord {
+            id: "rtn-1",
+            name: "Morning",
+            schedule: "every 1d",
+            prompt: "hi",
+            enabled: true,
+            allow_tools: [],
+            last_run_at: .None,
+            last_status: "",
+            last_summary: "",
+            created_at: 1000,
+            updated_at: 1000,
+        }
+        let body = format_ios_routines_array_json_with_home([rtn], home)
+        assert body.contains("\"icon\":\"sun\"")
+    }
+}

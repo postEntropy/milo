@@ -3836,18 +3836,45 @@ pub fn resolve_web_dist_asset(dist_dir: str, req_path: str) -> Result<Option<(st
     }
 }
 
-fn configured_web_dist() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let raw = match (std.sys.Env.var("MILO_WEB_DIST")) {
-        .Some(v) => v.trim()
-        .None => { return .None }
+pub fn resolve_default_web_dist(
+    env_dist: Option<str>,
+    workspace_root: str,
+    home_dir: Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    if (env_dist is .Some(v)) {
+        let raw = v.trim()
+        if (!raw.is_empty()) {
+            return match (resolve_web_dist_asset(raw, "/")) {
+                .Ok(.Some(_)) => .Some(strip_trailing_slashes_path(raw))
+                _ => .None
+            }
+        }
     }
-    if (raw.is_empty()) {
-        return .None
+    let root = strip_trailing_slashes_path(workspace_root.trim())
+    if (!root.is_empty()) {
+        let candidate = "${root}/web/dist"
+        if (resolve_web_dist_asset(candidate, "/") is .Ok(.Some(_))) {
+            return .Some(candidate)
+        }
     }
-    match (resolve_web_dist_asset(raw, "/")) {
-        .Ok(.Some(_)) => .Some(strip_trailing_slashes_path(raw))
-        _ => .None
+    if (home_dir is .Some(h)) {
+        let home = strip_trailing_slashes_path(h.trim())
+        if (!home.is_empty()) {
+            let candidate = "${home}/.local/share/milo/web/dist"
+            if (resolve_web_dist_asset(candidate, "/") is .Ok(.Some(_))) {
+                return .Some(candidate)
+            }
+        }
     }
+    .None
+}
+
+fn configured_web_dist(workspace_root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    resolve_default_web_dist(
+        std.sys.Env.var("MILO_WEB_DIST"),
+        workspace_root,
+        std.sys.Env.var("HOME"),
+    )
 }
 
 fn serve_web_dist_file(
@@ -4046,7 +4073,7 @@ fn handle_http_route(
 ) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     match (route) {
         .WebUi => {
-            match (configured_web_dist()) {
+            match (configured_web_dist(config.tools.root)) {
                 .Some(dist_dir) => {
                     match (resolve_web_dist_asset(dist_dir, "/")) {
                         .Ok(.Some((abs_path, content_type))) => {
@@ -4070,7 +4097,7 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .WebStatic { req_path } => {
-            match (configured_web_dist()) {
+            match (configured_web_dist(config.tools.root)) {
                 .Some(dist_dir) => {
                     match (resolve_web_dist_asset(dist_dir, req_path)) {
                         .Ok(.Some((abs_path, content_type))) => {
@@ -5224,7 +5251,7 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .CreateSession => {
-            if (is_ios_user_agent(req.headers) || configured_web_dist() is .Some(_) || req.body.trim().starts_with("{")) {
+            if (is_ios_user_agent(req.headers) || configured_web_dist(config.tools.root) is .Some(_) || req.body.trim().starts_with("{")) {
                 match (session_list(config.sessions_dir)) {
                     .Ok(list_res) => {
                         let body = format_ios_sessions_array_json(list_res.summaries.view_of())
@@ -5520,7 +5547,7 @@ fn handle_http_route(
             if (is_ios_empty_routine_list_body(req.body)) {
                 match (routines_load(store_path)) {
                     .Ok(routines) => {
-                        let body = format_ios_routines_array_json(routines.view_of())
+                        let body = format_ios_routines_array_json_with_home(routines.view_of(), config.milo_home)
                         let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
                     }
                     .Err(msg) => {
@@ -7665,12 +7692,46 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .PostIosRunTranscript => {
-            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "[]", allow_origin, ""))
+            let run_id = match (parse_run_id_body(req.body)) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (resolve_run_status_data(config.milo_home, config.sessions_dir, run_id)) {
+                .Ok((messages_json, _)) => {
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", messages_json, allow_origin, ""))
+                }
+                .Err((status, msg)) => {
+                    let reason = if (status == 404) { "Not Found" } else if (status == 400) { "Bad Request" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
             (http_pool, mcp_reg)
         }
         .PostIosRunStatus => {
-            let body = "{\"running\":false,\"failure\":null,\"messages\":[]}"
-            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            let run_id = match (parse_run_id_body(req.body)) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (resolve_run_status_data(config.milo_home, config.sessions_dir, run_id)) {
+                .Ok((messages_json, failure_opt)) => {
+                    let failure_json = match (failure_opt) {
+                        .Some(f) => std.json.encode(f)
+                        .None => "null"
+                    }
+                    let body = "{\"running\":false,\"failure\":${failure_json},\"messages\":${messages_json}}"
+                    let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                }
+                .Err((status, msg)) => {
+                    let reason = if (status == 404) { "Not Found" } else if (status == 400) { "Bad Request" } else { "Internal Server Error" }
+                    let _ = server_send_all(client_fd, format_json_error(status, reason, msg, allow_origin))
+                }
+            }
             (http_pool, mcp_reg)
         }
         .PostIosRoutineFeed => {
@@ -9919,4 +9980,218 @@ pub fn format_session_export_response_json(milo_home: str, session: NativeSessio
     let path = "${dir}/${name}"
     write_text_atomic(path, md)?
     .Ok("{\"path\":${std.json.encode(path)},\"name\":${std.json.encode(name)},\"content\":${std.json.encode(md)}}")
+}
+
+pub fn parse_run_id_body(body: str) -> Result<str, str> {
+    let trimmed = body.trim()
+    if (trimmed.is_empty() || !trimmed.starts_with("{")) {
+        return .Err("Request body must be a JSON object with \"id\" or \"runId\".")
+    }
+    let from_id = parse_ios_opt_str_field(trimmed, "id")?
+    let from_run_id = parse_ios_opt_str_field(trimmed, "runId")?
+    let raw = match (from_id) {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone()
+        _ => match (from_run_id) {
+            .Some(v) if !v.trim().is_empty() => v.trim().clone()
+            _ => { return .Err("Missing required run id (expected \"id\" or \"runId\").") }
+        }
+    }
+    if (has_control_or_nul(raw) || raw.contains("/") || raw.contains("\\") || raw.contains("..") || raw.contains(" ") || raw.contains("\t")) {
+        return .Err("Invalid run id.")
+    }
+    .Ok(raw)
+}
+
+fn find_tool_result_for_call(messages: [ChatMessage], call_id: str) -> Option<ToolResult> {
+    if (call_id.is_empty()) {
+        return .None
+    }
+    let i: u64 = 0
+    while (i < messages.len()) {
+        let msg = messages[i]
+        if (msg.role == "tool") {
+            let j: u64 = 0
+            while (j < msg.tool_results.len()) {
+                let tr = msg.tool_results[j]
+                if (tr.id == call_id) {
+                    return .Some(ToolResult {
+                        id: tr.id.clone(),
+                        name: tr.name.clone(),
+                        content: tr.content.clone(),
+                        is_error: tr.is_error,
+                    })
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn format_transcript_messages_from_session(session: NativeSession) -> str {
+    let messages = session.messages.view_of()
+    let start_idx: u64 = if (messages.len() > 0 && messages[0].role == "user") { 1 } else { 0 }
+    let out = "["
+    let first_msg = true
+    let i: u64 = start_idx
+    while (i < messages.len()) {
+        let msg = messages[i]
+        i += 1
+        if (msg.role == "user") {
+            if (msg.content.is_empty()) {
+                continue
+            }
+            if (!first_msg) { out.push(",") }
+            first_msg = false
+            out.push("{\"role\":\"user\",\"parts\":[{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}]}")
+        } else if (msg.role == "assistant") {
+            let parts_json = "["
+            let first_part = true
+            if (!msg.content.is_empty()) {
+                parts_json.push("{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}")
+                first_part = false
+            }
+            let j: u64 = 0
+            while (j < msg.tool_calls.len()) {
+                let tc = msg.tool_calls[j]
+                j += 1
+                if (!first_part) { parts_json.push(",") }
+                first_part = false
+                let tool_res = find_tool_result_for_call(messages, tc.id)
+                let state_str = match (tool_res) {
+                    .Some(tr) if tr.is_error => "failed"
+                    _ => "done"
+                }
+                parts_json.push("{\"kind\":\"tool\",\"tool\":{\"name\":${std.json.encode(tc.name)},\"text\":${std.json.encode(tc.name)},\"state\":${std.json.encode(state_str)}")
+                if (!tc.id.is_empty()) {
+                    parts_json.push(",\"callId\":${std.json.encode(tc.id)}")
+                }
+                if (!tc.raw_args.is_empty()) {
+                    parts_json.push(",\"input\":${std.json.encode(tc.raw_args)}")
+                }
+                match (tool_res) {
+                    .Some(tr) if !tr.content.trim().is_empty() => {
+                        parts_json.push(",\"result\":${std.json.encode(tr.content)}")
+                    }
+                    _ => {}
+                }
+                parts_json.push("}}")
+            }
+            parts_json.push("]")
+            if (!first_part) {
+                if (!first_msg) { out.push(",") }
+                first_msg = false
+                out.push("{\"role\":\"assistant\",\"parts\":${parts_json}}")
+            }
+        }
+    }
+    out.push("]")
+    out
+}
+
+pub fn resolve_run_status_data(
+    milo_home: str,
+    sessions_dir: str,
+    run_id: str,
+) -> Result<(str, Option<str>), (u64, str)> needs { std.sys.Fs } {
+    // 1. Check persisted Session JSON when run_id is a valid session id.
+    if (!sessions_dir.trim().is_empty() && is_valid_session_id(run_id)) {
+        match (session_load(sessions_dir, run_id)) {
+            .Ok(session) => {
+                return .Ok((format_transcript_messages_from_session(session), .None))
+            }
+            .Err(msg) => {
+                if (!msg.contains("not found")) {
+                    return .Err((500, msg))
+                }
+            }
+        }
+    }
+
+    // 2. Check saved routine runs (<routine_id>-<last_run_at>).
+    let rstore = routines_store_path(milo_home)
+    if (!rstore.is_empty()) {
+        match (routines_load(rstore)) {
+            .Ok(routines) => {
+                let i: u64 = 0
+                while (i < routines.len()) {
+                    let r = routines[i]
+                    i += 1
+                    if (r.last_run_at is .Some(ts)) {
+                        let candidate = "${r.id}-${ts}"
+                        if (candidate == run_id) {
+                            let is_err = ascii_lower_str(r.last_status.trim()) == "error"
+                            let failure_opt: Option<str> = if (is_err) {
+                                if (!r.last_summary.trim().is_empty()) {
+                                    .Some(r.last_summary.trim().clone())
+                                } else {
+                                    .Some("Routine run failed.")
+                                }
+                            } else {
+                                .None
+                            }
+                            let msgs = if (!r.last_summary.trim().is_empty()) {
+                                "[{\"role\":\"assistant\",\"at\":${ts},\"parts\":[{\"kind\":\"text\",\"text\":${std.json.encode(r.last_summary)}}]}]"
+                            } else {
+                                "[]"
+                            }
+                            return .Ok((msgs, failure_opt))
+                        }
+                    }
+                }
+            }
+            .Err(msg) => {
+                return .Err((500, msg))
+            }
+        }
+    }
+
+    // 3. Check saved crew trigger runs (<milo_home>/crew/triggers.json).
+    if (!milo_home.trim().is_empty()) {
+        match (ios_load_triggers(milo_home)) {
+            .Ok(triggers) => {
+                let i: u64 = 0
+                while (i < triggers.len()) {
+                    let t = triggers[i]
+                    i += 1
+                    let j: u64 = 0
+                    while (j < t.runs.len()) {
+                        let tr = t.runs[j]
+                        j += 1
+                        if (tr.id == run_id) {
+                            let res_norm = ascii_lower_str(tr.result.trim())
+                            let is_err = res_norm == "error" || res_norm == "failed"
+                            let failure_opt: Option<str> = if (is_err) {
+                                if (!tr.report.trim().is_empty()) {
+                                    .Some(tr.report.trim().clone())
+                                } else {
+                                    .Some("Trigger run failed.")
+                                }
+                            } else {
+                                .None
+                            }
+                            let text = if (!tr.report.trim().is_empty()) {
+                                tr.report.clone()
+                            } else {
+                                tr.event_summary.clone()
+                            }
+                            let at_val = if (tr.finished_at > 0) { tr.finished_at } else { tr.started_at }
+                            let msgs = if (!text.trim().is_empty()) {
+                                "[{\"role\":\"assistant\",\"at\":${at_val},\"parts\":[{\"kind\":\"text\",\"text\":${std.json.encode(text)}}]}]"
+                            } else {
+                                "[]"
+                            }
+                            return .Ok((msgs, failure_opt))
+                        }
+                    }
+                }
+            }
+            .Err(msg) => {
+                return .Err((500, msg))
+            }
+        }
+    }
+
+    .Err((404, "No such run."))
 }

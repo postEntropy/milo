@@ -3003,12 +3003,10 @@ try:
                   (st, raw[:200]))
 
             st, raw = ios_req("POST", "/api/run-transcript", {"id": "none"}, ios_ua)
-            check("iOS POST /api/run-transcript returns []", st == 200 and json.loads(raw) == [], (st, raw[:200]))
+            check("iOS POST /api/run-transcript returns 404 for missing run", st == 404, (st, raw[:200]))
 
             st, raw = ios_req("POST", "/api/run-status", {"id": "none"}, ios_ua)
-            check("iOS POST /api/run-status returns RoutineRunStatus",
-                  st == 200 and json.loads(raw).get("running") is False and json.loads(raw).get("messages") == [],
-                  (st, raw[:200]))
+            check("iOS POST /api/run-status returns 404 for missing run", st == 404, (st, raw[:200]))
 
             st, raw = ios_req("POST", "/api/routine-feed", {}, ios_ua)
             check("iOS POST /api/routine-feed returns list", st == 200 and isinstance(json.loads(raw), list), (st, raw[:200]))
