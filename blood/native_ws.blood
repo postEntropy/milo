@@ -371,9 +371,9 @@ pub fn ws_decode_server_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
     .Ok(.Some((WsFrame { fin, opcode, payload }, total_len)))
 }
 
-/// Decodes a single client -> server RFC 6455 frame from `rx`.
+/// Decodes a single client -> server RFC 6455 frame from `rx` with a caller-specified payload bound.
 /// Enforces masking bit per RFC 6455 §5.1. Returns `.Ok(.None)` when more bytes are needed.
-pub fn ws_decode_client_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
+pub fn ws_decode_client_frame_max(rx: [u8], max_payload_bytes: u64) -> Result<Option<(WsFrame, u64)>, str> {
     let avail = rx.len()
     if (avail < 2) {
         return .Ok(.None)
@@ -412,7 +412,7 @@ pub fn ws_decode_client_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
             | rx[9].to_u64()
         header_len = 10
     }
-    if (payload_len > WS_MAX_FRAME_BYTES) {
+    if (payload_len > max_payload_bytes) {
         return .Err("WebSocket frame exceeds maximum size.")
     }
     let mask_off = header_len
@@ -434,6 +434,12 @@ pub fn ws_decode_client_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
         i += 1
     }
     .Ok(.Some((WsFrame { fin, opcode, payload }, total_len)))
+}
+
+/// Decodes a single client -> server RFC 6455 frame from `rx`.
+/// Enforces masking bit per RFC 6455 §5.1. Returns `.Ok(.None)` when more bytes are needed.
+pub fn ws_decode_client_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
+    ws_decode_client_frame_max(rx, WS_MAX_FRAME_BYTES)
 }
 
 pub fn ws_drop_prefix(mut buf: Vec<u8>, count: u64) {

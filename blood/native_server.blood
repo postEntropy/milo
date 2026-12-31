@@ -223,6 +223,7 @@ pub enum ServerRoute {
     PostIosUpdateStart
     PostIosUpdateRollback
     WebSocket
+    BrowserExtWebSocket
     MethodNotAllowed { allowed: str }
     NotFound
 }
@@ -1493,6 +1494,12 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
     if (path == "/ws") {
         if (method == "GET") {
             return .WebSocket
+        }
+        return .MethodNotAllowed { allowed: "GET" }
+    }
+    if (path == BROWSER_EXT_WS_PATH) {
+        if (method == "GET") {
+            return .BrowserExtWebSocket
         }
         return .MethodNotAllowed { allowed: "GET" }
     }
@@ -3398,6 +3405,7 @@ priv fn handle_post_session_message(
 pub enum HandleClientOutcome {
     HttpDone
     WsUpgraded
+    BrowserExtWsUpgraded
 }
 
 priv fn handle_client_connection(
@@ -3411,6 +3419,7 @@ priv fn handle_client_connection(
     move mcp_reg: McpRegistry,
     mut session_perms: Map<str, PermissionStore>,
     mut claim_limiter: ClaimLimiter,
+    bridge_status: BrowserBridgeStatus,
     listener: view std.os.Fd,
     client_fd: view std.os.Fd,
     sig_watcher: view std.sys.SignalWatcher,
@@ -3424,6 +3433,64 @@ priv fn handle_client_connection(
             return (http_pool, mcp_reg, .HttpDone)
         }
     }
+    let route = match_server_route(req.method, req.path)
+    if (route is .BrowserExtWebSocket) {
+        let host = req.headers.get_str("host") catch {
+            std.NotFound { .. } => {
+                let _ = server_send_all(client_fd, format_json_error(403, "Forbidden", "Missing Host header.", .None))
+                return (http_pool, mcp_reg, .HttpDone)
+            }
+        }
+        if (!is_loopback_authority(host)) {
+            let _ = server_send_all(client_fd, format_json_error(403, "Forbidden", "Browser Bridge requires a loopback Host header.", .None))
+            return (http_pool, mcp_reg, .HttpDone)
+        }
+        let origin_hdr: Option<str> = try {
+            .Some(req.headers.get_str("origin")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        if (!is_allowed_extension_origin(origin_hdr)) {
+            let _ = server_send_all(client_fd, format_json_error(403, "Forbidden", "Browser Bridge origin rejected. Expected a browser extension origin.", .None))
+            return (http_pool, mcp_reg, .HttpDone)
+        }
+        let auth_hdr: Option<str> = try {
+            .Some(req.headers.get_str("authorization")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let query_tok: Option<str> = match (extract_query_param(req.target, "t")) {
+            .Ok(qt) => qt
+            .Err(_) => .None
+        }
+        let has_supplied_tok = (auth_hdr is .Some(_)) || (query_tok is .Some(_))
+        if (state.auth_required || has_supplied_tok) {
+            let static_tok = resolve_static_web_token(config.milo_home)
+            if (!is_web_request_authorized(auth_hdr, query_tok, static_tok, config.milo_home)) {
+                let body = "{\"error\":\"Authentication required. Provide a valid token query parameter or Authorization: Bearer <token>.\"}"
+                let extra = "WWW-Authenticate: Bearer\r\n"
+                let _ = server_send_all(client_fd, format_http_response(401, "Unauthorized", "application/json; charset=utf-8", body, .None, extra))
+                return (http_pool, mcp_reg, .HttpDone)
+            }
+        }
+        let upgrade_opt: Option<str> = try { .Some(req.headers.get_str("upgrade")?) } catch { std.NotFound { .. } => .None }
+        let conn_opt: Option<str> = try { .Some(req.headers.get_str("connection")?) } catch { std.NotFound { .. } => .None }
+        let ws_ver_opt: Option<str> = try { .Some(req.headers.get_str("sec-websocket-version")?) } catch { std.NotFound { .. } => .None }
+        let ws_key_opt: Option<str> = try { .Some(req.headers.get_str("sec-websocket-key")?) } catch { std.NotFound { .. } => .None }
+        let upgrade_hdr = match (upgrade_opt) { .Some(v) => ascii_lower_str(v.trim()), .None => "" }
+        let conn_hdr = match (conn_opt) { .Some(v) => ascii_lower_str(v.trim()), .None => "" }
+        let ws_ver = match (ws_ver_opt) { .Some(v) => v.trim(), .None => "" }
+        let ws_key = match (ws_key_opt) { .Some(v) => v.trim(), .None => "" }
+        if (upgrade_hdr != "websocket" || !conn_hdr.contains("upgrade") || ws_ver != "13" || ws_key.is_empty()) {
+            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid WebSocket upgrade headers.", .None))
+            return (http_pool, mcp_reg, .HttpDone)
+        }
+        let upgrade_resp = ws_handshake_response(ws_key)
+        if (!server_send_all(client_fd, upgrade_resp)) {
+            return (http_pool, mcp_reg, .HttpDone)
+        }
+        return (http_pool, mcp_reg, .BrowserExtWsUpgraded)
+    }
     let allow_origin = match (validate_request_security_for_mode(req, bound_port, extra_allow_origin, state.allow_lan)) {
         .Ok(o) => o
         .Err(err) => {
@@ -3431,8 +3498,6 @@ priv fn handle_client_connection(
             return (http_pool, mcp_reg, .HttpDone)
         }
     }
-
-    let route = match_server_route(req.method, req.path)
     if (route is .WebSocket) {
         let auth_hdr: Option<str> = try {
             .Some(req.headers.get_str("authorization")?)
@@ -3518,6 +3583,7 @@ priv fn handle_client_connection(
         move mcp_reg,
         mut session_perms,
         mut claim_limiter,
+        bridge_status,
         listener,
         client_fd,
         sig_watcher,
@@ -3670,6 +3736,7 @@ fn handle_http_route(
     move mcp_reg: McpRegistry,
     mut session_perms: Map<str, PermissionStore>,
     mut claim_limiter: ClaimLimiter,
+    bridge_status: BrowserBridgeStatus,
     listener: view std.os.Fd,
     client_fd: view std.os.Fd,
     sig_watcher: view std.sys.SignalWatcher,
@@ -5316,7 +5383,7 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .GetBrowserStatus => {
-            let bridge = resolve_browser_bridge_status()
+            let bridge = bridge_status
             let bridge_json = format_browser_bridge_status_json(bridge)
             let body = match (resolve_browser_cdp_url()) {
                 .Ok(base) => browser_status_json_with_bridge(base, bridge)
@@ -7273,6 +7340,9 @@ fn handle_http_route(
         .WebSocket => {
             (http_pool, mcp_reg)
         }
+        .BrowserExtWebSocket => {
+            (http_pool, mcp_reg)
+        }
         .MethodNotAllowed { allowed } => {
             let extra = "Allow: ${allowed}\r\n"
             let body = "{\"error\":\"Method not allowed.\"}"
@@ -7713,6 +7783,9 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
     let claim_limiter = new_claim_limiter()
     let ws_clients: Vec<WsClient> = []
     defer ws_close_all_clients(mut ws_clients)
+    let bridge_paused = resolve_browser_bridge_status().state is .Paused
+    let bridge_session = browser_bridge_session_new(bridge_paused)
+    defer browser_bridge_session_detach(mut bridge_session)
 
     let display_host = display_host_for_url(opts.host)
     std.sys.Stdio.write_out("Milo Blood API listening on http://${display_host}:${actual_port}\n") catch {
@@ -7760,11 +7833,12 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
                     http_pool = next_pool
                     mcp_reg = next_mcp
                     ws_clients = next_clients
+                    let did_bridge_work = browser_bridge_service_session(mut bridge_session, now_ms)
                     if (shutdown_requested) {
                         break
                     }
-                    if (!did_ws_work) {
-                        let poll_ms: i32 = if (ws_clients.len() > 0) { 25 } else { 200 }
+                    if (!did_ws_work && !did_bridge_work) {
+                        let poll_ms: i32 = if (ws_clients.len() > 0 || bridge_session.raw_fd >= 0) { 25 } else { 200 }
                         let _p = std.os.term_poll(listener_raw_fd, std.os.POLLIN, poll_ms)
                     }
                     continue
@@ -7780,6 +7854,7 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             }
         }
         let can_ws = ws_clients.len() < WS_MAX_CLIENTS
+        let bridge_status_snap = browser_bridge_session_status(bridge_session)
         let (next_pool, next_mcp, outcome) = handle_client_connection(
             mut live_config,
             mut live_state,
@@ -7791,6 +7866,7 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             move mcp_reg,
             mut session_perms,
             mut claim_limiter,
+            bridge_status_snap,
             listener,
             client_fd,
             sig_watcher,
@@ -7803,6 +7879,10 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             .WsUpgraded => {
                 let raw = std.os.into_raw(move client_fd)
                 ws_clients.push(ws_client_new(raw))
+            }
+            .BrowserExtWsUpgraded => {
+                let raw = std.os.into_raw(move client_fd)
+                browser_bridge_session_attach_fd(mut bridge_session, raw)
             }
             .HttpDone => {
                 std.sys.Net.shutdown_write(client_fd) catch {
@@ -7831,6 +7911,9 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             http_pool = next_pool2
             mcp_reg = next_mcp2
             ws_clients = next_clients2
+        }
+        if (bridge_session.raw_fd >= 0 && !shutdown_requested) {
+            let _ = browser_bridge_service_session(mut bridge_session, wall_now_ms())
         }
         if (shutdown_requested) {
             break
