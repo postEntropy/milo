@@ -119,7 +119,7 @@ test "registers jobs tool risk and authorization flag" {
     }
 }
 
-test "exposes system routine jobs to interactive sessions while keeping private jobs isolated" {
+test "isolates scheduled jobs from interactive Sessions" {
     provide { std.sys.MemFs } {
         let jobs: Vec<JobRecord> = []
         let .Ok((jobs, sys_r)) = job_create(jobs.view_of(), "routine", "Morning digest", "routine:r-1", 1000) else { assert false }
@@ -132,17 +132,17 @@ test "exposes system routine jobs to interactive sessions while keeping private 
         assert find_job_for_session(jobs.view_of(), sys_r.id, "") is .None
         assert job_cancel(jobs.view_of(), sys_r.id, "   ", 1100) is .Err(_)
 
-        // Authenticated interactive Session sees system routine + its own jobs, never another Session's private job.
         let visible_a = jobs_list_for_session(jobs.view_of(), "sess-a")
-        assert visible_a.len() == 2
-        assert find_job_for_session(jobs.view_of(), sys_r.id, "sess-a") is .Some(_)
+        assert visible_a.len() == 1
+        assert find_job_for_session(jobs.view_of(), sys_r.id, "sess-a") is .None
         assert find_job_for_session(jobs.view_of(), priv_a.id, "sess-a") is .Some(_)
         assert find_job_for_session(jobs.view_of(), priv_b.id, "sess-a") is .None
         assert job_cancel(jobs.view_of(), priv_b.id, "sess-a", 1105) is .Err(_)
 
-        // Interactive Session can cancel a system routine job.
-        let .Ok((_, cancelled)) = job_cancel(jobs.view_of(), sys_r.id, "sess-a", 1110) else { assert false }
-        assert cancelled.status is .Cancelled
+        assert job_cancel(jobs.view_of(), sys_r.id, "sess-a", 1110) is .Err(_)
+        assert find_job_for_session(jobs.view_of(), sys_r.id, "routine:r-1") is .Some(_)
+        let .Ok((active, _)) = job_update(jobs.view_of(), sys_r.id, .Running, "", "", 1111) else { assert false }
+        assert job_cancel(active.view_of(), sys_r.id, "routine:r-1", 1112) is .Err(_)
     }
 }
 
@@ -155,7 +155,7 @@ test "finishing a persisted job reloads disk state without overwriting cancellat
         assert jobs_save(store, jobs.view_of()) is .Ok(_)
 
         // Simulate concurrent cancellation and another caller adding a new job while routine runs.
-        let .Ok((concurrent, _)) = job_cancel(jobs.view_of(), r1.id, "sess-user", 1050) else { assert false }
+        let .Ok((concurrent, _)) = job_update(jobs.view_of(), r1.id, .Cancelled, "", "", 1050) else { assert false }
         let .Ok((concurrent, other)) = job_create(concurrent.view_of(), "shell", "Concurrent task", "sess-user", 1060) else { assert false }
         assert jobs_save(store, concurrent.view_of()) is .Ok(_)
 
@@ -205,4 +205,16 @@ test "evicts oldest terminal job record at max capacity and fails when all recor
         j += 1
     }
     assert job_create(active_jobs.view_of(), "shell", "Too many", "sess-a", 6000) is .Err(_)
+}
+
+test "evicts completed jobs by serialized byte size and preserves active records" {
+    let jobs: Vec<JobRecord> = []
+    let .Ok((jobs, old)) = job_create(jobs.view_of(), "shell", "Old", "s", 1) else { assert false }
+    let .Ok((jobs, _)) = job_update(jobs.view_of(), old.id, .Completed, "a\nb", "", 2) else { assert false }
+    let .Ok((jobs, active)) = job_create(jobs.view_of(), "shell", "Active", "s", 3) else { assert false }
+    let keep: Vec<JobRecord> = [active]
+    let expected = format_jobs_json(keep.view_of())
+    let .Ok(actual) = bounded_jobs_json(jobs.view_of(), expected.len()) else { assert false }
+    assert actual == expected
+    assert bounded_jobs_json(jobs.view_of(), expected.len() - 1) is .Err(_)
 }
