@@ -2371,6 +2371,307 @@ fn format_binary_http_headers(
     "HTTP/1.1 ${status} ${reason}\r\nContent-Type: ${content_type}\r\nContent-Length: ${content_len}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n${cors}${extra_headers}\r\n"
 }
 
+const MJPEG_BOUNDARY: str = "milo-browser-frame"
+const MJPEG_FRAME_INTERVAL_MS: u64 = 200
+const MJPEG_MAX_FRAMES: u64 = 60
+const MJPEG_MAX_DURATION_MS: u64 = 15000
+const MJPEG_JPEG_QUALITY: u64 = 70
+const MJPEG_BRIDGE_TIMEOUT_MS: u64 = 3000
+const MJPEG_CDP_TIMEOUT_MS: u64 = 3000
+
+pub fn mjpeg_stream_headers(boundary: str, allow_origin: Option<str>) -> str {
+    let cors = match (allow_origin) {
+        .Some(origin) => "Access-Control-Allow-Origin: ${origin}\r\nVary: Origin\r\n"
+        .None => ""
+    }
+    "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=${boundary}\r\nCache-Control: no-store\r\nConnection: close\r\n${cors}\r\n"
+}
+
+pub fn mjpeg_part_header(boundary: str, frame_len: u64) -> str {
+    "--${boundary}\r\ncontent-type: image/jpeg\r\ncontent-length: ${frame_len}\r\n\r\n"
+}
+
+pub fn mjpeg_frame_bytes(boundary: str, jpeg_bytes: [u8]) -> Vec<u8> {
+    let header = mjpeg_part_header(boundary, jpeg_bytes.len())
+    let out: Vec<u8> = std.bytes.of_str(header)
+    let i: u64 = 0
+    while (i < jpeg_bytes.len()) {
+        out.push(jpeg_bytes[i])
+        i += 1
+    }
+    out.push('\r')
+    out.push('\n')
+    out
+}
+
+fn mjpeg_b64_val(b: u8) -> Option<u8> {
+    if (b >= 'A' && b <= 'Z') {
+        .Some(b - 'A')
+    } else if (b >= 'a' && b <= 'z') {
+        .Some(b - 'a' + 26)
+    } else if (b >= '0' && b <= '9') {
+        .Some(b - '0' + 52)
+    } else if (b == '+') {
+        .Some(62)
+    } else if (b == '/') {
+        .Some(63)
+    } else {
+        .None
+    }
+}
+
+pub fn decode_base64_bytes(raw: str) -> Result<Vec<u8>, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("Base64 image data is empty.")
+    }
+    let n = trimmed.len()
+    if ((n % 4) != 0) {
+        return .Err("Base64 image data length (${n}) is not a multiple of 4.")
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while (i < n) {
+        let b0 = trimmed.byte(i)
+        let b1 = trimmed.byte(i + 1)
+        let b2 = trimmed.byte(i + 2)
+        let b3 = trimmed.byte(i + 3)
+        let v0 = match (mjpeg_b64_val(b0)) {
+            .Some(v) => v.to_u64()
+            .None => { return .Err("Invalid base64 character at offset ${i}.") }
+        }
+        let v1 = match (mjpeg_b64_val(b1)) {
+            .Some(v) => v.to_u64()
+            .None => { return .Err("Invalid base64 character at offset ${i + 1}.") }
+        }
+        let v2: u64 = if (b2 == '=') {
+            if (i + 4 != n) {
+                return .Err("Unexpected base64 padding at offset ${i + 2}.")
+            }
+            0
+        } else {
+            match (mjpeg_b64_val(b2)) {
+                .Some(v) => v.to_u64()
+                .None => { return .Err("Invalid base64 character at offset ${i + 2}.") }
+            }
+        }
+        let v3: u64 = if (b3 == '=') {
+            if (i + 4 != n) {
+                return .Err("Unexpected base64 padding at offset ${i + 3}.")
+            }
+            0
+        } else {
+            match (mjpeg_b64_val(b3)) {
+                .Some(v) => v.to_u64()
+                .None => { return .Err("Invalid base64 character at offset ${i + 3}.") }
+            }
+        }
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+        out.push(((triple >> 16) & 255).to_u8())
+        if (b2 != '=') {
+            out.push(((triple >> 8) & 255).to_u8())
+        }
+        if (b3 != '=') {
+            out.push((triple & 255).to_u8())
+        }
+        i += 4
+    }
+    if (out.len() == 0) {
+        return .Err("Base64 image data decoded to 0 bytes.")
+    }
+    .Ok(out)
+}
+
+pub fn browser_frames_unauthorized_response(allow_origin: Option<str>) -> str {
+    format_http_response(
+        401,
+        "Unauthorized",
+        "application/json; charset=utf-8",
+        "{\"error\":\"Unauthorized.\"}",
+        allow_origin,
+        "WWW-Authenticate: Bearer\r\n",
+    )
+}
+
+pub fn browser_frames_conflict_response(message: str, allow_origin: Option<str>) -> str {
+    format_json_error(409, "Conflict", message, allow_origin)
+}
+
+fn capture_bridge_jpeg_frame(mut bridge_session: BrowserBridgeSession) -> Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let params = "{\"format\":\"jpeg\",\"quality\":${MJPEG_JPEG_QUALITY}}"
+    let raw = browser_bridge_session_rpc(mut bridge_session, "screenshot", params, MJPEG_BRIDGE_TIMEOUT_MS)?
+    let shot = parse_extension_screenshot_response(raw)?
+    if (shot.format != "jpeg") {
+        return .Err("Browser Bridge returned ${shot.format} instead of jpeg; live screencast requires JPEG frames.")
+    }
+    decode_base64_bytes(shot.data_base64)
+}
+
+fn capture_cdp_jpeg_frame(mut client: CdpWsClient, target_id: str) -> Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let args = BrowserScreenshotArgs {
+        target_id: target_id.clone(),
+        format: "jpeg",
+        quality: .Some(MJPEG_JPEG_QUALITY),
+        capture_beyond_viewport: false,
+    }
+    let shot = cdp_ws_capture_screenshot(mut client, target_id, args, MJPEG_CDP_TIMEOUT_MS)?
+    decode_base64_bytes(shot.data_base64)
+}
+
+fn wait_mjpeg_interval(
+    client_fd: view std.os.Fd,
+    interval_ms: u64,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let deadline_ns = std.sys.Clock.now() + interval_ms * SERVER_NS_PER_MS
+    let raw_fd = raw_fd_of(client_fd)
+    while (true) {
+        if (check_shutdown(sig_watcher, mut shutdown_requested)) {
+            return false
+        }
+        let now = std.sys.Clock.now()
+        if (now >= deadline_ns) {
+            return true
+        }
+        let rem = remaining_ms_ceil(now, deadline_ns)
+        let slice_ms: u64 = if (rem > 50) { 50 } else { rem }
+        let p = std.os.term_poll(raw_fd, std.os.POLLHUP | std.os.POLLERR | std.os.POLLIN, slice_ms.to_i32())
+        if (p < 0) {
+            return false
+        }
+        if (p > 0 && is_client_disconnected(client_fd)) {
+            return false
+        }
+    }
+    true
+}
+
+fn handle_browser_frames(
+    req: HttpRequest,
+    allow_origin: Option<str>,
+    mut bridge_session: BrowserBridgeSession,
+    client_fd: view std.os.Fd,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+) needs { std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let _profile: Option<str> = match (extract_query_param(req.target, "profile")) {
+        .Ok(p) => p
+        .Err(msg) => {
+            let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+            return
+        }
+    }
+    let start_ns = std.sys.Clock.now()
+    if (browser_bridge_session_is_available(bridge_session)) {
+        let first = match (capture_bridge_jpeg_frame(mut bridge_session)) {
+            .Ok(frame) => frame
+            .Err(msg) => {
+                let _ = server_send_all(client_fd, browser_frames_conflict_response(msg, allow_origin))
+                return
+            }
+        }
+        if (is_client_disconnected(client_fd)) {
+            return
+        }
+        if (!server_send_all(client_fd, mjpeg_stream_headers(MJPEG_BOUNDARY, allow_origin))) {
+            return
+        }
+        let first_part = mjpeg_frame_bytes(MJPEG_BOUNDARY, first.view_of())
+        if (!server_send_raw_bytes(client_fd, first_part.view_of())) {
+            return
+        }
+        let sent_frames: u64 = 1
+        while (sent_frames < MJPEG_MAX_FRAMES) {
+            if (std.sys.Clock.now() >= start_ns + MJPEG_MAX_DURATION_MS * SERVER_NS_PER_MS) {
+                break
+            }
+            if (!wait_mjpeg_interval(client_fd, MJPEG_FRAME_INTERVAL_MS, sig_watcher, mut shutdown_requested)) {
+                break
+            }
+            let next = match (capture_bridge_jpeg_frame(mut bridge_session)) {
+                .Ok(frame) => frame
+                .Err(_) => { break }
+            }
+            let next_part = mjpeg_frame_bytes(MJPEG_BOUNDARY, next.view_of())
+            if (!server_send_raw_bytes(client_fd, next_part.view_of())) {
+                break
+            }
+            sent_frames += 1
+        }
+        return
+    }
+    let cdp_base = match (resolve_browser_cdp_url()) {
+        .Ok(b) => b
+        .Err(msg) => {
+            let _ = server_send_all(client_fd, browser_frames_conflict_response(msg, allow_origin))
+            return
+        }
+    }
+    let target = match (resolve_cdp_target(cdp_base, "")) {
+        .Ok(t) => t
+        .Err(msg) => {
+            let _ = server_send_all(client_fd, browser_frames_conflict_response(msg, allow_origin))
+            return
+        }
+    }
+    let ws_url = match (cdp_ws_endpoint_for_target(cdp_base, target.id)) {
+        .Ok(u) => u
+        .Err(msg) => {
+            let _ = server_send_all(client_fd, browser_frames_conflict_response(msg, allow_origin))
+            return
+        }
+    }
+    let client = match (cdp_ws_connect(ws_url.raw, MJPEG_CDP_TIMEOUT_MS)) {
+        .Ok(c) => c
+        .Err(err) => {
+            let _ = server_send_all(client_fd, browser_frames_conflict_response("Failed to connect to CDP WebSocket (${ws_url.raw}): ${err}", allow_origin))
+            return
+        }
+    }
+    let target_id = target.id
+    let first = match (capture_cdp_jpeg_frame(mut client, target_id)) {
+        .Ok(frame) => frame
+        .Err(msg) => {
+            cdp_ws_close(move client)
+            let _ = server_send_all(client_fd, browser_frames_conflict_response(msg, allow_origin))
+            return
+        }
+    }
+    if (is_client_disconnected(client_fd)) {
+        cdp_ws_close(move client)
+        return
+    }
+    if (!server_send_all(client_fd, mjpeg_stream_headers(MJPEG_BOUNDARY, allow_origin))) {
+        cdp_ws_close(move client)
+        return
+    }
+    let first_part = mjpeg_frame_bytes(MJPEG_BOUNDARY, first.view_of())
+    if (!server_send_raw_bytes(client_fd, first_part.view_of())) {
+        cdp_ws_close(move client)
+        return
+    }
+    let sent_frames: u64 = 1
+    while (sent_frames < MJPEG_MAX_FRAMES) {
+        if (std.sys.Clock.now() >= start_ns + MJPEG_MAX_DURATION_MS * SERVER_NS_PER_MS) {
+            break
+        }
+        if (!wait_mjpeg_interval(client_fd, MJPEG_FRAME_INTERVAL_MS, sig_watcher, mut shutdown_requested)) {
+            break
+        }
+        let next = match (capture_cdp_jpeg_frame(mut client, target_id)) {
+            .Ok(frame) => frame
+            .Err(_) => { break }
+        }
+        let next_part = mjpeg_frame_bytes(MJPEG_BOUNDARY, next.view_of())
+        if (!server_send_raw_bytes(client_fd, next_part.view_of())) {
+            break
+        }
+        sent_frames += 1
+    }
+    cdp_ws_close(move client)
+}
+
 fn server_send_all(fd: view std.os.Fd, text: str) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     if (text.is_empty()) {
         return true
@@ -3604,7 +3905,7 @@ priv fn handle_client_connection(
     move mcp_reg: McpRegistry,
     mut session_perms: Map<str, PermissionStore>,
     mut claim_limiter: ClaimLimiter,
-    bridge_status: BrowserBridgeStatus,
+    mut bridge_session: BrowserBridgeSession,
     listener: view std.os.Fd,
     client_fd: view std.os.Fd,
     sig_watcher: view std.sys.SignalWatcher,
@@ -3703,9 +4004,24 @@ priv fn handle_client_connection(
             }
         }
     }
+    if (route is .GetIosBrowserFrames) {
+        let auth_hdr: Option<str> = try {
+            .Some(req.headers.get_str("authorization")?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let query_tok: Option<str> = match (extract_query_param(req.target, "t")) {
+            .Ok(qt) => qt
+            .Err(_) => .None
+        }
+        let static_tok = resolve_static_web_token(config.milo_home)
+        if (!is_web_request_authorized(auth_hdr, query_tok, static_tok, config.milo_home)) {
+            let _ = server_send_all(client_fd, browser_frames_unauthorized_response(allow_origin))
+            return (http_pool, mcp_reg, .HttpDone)
+        }
+    }
     let needs_query_or_bearer_auth = (route is .GetIosAttachment { .. })
         || (route is .GetIosPanel { .. })
-        || (route is .GetIosBrowserFrames)
         || (route is .PostIosUpload)
     let panel_ticket_ok = match (route) {
         .GetIosPanel { id } => {
@@ -3776,7 +4092,7 @@ priv fn handle_client_connection(
         move mcp_reg,
         mut session_perms,
         mut claim_limiter,
-        bridge_status,
+        mut bridge_session,
         listener,
         client_fd,
         sig_watcher,
@@ -4065,12 +4381,13 @@ fn handle_http_route(
     move mcp_reg: McpRegistry,
     mut session_perms: Map<str, PermissionStore>,
     mut claim_limiter: ClaimLimiter,
-    bridge_status: BrowserBridgeStatus,
+    mut bridge_session: BrowserBridgeSession,
     listener: view std.os.Fd,
     client_fd: view std.os.Fd,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
 ) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    let bridge_status = browser_bridge_session_status(bridge_session)
     match (route) {
         .WebUi => {
             match (configured_web_dist(config.tools.root)) {
@@ -7393,7 +7710,7 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .GetIosBrowserFrames => {
-            let _ = server_send_all(client_fd, format_json_error(404, "Not Found", "No active browser screencast.", allow_origin))
+            handle_browser_frames(req, allow_origin, mut bridge_session, client_fd, sig_watcher, mut shutdown_requested)
             (http_pool, mcp_reg)
         }
         .PostIosAnalytics => {
@@ -9020,7 +9337,6 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             }
         }
         let can_ws = ws_clients.len() < WS_MAX_CLIENTS
-        let bridge_status_snap = browser_bridge_session_status(bridge_session)
         let (next_pool, next_mcp, outcome) = handle_client_connection(
             mut live_config,
             mut live_state,
@@ -9032,7 +9348,7 @@ pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs {
             move mcp_reg,
             mut session_perms,
             mut claim_limiter,
-            bridge_status_snap,
+            mut bridge_session,
             listener,
             client_fd,
             sig_watcher,

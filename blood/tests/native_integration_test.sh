@@ -2326,6 +2326,17 @@ try:
                   st == 401,
                   (st, body[:200]))
 
+            st, body = m25_req("GET", "/browser/frames")
+            check("M25 GET /browser/frames returns 401 Unauthorized without auth",
+                  st == 401 and json.loads(body).get("error") == "Unauthorized.",
+                  (st, body[:200]))
+
+            st, body = m25_req("GET", f"/browser/frames?t={m25_token}")
+            bf_err = json.loads(body).get("error", "") if st == 409 else ""
+            check("M25 GET /browser/frames returns 409 Conflict JSON when no browser is running",
+                  st == 409 and bool(bf_err),
+                  (st, body[:200]))
+
             # M26: iOS-compatible /pair/claim + native RFC 6455 WebSocket /ws + Protocol v21
             import base64
             import hashlib
@@ -2960,9 +2971,11 @@ try:
             bf_conn = http.client.HTTPConnection("127.0.0.1", ios_port, timeout=10)
             bf_conn.request("GET", "/browser/frames")
             bf_resp = bf_conn.getresponse()
-            bf_resp.read()
+            bf_raw = bf_resp.read().decode("utf-8", errors="replace")
             bf_conn.close()
-            check("iOS GET /browser/frames returns 404 cleanly", bf_resp.status == 404, bf_resp.status)
+            check("iOS GET /browser/frames returns 401 Unauthorized without auth",
+                  bf_resp.status == 401 and json.loads(bf_raw).get("error") == "Unauthorized.",
+                  (bf_resp.status, bf_raw[:200]))
 
             # Batch 1: POST /api/analytics, analytics-turns, analytics-detail, session-traces
             st, raw = ios_req("POST", "/api/analytics", {"query": "", "event": "all", "days": 0, "offset": 0}, ios_ua)

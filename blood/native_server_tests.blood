@@ -1172,3 +1172,79 @@ test "format_ios_routines_array_json_with_home attaches saved routine icons" {
         assert body.contains("\"icon\":\"sun\"")
     }
 }
+
+test "mjpeg_stream_headers formats multipart response headers" {
+    let hdr = mjpeg_stream_headers("milo-browser-frame", .None)
+    assert hdr.starts_with("HTTP/1.1 200 OK\r\n")
+    assert hdr.contains("Content-Type: multipart/x-mixed-replace; boundary=milo-browser-frame\r\n")
+    assert hdr.contains("Cache-Control: no-store\r\n")
+    assert hdr.contains("Connection: close\r\n")
+    assert hdr.ends_with("\r\n\r\n")
+
+    let hdr_cors = mjpeg_stream_headers("milo-browser-frame", .Some("http://127.0.0.1:4123"))
+    assert hdr_cors.contains("Access-Control-Allow-Origin: http://127.0.0.1:4123\r\n")
+}
+
+test "mjpeg_frame_bytes wraps JPEG bytes with boundary and content-length" {
+    let jpeg: [u8] = [0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9]
+    let part = mjpeg_frame_bytes("milo-browser-frame", jpeg)
+    let expected_hdr = std.bytes.of_str("--milo-browser-frame\r\ncontent-type: image/jpeg\r\ncontent-length: 6\r\n\r\n")
+    assert part.len() == expected_hdr.len() + jpeg.len() + 2
+    let i: u64 = 0
+    while (i < expected_hdr.len()) {
+        assert part[i] == expected_hdr[i]
+        i += 1
+    }
+    let j: u64 = 0
+    while (j < jpeg.len()) {
+        assert part[expected_hdr.len() + j] == jpeg[j]
+        j += 1
+    }
+    assert part[part.len() - 2] == '\r'
+    assert part[part.len() - 1] == '\n'
+}
+
+test "decode_base64_bytes decodes standard base64 and rejects invalid input" {
+    // "/9j/4A==" -> [0xFF, 0xD8, 0xFF, 0xE0]
+    match (decode_base64_bytes("/9j/4A==")) {
+        .Ok(bytes) => {
+            assert bytes.len() == 4
+            assert bytes[0] == 0xFF
+            assert bytes[1] == 0xD8
+            assert bytes[2] == 0xFF
+            assert bytes[3] == 0xE0
+        }
+        .Err(_) => { assert false }
+    }
+    // "TWFu" -> "Man"
+    match (decode_base64_bytes("TWFu")) {
+        .Ok(bytes) => {
+            assert bytes.len() == 3
+            assert bytes[0] == 'M'
+            assert bytes[1] == 'a'
+            assert bytes[2] == 'n'
+        }
+        .Err(_) => { assert false }
+    }
+    assert decode_base64_bytes("") is .Err(_)
+    assert decode_base64_bytes("abc") is .Err(_)
+    assert decode_base64_bytes("ab*d") is .Err(_)
+    assert decode_base64_bytes("AA==AAAA") is .Err(_)
+}
+
+test "browser_frames auth and conflict responses match HTTP JSON contract" {
+    let unauth = browser_frames_unauthorized_response(.None)
+    assert unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+    assert unauth.contains("WWW-Authenticate: Bearer\r\n")
+    assert unauth.contains("{\"error\":\"Unauthorized.\"}")
+
+    let conflict = browser_frames_conflict_response("No active browser target.", .None)
+    assert conflict.starts_with("HTTP/1.1 409 Conflict\r\n")
+    assert conflict.contains("{\"error\":\"No active browser target.\"}")
+}
+
+test "match_server_route routes GET /browser/frames and rejects POST" {
+    assert match_server_route("GET", "/browser/frames") is .GetIosBrowserFrames
+    assert match_server_route("POST", "/browser/frames") is .MethodNotAllowed { .. }
+}
+
