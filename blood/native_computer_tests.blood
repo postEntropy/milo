@@ -657,3 +657,175 @@ test "formats honest AT-SPI unavailable fallback reasons" {
     assert no_gi.contains("ATSPI_UNAVAILABLE")
     assert no_gi.contains("gdbus is present")
 }
+
+test "rejects disabled element refs during resolution" {
+    let win = ComputerWindow {
+        window_id: "0xabc",
+        pid: 42,
+        app_name: "app",
+        title: "Win",
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        on_screen: true,
+    }
+    let els: Vec<ComputerElement> = [
+        ComputerElement {
+            ref_id: "c1",
+            role: "push button",
+            name: "Submit",
+            depth: 1,
+            has_bounds: true,
+            x: 40,
+            y: 60,
+            width: 100,
+            height: 40,
+            focused: false,
+            enabled: false,
+            checked: false,
+        },
+    ]
+    let bound = ComputerBoundState {
+        window_id: "0xabc",
+        pid: 42,
+        app_name: "app",
+        title: "Win",
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        capture_id: "cap-888",
+        captured_at_ms: 888,
+        has_zoom: false,
+        zoom_x1: 0,
+        zoom_y1: 0,
+        zoom_x2: 0,
+        zoom_y2: 0,
+        elements: els,
+    }
+    let .Err(msg) = resolve_computer_element_ref(bound, win, "cap-888", "c1") else { assert false }
+    assert msg.contains("disabled")
+}
+
+test "counts duplicate element signatures as a multiset in snapshot deltas" {
+    let win = ComputerWindow {
+        window_id: "0xabc",
+        pid: 10,
+        app_name: "app",
+        title: "Dialog",
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        on_screen: true,
+    }
+    let one_btn: Vec<ComputerElement> = [
+        ComputerElement { ref_id: "c1", role: "push button", name: "OK", depth: 1, has_bounds: true, x: 10, y: 10, width: 80, height: 30, focused: false, enabled: true, checked: false },
+    ]
+    let two_btns: Vec<ComputerElement> = [
+        ComputerElement { ref_id: "c1", role: "push button", name: "OK", depth: 1, has_bounds: true, x: 10, y: 10, width: 80, height: 30, focused: false, enabled: true, checked: false },
+        ComputerElement { ref_id: "c2", role: "push button", name: "OK", depth: 1, has_bounds: true, x: 100, y: 10, width: 80, height: 30, focused: false, enabled: true, checked: false },
+    ]
+    let prev_one = ComputerBoundState {
+        window_id: "0xabc",
+        pid: 10,
+        app_name: "app",
+        title: "Dialog",
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        capture_id: "cap-1",
+        captured_at_ms: 1,
+        has_zoom: false,
+        zoom_x1: 0,
+        zoom_y1: 0,
+        zoom_x2: 0,
+        zoom_y2: 0,
+        elements: one_btn.clone(),
+    }
+    let added_delta = format_computer_snapshot_delta_with_elements(prev_one, win.clone(), two_btns.view_of())
+    assert added_delta.contains("elements 1 -> 2 (+1 added, -0 removed)")
+
+    let prev_two = ComputerBoundState {
+        window_id: "0xabc",
+        pid: 10,
+        app_name: "app",
+        title: "Dialog",
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        capture_id: "cap-2",
+        captured_at_ms: 2,
+        has_zoom: false,
+        zoom_x1: 0,
+        zoom_y1: 0,
+        zoom_x2: 0,
+        zoom_y2: 0,
+        elements: two_btns,
+    }
+    let removed_delta = format_computer_snapshot_delta_with_elements(prev_two, win, one_btn.view_of())
+    assert removed_delta.contains("elements 2 -> 1 (+0 added, -1 removed)")
+}
+
+priv fn run_atspi_mock(pid: str, title: str, windows_json: str) -> Result<str, str> needs { std.sys.Process } {
+    let script = atspi_query_script()
+    let harness = "import json,sys,types\nscript=sys.argv[1]\npid=sys.argv[2]\ntitle=sys.argv[3]\nwindows=json.loads(sys.argv[4])\nclass StateSet:\n def contains(self,s): return s==1\nclass Node:\n def __init__(self,pid,name,kids):\n  self._pid=pid; self._name=name; self._kids=kids\n def get_process_id(self): return self._pid\n def get_name(self): return self._name\n def get_role_name(self): return 'push button'\n def get_state_set(self): return StateSet()\n def get_component_iface(self): return None\n def get_child_count(self): return len(self._kids)\n def get_child_at_index(self,i): return self._kids[i]\napps=[]\nby_pid={}\nfor w in windows:\n by_pid.setdefault(w['pid'],[]).append(Node(w['pid'],w['title'],[]))\nfor p,kids in by_pid.items():\n apps.append(Node(p,'app',kids))\ndesktop=Node(0,'desktop',apps)\nclass ST:\n FOCUSED=0; ENABLED=1; CHECKED=2\nclass CT:\n SCREEN=0\natspi=types.SimpleNamespace(get_desktop=lambda _:desktop,StateType=ST,CoordType=CT)\ngi=types.ModuleType('gi')\ngi.require_version=lambda a,b:None\nrepo=types.ModuleType('gi.repository')\nrepo.Atspi=atspi\nsys.modules['gi']=gi\nsys.modules['gi.repository']=repo\nsys.argv=['atspi',pid,title,'10','4']\nexec(compile(script,'atspi','exec'),{'__name__':'__main__'})\n"
+    let cmd = std.sys.command("python3")
+    cmd.args = ["-c", harness, script, pid.clone(), title.clone(), windows_json.clone()]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err(std.text.from_utf8_lossy(output.stderr))
+        }
+        _ => {
+            return .Err("process failed to start")
+        }
+    }
+    .Ok(std.text.from_utf8_lossy(out.stdout))
+}
+
+test "fails closed on missing pid, unmatched title, and ambiguous title in at-spi helper" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv } {
+        let no_pid_win = ComputerWindow {
+            window_id: "0x0",
+            pid: 0,
+            app_name: "app",
+            title: "Settings",
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            on_screen: true,
+        }
+        let .Err(pid_err) = query_atspi_elements(no_pid_win, 20) else { assert false }
+        assert pid_err.contains("no valid PID")
+
+        // Missing/zero PID inside script itself fails closed
+        let .Err(e0) = run_atspi_mock("0", "Settings", "[{\"pid\":10,\"title\":\"Settings\"}]") else { assert false }
+        assert e0.contains("ATSPI_WINDOW_MISMATCH:missing or invalid target PID")
+
+        // Unmatched / substring-only title fails closed (does not fall back to roots[0])
+        let .Err(e1) = run_atspi_mock("10", "Edit", "[{\"pid\":10,\"title\":\"Editor Window\"}]") else { assert false }
+        assert e1.contains("no AT-SPI window matched")
+
+        // Ambiguous duplicate exact title fails closed
+        let .Err(e2) = run_atspi_mock("10", "Settings", "[{\"pid\":10,\"title\":\"Settings\"},{\"pid\":10,\"title\":\"Settings\"}]") else { assert false }
+        assert e2.contains("ambiguous exact AT-SPI window match")
+
+        // Ambiguous empty title with multiple windows for same PID fails closed
+        let .Err(e3) = run_atspi_mock("10", "", "[{\"pid\":10,\"title\":\"One\"},{\"pid\":10,\"title\":\"Two\"}]") else { assert false }
+        assert e3.contains("ambiguous AT-SPI window match")
+
+        // Exact title succeeds when a sibling window exists
+        let .Ok(o4) = run_atspi_mock("10", "Settings", "[{\"pid\":10,\"title\":\"Settings Extra\"},{\"pid\":10,\"title\":\"Settings\"}]") else { assert false }
+        assert o4.contains("\"name\": \"Settings\"")
+
+        // Normalized exact title succeeds when whitespace/case differs unambiguously
+        let .Ok(o5) = run_atspi_mock("10", "my   settings", "[{\"pid\":10,\"title\":\"Other\"},{\"pid\":10,\"title\":\"My Settings\"}]") else { assert false }
+        assert o5.contains("\"name\": \"My Settings\"")
+    }
+}

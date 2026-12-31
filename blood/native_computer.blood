@@ -453,16 +453,6 @@ priv fn find_focused_element(elements: [ComputerElement]) -> Option<ComputerElem
     .None
 }
 
-priv fn count_sig_in_elements(elements: [ComputerElement], sig: str) -> u64 {
-    let n: u64 = 0
-    for el in elements {
-        if (element_signature(el) == sig) {
-            n += 1
-        }
-    }
-    n
-}
-
 pub fn format_computer_snapshot_delta_with_elements(
     prev: ComputerBoundState,
     curr: ComputerWindow,
@@ -481,11 +471,20 @@ pub fn format_computer_snapshot_delta_with_elements(
         changes.push("bounds ${prev.width}x${prev.height}@(${prev.x},${prev.y}) -> ${curr.width}x${curr.height}@(${curr.x},${curr.y})")
     }
     if (prev.elements.len() > 0 || curr_elements.len() > 0) {
+        let prev_remaining: Map<str, u64> = Map.new()
+        for el in prev.elements {
+            let sig = element_signature(el)
+            let cur_n = prev_remaining.get(sig) catch { std.NotFound { .. } => 0 }
+            prev_remaining.insert(sig, cur_n + 1)
+        }
         let added: Vec<str> = []
         let added_count: u64 = 0
         for el in curr_elements {
             let sig = element_signature(el)
-            if (count_sig_in_elements(prev.elements.view_of(), sig) < count_sig_in_elements(curr_elements, sig)) {
+            let rem = prev_remaining.get(sig) catch { std.NotFound { .. } => 0 }
+            if (rem > 0) {
+                prev_remaining.insert(sig, rem - 1)
+            } else {
                 added_count += 1
                 if (added.len() < COMPUTER_DELTA_MAX_ITEMS) {
                     added.push(element_display_label(el))
@@ -493,11 +492,8 @@ pub fn format_computer_snapshot_delta_with_elements(
             }
         }
         let removed_count: u64 = 0
-        for el in prev.elements {
-            let sig = element_signature(el)
-            if (count_sig_in_elements(curr_elements, sig) < count_sig_in_elements(prev.elements.view_of(), sig)) {
-                removed_count += 1
-            }
+        for (_sig, rem) in prev_remaining.entries() {
+            removed_count += rem
         }
         if (prev.elements.len() != curr_elements.len() || added_count > 0 || removed_count > 0) {
             let summary = "elements ${prev.elements.len()} -> ${curr_elements.len()} (+${added_count} added, -${removed_count} removed)"
@@ -1126,7 +1122,14 @@ priv fn resolve_open_window(
     .Err("No open window or launchable desktop app matched \"${app_q}\".")
 }
 
+priv fn atspi_query_script() -> str {
+    "import json,sys\ntry:\n import gi\n gi.require_version('Atspi','2.0')\n from gi.repository import Atspi\nexcept Exception as e:\n sys.stderr.write('ATSPI_UNAVAILABLE:'+str(e))\n sys.exit(42)\nraw_pid=sys.argv[1].strip() if len(sys.argv)>1 else ''\ntarget_pid=int(raw_pid) if raw_pid.isdigit() else 0\nif target_pid<=0:\n sys.stderr.write('ATSPI_WINDOW_MISMATCH:missing or invalid target PID')\n sys.exit(43)\ntarget_title=(sys.argv[2] if len(sys.argv)>2 else '').strip()\nmax_el=int(sys.argv[3]) if len(sys.argv)>3 and sys.argv[3].isdigit() else 120\nmax_depth=int(sys.argv[4]) if len(sys.argv)>4 and sys.argv[4].isdigit() else 8\ndesktop=Atspi.get_desktop(0)\nroots=[]\nfor i in range(desktop.get_child_count()):\n try:\n  app=desktop.get_child_at_index(i)\n  if not app: continue\n  if app.get_process_id()!=target_pid: continue\n  for j in range(app.get_child_count()):\n   ch=app.get_child_at_index(j)\n   if ch: roots.append(ch)\n except Exception:\n  continue\nif not roots:\n print('[]')\n sys.exit(0)\ndef norm_title(s):\n return ' '.join(s.split()).casefold()\ncands=[]\nfor cand in roots:\n try:\n  nm=(cand.get_name() or '').strip()\n except Exception:\n  nm=''\n cands.append((nm,cand))\nroot=None\nif not target_title:\n if len(cands)==1:\n  root=cands[0][1]\n else:\n  sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous AT-SPI window match for pid {target_pid} ({len(cands)} windows and no title)')\n  sys.exit(43)\nelse:\n exact=[c for nm,c in cands if nm==target_title]\n if len(exact)==1:\n  root=exact[0]\n elif len(exact)>1:\n  sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous exact AT-SPI window match for pid {target_pid} and title {target_title!r} ({len(exact)} windows matched)')\n  sys.exit(43)\n else:\n  t_norm=norm_title(target_title)\n  norm=[c for nm,c in cands if nm and norm_title(nm)==t_norm]\n  if len(norm)==1:\n   root=norm[0]\n  elif len(norm)>1:\n   sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:ambiguous normalized AT-SPI window match for pid {target_pid} and title {target_title!r} ({len(norm)} windows matched)')\n   sys.exit(43)\n  else:\n   sys.stderr.write(f'ATSPI_WINDOW_MISMATCH:no AT-SPI window matched pid {target_pid} and title {target_title!r}')\n   sys.exit(43)\nout=[]\ndef walk(node,depth):\n if len(out)>=max_el or depth>max_depth or not node: return\n try:\n  role=(node.get_role_name() or 'unknown').strip()\n  name=(node.get_name() or '').strip()\n  st=node.get_state_set()\n  focused=bool(st and st.contains(Atspi.StateType.FOCUSED))\n  enabled=bool(st.contains(Atspi.StateType.ENABLED)) if st else True\n  checked=bool(st and st.contains(Atspi.StateType.CHECKED))\n  x=y=w=h=0\n  comp=node.get_component_iface()\n  if comp:\n   ext=comp.get_extents(Atspi.CoordType.SCREEN)\n   x,y,w,h=int(ext.x),int(ext.y),int(ext.width),int(ext.height)\n  if role not in ('filler','panel','section') or name or focused or (w>0 and h>0):\n   out.append({'role':role,'name':name,'depth':depth,'x':x,'y':y,'width':w,'height':h,'focused':focused,'enabled':enabled,'checked':checked})\n  cc=node.get_child_count()\n  for idx in range(cc):\n   if len(out)>=max_el: break\n   walk(node.get_child_at_index(idx),depth+1)\n except Exception:\n  return\nwalk(root,0)\nprint(json.dumps(out,ensure_ascii=False))"
+}
+
 priv fn query_atspi_elements(win: ComputerWindow, max_elements: u64) -> Result<Vec<ComputerElement>, str> needs { std.sys.Env, std.sys.Process } {
+    if (win.pid <= 0) {
+        return .Err("AT-SPI inspection refused: window \"${win.window_id}\" has no valid PID (pid=${win.pid}).")
+    }
     let no_at_bridge = std.sys.Env.var("NO_AT_BRIDGE").unwrap_or("").trim() == "1"
     if (no_at_bridge) {
         return .Err(format_atspi_unavailable_reason(true, false, false, ""))
@@ -1136,7 +1139,7 @@ priv fn query_atspi_elements(win: ComputerWindow, max_elements: u64) -> Result<V
     if (!has_python3) {
         return .Err(format_atspi_unavailable_reason(false, false, has_gdbus, ""))
     }
-    let script = "import json,sys\ntry:\n import gi\n gi.require_version('Atspi','2.0')\n from gi.repository import Atspi\nexcept Exception as e:\n sys.stderr.write('ATSPI_UNAVAILABLE:'+str(e))\n sys.exit(42)\ntarget_pid=int(sys.argv[1]) if len(sys.argv)>1 and sys.argv[1].isdigit() else 0\ntarget_title=sys.argv[2] if len(sys.argv)>2 else ''\nmax_el=int(sys.argv[3]) if len(sys.argv)>3 and sys.argv[3].isdigit() else 120\nmax_depth=int(sys.argv[4]) if len(sys.argv)>4 and sys.argv[4].isdigit() else 8\ndesktop=Atspi.get_desktop(0)\nroots=[]\nfor i in range(desktop.get_child_count()):\n try:\n  app=desktop.get_child_at_index(i)\n  if not app: continue\n  if target_pid>0 and app.get_process_id()!=target_pid: continue\n  for j in range(app.get_child_count()):\n   ch=app.get_child_at_index(j)\n   if ch: roots.append(ch)\n except Exception:\n  continue\nif not roots:\n print('[]')\n sys.exit(0)\nroot=roots[0]\nif target_title:\n for cand in roots:\n  try:\n   nm=(cand.get_name() or '').strip()\n   if nm and (nm==target_title or target_title in nm or nm in target_title):\n    root=cand\n    break\n  except Exception:\n   continue\nout=[]\ndef walk(node,depth):\n if len(out)>=max_el or depth>max_depth or not node: return\n try:\n  role=(node.get_role_name() or 'unknown').strip()\n  name=(node.get_name() or '').strip()\n  st=node.get_state_set()\n  focused=bool(st and st.contains(Atspi.StateType.FOCUSED))\n  enabled=bool(st.contains(Atspi.StateType.ENABLED)) if st else True\n  checked=bool(st and st.contains(Atspi.StateType.CHECKED))\n  x=y=w=h=0\n  comp=node.get_component_iface()\n  if comp:\n   ext=comp.get_extents(Atspi.CoordType.SCREEN)\n   x,y,w,h=int(ext.x),int(ext.y),int(ext.width),int(ext.height)\n  if role not in ('filler','panel','section') or name or focused or (w>0 and h>0):\n   out.append({'role':role,'name':name,'depth':depth,'x':x,'y':y,'width':w,'height':h,'focused':focused,'enabled':enabled,'checked':checked})\n  cc=node.get_child_count()\n  for idx in range(cc):\n   if len(out)>=max_el: break\n   walk(node.get_child_at_index(idx),depth+1)\n except Exception:\n  return\nwalk(root,0)\nprint(json.dumps(out,ensure_ascii=False))"
+    let script = atspi_query_script()
     let cmd = std.sys.command("python3")
     cmd.args = ["-c", script, "${win.pid}", win.title.clone(), "${max_elements}", "${COMPUTER_MAX_ELEMENT_DEPTH}"]
     cmd.stdout = .Capture
@@ -1147,6 +1150,9 @@ priv fn query_atspi_elements(win: ComputerWindow, max_elements: u64) -> Result<V
             let err_t = std.text.from_utf8_lossy(output.stderr).trim()
             if (err_t.contains("ATSPI_UNAVAILABLE:")) {
                 return .Err(format_atspi_unavailable_reason(false, true, has_gdbus, err_t))
+            }
+            if (err_t.contains("ATSPI_WINDOW_MISMATCH:")) {
+                return .Err("AT-SPI inspection refused: ${comp_truncate_utf8(err_t, 160)}.")
             }
             return .Err("AT-SPI inspection failed: ${if (err_t.is_empty()) { "helper exited nonzero" } else { comp_truncate_utf8(err_t, 120) }}.")
         }
@@ -1528,6 +1534,9 @@ pub fn resolve_computer_element_ref(
         .None => {
             return .Err("Unknown or stale element ref \"${ref_id}\". Call computer_snapshot to refresh element refs.")
         }
+    }
+    if (!el.enabled) {
+        return .Err("Element ref \"${ref_id}\" (${element_display_label(el)}) is disabled and cannot be clicked.")
     }
     if (!el.has_bounds || el.width <= 0 || el.height <= 0) {
         return .Err("Element ref \"${ref_id}\" (${element_display_label(el)}) has no bounds and cannot be clicked by coordinate.")
