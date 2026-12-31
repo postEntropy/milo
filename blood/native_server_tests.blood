@@ -497,3 +497,175 @@ test "browser bridge rejects non-loopback peer IP even with spoofed Host header"
     assert check_browser_ext_peer_and_host(true, .Some("127.0.0.1:8787")) is .Ok(())
     assert check_browser_ext_peer_and_host(true, .Some("[::1]:8787")) is .Ok(())
 }
+
+test "wires send_file and panel into Settings API tool list and toggle handler" {
+    provide { std.sys.MemFs } {
+        let tools_no_root = empty_native_tool_config()
+        let cfg_no_root = NativeConfig {
+            provider: .OpenAI,
+            provider_id: "openai",
+            base_url: "http://127.0.0.1:1234/v1",
+            model: "test-model",
+            reasoning_effort: .None,
+            api_key: .None,
+            oauth: .None,
+            chatgpt_account_id: .None,
+            is_http: true,
+            tools: tools_no_root,
+            system_prompt: .None,
+            use_sessions: true,
+            sessions_dir: "/tmp/sw-sessions",
+            milo_home: "/tmp/sw-milo",
+            permission_mode: .Ask,
+            from_milo_config: false,
+            max_tokens: .None,
+            max_steps: .None,
+        }
+        let state = init_server_settings_state(cfg_no_root, "127.0.0.1", 3847)
+
+        let json_no_root = format_settings_json_full(cfg_no_root, state, [], [], new_memory_store(), "/tmp/sw-milo/memory/native.json", 0)
+        assert json_no_root.contains("\"name\":\"send_file\",\"enabled\":false,\"requiresRoot\":true,\"disabled\":true")
+        assert json_no_root.contains("\"name\":\"panel\",\"enabled\":false,\"requiresRoot\":true,\"disabled\":true")
+
+        // Enabling root-required tools without root fails cleanly.
+        assert parse_settings_update(cfg_no_root, "{\"tools\":{\"send_file\":true}}") is .Err(_)
+        assert parse_settings_update(cfg_no_root, "{\"tools\":{\"panel\":true}}") is .Err(_)
+
+        // With workspace root, both tools appear enabled-able and toggle properly.
+        let tools_with_root = empty_native_tool_config()
+        tools_with_root.root = "/tmp/sw-work"
+        let cfg_with_root = cfg_no_root
+        cfg_with_root.tools = tools_with_root
+        match (parse_settings_update(cfg_with_root, "{\"tools\":{\"send_file\":true,\"panel\":true}}")) {
+            .Ok(updated) => {
+                assert updated.tools.allow_send_file
+                assert updated.tools.allow_panel
+                let json_with_root = format_settings_json_full(updated, state, [], [], new_memory_store(), "/tmp/sw-milo/memory/native.json", 0)
+                assert json_with_root.contains("\"name\":\"send_file\",\"enabled\":true,\"requiresRoot\":true,\"disabled\":false")
+                assert json_with_root.contains("\"name\":\"panel\",\"enabled\":true,\"requiresRoot\":true,\"disabled\":false")
+                match (parse_settings_update(updated, "{\"tools\":{\"send_file\":false,\"panel\":false}}")) {
+                    .Ok(disabled) => {
+                        assert !disabled.tools.allow_send_file
+                        assert !disabled.tools.allow_panel
+                    }
+                    .Err(_) => { assert false }
+                }
+            }
+            .Err(_) => { assert false }
+        }
+    }
+}
+
+test "routes web aliases and new settings endpoints and returns 405 on wrong methods" {
+    assert match_server_route("POST", "/api/chatgpt-switch") is .PostChatGptSwitch
+    assert match_server_route("GET", "/api/chatgpt-switch") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/transcript") is .PostIosRunTranscript
+    assert match_server_route("GET", "/api/transcript") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/clear-session") is .PostClearSession
+    assert match_server_route("GET", "/api/clear-session") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/context-budget") is .PostContextBudget
+    assert match_server_route("GET", "/api/context-budget") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/history-search") is .PostHistorySearch
+    assert match_server_route("GET", "/api/history-search") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/routine-add") is .PostRoutineAdd
+    assert match_server_route("GET", "/api/routine-add") is .MethodNotAllowed { .. }
+    assert match_server_route("POST", "/api/routine-icon") is .PostRoutineIcon
+    assert match_server_route("GET", "/api/routine-icon") is .MethodNotAllowed { .. }
+}
+
+test "handles clear-session, context-budget, history-search, and routine-icon cleanly" {
+    provide { std.sys.MemFs } {
+        let milo_home = "/tmp/server-wiring-home"
+        let sessions_dir = "${milo_home}/sessions"
+
+        // Create a Session with two messages and bind it to a chatId.
+        let .Ok(sess) = session_create(sessions_dir, .Some("calm-otter-1"), 1000) else { assert false; return }
+        sess.messages.push(ChatMessage { role: "user", content: "Hello   from\nMilo world", tool_calls: [], tool_results: [] })
+        sess.messages.push(ChatMessage { role: "assistant", content: "Second message about rockets", tool_calls: [], tool_results: [] })
+        assert session_save(sessions_dir, sess) is .Ok(_)
+        assert ios_bind_session(sessions_dir, "11111111-1111-1111-1111-111111111111", "calm-otter-1") is .Ok(())
+
+        // context-budget reports compaction context window.
+        let cfg = NativeConfig {
+            provider: .OpenAI,
+            provider_id: "openai",
+            base_url: "http://127.0.0.1:1234/v1",
+            model: "test-model",
+            reasoning_effort: .None,
+            api_key: .None,
+            oauth: .None,
+            chatgpt_account_id: .None,
+            is_http: true,
+            tools: empty_native_tool_config(),
+            system_prompt: .None,
+            use_sessions: true,
+            sessions_dir: sessions_dir.clone(),
+            milo_home: milo_home.clone(),
+            permission_mode: .Ask,
+            from_milo_config: false,
+            max_tokens: .None,
+            max_steps: .None,
+        }
+        let state = init_server_settings_state(cfg, "127.0.0.1", 3847)
+        let budget_json = format_context_budget_json(state)
+        assert budget_json == "{\"budget\":${state.compaction.context_window}}"
+
+        // history-search validation and results.
+        assert parse_history_search_body("not-json") is .Err(_)
+        assert parse_history_search_body("{\"query\":42}") is .Err(_)
+        assert parse_history_search_body("{\"limit\":\"ten\"}") is .Err(_)
+        assert parse_history_search_body("{\"query\":\"  milo  \",\"limit\":999}") is .Ok(("milo", 50))
+        assert search_session_history_json(sessions_dir, "   ", 20) is .Ok((200, "{\"hits\":[]}"))
+        match (search_session_history_json(sessions_dir, "milo", 10)) {
+            .Ok((200, body)) => {
+                assert body.contains("\"session\":\"calm-otter-1\"")
+                assert body.contains("\"kind\":\"user\"")
+                assert body.contains("Hello from Milo world")
+            }
+            _ => { assert false }
+        }
+
+        // clear-session validation and clearing by id and chatId.
+        assert clear_session_from_body(sessions_dir, "not-json", 2000) is .Ok((400, _))
+        assert clear_session_from_body(sessions_dir, "{}", 2000) is .Ok((400, _))
+        assert clear_session_from_body(sessions_dir, "{\"id\":\"../bad\"}", 2000) is .Ok((400, _))
+        assert clear_session_from_body(sessions_dir, "{\"id\":\"calm-otter-99\"}", 2000) is .Ok((404, _))
+        assert clear_session_from_body(sessions_dir, "{\"chatId\":\"unbound-chat\"}", 2000) is .Ok((404, _))
+        assert clear_session_from_body(sessions_dir, "{\"chatId\":\"11111111-1111-1111-1111-111111111111\"}", 2000) is .Ok((200, _))
+        match (session_load(sessions_dir, "calm-otter-1")) {
+            .Ok(after) => {
+                assert after.messages.len() == 0
+                assert after.updated_at == 2000
+            }
+            .Err(_) => { assert false }
+        }
+
+        // routine-icon validation, missing routine 404, set, and clear.
+        assert parse_routine_icon_body("not-json") is .Err(_)
+        assert parse_routine_icon_body("{}") is .Err(_)
+        assert parse_routine_icon_body("{\"id\":\"bad id\",\"icon\":\"rocket\"}") is .Err(_)
+        assert parse_routine_icon_body("{\"id\":\"r-1\",\"icon\":\"not-an-icon\"}") is .Err(_)
+        assert set_routine_icon_json(milo_home, "missing-1", .Some("rocket")) is .Ok((404, _))
+
+        let store_path = routines_store_path(milo_home)
+        let .Ok((next_routines, created)) = routine_create([], "Morning check", "every 1h", "Summarize status", [], 1000) else { assert false; return }
+        assert routines_save(store_path, next_routines.view_of()) is .Ok(_)
+
+        let .Ok((rid, icon_set)) = parse_routine_icon_body("{\"id\":\"${created.id}\",\"icon\":\"rocket\"}") else { assert false; return }
+        assert icon_set is .Some("rocket")
+        match (set_routine_icon_json(milo_home, rid, icon_set)) {
+            .Ok((200, body)) => {
+                assert body == "{\"id\":\"${created.id}\",\"icon\":\"rocket\"}"
+            }
+            _ => { assert false }
+        }
+        let .Ok((_, icon_clear)) = parse_routine_icon_body("{\"id\":\"${created.id}\",\"icon\":\"\"}") else { assert false; return }
+        assert icon_clear is .None
+        match (set_routine_icon_json(milo_home, created.id, icon_clear)) {
+            .Ok((200, body)) => {
+                assert body == "{\"id\":\"${created.id}\",\"icon\":null}"
+            }
+            _ => { assert false }
+        }
+    }
+}

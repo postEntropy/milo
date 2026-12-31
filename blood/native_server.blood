@@ -111,6 +111,11 @@ pub enum ServerRoute {
     PostSessionMessage { id: str }
     PostSessionPermission { id: str }
     PostSessionCancel { id: str }
+    PostClearSession
+    PostContextBudget
+    PostHistorySearch
+    PostRoutineAdd
+    PostRoutineIcon
     ListRoutines
     CreateRoutine
     PostRoutineToggle { id: str }
@@ -1011,9 +1016,39 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
-    if (path == "/api/run-transcript") {
+    if (path == "/api/run-transcript" || path == "/api/transcript") {
         if (method == "POST") {
             return .PostIosRunTranscript
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/clear-session") {
+        if (method == "POST") {
+            return .PostClearSession
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/context-budget") {
+        if (method == "POST") {
+            return .PostContextBudget
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/history-search") {
+        if (method == "POST") {
+            return .PostHistorySearch
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/routine-add") {
+        if (method == "POST") {
+            return .PostRoutineAdd
+        }
+        return .MethodNotAllowed { allowed: "POST, OPTIONS" }
+    }
+    if (path == "/api/routine-icon") {
+        if (method == "POST") {
+            return .PostRoutineIcon
         }
         return .MethodNotAllowed { allowed: "POST, OPTIONS" }
     }
@@ -1221,7 +1256,7 @@ pub fn match_server_route(method: str, path: str) -> ServerRoute {
         }
         return .MethodNotAllowed { allowed: "GET, OPTIONS" }
     }
-    if (path == "/api/chatgpt/switch") {
+    if (path == "/api/chatgpt/switch" || path == "/api/chatgpt-switch") {
         if (method == "POST") {
             return .PostChatGptSwitch
         }
@@ -1913,6 +1948,8 @@ fn is_root_required_tool(name: str) -> bool {
         || name == "apply_patch"
         || name == "shell_command"
         || name == "view_image"
+        || name == "send_file"
+        || name == "panel"
 }
 
 fn apply_tool_flag(tools: NativeToolConfig, name: str, enabled: bool) -> Result<NativeToolConfig, str> {
@@ -2017,10 +2054,14 @@ fn apply_tool_flag(tools: NativeToolConfig, name: str, enabled: bool) -> Result<
         next.allow_read_attachment = enabled
     } else if (name == "read_x_post") {
         next.allow_read_x_post = enabled
+    } else if (name == "send_file") {
+        next.allow_send_file = enabled
+    } else if (name == "panel") {
+        next.allow_panel = enabled
     } else if (name == "crew") {
         next.allow_crew = enabled
     } else {
-        return .Err("Unknown tool \"${name}\". Valid tools: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, browser_status, browser_open, browser_snapshot, browser_act, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, jobs, bot_trigger, read_attachment, read_x_post, crew.")
+        return .Err("Unknown tool \"${name}\". Valid tools: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, browser_status, browser_open, browser_snapshot, browser_act, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, jobs, bot_trigger, read_attachment, read_x_post, send_file, panel, crew.")
     }
     .Ok(next)
 }
@@ -5192,6 +5233,125 @@ fn handle_http_route(
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", "{\"ok\":true,\"cancelled\":false}", allow_origin, ""))
             (http_pool, mcp_reg)
         }
+        .PostClearSession => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            match (clear_session_from_body(config.sessions_dir, req.body, wall_now_ms())) {
+                .Ok((code, body)) => {
+                    let reason = if (code == 200) { "OK" } else if (code == 404) { "Not Found" } else { "Bad Request" }
+                    if (code == 200) {
+                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                    } else {
+                        let _ = server_send_all(client_fd, format_json_error(code, reason, body, allow_origin))
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostContextBudget => {
+            let body = format_context_budget_json(state)
+            let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+            (http_pool, mcp_reg)
+        }
+        .PostHistorySearch => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let (query, limit) = match (parse_history_search_body(req.body)) {
+                .Ok(parsed) => parsed
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (search_session_history_json(config.sessions_dir, query, limit)) {
+                .Ok((code, body)) => {
+                    if (code == 200) {
+                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                    } else {
+                        let _ = server_send_all(client_fd, format_json_error(code, "Internal Server Error", body, allow_origin))
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostRoutineAdd => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let store_path = routines_store_path(config.milo_home)
+            if (store_path.is_empty()) {
+                let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", "Routines store path is not configured.", allow_origin))
+                return (http_pool, mcp_reg)
+            }
+            let (name, schedule, prompt, allow_tools) = match (parse_create_routine_body(req.body)) {
+                .Ok(parsed) => parsed
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (routines_load(store_path)) {
+                .Ok(routines) => {
+                    match (routine_create(routines, name, schedule, prompt, allow_tools, wall_now_ms())) {
+                        .Ok((next_routines, created)) => {
+                            match (routines_save(store_path, next_routines.view_of())) {
+                                .Ok(_) => {
+                                    let body = "{\"routine\":${format_routine_json(created, wall_now_ms())}}"
+                                    let _ = server_send_all(client_fd, format_http_response(201, "Created", "application/json; charset=utf-8", body, allow_origin, ""))
+                                }
+                                .Err(msg) => {
+                                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                                }
+                            }
+                        }
+                        .Err(msg) => {
+                            let code = if (msg.contains("not yet supported")) { 501 } else { 400 }
+                            let reason = if (code == 501) { "Not Implemented" } else { "Bad Request" }
+                            let _ = server_send_all(client_fd, format_json_error(code, reason, msg, allow_origin))
+                        }
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
+        .PostRoutineIcon => {
+            if (!require_json_content_type(req, allow_origin, client_fd)) {
+                return (http_pool, mcp_reg)
+            }
+            let (id, icon_opt) = match (parse_routine_icon_body(req.body)) {
+                .Ok(parsed) => parsed
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", msg, allow_origin))
+                    return (http_pool, mcp_reg)
+                }
+            }
+            match (set_routine_icon_json(config.milo_home, id, icon_opt)) {
+                .Ok((code, body)) => {
+                    if (code == 200) {
+                        let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
+                    } else if (code == 404) {
+                        let _ = server_send_all(client_fd, format_json_error(404, "Not Found", body, allow_origin))
+                    } else {
+                        let _ = server_send_all(client_fd, format_json_error(code, "Bad Request", body, allow_origin))
+                    }
+                }
+                .Err(msg) => {
+                    let _ = server_send_all(client_fd, format_json_error(500, "Internal Server Error", msg, allow_origin))
+                }
+            }
+            (http_pool, mcp_reg)
+        }
         .ListRoutines => {
             let store_path = routines_store_path(config.milo_home)
             match (routines_load(store_path)) {
@@ -7703,6 +7863,270 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
     }
+}
+
+pub fn clear_session_from_body(sessions_dir: str, body: str, now_ms: u64) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    let compacted = match (compact_json(body)) {
+        .Ok(c) => c
+        .Err(msg) => { return .Ok((400, msg)) }
+    }
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Ok((400, "Request body must be valid JSON.")) }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Ok((400, "Request body must be a JSON object.")) }
+    }
+    let id_opt = cur.opt_str("id") catch {
+        std.json.Bad { .. } => { return .Ok((400, "Field \"id\" must be a string.")) }
+    }
+    let sid_opt = cur.opt_str("sessionId") catch {
+        std.json.Bad { .. } => { return .Ok((400, "Field \"sessionId\" must be a string.")) }
+    }
+    let chat_id_opt = cur.opt_str("chatId") catch {
+        std.json.Bad { .. } => { return .Ok((400, "Field \"chatId\" must be a string.")) }
+    }
+    let target_id = ""
+    if (id_opt is .Some(raw_id)) {
+        target_id = raw_id.trim().clone()
+        if (!is_valid_session_id(target_id)) {
+            return .Ok((400, "Invalid Session id \"${target_id}\"."))
+        }
+    } else if (sid_opt is .Some(raw_sid)) {
+        target_id = raw_sid.trim().clone()
+        if (!is_valid_session_id(target_id)) {
+            return .Ok((400, "Invalid Session id \"${target_id}\"."))
+        }
+    } else if (chat_id_opt is .Some(raw_cid)) {
+        let cid = raw_cid.trim()
+        if (cid.is_empty() || has_control_or_nul(cid)) {
+            return .Ok((400, "Field \"chatId\" must be a non-empty string."))
+        }
+        match (ios_resolve_bound_session_id(sessions_dir, cid)) {
+            .Some(bound_id) => {
+                if (!is_valid_session_id(bound_id)) {
+                    return .Ok((404, "Session not found."))
+                }
+                target_id = bound_id
+            }
+            .None => {
+                return .Ok((404, "Session not found for chatId \"${cid}\"."))
+            }
+        }
+    } else {
+        return .Ok((400, "Field \"id\" or \"chatId\" is required."))
+    }
+
+    let session = match (session_load(sessions_dir, target_id)) {
+        .Ok(s) => s
+        .Err(msg) => {
+            if (msg.contains("not found")) {
+                return .Ok((404, msg))
+            }
+            return .Err(msg)
+        }
+    }
+    session.messages = []
+    session.updated_at = now_ms
+    let _ = session_save(sessions_dir, session)?
+    .Ok((200, "{\"cleared\":true,\"id\":${std.json.encode(target_id)}}"))
+}
+
+pub fn format_context_budget_json(state: ServerSettingsState) -> str {
+    "{\"budget\":${state.compaction.context_window}}"
+}
+
+pub fn parse_history_search_body(body: str) -> Result<(str, u64), str> {
+    let raw = if (body.trim().is_empty()) { "{}" } else { body }
+    let compacted = compact_json(raw)?
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Request body must be valid JSON.") }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Err("Request body must be a JSON object.") }
+    }
+    let query_raw = (cur.opt_str("query") catch {
+        std.json.Bad { .. } => { return .Err("Field \"query\" must be a string.") }
+    }).unwrap_or("")
+    let query = query_raw.trim().clone()
+    let raw_limit = (cur.opt_i64("limit") catch {
+        std.json.Bad { .. } => { return .Err("Field \"limit\" must be an integer.") }
+    }).unwrap_or(20)
+    let limit: u64 = if (raw_limit > 0) {
+        let u = raw_limit.to_u64()
+        if (u > 50) { 50 } else { u }
+    } else {
+        20
+    }
+    .Ok((query, limit))
+}
+
+fn collapse_whitespace_truncate(text: str, max_bytes: u64) -> str {
+    let out = ""
+    let prev_ws = true
+    let i: u64 = 0
+    while (i < text.len() && out.len() < max_bytes) {
+        let b = text.byte(i)
+        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+            if (!prev_ws && out.len() + 1 <= max_bytes) {
+                out.push(" ")
+                prev_ws = true
+            }
+            i += 1
+        } else {
+            let step: u64 = if (b < 0x80) { 1 } else if ((b & 0xE0) == 0xC0) { 2 } else if ((b & 0xF0) == 0xE0) { 3 } else { 4 }
+            if (i + step > text.len() || out.len() + step > max_bytes) {
+                break
+            }
+            out.push(text[i..(i + step)])
+            prev_ws = false
+            i += step
+        }
+    }
+    out.trim().clone()
+}
+
+pub fn search_session_history_json(sessions_dir: str, query: str, limit: u64) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    let trimmed = query.trim()
+    if (trimmed.is_empty()) {
+        return .Ok((200, "{\"hits\":[]}"))
+    }
+    let needle = ascii_lower_str(trimmed)
+    let list_res = session_list(sessions_dir)?
+    let out = "{\"hits\":["
+    let count: u64 = 0
+    let si: u64 = 0
+    while (si < list_res.summaries.len() && count < limit) {
+        let s = list_res.summaries[si]
+        if (session_load(sessions_dir, s.id) is .Ok(sess)) {
+            let mi: u64 = 0
+            while (mi < sess.messages.len() && count < limit) {
+                let m = sess.messages[mi]
+                if (!m.content.is_empty() && ascii_lower_str(m.content).contains(needle)) {
+                    if (count > 0) {
+                        out.push(",")
+                    }
+                    let snippet = collapse_whitespace_truncate(m.content, 240)
+                    out.push("{\"session\":${std.json.encode(sess.id)},\"at\":${sess.updated_at},\"kind\":${std.json.encode(m.role)},\"text\":${std.json.encode(snippet)}}")
+                    count += 1
+                }
+                mi += 1
+            }
+        }
+        si += 1
+    }
+    out.push("]}")
+    .Ok((200, out))
+}
+
+fn routine_icons_store_path(milo_home: str) -> str {
+    let trimmed = milo_home.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    let base = strip_trailing_slashes_path(trimmed)
+    if (base == "/") {
+        "/routines/icons.json"
+    } else {
+        "${base}/routines/icons.json"
+    }
+}
+
+pub fn parse_routine_icon_body(body: str) -> Result<(str, Option<str>), str> {
+    let compacted = compact_json(body)?
+    let cur = std.json.Cursor.new(compacted)
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err("Request body must be valid JSON.") }
+    }
+    match (kind) {
+        .Object => {}
+        _ => { return .Err("Request body must be a JSON object.") }
+    }
+    let id = parse_required_str(cur, "id", "A routine id is required.")?.trim().clone()
+    if (!is_valid_automation_id(id)) {
+        return .Err("Invalid routine id \"${id}\".")
+    }
+    let icon_field = cur.opt_field("icon") catch {
+        std.json.Bad { .. } => { return .Err("Field \"icon\" must be a string or null.") }
+    }
+    let icon_opt: Option<str> = match (icon_field) {
+        .None => .None
+        .Some(ic) => {
+            let ik = ic.kind() catch {
+                std.json.Bad { .. } => { return .Err("Field \"icon\" must be a string or null.") }
+            }
+            match (ik) {
+                .Null => .None
+                .Str => {
+                    let s = ic.as_str() catch {
+                        std.json.Bad { .. } => { return .Err("Field \"icon\" must be a string or null.") }
+                    }
+                    let trimmed = s.trim()
+                    if (trimmed.is_empty()) {
+                        .None
+                    } else if (!cli_is_valid_project_icon(trimmed)) {
+                        return .Err("Unknown icon \"${trimmed}\". Valid icons: ${cli_valid_project_icons()}.")
+                    } else {
+                        .Some(trimmed.clone())
+                    }
+                }
+                _ => { return .Err("Field \"icon\" must be a string or null.") }
+            }
+        }
+    }
+    .Ok((id, icon_opt))
+}
+
+pub fn set_routine_icon_json(milo_home: str, id: str, icon_opt: Option<str>) -> Result<(u64, str), str> needs { std.sys.Fs } {
+    if (!is_valid_automation_id(id)) {
+        return .Ok((400, "Invalid routine id \"${id}\"."))
+    }
+    let store_path = routines_store_path(milo_home)
+    if (store_path.is_empty()) {
+        return .Err("Routines store path is not configured.")
+    }
+    let routines = routines_load(store_path)?
+    let found = false
+    let i: u64 = 0
+    while (i < routines.len()) {
+        if (routines[i].id == id) {
+            found = true
+            break
+        }
+        i += 1
+    }
+    if (!found) {
+        return .Ok((404, "Routine \"${id}\" not found."))
+    }
+    let icons_path = routine_icons_store_path(milo_home)
+    let icons_map = match (read_optional_regular_text(icons_path, AUTOMATION_STORE_MAX_BYTES)?) {
+        .None => Map.new<str, str>()
+        .Some(raw) => {
+            if (raw.trim().is_empty()) {
+                Map.new<str, str>()
+            } else {
+                parse_secrets_map(raw)?
+            }
+        }
+    }
+    let next_map = Map.new<str, str>()
+    for (k, v) in icons_map.entries() {
+        if (k != id) {
+            next_map.insert(k.clone(), v.clone())
+        }
+    }
+    let icon_json = match (icon_opt) {
+        .Some(icon) => {
+            next_map.insert(id.clone(), icon.clone())
+            std.json.encode(icon)
+        }
+        .None => "null"
+    }
+    write_text_atomic(icons_path, encode_secrets_json(next_map))?
+    .Ok((200, "{\"id\":${std.json.encode(id)},\"icon\":${icon_json}}"))
 }
 
 fn parse_create_routine_body(body: str) -> Result<(str, str, str, Vec<str>), str> {
