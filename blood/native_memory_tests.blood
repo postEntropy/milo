@@ -532,3 +532,271 @@ test "memory management mutates the live store" {
     let .Ok((_, _)) = memory_remember(mut store, "Use spaces", "preference", [], 3) else { assert false; return }
     assert store.entries.len() == 1
 }
+
+fn compaction_test_history() -> Vec<ChatMessage> {
+    [
+        system_message("You are Milo."),
+        user_message("Inspect the old build configuration"),
+        assistant_message("Reading config.", [
+            ToolCall { id: "t1", name: "read_file", raw_args: "{\"path\":\"build.json\"}" },
+        ]),
+        tool_message([
+            ToolResult { id: "t1", name: "read_file", content: "strict=true, target=linux", is_error: false },
+        ]),
+        assistant_message("Old build uses strict mode.", []),
+        user_message("Now inspect main.blood"),
+        assistant_message("Opening main.blood.", [
+            ToolCall { id: "t2", name: "read_file", raw_args: "{\"path\":\"main.blood\"}" },
+        ]),
+        tool_message([
+            ToolResult { id: "t2", name: "read_file", content: "1\tnamespace milo_blood", is_error: false },
+        ]),
+        assistant_message("main.blood looks clean.", []),
+    ]
+}
+
+fn spawn_compaction_mock_server(mode: str) -> Result<(std.sys.IoChild, str), str> needs { std.sys.Process } {
+    let py_script = ""
+    py_script.push("import http.server, json, sys, time\n")
+    py_script.push("mode = sys.argv[1]\n")
+    py_script.push("reqs = []\n")
+    py_script.push("def sse_text(text, reason='stop'):\n")
+    py_script.push("    chunks = []\n")
+    py_script.push("    if text:\n")
+    py_script.push("        chunks.append('data: ' + json.dumps({'choices':[{'delta':{'content':text},'finish_reason':None}]}) + '\\n\\n')\n")
+    py_script.push("    chunks.append('data: ' + json.dumps({'choices':[{'delta':{},'finish_reason':reason}]}) + '\\n\\n')\n")
+    py_script.push("    chunks.append('data: [DONE]\\n\\n')\n")
+    py_script.push("    return ''.join(chunks).encode()\n")
+    py_script.push("class H(http.server.BaseHTTPRequestHandler):\n")
+    py_script.push("    def log_message(self, *a): pass\n")
+    py_script.push("    def do_POST(self):\n")
+    py_script.push("        n = int(self.headers.get('Content-Length', '0'))\n")
+    py_script.push("        raw = self.rfile.read(n).decode('utf-8', 'replace')\n")
+    py_script.push("        reqs.append(json.loads(raw))\n")
+    py_script.push("        idx = len(reqs)\n")
+    py_script.push("        if mode == 'timeout':\n")
+    py_script.push("            time.sleep(0.8)\n")
+    py_script.push("            try:\n")
+    py_script.push("                body = sse_text('late summary')\n")
+    py_script.push("                self.send_response(200)\n")
+    py_script.push("                self.send_header('Content-Type', 'text/event-stream')\n")
+    py_script.push("                self.send_header('Content-Length', str(len(body)))\n")
+    py_script.push("                self.end_headers()\n")
+    py_script.push("                self.wfile.write(body)\n")
+    py_script.push("            except Exception:\n")
+    py_script.push("                pass\n")
+    py_script.push("            return\n")
+    py_script.push("        if mode == 'error':\n")
+    py_script.push("            body = b'{\"error\":{\"message\":\"upstream down\"}}'\n")
+    py_script.push("            self.send_response(500)\n")
+    py_script.push("            self.send_header('Content-Type', 'application/json')\n")
+    py_script.push("            self.send_header('Content-Length', str(len(body)))\n")
+    py_script.push("            self.end_headers()\n")
+    py_script.push("            self.wfile.write(body)\n")
+    py_script.push("            return\n")
+    py_script.push("        if mode == 'empty_then_ok' and idx == 1:\n")
+    py_script.push("            body = sse_text('   ')\n")
+    py_script.push("        elif mode == 'truncated_then_ok' and idx == 1:\n")
+    py_script.push("            body = sse_text('partial summary', 'length')\n")
+    py_script.push("        else:\n")
+    py_script.push("            r1 = reqs[0]\n")
+    py_script.push("            r2 = reqs[1] if len(reqs) > 1 else None\n")
+    py_script.push("            has_r2_effort = ('reasoning_effort' in r2) if r2 else False\n")
+    py_script.push("            tag = f'calls={len(reqs)} m1={r1.get(\"max_tokens\")} e1={r1.get(\"reasoning_effort\")} m2={r2.get(\"max_tokens\") if r2 else None} e2={has_r2_effort}'\n")
+    py_script.push("            body = sse_text(f'Summary ok ({tag}).')\n")
+    py_script.push("        self.send_response(200)\n")
+    py_script.push("        self.send_header('Content-Type', 'text/event-stream')\n")
+    py_script.push("        self.send_header('Content-Length', str(len(body)))\n")
+    py_script.push("        self.end_headers()\n")
+    py_script.push("        self.wfile.write(body)\n")
+    py_script.push("srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n")
+    py_script.push("print(srv.server_address[1], flush=True)\n")
+    py_script.push("srv.serve_forever()\n")
+
+    let cmd = std.sys.command("python3")
+    cmd.args = ["-c", py_script, mode.clone()]
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }) catch {
+        _ => { return .Err("failed to spawn python3 mock server") }
+    }
+
+    let port_buf = std.bytes.Bytes.new()
+    let line = ""
+    let attempts: u64 = 0
+    while (attempts < 40) {
+        port_buf.clear()
+        let n = child.read_stdout_within(mut port_buf, 100000000) catch {
+            _ => {
+                child.abort()
+                return .Err("failed reading mock server port")
+            }
+        }
+        if (n > 0) {
+            line.push(std.text.from_utf8_lossy(port_buf.view_of()[0..n]))
+            if (line.contains("\n")) {
+                break
+            }
+        }
+        attempts += 1
+    }
+    let port = line.trim()
+    if (port.is_empty()) {
+        child.abort()
+        return .Err("mock server did not report a port")
+    }
+    .Ok((child, "http://127.0.0.1:${port}/v1"))
+}
+
+test "classifies compaction round outcomes and timeout retry rules" {
+    assert is_compaction_timeout_message("HTTP request timed out.")
+    assert is_compaction_timeout_message("HTTP request exceeded total TIMEOUT.")
+    assert !is_compaction_timeout_message("upstream 502 bad gateway")
+
+    assert should_retry_compaction_summary(.Failed("empty"))
+    assert !should_retry_compaction_summary(.TimedOut)
+    assert !should_retry_compaction_summary(.Unavailable)
+    assert !should_retry_compaction_summary(.Ready("ok"))
+
+    let ok_round = RoundOutcome {
+        status: .Completed,
+        reply_text: "Kept facts.",
+        tool_calls: [],
+        finish_reason: "stop",
+        error_message: "",
+        wrote_text: false,
+    }
+    assert classify_compaction_round(ok_round) is .Ready("Kept facts.")
+
+    let empty_round = RoundOutcome {
+        status: .Completed,
+        reply_text: "   ",
+        tool_calls: [],
+        finish_reason: "stop",
+        error_message: "",
+        wrote_text: false,
+    }
+    assert classify_compaction_round(empty_round) is .Failed(_)
+
+    let trunc_round = RoundOutcome {
+        status: .Incomplete,
+        reply_text: "partial",
+        tool_calls: [],
+        finish_reason: "length",
+        error_message: "",
+        wrote_text: false,
+    }
+    assert classify_compaction_round(trunc_round) is .Failed(_)
+
+    let timeout_round = RoundOutcome {
+        status: .Failed,
+        reply_text: "",
+        tool_calls: [],
+        finish_reason: "",
+        error_message: "HTTP request exceeded total timeout.",
+        wrote_text: false,
+    }
+    assert classify_compaction_round(timeout_round) is .TimedOut
+}
+
+test "wires llm compaction with valid summary, retry on empty or truncated, and graceful fallbacks" {
+    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
+        let msgs = compaction_test_history()
+        let cfg = CompactionConfig { context_window: 128000, compact_at_pct: 75, keep_turns: 1 }
+
+        // 1. Valid model summary on first attempt.
+        let .Ok((srv_ok, url_ok)) = spawn_compaction_mock_server("ok") else { assert false; return }
+        let .Enabled { config: ok_cfg } = resolve_native_config(.Some("openai"), .Some(url_ok), .Some("test-model"), .Some("local-key"), .None) else {
+            srv_ok.abort()
+            assert false
+            return
+        }
+        let pool1 = new_native_http_pool()
+        let (res_ok, pool1_done) = compact_history_with_llm(ok_cfg, msgs.view_of(), cfg, move pool1, 5000)
+        native_http_pool_close(move pool1_done)
+        srv_ok.abort()
+        assert res_ok.used_model_summary
+        assert res_ok.fallback_reason is .None
+        assert res_ok.outcome.compacted
+        assert res_ok.outcome.messages[1].content.contains("calls=1 m1=2048 e1=low m2=None e2=False")
+        assert res_ok.outcome.messages[2].content == "Now inspect main.blood"
+
+        // 2. Retries once without effort hint on empty reply.
+        let .Ok((srv_empty, url_empty)) = spawn_compaction_mock_server("empty_then_ok") else { assert false; return }
+        let .Enabled { config: empty_cfg } = resolve_native_config(.Some("openai"), .Some(url_empty), .Some("test-model"), .Some("local-key"), .None) else {
+            srv_empty.abort()
+            assert false
+            return
+        }
+        let pool2 = new_native_http_pool()
+        let (res_empty, pool2_done) = compact_history_with_llm(empty_cfg, msgs.view_of(), cfg, move pool2, 5000)
+        native_http_pool_close(move pool2_done)
+        srv_empty.abort()
+        assert res_empty.used_model_summary
+        assert res_empty.outcome.messages[1].content.contains("calls=2 m1=2048 e1=low m2=4096 e2=False")
+
+        // 3. Retries once without effort hint on truncated reply (finish_reason = length).
+        let .Ok((srv_trunc, url_trunc)) = spawn_compaction_mock_server("truncated_then_ok") else { assert false; return }
+        let .Enabled { config: trunc_cfg } = resolve_native_config(.Some("openai"), .Some(url_trunc), .Some("test-model"), .Some("local-key"), .None) else {
+            srv_trunc.abort()
+            assert false
+            return
+        }
+        let pool3 = new_native_http_pool()
+        let (res_trunc, pool3_done) = compact_history_with_llm(trunc_cfg, msgs.view_of(), cfg, move pool3, 5000)
+        native_http_pool_close(move pool3_done)
+        srv_trunc.abort()
+        assert res_trunc.used_model_summary
+        assert res_trunc.outcome.messages[1].content.contains("calls=2 m1=2048 e1=low m2=4096 e2=False")
+
+        // 4. Falls back cleanly on provider HTTP error.
+        let .Ok((srv_err, url_err)) = spawn_compaction_mock_server("error") else { assert false; return }
+        let .Enabled { config: err_cfg } = resolve_native_config(.Some("openai"), .Some(url_err), .Some("test-model"), .Some("local-key"), .None) else {
+            srv_err.abort()
+            assert false
+            return
+        }
+        let pool4 = new_native_http_pool()
+        let (res_err, pool4_done) = compact_history_with_llm(err_cfg, msgs.view_of(), cfg, move pool4, 5000)
+        native_http_pool_close(move pool4_done)
+        srv_err.abort()
+        assert !res_err.used_model_summary
+        assert res_err.fallback_reason is .Some(_)
+        assert res_err.outcome.compacted
+        assert res_err.outcome.messages[1].content.contains("Inspect the old build configuration")
+
+        // 5. Falls back cleanly on timeout without retrying.
+        let .Ok((srv_to, url_to)) = spawn_compaction_mock_server("timeout") else { assert false; return }
+        let .Enabled { config: to_cfg } = resolve_native_config(.Some("openai"), .Some(url_to), .Some("test-model"), .Some("local-key"), .None) else {
+            srv_to.abort()
+            assert false
+            return
+        }
+        let pool5 = new_native_http_pool()
+        let (res_to, pool5_done) = compact_history_with_llm(to_cfg, msgs.view_of(), cfg, move pool5, 200)
+        native_http_pool_close(move pool5_done)
+        srv_to.abort()
+        assert !res_to.used_model_summary
+        assert res_to.fallback_reason is .Some("model summary timed out")
+        assert res_to.outcome.compacted
+        assert res_to.outcome.messages[1].content.contains("Inspect the old build configuration")
+
+        // 6. Falls back cleanly when provider config is unavailable.
+        let unavail_cfg = ok_cfg.clone()
+        unavail_cfg.base_url = ""
+        let pool6 = new_native_http_pool()
+        let (res_unavail, pool6_done) = compact_history_with_llm(unavail_cfg, msgs.view_of(), cfg, move pool6, 500)
+        native_http_pool_close(move pool6_done)
+        assert !res_unavail.used_model_summary
+        assert res_unavail.fallback_reason is .Some("model summary unavailable")
+        assert res_unavail.outcome.compacted
+        assert res_unavail.outcome.messages[1].content.contains("Inspect the old build configuration")
+    }
+}
