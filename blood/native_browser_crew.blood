@@ -287,6 +287,40 @@ fn bc_flatten_ws(raw: str) -> str {
     s.trim().clone()
 }
 
+fn bc_match_ascii_at(text: str, pos: u64, lit: str) -> bool {
+    let l = lit.len()
+    if (pos + l > text.len()) {
+        return false
+    }
+    let k: u64 = 0
+    while (k < l) {
+        if (text.byte(pos + k) != lit.byte(k)) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+fn bc_ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 'A' && b <= 'Z') { b + 32 } else { b }
+}
+
+fn bc_match_ascii_ci_at(text: str, pos: u64, lit_lower: str) -> bool {
+    let l = lit_lower.len()
+    if (pos + l > text.len()) {
+        return false
+    }
+    let k: u64 = 0
+    while (k < l) {
+        if (bc_ascii_lower_byte(text.byte(pos + k)) != lit_lower.byte(k)) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
 fn bc_decode_html_entities(raw: str) -> str {
     if (!raw.contains("&")) {
         return raw.clone()
@@ -297,26 +331,25 @@ fn bc_decode_html_entities(raw: str) -> str {
     while (i < n) {
         let b = raw.byte(i)
         if (b == '&') {
-            let rem = n - i
-            if (rem >= 5 && raw[i..i + 5] == "&amp;") {
+            if (bc_match_ascii_at(raw, i, "&amp;")) {
                 out.push_byte('&')
                 i += 5
-            } else if (rem >= 4 && raw[i..i + 4] == "&lt;") {
+            } else if (bc_match_ascii_at(raw, i, "&lt;")) {
                 out.push_byte('<')
                 i += 4
-            } else if (rem >= 4 && raw[i..i + 4] == "&gt;") {
+            } else if (bc_match_ascii_at(raw, i, "&gt;")) {
                 out.push_byte('>')
                 i += 4
-            } else if (rem >= 6 && raw[i..i + 6] == "&quot;") {
+            } else if (bc_match_ascii_at(raw, i, "&quot;")) {
                 out.push_byte('"')
                 i += 6
-            } else if (rem >= 5 && raw[i..i + 5] == "&#39;") {
+            } else if (bc_match_ascii_at(raw, i, "&#39;")) {
                 out.push_byte('\'')
                 i += 5
-            } else if (rem >= 6 && raw[i..i + 6] == "&apos;") {
+            } else if (bc_match_ascii_at(raw, i, "&apos;")) {
                 out.push_byte('\'')
                 i += 6
-            } else if (rem >= 6 && raw[i..i + 6] == "&nbsp;") {
+            } else if (bc_match_ascii_at(raw, i, "&nbsp;")) {
                 out.push_byte(' ')
                 i += 6
             } else {
@@ -374,15 +407,12 @@ fn bc_find_close_tag(html: str, start: u64, tag_lower: str) -> (u64, u64) {
             while (j < n && bc_is_ws_byte(html.byte(j))) {
                 j += 1
             }
-            if (j + tlen <= n) {
-                let candidate = wt_url_ascii_lower(html[j..j + tlen])
-                if (candidate == tag_lower) {
-                    let after = j + tlen
-                    if (after >= n || bc_is_ws_byte(html.byte(after)) || html.byte(after) == '>') {
-                        let close_end = bc_find_tag_end(html, after)
-                        let next_pos = if (close_end < n) { close_end + 1 } else { n }
-                        return (i, next_pos)
-                    }
+            if (j + tlen <= n && bc_match_ascii_ci_at(html, j, tag_lower)) {
+                let after = j + tlen
+                if (after >= n || bc_is_ws_byte(html.byte(after)) || html.byte(after) == '>') {
+                    let close_end = bc_find_tag_end(html, after)
+                    let next_pos = if (close_end < n) { close_end + 1 } else { n }
+                    return (i, next_pos)
                 }
             }
         }
@@ -570,7 +600,7 @@ pub fn parse_browser_dom_snapshot(html: str) -> BrowserDomSnapshot {
     while (i < n) {
         if (html.byte(i) == '<') {
             // Skip HTML comments
-            if (i + 4 <= n && html[i..i + 4] == "<!--") {
+            if (bc_match_ascii_at(html, i, "<!--")) {
                 let end_c = html[i + 4..n].find("-->") catch { NotFound => { break } }
                 i = i + 4 + end_c + 3
                 continue
@@ -610,18 +640,17 @@ pub fn parse_browser_dom_snapshot(html: str) -> BrowserDomSnapshot {
             }
 
             if (tag == "h1") {
-                let (close_pos, next_pos) = bc_find_close_tag(html, after_open, "h1")
-                if (after_open <= close_pos) {
-                    let h_raw = bc_strip_inner_tags(html[after_open..close_pos])
-                    if (heading.is_empty()) {
+                if (heading.is_empty()) {
+                    let (close_pos, _next_pos) = bc_find_close_tag(html, after_open, "h1")
+                    if (after_open <= close_pos) {
+                        let h_raw = bc_strip_inner_tags(html[after_open..close_pos])
                         heading = bc_clean_html_text(h_raw, BROWSER_SNAPSHOT_TITLE_MAX_BYTES)
                     }
-                    if (text_buf.len() < BROWSER_SNAPSHOT_TEXT_MAX_BYTES * 2) {
-                        text_buf.push_byte(' ')
-                        text_buf.push_bytes(std.bytes.of_str(h_raw).view_of())
-                    }
                 }
-                i = next_pos
+                if (text_buf.len() < BROWSER_SNAPSHOT_TEXT_MAX_BYTES * 2) {
+                    text_buf.push_byte(' ')
+                }
+                i = after_open
                 continue
             }
 
@@ -863,35 +892,56 @@ pub fn format_browser_dom_snapshot(target: CdpTarget, snap: BrowserDomSnapshot) 
         out.push("\n${snap.text}${suffix}")
     }
     if (snap.elements.len() == 0) {
-        out.push("\nNo interactive DOM elements found.")
-        return out
+        let no_el_note = "\nNo interactive DOM elements found."
+        let ellipsis = "\n..."
+        if (out.len() + no_el_note.len() > BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES) {
+            let max_head = if (BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES > no_el_note.len() + ellipsis.len()) {
+                BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES - no_el_note.len() - ellipsis.len()
+            } else {
+                0
+            }
+            out = "${bc_truncate_utf8(out, max_head)}${ellipsis}"
+        }
+        out.push(no_el_note)
+        return bc_truncate_utf8(out, BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES)
     }
-    out.push("\n")
+    let max_suffix = "\n(... truncated — showing first ${snap.elements.len()} interactive elements)"
+    let budget = if (BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES > max_suffix.len()) {
+        BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES - max_suffix.len()
+    } else {
+        0
+    }
     let shown: u64 = 0
     let hit_byte_limit = false
-    for el in snap.elements {
-        let label = if (el.name.is_empty()) { "\"\"" } else { "\"${el.name}\"" }
-        let line = "\n${el.ref_id}  ${bc_pad_role(el.role)}  ${label}"
-        if (!el.value.is_empty()) {
-            line.push("  value=\"${el.value}\"")
+    if (out.len() + 1 > budget) {
+        out = bc_truncate_utf8(out, budget)
+        hit_byte_limit = true
+    } else {
+        out.push("\n")
+        for el in snap.elements {
+            let label = if (el.name.is_empty()) { "\"\"" } else { "\"${el.name}\"" }
+            let line = "\n${el.ref_id}  ${bc_pad_role(el.role)}  ${label}"
+            if (!el.value.is_empty()) {
+                line.push("  value=\"${el.value}\"")
+            }
+            if (el.disabled) {
+                line.push("  [disabled]")
+            }
+            if (el.sensitive) {
+                line.push("  [sensitive]")
+            }
+            if (out.len() + line.len() > budget) {
+                hit_byte_limit = true
+                break
+            }
+            out.push(line)
+            shown += 1
         }
-        if (el.disabled) {
-            line.push("  [disabled]")
-        }
-        if (el.sensitive) {
-            line.push("  [sensitive]")
-        }
-        if (out.len() + line.len() > BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES) {
-            hit_byte_limit = true
-            break
-        }
-        out.push(line)
-        shown += 1
     }
     if (snap.truncated || hit_byte_limit) {
         out.push("\n(... truncated — showing first ${shown} interactive elements)")
     }
-    out
+    bc_truncate_utf8(out, BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES)
 }
 
 pub fn format_browser_snapshot(t: CdpTarget) -> str {
@@ -1480,51 +1530,65 @@ pub fn exec_browser_open(cdp_base: str, url: str) -> ToolExecutionResult needs {
     }
 }
 
-pub fn exec_browser_snapshot(cdp_base: str, target_id: str) -> ToolExecutionResult needs { std.sys.Process } {
-    let base = match (validate_cdp_loopback_url(cdp_base)) {
-        .Ok(b) => b
-        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
-    }
+fn resolve_cdp_target(cdp_base: str, target_id: str) -> Result<CdpTarget, str> needs { std.sys.Process } {
+    let base = validate_cdp_loopback_url(cdp_base)?
     let (status, body) = match (cdp_curl_request("GET", "${base}/json/list", BROWSER_CDP_TIMEOUT_SEC)) {
         .Ok(res) => res
-        .Err(err) => { return ToolExecutionResult { content: format_cdp_disconnected_message(base, err), is_error: true } }
+        .Err(err) => { return .Err(format_cdp_disconnected_message(base, err)) }
     }
     if (status < 200 || status >= 300) {
-        return ToolExecutionResult { content: "CDP /json/list returned HTTP ${status}.", is_error: true }
+        return .Err("CDP /json/list returned HTTP ${status}.")
     }
-    let targets = match (parse_cdp_targets_json(body)) {
-        .Ok(ts) => ts
-        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
-    }
+    let targets = parse_cdp_targets_json(body)?
     if (targets.len() == 0) {
-        return ToolExecutionResult { content: "No open browser targets found.", is_error: true }
+        return .Err("No open browser targets found.")
     }
     let want_id = target_id.trim()
-    let chosen: Option<CdpTarget> = .None
     if (!want_id.is_empty()) {
         for t in targets {
             if (t.id == want_id) {
-                chosen = .Some(t.clone())
-                break
+                return .Ok(t.clone())
             }
         }
-        if (chosen is .None) {
-            return ToolExecutionResult { content: "Target \"${want_id}\" not found.", is_error: true }
-        }
-    } else {
-        for t in targets {
-            if (t.target_type == "page") {
-                chosen = .Some(t.clone())
-                break
-            }
-        }
-        if (chosen is .None) {
-            chosen = .Some(targets[0].clone())
+        return .Err("Target \"${want_id}\" not found.")
+    }
+    for t in targets {
+        if (t.target_type == "page") {
+            return .Ok(t.clone())
         }
     }
-    match (chosen) {
-        .Some(t) => ToolExecutionResult { content: format_browser_snapshot(t), is_error: false }
-        .None => ToolExecutionResult { content: "No browser target available.", is_error: true }
+    .Ok(targets[0].clone())
+}
+
+fn fetch_safe_target_html(target_url: str) -> Result<str, str> needs { std.sys.Process } {
+    let clean_url = validate_fetch_url(target_url)?
+    let cfg = "url = \"${escape_curl_config_value(clean_url)}\"\nrequest = \"GET\"\nheader = \"Accept: text/html,application/xhtml+xml\"\n"
+    let raw = wt_run_curl_config(cfg, BROWSER_CDP_MAX_BYTES, BROWSER_CDP_TIMEOUT_SEC)?
+    let (http_status, ct, body) = wt_split_http_headers_and_body(raw)
+    if (http_status < 200 || http_status >= 300) {
+        return .Err("HTTP ${http_status}")
+    }
+    let ct_lower = wt_url_ascii_lower(ct)
+    if (!ct_lower.is_empty() && !ct_lower.contains("html")) {
+        return .Err("Non-HTML content type: ${ct}")
+    }
+    if (body.trim().is_empty()) {
+        return .Err("Empty HTML body")
+    }
+    .Ok(body)
+}
+
+pub fn exec_browser_snapshot(cdp_base: str, target_id: str) -> ToolExecutionResult needs { std.sys.Process } {
+    let t = match (resolve_cdp_target(cdp_base, target_id)) {
+        .Ok(target) => target
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    match (fetch_safe_target_html(t.url)) {
+        .Ok(html) => {
+            let snap = parse_browser_dom_snapshot(html)
+            ToolExecutionResult { content: format_browser_dom_snapshot(t, snap), is_error: false }
+        }
+        .Err(_) => ToolExecutionResult { content: format_browser_snapshot(t), is_error: false }
     }
 }
 
@@ -1591,7 +1655,35 @@ pub fn exec_browser_act(cdp_base: str, args: BrowserActArgs) -> ToolExecutionRes
             is_error: false,
         }
     } else {
-        let ref_note = if (args.ref_id.trim().is_empty()) { "" } else { " on ref ${args.ref_id.trim()}" }
+        let ref_trimmed = args.ref_id.trim()
+        let ref_note = if (ref_trimmed.is_empty()) { "" } else { " on ref ${ref_trimmed}" }
+        if (!ref_trimmed.is_empty()) {
+            match (resolve_cdp_target(base, target_id)) {
+                .Ok(t) => {
+                    match (fetch_safe_target_html(t.url)) {
+                        .Ok(html) => {
+                            let snap = parse_browser_dom_snapshot(html)
+                            match (resolve_browser_dom_ref(snap, ref_trimmed)) {
+                                .Ok(el) => {
+                                    if (el.disabled) {
+                                        return ToolExecutionResult {
+                                            content: "Element ref \"${el.ref_id}\" (${el.role} \"${el.name}\") is disabled and cannot receive \"${act}\".",
+                                            is_error: true,
+                                        }
+                                    }
+                                    ref_note = " on ref ${el.ref_id} (${el.role} \"${el.name}\")"
+                                }
+                                .Err(err) => {
+                                    return ToolExecutionResult { content: err, is_error: true }
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
         ToolExecutionResult {
             content: "DOM action \"${act}\"${ref_note} is validated, but live DOM input dispatch requires a CDP WebSocket session or connected Browser Bridge extension.",
             is_error: true,

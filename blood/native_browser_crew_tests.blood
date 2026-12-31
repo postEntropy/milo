@@ -406,3 +406,86 @@ test "formats Browser Bridge status honestly and validates protocol messages" {
         assert status_json.contains("\"state\":\"paused\"")
     }
 }
+
+test "avoids splitting multibyte UTF-8 near ASCII HTML delimiters" {
+    let html = "<html><head><title>Café &amp; &éa</title></head><body><p>&éa <é> text</p><script>x</script></é><a href=\"/ok\">ação &lt;ok&gt;</a></body></html>"
+    let snap = parse_browser_dom_snapshot(html)
+    assert snap.title == "Café & &éa"
+    assert !snap.title.contains("\u{FFFD}")
+    assert !snap.text.contains("\u{FFFD}")
+    assert snap.elements.len() == 1
+    assert snap.elements[0].name == "ação <ok>"
+    assert !snap.elements[0].name.contains("\u{FFFD}")
+}
+
+test "extracts h1 heading without skipping nested interactive elements" {
+    let html = "<html><body><h1>Welcome <a href=\"/docs\">Docs</a> and <button>Start</button></h1></body></html>"
+    let snap = parse_browser_dom_snapshot(html)
+    assert snap.heading == "Welcome Docs and Start"
+    assert snap.elements.len() == 2
+    assert snap.elements[0].ref_id == "e1"
+    assert snap.elements[0].role == "link"
+    assert snap.elements[0].name == "Docs"
+    assert snap.elements[0].href == "/docs"
+    assert snap.elements[1].ref_id == "e2"
+    assert snap.elements[1].role == "button"
+    assert snap.elements[1].name == "Start"
+    assert !snap.text.contains("Welcome Docs and Start Welcome Docs and Start")
+}
+
+test "enforces strict 16 KiB total cap including header, URL, and truncation suffix" {
+    let huge_url = "https://example.com/"
+    let u: u64 = 0
+    while (u < 18000) {
+        huge_url.push("a")
+        u += 1
+    }
+
+    let empty_snap = parse_browser_dom_snapshot("<html><body><p>Hello</p></body></html>")
+    let out_empty = format_browser_dom_snapshot(CdpTarget {
+        id: "tab-empty",
+        target_type: "page",
+        title: "Empty",
+        url: huge_url.clone(),
+    }, empty_snap)
+    assert out_empty.len() <= BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES
+    assert out_empty.contains("No interactive DOM elements found.")
+    assert !out_empty.contains("\u{FFFD}")
+
+    let with_el_snap = parse_browser_dom_snapshot("<html><body><button>Click</button></body></html>")
+    let out_with_el = format_browser_dom_snapshot(CdpTarget {
+        id: "tab-el",
+        target_type: "page",
+        title: "WithEl",
+        url: huge_url,
+    }, with_el_snap)
+    assert out_with_el.len() <= BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES
+    assert out_with_el.contains("truncated")
+    assert !out_with_el.contains("\u{FFFD}")
+
+    // Many long elements hitting the output byte limit with a normal URL
+    let many_html = "<html><body>"
+    let i: u64 = 0
+    while (i < 120) {
+        many_html.push("<input type=\"text\" placeholder=\"Field_${i}_abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789\" value=\"Value_${i}_abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ\">")
+        i += 1
+    }
+    many_html.push("</body></html>")
+    let many_snap = parse_browser_dom_snapshot(many_html)
+    let out_many = format_browser_dom_snapshot(CdpTarget {
+        id: "tab-many-long",
+        target_type: "page",
+        title: "Many Long",
+        url: "https://example.com/list",
+    }, many_snap)
+    assert out_many.len() <= BROWSER_SNAPSHOT_MAX_OUTPUT_BYTES
+    assert out_many.contains("truncated")
+}
+
+test "refuses unsafe target HTML fetches in production helper" {
+    provide { std.sys.SystemProcess } {
+        assert fetch_safe_target_html("http://example.com/") is .Err(_)
+        assert fetch_safe_target_html("http://192.168.1.10/") is .Err(_)
+        assert fetch_safe_target_html("file:///etc/passwd") is .Err(_)
+    }
+}
