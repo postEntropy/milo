@@ -240,12 +240,12 @@ test "reports google status without leaking tokens" {
 test "reads projects.json and tails milo.log with bounds" {
     provide { std.sys.MemFs } {
         let home = "/cli-test-proj-log"
-        let .Ok(no_proj) = cli_projects_command(home, []) else { assert false }
+        let .Ok(no_proj) = cli_projects_command(home, [], 1000) else { assert false }
         assert no_proj.contains("No saved projects.")
 
         let proj_json = "[{\"name\":\"Milo\",\"path\":\"/work/milo\"}]\n"
         assert write_text_atomic("${home}/projects.json", proj_json) is .Ok(())
-        let .Ok(proj_out) = cli_projects_command(home, ["list"]) else { assert false }
+        let .Ok(proj_out) = cli_projects_command(home, ["list"], 1000) else { assert false }
         assert proj_out.contains("Milo\t/work/milo")
 
         let .Ok(no_log) = cli_log_command(home, []) else { assert false }
@@ -345,5 +345,172 @@ test "advertises export, devices, trim, and prune-memory in help_text and prunes
         assert reloaded.entries.len() == 2
         assert reloaded.entries[0].id == "mem-2"
         assert reloaded.entries[1].id == "mem-3"
+    }
+}
+
+test "parses setup spotlight and import subcommands and advertises them in help and completions" {
+    assert parse_args(["setup"]) is .CliSub { name: "setup", .. }
+    assert parse_args(["setup", "--provider", "openai"]) is .CliSub { name: "setup", .. }
+    assert parse_args(["spotlight"]) is .CliSub { name: "spotlight", .. }
+    assert parse_args(["import", "backup.tar.gz", "--dry-run"]) is .CliSub { name: "import", .. }
+
+    let help = help_text()
+    assert help.contains("setup")
+    assert help.contains("spotlight")
+    assert help.contains("import")
+
+    match (parse_args(["nope-cmd"])) {
+        .Error { message } => {
+            assert message.contains("setup")
+            assert message.contains("spotlight")
+            assert message.contains("import")
+        }
+        _ => { assert false }
+    }
+
+    let .Ok(bash) = cli_completions_command(["bash"]) else { assert false }
+    assert bash.contains("setup")
+    assert bash.contains("spotlight")
+    assert bash.contains("import")
+
+    let .Ok(zsh) = cli_completions_command(["zsh"]) else { assert false }
+    assert zsh.contains("setup:")
+    assert zsh.contains("spotlight:")
+    assert zsh.contains("import:")
+
+    assert cli_subcommand_help("setup") is .Some(_)
+    assert cli_subcommand_help("spotlight") is .Some(_)
+    assert cli_subcommand_help("import") is .Some(_)
+}
+
+test "handles setup status configuration secret storage and invalid flags" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-setup"
+        let .Ok(status0) = cli_setup_command(home, []) else { assert false }
+        assert status0.contains("Provider: (unset)")
+        assert status0.contains("Model:    (unset)")
+        assert status0.contains("API key:  not set")
+
+        assert cli_setup_command(home, ["--bogus"]) is .Err(_)
+        assert cli_setup_command(home, ["positional"]) is .Err(_)
+        assert cli_setup_command(home, ["--provider"]) is .Err(_)
+        assert cli_setup_command(home, ["--model"]) is .Err(_)
+        assert cli_setup_command(home, ["--key"]) is .Err(_)
+        assert cli_setup_command(home, ["--provider", "nonexistent"]) is .Err(_)
+        assert cli_setup_command(home, ["--key", "sk-only-key"]) is .Err(_)
+
+        let .Ok(updated) = cli_setup_command(home, ["--provider", "openai", "--model", "gpt-5", "--key", "sk-secret-value"]) else { assert false }
+        assert updated.contains("provider=openai")
+        assert updated.contains("model=gpt-5")
+        assert updated.contains("api-key saved for openai")
+        assert !updated.contains("sk-secret-value")
+
+        let .Ok(status1) = cli_setup_command(home, []) else { assert false }
+        assert status1.contains("Provider: openai")
+        assert status1.contains("Model:    gpt-5")
+        assert status1.contains("API key:  configured")
+        assert !status1.contains("sk-secret-value")
+    }
+}
+
+test "handles spotlight flag validation and fails closed cleanly" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-spotlight"
+        match (cli_spotlight_command(home, ["--unknown"])) {
+            .Err(msg) => { assert msg.contains("Unknown option") }
+            .Ok(_) => { assert false }
+        }
+        match (cli_spotlight_command(home, [])) {
+            .Err(msg) => { assert msg.contains("No configuration found") }
+            .Ok(_) => { assert false }
+        }
+        assert write_text_atomic("${home}/config.yml", "{\"provider\":\"openai\",\"model\":\"gpt-4o\"}\n") is .Ok(())
+        match (cli_spotlight_command(home, [])) {
+            .Err(msg) => { assert msg.contains("milo-blood serve") }
+            .Ok(_) => { assert false }
+        }
+    }
+}
+
+test "parses import args and rejects unsafe archive entries" {
+    let .Ok(p1) = parse_import_args(["backup.tar.gz", "--dry-run", "--yes", "--no-backup"]) else { assert false }
+    assert p1.archive_path == "backup.tar.gz"
+    assert p1.dry_run
+    assert p1.yes
+    assert !p1.backup
+
+    let .Ok(p2) = parse_import_args(["-y", "milo.tar.gz"]) else { assert false }
+    assert p2.archive_path == "milo.tar.gz"
+    assert !p2.dry_run
+    assert p2.yes
+    assert p2.backup
+
+    assert parse_import_args([]) is .Err(_)
+    assert parse_import_args(["a.tar.gz", "b.tar.gz"]) is .Err(_)
+    assert parse_import_args(["--bad"]) is .Err(_)
+
+    assert is_safe_archive_entry("config.yml")
+    assert is_safe_archive_entry("./sessions/calm-fox-1.json")
+    assert !is_safe_archive_entry("")
+    assert !is_safe_archive_entry("/etc/passwd")
+    assert !is_safe_archive_entry("../escape.txt")
+    assert !is_safe_archive_entry("a/../../b")
+    assert !is_safe_archive_entry("bad\nentry")
+}
+
+test "manages projects add rename move icon and remove lifecycle" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-projects-crud"
+        assert cli_projects_command(home, ["add", "relative/path"], 1000) is .Err(_)
+        assert cli_projects_command(home, ["add", "/work/app", "--icon", "nope"], 1000) is .Err(_)
+        assert cli_projects_command(home, ["bogus"], 1000) is .Err(_)
+
+        let .Ok(added) = cli_projects_command(home, ["add", "/work/app/", "--name", "My App", "--icon", "code"], 1000) else { assert false }
+        assert added.contains("Added My App (my-app) at /work/app.")
+
+        // Duplicate folder is rejected
+        assert cli_projects_command(home, ["add", "/work/app"], 2000) is .Err(_)
+
+        let .Ok(renamed) = cli_projects_command(home, ["rename", "my-app", "--name", "Milo App"], 3000) else { assert false }
+        assert renamed.contains("Renamed my-app to Milo App.")
+
+        let .Ok(moved) = cli_projects_command(home, ["move", "Milo App", "/opt/milo-app"], 4000) else { assert false }
+        assert moved.contains("now works in /opt/milo-app.")
+
+        let .Ok(iconed) = cli_projects_command(home, ["icon", "my-app", "rocket"], 5000) else { assert false }
+        assert iconed.contains("now wears rocket.")
+        assert cli_projects_command(home, ["icon", "my-app", "bad-icon"], 5000) is .Err(_)
+
+        let .Ok(listed) = cli_projects_command(home, ["list"], 6000) else { assert false }
+        assert listed.contains("Milo App\t/opt/milo-app")
+
+        let .Ok(removed) = cli_projects_command(home, ["rm", "my-app"], 7000) else { assert false }
+        assert removed.contains("Removed Milo App (my-app).")
+
+        let .Ok(empty) = cli_projects_command(home, [], 8000) else { assert false }
+        assert empty.contains("No saved projects.")
+    }
+}
+
+test "removes user-installed skills safely and rejects traversal names" {
+    provide { std.sys.MemFs } {
+        let home = "/cli-test-skills-rm"
+        let sk_dir = "${home}/skills/demo"
+        std.sys.Fs.make_dir_all(sk_dir) catch { std.sys.IoError { .. } => { assert false } }
+        assert write_text_atomic("${sk_dir}/SKILL.md", "---\nname: demo\ndescription: Demo skill\n---\nHello\n") is .Ok(())
+
+        assert cli_skills_command(home, "", ["remove", "../etc"]) is .Err(_)
+        assert cli_skills_command(home, "", ["remove", "a/b"]) is .Err(_)
+        assert cli_skills_command(home, "", ["remove", "missing"]) is .Err(_)
+        assert cli_skills_command(home, "", ["unknown"]) is .Err(_)
+
+        let .Ok(list_before) = cli_skills_command(home, "", ["list"]) else { assert false }
+        assert list_before.contains("demo")
+
+        let .Ok(rm_out) = cli_skills_command(home, "", ["rm", "demo"]) else { assert false }
+        assert rm_out.contains("Removed skill \"demo\".")
+
+        let .Ok(list_after) = cli_skills_command(home, "", ["list"]) else { assert false }
+        assert list_after.contains("No installed skills.")
     }
 }

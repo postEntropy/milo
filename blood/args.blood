@@ -93,16 +93,19 @@ pub fn help_text() -> str {
       milo-blood web [--port <port>]      Print the authenticated Web UI URL
       milo-blood service <action>         Manage the milo-blood.service systemd user unit
       milo-blood service --help           Show options for `service`
+      milo-blood setup [options]          Configure provider, model, or inspect setup status
       milo-blood model [new-model]        Show or update the default model
       milo-blood history [list|show|delete]  Manage saved Sessions
-      milo-blood skills [list|show]       Inspect installed skills
+      milo-blood skills [list|show|remove]  Manage installed skills
       milo-blood routines [list|create|toggle|delete]  Manage routines
       milo-blood mcp [list|enable|disable]  Manage MCP servers
       milo-blood chatgpt [status|accounts|use]  Manage ChatGPT accounts
       milo-blood accounts [list|use]      List providers or switch active provider
       milo-blood google [status]          Show Google account status
-      milo-blood projects [list]          List saved projects
+      milo-blood projects [list|add|rename|move|icon|remove]  Manage saved projects
+      milo-blood spotlight [--help]       Run the desktop popup bridge (NDJSON over stdio)
       milo-blood export <id> [--json]     Export a Session as Markdown or JSON
+      milo-blood import <archive> [options]  Inspect or restore a backup archive
       milo-blood trim [--apply]           Find or delete empty Sessions
       milo-blood prune-memory             Remove empty and duplicate memories
       milo-blood log [-n|--lines <count>] Show recent lines from milo.log
@@ -495,7 +498,8 @@ fn parse_service_args(args: [str]) -> Command {
 }
 
 fn is_cli_subcommand(name: str) -> bool {
-    name == "model"
+    name == "setup"
+        || name == "model"
         || name == "history"
         || name == "skills"
         || name == "routines"
@@ -504,10 +508,12 @@ fn is_cli_subcommand(name: str) -> bool {
         || name == "accounts"
         || name == "google"
         || name == "projects"
+        || name == "spotlight"
         || name == "log"
         || name == "update"
         || name == "completions"
         || name == "export"
+        || name == "import"
         || name == "devices"
         || name == "trim"
         || name == "prune-memory"
@@ -586,7 +592,7 @@ pub fn parse_args(args: [str]) -> Command {
     }
     if (first != "run") {
         return .Error {
-            message: "Unknown command \"${first}\". Valid commands: chat, run, serve, web, gateway, pair, devices, service, model, history, skills, routines, mcp, chatgpt, accounts, google, projects, export, trim, prune-memory, log, update, completions, version, --help, --version.",
+            message: "Unknown command \"${first}\". Valid commands: chat, run, serve, web, gateway, pair, devices, service, setup, model, history, skills, routines, mcp, chatgpt, accounts, google, projects, spotlight, export, import, trim, prune-memory, log, update, completions, version, --help, --version.",
         }
     }
 
