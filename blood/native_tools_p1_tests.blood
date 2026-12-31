@@ -91,3 +91,97 @@ test "workspace formatters and commits run as sandboxed argument vectors" {
         assert !git.args.contains("/bin/sh")
     }
 }
+
+test "detects rust crate edition respecting package boundaries and workspace inheritance" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/crates/inherited/src") catch { _ => { assert false } }
+        std.sys.Fs.make_dir_all("/ws/crates/no-edition/src") catch { _ => { assert false } }
+        std.sys.Fs.write("/ws/Cargo.toml", std.bytes.of_str("[workspace.package]\nedition = \"2024\"\n")) catch { _ => { assert false } }
+        std.sys.Fs.write("/ws/crates/inherited/Cargo.toml", std.bytes.of_str("[package]\nname = \"inherited\"\nedition.workspace = true\n")) catch { _ => { assert false } }
+        std.sys.Fs.write("/ws/crates/no-edition/Cargo.toml", std.bytes.of_str("[package]\nname = \"no-edition\"\n")) catch { _ => { assert false } }
+
+        let inherited = detect_rust_edition("/ws", ["crates", "inherited", "src", "main.rs"])
+        assert inherited is .Some("2024")
+
+        // Package without edition must stop at its Cargo.toml and not inherit [workspace.package].edition.
+        let no_ed = detect_rust_edition("/ws", ["crates", "no-edition", "src", "main.rs"])
+        assert no_ed is .None
+
+        // Virtual workspace manifest without a [package] section must not apply [workspace.package].edition directly.
+        let virtual_ws = detect_rust_edition("/ws", ["src", "lib.rs"])
+        assert virtual_ws is .None
+
+        std.sys.Fs.make_dir_all("/pkg/src") catch { _ => { assert false } }
+        std.sys.Fs.write("/pkg/Cargo.toml", std.bytes.of_str("[package]\nname = \"solo\"\nedition = \"2021\" # comment\n")) catch { _ => { assert false } }
+        let direct = detect_rust_edition("/pkg", ["src", "lib.rs"])
+        assert direct is .Some("2021")
+
+        std.sys.Fs.make_dir_all("/combo-no/src") catch { _ => { assert false } }
+        std.sys.Fs.write("/combo-no/Cargo.toml", std.bytes.of_str("[package]\nname = \"root\"\n\n[workspace.package]\nedition = \"2024\"\n")) catch { _ => { assert false } }
+        let combo_no = detect_rust_edition("/combo-no", ["src", "lib.rs"])
+        assert combo_no is .None
+
+        std.sys.Fs.make_dir_all("/combo-yes/src") catch { _ => { assert false } }
+        std.sys.Fs.write("/combo-yes/Cargo.toml", std.bytes.of_str("[package]\nname = \"root\"\nedition.workspace = true\n\n[workspace.package]\nedition = \"2024\"\n")) catch { _ => { assert false } }
+        let combo_yes = detect_rust_edition("/combo-yes", ["src", "lib.rs"])
+        assert combo_yes is .Some("2024")
+
+        std.sys.Fs.make_dir_all("/inline-yes/src") catch { _ => { assert false } }
+        std.sys.Fs.write("/inline-yes/Cargo.toml", std.bytes.of_str("[package]\nname = \"root\"\nedition = { workspace = true }\n\n[workspace.package]\nedition = \"2024\"\n")) catch { _ => { assert false } }
+        assert detect_rust_edition("/inline-yes", ["src", "lib.rs"]) is .Some("2024")
+
+        std.sys.Fs.make_dir_all("/inline-false/src") catch { _ => { assert false } }
+        std.sys.Fs.write("/inline-false/Cargo.toml", std.bytes.of_str("[package]\nname = \"root\"\nedition = { workspace = false, extra = true }\n\n[workspace.package]\nedition = \"2024\"\n")) catch { _ => { assert false } }
+        assert detect_rust_edition("/inline-false", ["src", "lib.rs"]) is .None
+
+        std.sys.Fs.make_dir_all("/inline-other/src") catch { _ => { assert false } }
+        std.sys.Fs.write("/inline-other/Cargo.toml", std.bytes.of_str("[package]\nname = \"root\"\nedition = { not_workspace = true }\n\n[workspace.package]\nedition = \"2024\"\n")) catch { _ => { assert false } }
+        assert detect_rust_edition("/inline-other", ["src", "lib.rs"]) is .None
+
+        let missing = detect_rust_edition("/empty", ["src", "lib.rs"])
+        assert missing is .None
+    }
+}
+
+test "sandboxed git command forwards resolved identity env vars without mounting git config" {
+    provide { std.sys.Host } {
+        let identity = build_git_identity(
+            .Some("Env Author"),
+            .None,
+            .None,
+            .Some("committer@example.com"),
+            .Some("fallback@example.com"),
+            .Some("Config User"),
+            .Some("config@example.com"),
+        )
+        assert identity.author_name is .Some("Env Author")
+        assert identity.author_email is .Some("config@example.com")
+        assert identity.committer_name is .Some("Config User")
+        assert identity.committer_email is .Some("committer@example.com")
+
+        let cmd = git_tool_command("/work", .Workspace, ["-C", "/work", "commit", "-m", "msg"], identity)
+        let joined = std.text.join(cmd.args, " ")
+        assert !joined.contains(".gitconfig")
+        assert !joined.contains(".config/git")
+        assert !joined.contains("GIT_CONFIG_GLOBAL")
+        assert joined.contains("-- git -C /work commit -m msg")
+        assert cmd.cwd == "/work"
+
+        let env_list = match (cmd.env) {
+            .Some(e) => e
+            .None => []
+        }
+        assert env_list.contains("GIT_AUTHOR_NAME=Env Author")
+        assert env_list.contains("GIT_AUTHOR_EMAIL=config@example.com")
+        assert env_list.contains("GIT_COMMITTER_NAME=Config User")
+        assert env_list.contains("GIT_COMMITTER_EMAIL=committer@example.com")
+        let ei: u64 = 0
+        while (ei < env_list.len()) {
+            let entry = env_list[ei]
+            assert !entry.starts_with("XDG_CONFIG_HOME=")
+            assert !entry.starts_with("GIT_CONFIG_GLOBAL=")
+            assert !entry.starts_with("EMAIL=")
+            ei += 1
+        }
+    }
+}
