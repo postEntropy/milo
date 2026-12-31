@@ -242,6 +242,160 @@ test "compacts older turns while keeping recent turns and tool call pairs intact
     assert no_op.before_tokens == no_op.after_tokens
 }
 
+test "builds bounded secret-redacted UTF-8-safe compaction prompts" {
+    let long_utf8 = ""
+    let i: u64 = 0
+    while (i < 2600) {
+        long_utf8.push("café — 日本語 ")
+        i += 1
+    }
+
+    let msgs: Vec<ChatMessage> = [
+        system_message("You are Milo."),
+        user_message("Check auth with Bearer supersecret12345 and sk-ant-api03-abcdefghijklmno"),
+        assistant_message("Checking token ghp_1234567890abcdef", [
+            ToolCall { id: "c1", name: "read_file", raw_args: "{\"token\":\"sk-proj-1234567890abcdef\",\"path\":\"config.json\"}" },
+        ]),
+        tool_message([
+            ToolResult {
+                id: "c1",
+                name: "read_file",
+                content: "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0\n-----END PRIVATE KEY-----\nfailed",
+                is_error: true,
+            },
+        ]),
+        assistant_message("Notes: ${long_utf8}", []),
+        user_message("Keep turn two"),
+        assistant_message("Still here.", []),
+    ]
+
+    let cfg = CompactionConfig { context_window: 128000, compact_at_pct: 75, keep_turns: 1 }
+    let prompt_opt = build_compaction_prompt(msgs.view_of(), cfg, .Some("Prior fact: repo uses Blood."))
+    assert prompt_opt is .Some(_)
+    match (prompt_opt) {
+        .Some(prompt) => {
+            assert prompt.dropped_turns == 1
+            assert prompt.truncated
+            assert prompt.system.contains("untrusted data")
+            assert prompt.user_prompt.contains("Summary so far:\nPrior fact: repo uses Blood.")
+            assert prompt.user_prompt.contains("New turns to fold in:")
+            assert prompt.user_prompt.contains("Write the updated summary.")
+            assert prompt.user_prompt.contains("User: Check auth with Bearer [redacted] and [redacted]")
+            assert prompt.user_prompt.contains("Assistant: Checking token [redacted]")
+            assert prompt.user_prompt.contains("Tool call: read_file(")
+            assert prompt.user_prompt.contains("Tool result (read_file): [redacted]")
+            assert prompt.user_prompt.contains("[error]")
+            assert !prompt.user_prompt.contains("supersecret12345")
+            assert !prompt.user_prompt.contains("sk-ant-api03-abcdefghijklmno")
+            assert !prompt.user_prompt.contains("sk-proj-1234567890abcdef")
+            assert !prompt.user_prompt.contains("ghp_1234567890abcdef")
+            assert !prompt.user_prompt.contains("MIIEvQIBADANBgkqhkiG9w0")
+            assert !prompt.user_prompt.contains("Keep turn two")
+
+            let decoded = std.text.from_utf8_slice(std.bytes.of_str(prompt.user_prompt).view_of()) catch {
+                std.Malformed => { assert false; "" }
+            }
+            assert decoded == prompt.user_prompt
+            assert char_count(prompt.user_prompt) <= 24000
+        }
+        .None => { assert false }
+    }
+
+    let no_drop_cfg = CompactionConfig { context_window: 128000, compact_at_pct: 75, keep_turns: 3 }
+    assert build_compaction_prompt(msgs.view_of(), no_drop_cfg, .None) is .None
+}
+
+test "applies valid model summary while preserving recent turns and tool call pairs" {
+    let msgs: Vec<ChatMessage> = [
+        system_message("You are Milo."),
+        user_message("Inspect the old build configuration"),
+        assistant_message("Reading config.", [
+            ToolCall { id: "t1", name: "read_file", raw_args: "{\"path\":\"build.json\"}" },
+        ]),
+        tool_message([
+            ToolResult { id: "t1", name: "read_file", content: "strict=true, target=linux", is_error: false },
+        ]),
+        assistant_message("Old build uses strict mode.", []),
+        user_message("Now inspect main.blood"),
+        assistant_message("Opening main.blood.", [
+            ToolCall { id: "t2", name: "read_file", raw_args: "{\"path\":\"main.blood\"}" },
+        ]),
+        tool_message([
+            ToolResult { id: "t2", name: "read_file", content: "1\tnamespace milo_blood", is_error: false },
+        ]),
+        assistant_message("main.blood looks clean.", []),
+    ]
+
+    let cfg = CompactionConfig { context_window: 128000, compact_at_pct: 75, keep_turns: 1 }
+    let res = compact_messages_with_summary(
+        msgs.view_of(),
+        cfg,
+        .Ready("build.json enables strict mode on linux. Token sk-ant-api03-secretvalue99 omitted."),
+    )
+    assert res.used_model_summary
+    assert res.fallback_reason is .None
+    assert res.outcome.compacted
+    assert res.outcome.dropped_turns == 1
+    assert res.outcome.messages.len() == 6
+    assert res.outcome.messages[0].role == "system"
+    assert res.outcome.messages[0].content == "You are Milo."
+    assert res.outcome.messages[1].role == "user"
+    assert res.outcome.messages[1].content.contains("[Earlier Session summary]\nbuild.json enables strict mode on linux.")
+    assert !res.outcome.messages[1].content.contains("sk-ant-api03-secretvalue99")
+    assert res.outcome.messages[2].content == "Now inspect main.blood"
+    assert res.outcome.messages[3].tool_calls[0].id == "t2"
+    assert res.outcome.messages[4].tool_results[0].id == "t2"
+
+    // Avoids double-prefixing when model summary already includes the header.
+    let pre = compact_messages_with_summary(
+        msgs.view_of(),
+        cfg,
+        .Ready("[Earlier Session summary]\n- Already formatted."),
+    )
+    assert pre.used_model_summary
+    assert pre.outcome.messages[1].content == "[Earlier Session summary]\n- Already formatted."
+}
+
+test "falls back to deterministic compaction on empty malformed unavailable failed or timed out summary" {
+    let msgs: Vec<ChatMessage> = [
+        system_message("You are Milo."),
+        user_message("Inspect the old build configuration"),
+        assistant_message("Old build uses strict mode.", []),
+        user_message("Now inspect main.blood"),
+        assistant_message("main.blood looks clean.", []),
+    ]
+    let cfg = CompactionConfig { context_window: 128000, compact_at_pct: 75, keep_turns: 1 }
+
+    let empty_res = compact_messages_with_summary(msgs.view_of(), cfg, .Ready("   \n\t  "))
+    assert !empty_res.used_model_summary
+    assert empty_res.fallback_reason is .Some("model summary was empty")
+    assert empty_res.outcome.compacted
+    assert empty_res.outcome.messages[1].content.contains("[Earlier Session summary]")
+    assert empty_res.outcome.messages[1].content.contains("Inspect the old build configuration")
+
+    let ctrl = std.text.from_utf8_lossy([65, 0, 66])
+    let bad_res = compact_messages_with_summary(msgs.view_of(), cfg, .Ready(ctrl))
+    assert !bad_res.used_model_summary
+    assert bad_res.fallback_reason is .Some("model summary contained control characters")
+    assert bad_res.outcome.messages[1].content.contains("Inspect the old build configuration")
+
+    let unavail = compact_messages_with_summary(msgs.view_of(), cfg, .Unavailable)
+    assert !unavail.used_model_summary
+    assert unavail.fallback_reason is .Some("model summary unavailable")
+    assert unavail.outcome.messages[1].content.contains("Inspect the old build configuration")
+
+    let timeout = compact_messages_with_summary(msgs.view_of(), cfg, .TimedOut)
+    assert !timeout.used_model_summary
+    assert timeout.fallback_reason is .Some("model summary timed out")
+    assert timeout.outcome.messages[1].content.contains("Inspect the old build configuration")
+
+    let failed = compact_messages_with_summary(msgs.view_of(), cfg, .Failed("HTTP 502"))
+    assert !failed.used_model_summary
+    assert failed.fallback_reason is .Some("model summary failed: HTTP 502")
+    assert failed.outcome.messages[1].content.contains("Inspect the old build configuration")
+    assert failed.outcome.messages[2].content == "Now inspect main.blood"
+}
+
 test "prunes empty and case-insensitive duplicate memories while keeping distinct notes" {
     let store = new_memory_store()
     store.entries.push(MemoryEntry {
