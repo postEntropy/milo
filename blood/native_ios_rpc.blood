@@ -244,7 +244,7 @@ pub fn ios_provider_display_name(milo_home: str, provider_id: str) -> str needs 
     }
 }
 
-pub fn format_ios_models_array_json(active_model: str, provider_id: str) -> str {
+pub fn ios_models_for_provider(provider_id: str) -> Vec<str> {
     let models: Vec<str> = []
     if (provider_id == "openai" || provider_id == "chatgpt") {
         models.push("gpt-5.4")
@@ -282,6 +282,11 @@ pub fn format_ios_models_array_json(active_model: str, provider_id: str) -> str 
         models.push("gpt-5.4")
         models.push("gemini-2.5-pro")
     }
+    models
+}
+
+pub fn format_ios_models_array_json(active_model: str, provider_id: str) -> str {
+    let models = ios_models_for_provider(provider_id)
     if (!active_model.trim().is_empty()) {
         let already = false
         let i: u64 = 0
@@ -935,10 +940,108 @@ fn format_ios_config_providers_json(parsed: MiloParsedConfig) -> str {
     out
 }
 
+fn format_ios_presets_overview_json(
+    milo_home: str,
+    active_provider: str,
+    parsed: MiloParsedConfig,
+    providers_keys: Map<str, str>,
+) -> str needs { std.sys.Fs } {
+    let chatgpt_signed_in = match (load_chatgpt_auth_from_home(milo_home)) {
+        .Ok(st) => st.active is .Some(_)
+        .Err(_) => false
+    }
+    let out = "["
+    let first = true
+    let pids = preset_ids()
+    let i: u64 = 0
+    while (i < pids.len()) {
+        let pid = pids[i]
+        i += 1
+        if (find_milo_preset(pid) is .Some(preset)) {
+            let entry_opt = sa_map_get_provider(parsed.providers, pid)
+            let name = match (entry_opt) {
+                .Some(e) => match (e.name) {
+                    .Some(n) if !n.trim().is_empty() => n.clone()
+                    _ => preset.name.clone()
+                }
+                .None => preset.name.clone()
+            }
+            let configured = if (pid == "chatgpt") {
+                chatgpt_signed_in
+            } else if (preset.keyless) {
+                true
+            } else {
+                sa_map_get_str(providers_keys, pid) is .Some(_)
+            }
+            let is_active = !active_provider.is_empty() && active_provider == pid
+            let models = ios_models_for_provider(pid)
+            if (!first) {
+                out.push(",")
+            }
+            out.push("{\"id\":${std.json.encode(pid)}")
+            out.push(",\"name\":${std.json.encode(name)}")
+            out.push(",\"baseURL\":${std.json.encode(preset.base_url)}")
+            out.push(",\"wire\":${std.json.encode(preset.wire)}")
+            if (preset.keyless) {
+                out.push(",\"keyless\":true")
+            }
+            if (preset.oauth is .Some(oa)) {
+                out.push(",\"oauth\":${std.json.encode(oa)}")
+            }
+            out.push(",\"models\":[")
+            let mi: u64 = 0
+            while (mi < models.len()) {
+                if (mi > 0) { out.push(",") }
+                out.push(std.json.encode(models[mi]))
+                mi += 1
+            }
+            out.push("]")
+            out.push(",\"configured\":${if (configured) { "true" } else { "false" }}")
+            out.push(",\"active\":${if (is_active) { "true" } else { "false" }}}")
+            first = false
+        }
+    }
+    out.push("]")
+    out
+}
+
+fn format_ios_web_token_overview_json(milo_home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let saved_gateways = ios_extract_auth_group_map(ios_load_auth_raw(milo_home), "gateways")
+    if (sa_map_get_str(saved_gateways, "web") is .Some(_)) {
+        return "{\"source\":\"saved\",\"masked\":\"••••••••••••••••\"}"
+    }
+    if (std.sys.Env.var("MILO_WEB_TOKEN") is .Some(tok)) {
+        if (!tok.trim().is_empty()) {
+            return "{\"source\":\"env\",\"masked\":\"••••••••••••••••\"}"
+        }
+    }
+    "{\"source\":\"ephemeral\",\"masked\":\"\"}"
+}
+
 pub fn format_ios_overview_json(
     config: NativeConfig,
     state: ServerSettingsState,
     mem_store: MemoryStore,
+    version: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let empty_tools: Vec<McpToolEntry> = []
+    let empty_warns: Vec<str> = []
+    format_ios_overview_json_with_mcp(
+        config,
+        state,
+        mem_store,
+        empty_tools.view_of(),
+        empty_warns.view_of(),
+        version,
+    )
+}
+
+pub fn format_ios_overview_json_with_mcp(
+    config: NativeConfig,
+    state: ServerSettingsState,
+    mem_store: MemoryStore,
+    mcp_tools: [McpToolEntry],
+    mcp_warnings: [str],
     version: str,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let parsed = match (load_parsed_config_or_empty(config.milo_home)) {
@@ -947,13 +1050,23 @@ pub fn format_ios_overview_json(
     }
     let (providers_map, audio_map, search_map, gateways_map) = ios_collect_resolved_auth(config.milo_home, parsed)
     let auth_json = ios_encode_auth_overview(providers_map, audio_map, search_map, gateways_map)
+    let web_token_json = format_ios_web_token_overview_json(config.milo_home)
     let provider_accounts_json = format_ios_provider_accounts_json(config.milo_home, providers_map)
     let chatgpt_json = format_chatgpt_status_json(config.milo_home)
-    let presets_json = format_ios_providers_array_json_with_active(config.milo_home, state.provider_id)
+    let presets_json = format_ios_presets_overview_json(config.milo_home, state.provider_id, parsed, providers_map)
     let providers_cfg_json = format_ios_config_providers_json(parsed)
-    let mode_s = permission_mode_label(config.permission_mode)
+    let mode_s = permission_mode_value(config.permission_mode)
     let skills = scan_installed_skills(config.milo_home, config.tools.root)
     let skills_json = format_ios_skills_array_json(skills.view_of())
+    let sessions_json = if (config.sessions_dir.trim().is_empty()) {
+        "[]"
+    } else {
+        match (session_list(config.sessions_dir)) {
+            .Ok(list_res) => format_ios_sessions_array_json(list_res.summaries.view_of())
+            .Err(_) => "[]"
+        }
+    }
+    let mcp_json = format_ios_mcp_report_json(config.milo_home, mcp_tools, mcp_warnings)
     let install_root = upd_resolve_install_root(config.tools.root)
     let updates_json = upd_read_badge_summary_json(version, install_root, config.milo_home, wall_now_ms())
     let mem_bytes: u64 = 0
@@ -967,7 +1080,27 @@ pub fn format_ios_overview_json(
     } else {
         "${mc_strip_trailing_slashes(config.milo_home)}/memory.json"
     }
+    let mem_scopes: u64 = if (mem_store.entries.len() > 0) { 1 } else { 0 }
 
+    let compact_pct = if (state.compaction.compact_at_pct > 100) {
+        100
+    } else if (state.compaction.compact_at_pct == 0) {
+        DEFAULT_COMPACT_AT_PCT
+    } else {
+        state.compaction.compact_at_pct
+    }
+    let compact_at_json = if (compact_pct == 100) {
+        "1"
+    } else if (compact_pct < 10) {
+        "0.0${compact_pct}"
+    } else {
+        "0.${compact_pct}"
+    }
+
+    let browser_enabled = config.tools.allow_browser_status
+        || config.tools.allow_browser_open
+        || config.tools.allow_browser_snapshot
+        || config.tools.allow_browser_act
     let computer_enabled = config.tools.allow_computer_list
         || config.tools.allow_computer_open
         || config.tools.allow_computer_snapshot
@@ -975,28 +1108,49 @@ pub fn format_ios_overview_json(
         || config.tools.allow_computer_screenshot
         || config.tools.allow_computer_status
     let computer_status_json = format_ios_computer_status_json()
+    let google_tiers_json = "[{\"id\":\"none\",\"label\":\"Read only\",\"description\":\"Search and read mail and files. Nothing in the account is changed.\"},{\"id\":\"modify\",\"label\":\"Tidy up\",\"description\":\"Also archive mail and mark it read — inside the account, and nothing leaves it.\"},{\"id\":\"compose\",\"label\":\"Write drafts\",\"description\":\"Also write drafts. Nothing is sent.\"},{\"id\":\"send\",\"label\":\"Send mail\",\"description\":\"Everything above, including sending mail as you.\"}]"
     let out = "{"
     out.push("\"auth\":${auth_json}")
+    out.push(",\"webToken\":${web_token_json}")
     out.push(",\"chatgpt\":${chatgpt_json}")
     out.push(",\"providerAccounts\":${provider_accounts_json}")
     out.push(",\"computer\":${computer_status_json}")
     out.push(",\"config\":{")
-    out.push("\"providers\":${providers_cfg_json}")
-    out.push(",\"reasoningEffort\":${std.json.encode(state.reasoning_effort)}")
-    out.push(",\"permissions\":{\"mode\":${std.json.encode(mode_s)}}")
-    out.push(",\"computer\":{\"enabled\":${if (computer_enabled) { "true" } else { "false" }}}")
+    out.push("\"provider\":${std.json.encode(state.provider_id)}")
+    out.push(",\"model\":${std.json.encode(config.model)}")
+    out.push(",\"providers\":${providers_cfg_json}")
+    out.push(",\"memory\":{\"derive\":${if (state.memory_derive) { "true" } else { "false" }}}")
+    out.push(",\"sessions\":{\"compactAt\":${compact_at_json},\"contextWindow\":${state.compaction.context_window},\"maxInputTokens\":${state.compaction.context_window},\"keepTurns\":${state.compaction.keep_turns},\"compaction\":true,\"maxSessions\":200,\"generateTitles\":true}")
+    out.push(",\"display\":{\"tools\":\"full\",\"thinking\":\"expanded\",\"genui\":false}")
+    out.push(",\"gateways\":{}")
     out.push(",\"web\":{\"enabled\":true,\"host\":${std.json.encode(state.host)},\"port\":${state.port}}")
+    out.push(",\"google\":{\"enabled\":false}")
+    out.push(",\"permissions\":{\"mode\":${std.json.encode(mode_s)},\"allow\":[],\"deny\":[],\"jevThreshold\":0.35,\"jevTimeoutMs\":5000}")
+    out.push(",\"classifier\":{\"backend\":\"commandcode\"}")
+    out.push(",\"browser\":{\"enabled\":${if (browser_enabled) { "true" } else { "false" }},\"engine\":\"chromium\",\"chromePath\":null,\"headless\":true,\"profileDir\":null,\"cdpUrl\":null,\"keepSnapshots\":3}")
+    out.push(",\"computer\":{\"enabled\":${if (computer_enabled) { "true" } else { "false" }}}")
+    out.push(",\"reasoningEffort\":${std.json.encode(state.reasoning_effort)}")
+    out.push(",\"maxTokens\":${state.max_tokens}")
+    out.push(",\"maxSteps\":${state.max_steps}")
     out.push("}")
     out.push(",\"presets\":${presets_json}")
+    out.push(",\"skills\":${skills_json}")
+    out.push(",\"sessions\":${sessions_json}")
+    out.push(",\"memoryStats\":{\"backend\":\"json\",\"location\":${std.json.encode(mem_loc)},\"scopes\":${mem_scopes},\"facts\":${mem_store.entries.len()},\"bytes\":${mem_bytes}}")
+    out.push(",\"mcp\":${mcp_json}")
     out.push(",\"live\":{")
     out.push("\"provider\":${std.json.encode(state.provider_id)}")
     out.push(",\"model\":${std.json.encode(config.model)}")
     out.push(",\"effort\":${std.json.encode(state.reasoning_effort)}")
-    out.push(",\"permissionMode\":${std.json.encode(mode_s)}}")
+    out.push(",\"permissionMode\":${std.json.encode(mode_s)}")
     out.push(",\"skills\":${skills_json}")
-    out.push(",\"memoryStats\":{\"facts\":${mem_store.entries.len()},\"bytes\":${mem_bytes},\"location\":${std.json.encode(mem_loc)}}")
+    out.push(",\"browser\":${if (browser_enabled) { "true" } else { "false" }}")
+    out.push(",\"computer\":${if (computer_enabled) { "true" } else { "false" }}}")
+    out.push(",\"search\":{\"kind\":\"off\"}")
+    out.push(",\"credentials\":[]")
+    out.push(",\"google\":{\"kind\":\"off\",\"tools\":[],\"writeTools\":[],\"tiers\":${google_tiers_json}}")
     out.push(",\"updates\":${updates_json}")
-    out.push(",\"options\":{\"permissionModes\":[\"ask\",\"yolo\"],\"efforts\":[\"low\",\"medium\",\"high\"],\"searchProviders\":[\"tavily\",\"brave\",\"exa\"]}")
+    out.push(",\"options\":{\"permissionModes\":[\"ask\",\"auto\",\"yolo\"],\"toolLevels\":[\"full\",\"name\",\"off\"],\"thinkingLevels\":[\"expanded\",\"collapsed\"],\"efforts\":[\"low\",\"medium\",\"high\"],\"searchProviders\":[\"off\",\"tavily\",\"exa\",\"parallel\"],\"classifierBackends\":[\"commandcode\",\"openai\",\"openrouter\",\"ollaya\",\"custom\"],\"wires\":[\"openai\",\"anthropic\",\"responses\",\"auto\"]}")
     out.push("}")
     out
 }

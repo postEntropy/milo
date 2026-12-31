@@ -6898,7 +6898,14 @@ fn handle_http_route(
             (http_pool, mcp_reg)
         }
         .PostIosOverview => {
-            let body = format_ios_overview_json(config, state, mem_store, SERVER_VERSION)
+            let body = format_ios_overview_json_with_mcp(
+                config,
+                state,
+                mem_store,
+                mcp_reg.tools.view_of(),
+                mcp_reg.warnings.view_of(),
+                SERVER_VERSION,
+            )
             let _ = server_send_all(client_fd, format_http_response(200, "OK", "application/json; charset=utf-8", body, allow_origin, ""))
             (http_pool, mcp_reg)
         }
