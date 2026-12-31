@@ -826,28 +826,126 @@ pub fn ws_permission_result_json(perm_id: str, allowed: bool) -> str {
     "{\"type\":\"permission-result\",\"id\":${std.json.encode(perm_id)},\"allowed\":${if (allowed) { "true" } else { "false" }}}"
 }
 
-fn ws_wire_message_json(msg: ChatMessage) -> Option<str> {
-    if (msg.role != "user" && msg.role != "assistant") {
+const WS_TOOL_RESULT_LIMIT: u64 = 4000
+
+fn ws_find_tool_result(messages: [ChatMessage], assistant_idx: u64, call_id: str) -> Option<ToolResult> {
+    if (call_id.is_empty()) {
         return .None
     }
-    if (msg.content.is_empty()) {
-        return .None
+    let j = assistant_idx + 1
+    while (j < messages.len()) {
+        let next = messages[j]
+        if (next.role != "tool") {
+            break
+        }
+        let k: u64 = 0
+        while (k < next.tool_results.len()) {
+            let res = next.tool_results[k]
+            if (res.id == call_id) {
+                return .Some(res.clone())
+            }
+            k += 1
+        }
+        j += 1
     }
-    .Some("{\"role\":${std.json.encode(msg.role)},\"parts\":[{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}]}")
+    .None
+}
+
+fn ws_format_tool_result(content: str) -> str {
+    let trimmed = content.trim_end()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    if (trimmed.len() > WS_TOOL_RESULT_LIMIT) {
+        return "${ws_truncate_utf8_bytes(trimmed, WS_TOOL_RESULT_LIMIT - 1)}…"
+    }
+    trimmed.clone()
+}
+
+fn ws_tool_part_json(call: ToolCall, outcome: Option<ToolResult>) -> str {
+    let label = summarize_permission_request(call.name, call.raw_args)
+    let tool_json = "{\"name\":${std.json.encode(call.name)},\"text\":${std.json.encode(label)}"
+    if (!call.id.is_empty()) {
+        tool_json.push(",\"callId\":${std.json.encode(call.id)}")
+    }
+    if (!call.raw_args.is_empty()) {
+        tool_json.push(",\"input\":${std.json.encode(call.raw_args)}")
+    }
+    match (outcome) {
+        .Some(res) => {
+            let state = if (res.is_error) { "failed" } else { "done" }
+            tool_json.push(",\"state\":\"${state}\"")
+            let shown = ws_format_tool_result(res.content)
+            if (!shown.is_empty()) {
+                tool_json.push(",\"result\":${std.json.encode(shown)}")
+            }
+        }
+        .None => {}
+    }
+    tool_json.push("}")
+    "{\"kind\":\"tool\",\"tool\":${tool_json}}"
+}
+
+fn ws_flush_assistant_parts(mut out: Vec<str>, mut pending_parts: Vec<str>) {
+    if (pending_parts.len() == 0) {
+        return
+    }
+    let msg_json = "{\"role\":\"assistant\",\"parts\":["
+    let pi: u64 = 0
+    while (pi < pending_parts.len()) {
+        if (pi > 0) {
+            msg_json.push(",")
+        }
+        msg_json.push(pending_parts[pi])
+        pi += 1
+    }
+    msg_json.push("]}")
+    out.push(msg_json)
+    pending_parts = []
+}
+
+/// Converts persisted Session messages into wire TranscriptMessage JSON objects,
+/// pairing assistant tool calls with subsequent tool results and grouping
+/// consecutive assistant steps into a single turn (matching src/gateways/web/transcript.ts).
+pub fn ws_wire_messages_list(messages: [ChatMessage]) -> Vec<str> {
+    let out: Vec<str> = []
+    let pending_parts: Vec<str> = []
+    let i: u64 = 0
+    while (i < messages.len()) {
+        let msg = messages[i]
+        if (msg.role == "user") {
+            ws_flush_assistant_parts(mut out, mut pending_parts)
+            if (!msg.content.is_empty()) {
+                out.push("{\"role\":\"user\",\"parts\":[{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}]}")
+            }
+        } else if (msg.role == "assistant") {
+            if (!msg.content.is_empty()) {
+                pending_parts.push("{\"kind\":\"text\",\"text\":${std.json.encode(msg.content)}}")
+            }
+            let ci: u64 = 0
+            while (ci < msg.tool_calls.len()) {
+                let call = msg.tool_calls[ci]
+                let outcome = ws_find_tool_result(messages, i, call.id)
+                pending_parts.push(ws_tool_part_json(call, outcome))
+                ci += 1
+            }
+        }
+        // `role == "tool"` messages are paired via ws_find_tool_result above.
+        i += 1
+    }
+    ws_flush_assistant_parts(mut out, mut pending_parts)
+    out
 }
 
 fn ws_wire_messages_json(messages: [ChatMessage]) -> str {
+    let items = ws_wire_messages_list(messages)
     let out = "["
-    let first = true
     let i: u64 = 0
-    while (i < messages.len()) {
-        if (ws_wire_message_json(messages[i]) is .Some(encoded)) {
-            if (!first) {
-                out.push(",")
-            }
-            first = false
-            out.push(encoded)
+    while (i < items.len()) {
+        if (i > 0) {
+            out.push(",")
         }
+        out.push(items[i])
         i += 1
     }
     out.push("]")
@@ -881,14 +979,7 @@ pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: 
     if (full.len() <= max_bytes) {
         return [full]
     }
-    let encoded_msgs: Vec<str> = []
-    let i: u64 = 0
-    while (i < session.messages.len()) {
-        if (ws_wire_message_json(session.messages[i]) is .Some(m)) {
-            encoded_msgs.push(m)
-        }
-        i += 1
-    }
+    let encoded_msgs = ws_wire_messages_list(session.messages.view_of())
     let prefix = "${ws_ready_prefix_json(session.id, config)},\"continues\":true,\"messages\":["
     let history_prefix = "{\"type\":\"history\",\"messages\":["
     let out: Vec<str> = []
@@ -1457,6 +1548,24 @@ fn session_is_private_interactive(session: NativeSession) -> bool {
     true
 }
 
+fn ws_persist_partial_reply(
+    config: NativeConfig,
+    mut session: NativeSession,
+    mut history: Vec<ChatMessage>,
+    reply_text: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if (reply_text.is_empty()) {
+        return
+    }
+    history.push(assistant_message(reply_text, []))
+    match (save_active_session(config.sessions_dir, session, history.view_of())) {
+        .Ok(saved) => { session = saved }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("Failed to save partial assistant reply: ${msg}")
+        }
+    }
+}
+
 fn ws_run_agent_turn(
     config: NativeConfig,
     move session: NativeSession,
@@ -1670,6 +1779,7 @@ fn ws_run_agent_turn(
                 }
 
                 if (cancelled) {
+                    ws_persist_partial_reply(config, mut session, mut history, reply_buf)
                     if (!disconnected) {
                         let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
                         let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
@@ -1696,11 +1806,13 @@ fn ws_run_agent_turn(
         }
 
         if (round.status is .Cancelled) {
+            ws_persist_partial_reply(config, mut session, mut history, round.reply_text)
             let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
             let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
             return (session, pool, mcp_reg, false)
         }
         if (round.status is .Failed) {
+            ws_persist_partial_reply(config, mut session, mut history, round.reply_text)
             let err = if (round.error_message.is_empty()) { "Agent turn failed." } else { round.error_message }
             let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: err })))
             let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
@@ -1742,6 +1854,14 @@ fn ws_run_agent_turn(
         history.push(assistant_message(round.reply_text, calls.clone()))
         let results_idx = history.len()
         history.push(tool_message([]))
+        match (save_active_session(config.sessions_dir, session, history.view_of())) {
+            .Ok(saved) => { session = saved }
+            .Err(msg) => {
+                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
+                let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
+                return (session, pool, mcp_reg, false)
+            }
+        }
         let results: Vec<ToolResult> = []
         let hit_limit = false
         let ci: u64 = 0
