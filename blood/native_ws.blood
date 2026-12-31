@@ -997,7 +997,170 @@ fn ws_encode_wire_messages_array(items: [str]) -> str {
     out
 }
 
-fn ws_ready_prefix_json(session: NativeSession, config: NativeConfig) -> str {
+pub struct WsActiveTurn {
+    session_id: str
+    turn_id: str
+    at: str
+    reply_buf: str
+    reasoning_buf: str
+    detached: bool
+    stop_requested: bool
+}
+
+pub struct WsActiveTurnRegistry {
+    turns: Vec<WsActiveTurn>
+}
+
+pub fn ws_active_turn_new(session_id: str, turn_id: str, at: str) -> WsActiveTurn {
+    WsActiveTurn {
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        at: at.clone(),
+        reply_buf: "",
+        reasoning_buf: "",
+        detached: false,
+        stop_requested: false,
+    }
+}
+
+pub fn ws_active_turn_json(turn: WsActiveTurn) -> str {
+    "{\"id\":${std.json.encode(turn.turn_id)},\"at\":${std.json.encode(turn.at)}}"
+}
+
+pub fn ws_active_turns_new() -> WsActiveTurnRegistry {
+    WsActiveTurnRegistry { turns: [] }
+}
+
+pub fn ws_active_turns_set(mut registry: WsActiveTurnRegistry, turn: WsActiveTurn) {
+    let i: u64 = 0
+    while (i < registry.turns.len()) {
+        if (registry.turns[i].session_id == turn.session_id) {
+            registry.turns[i] = turn.clone()
+            return
+        }
+        i += 1
+    }
+    registry.turns.push(turn.clone())
+}
+
+pub fn ws_active_turns_get(registry: WsActiveTurnRegistry, session_id: str) -> Option<WsActiveTurn> {
+    if (session_id.is_empty()) {
+        return .None
+    }
+    let i: u64 = 0
+    while (i < registry.turns.len()) {
+        if (registry.turns[i].session_id == session_id) {
+            return .Some(registry.turns[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn ws_active_turns_remove(mut registry: WsActiveTurnRegistry, session_id: str) -> Option<WsActiveTurn> {
+    let found: Option<WsActiveTurn> = .None
+    let next: Vec<WsActiveTurn> = []
+    let i: u64 = 0
+    while (i < registry.turns.len()) {
+        if (registry.turns[i].session_id == session_id && found is .None) {
+            found = .Some(registry.turns[i].clone())
+        } else {
+            next.push(registry.turns[i].clone())
+        }
+        i += 1
+    }
+    registry.turns = next
+    found
+}
+
+pub fn ws_active_turns_request_stop(mut registry: WsActiveTurnRegistry, session_id: str) -> bool {
+    let i: u64 = 0
+    while (i < registry.turns.len()) {
+        if (registry.turns[i].session_id == session_id) {
+            let t = registry.turns[i].clone()
+            t.stop_requested = true
+            registry.turns[i] = t
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn ws_active_turns_is_stopped(registry: WsActiveTurnRegistry, session_id: str) -> bool {
+    match (ws_active_turns_get(registry, session_id)) {
+        .Some(t) => t.stop_requested
+        .None => false
+    }
+}
+
+pub fn ws_active_turns_mark_detached(mut registry: WsActiveTurnRegistry, session_id: str) -> bool {
+    let i: u64 = 0
+    while (i < registry.turns.len()) {
+        if (registry.turns[i].session_id == session_id) {
+            let t = registry.turns[i].clone()
+            t.detached = true
+            registry.turns[i] = t
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Records the outcome of a write to the primary client socket during an active turn.
+/// A write error detaches the client so the turn continues executing, never cancelling it.
+/// Returns `true` when the turn is now detached.
+pub fn ws_active_turn_on_write_result(mut registry: WsActiveTurnRegistry, session_id: str, write_ok: bool) -> bool {
+    if (write_ok) {
+        return match (ws_active_turns_get(registry, session_id)) {
+            .Some(t) => t.detached
+            .None => false
+        }
+    }
+    let _ = ws_active_turns_mark_detached(mut registry, session_id)
+    true
+}
+
+pub fn ws_active_turns_update_buffers(mut registry: WsActiveTurnRegistry, session_id: str, reply_buf: str, reasoning_buf: str) {
+    let i: u64 = 0
+    while (i < registry.turns.len()) {
+        if (registry.turns[i].session_id == session_id) {
+            let t = registry.turns[i].clone()
+            t.reply_buf = reply_buf.clone()
+            t.reasoning_buf = reasoning_buf.clone()
+            registry.turns[i] = t
+            return
+        }
+        i += 1
+    }
+}
+
+fn ws_turn_broadcast_frame(
+    fd: view std.os.Fd,
+    mut primary_disconnected: bool,
+    siblings: [WsClient],
+    text: str,
+    mut active_turns: WsActiveTurnRegistry,
+    session_id: str,
+) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (!primary_disconnected) {
+        let ok = ws_send_text(fd, text)
+        if (!ok) {
+            primary_disconnected = ws_active_turn_on_write_result(mut active_turns, session_id, false)
+        }
+    }
+    let i: u64 = 0
+    while (i < siblings.len()) {
+        let sfd = siblings[i].raw_fd
+        if (sfd >= 0) {
+            let _ = ws_raw_send_text(sfd, text)
+        }
+        i += 1
+    }
+}
+
+fn ws_ready_prefix_json_with_active_turn(session: NativeSession, config: NativeConfig, active_turn: Option<WsActiveTurn>) -> str {
     let pid = if (config.provider_id.trim().is_empty()) {
         provider_name(config.provider)
     } else {
@@ -1011,23 +1174,35 @@ fn ws_ready_prefix_json(session: NativeSession, config: NativeConfig) -> str {
         .Some(eff) if !eff.trim().is_empty() => ",\"effort\":${std.json.encode(eff)}"
         _ => ""
     }
+    let active_turn_part = match (active_turn) {
+        .Some(t) => ",\"activeTurn\":${ws_active_turn_json(t)}"
+        .None => ""
+    }
     let plan_flag = if (session_plan_mode(session)) { "true" } else { "false" }
-    "{\"type\":\"ready\",\"version\":${WS_PROTOCOL_VERSION},\"runtime\":\"blood\",\"sessionId\":${std.json.encode(session.id)},\"thinking\":\"collapsed\",\"plan\":${plan_flag},\"provider\":${std.json.encode(pid)},\"providerName\":${std.json.encode(pname)},\"model\":${std.json.encode(config.model)}${effort_part},\"jobs\":[],\"commands\":${ws_commands_catalog_json()}"
+    "{\"type\":\"ready\",\"version\":${WS_PROTOCOL_VERSION},\"runtime\":\"blood\",\"sessionId\":${std.json.encode(session.id)},\"thinking\":\"collapsed\",\"plan\":${plan_flag},\"provider\":${std.json.encode(pid)},\"providerName\":${std.json.encode(pname)},\"model\":${std.json.encode(config.model)}${effort_part},\"jobs\":[],\"commands\":${ws_commands_catalog_json()}${active_turn_part}"
+}
+
+fn ws_ready_prefix_json(session: NativeSession, config: NativeConfig) -> str {
+    ws_ready_prefix_json_with_active_turn(session, config, .None)
+}
+
+pub fn ws_ready_frame_json_with_active_turn(session: NativeSession, config: NativeConfig, active_turn: Option<WsActiveTurn>) -> str {
+    let items = ws_session_wire_messages_list(session)
+    let msgs_json = ws_encode_wire_messages_array(items.view_of())
+    "${ws_ready_prefix_json_with_active_turn(session, config, active_turn)},\"messages\":${msgs_json}}"
 }
 
 pub fn ws_ready_frame_json(session: NativeSession, config: NativeConfig) -> str {
-    let items = ws_session_wire_messages_list(session)
-    let msgs_json = ws_encode_wire_messages_array(items.view_of())
-    "${ws_ready_prefix_json(session, config)},\"messages\":${msgs_json}}"
+    ws_ready_frame_json_with_active_turn(session, config, .None)
 }
 
-pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: u64) -> Vec<str> {
-    let full = ws_ready_frame_json(session, config)
+pub fn ws_ready_chunks_with_active_turn(session: NativeSession, config: NativeConfig, max_bytes: u64, active_turn: Option<WsActiveTurn>) -> Vec<str> {
+    let full = ws_ready_frame_json_with_active_turn(session, config, active_turn.clone())
     if (full.len() <= max_bytes) {
         return [full]
     }
     let encoded_msgs = ws_session_wire_messages_list(session)
-    let prefix = "${ws_ready_prefix_json(session, config)},\"continues\":true,\"messages\":["
+    let prefix = "${ws_ready_prefix_json_with_active_turn(session, config, active_turn)},\"continues\":true,\"messages\":["
     let history_prefix = "{\"type\":\"history\",\"messages\":["
     let out: Vec<str> = []
     let idx: u64 = 0
@@ -1059,8 +1234,12 @@ pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: 
     out
 }
 
-fn ws_send_ready_chunked(raw_fd: i32, session: NativeSession, config: NativeConfig) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
-    let chunks = ws_ready_chunks(session, config, WS_READY_MAX_BYTES)
+pub fn ws_ready_chunks(session: NativeSession, config: NativeConfig, max_bytes: u64) -> Vec<str> {
+    ws_ready_chunks_with_active_turn(session, config, max_bytes, .None)
+}
+
+fn ws_send_ready_chunked(raw_fd: i32, session: NativeSession, config: NativeConfig, active_turn: Option<WsActiveTurn>) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let chunks = ws_ready_chunks_with_active_turn(session, config, WS_READY_MAX_BYTES, active_turn)
     let i: u64 = 0
     while (i < chunks.len()) {
         if (!ws_raw_send_text(raw_fd, chunks[i])) {
@@ -1706,18 +1885,21 @@ fn ws_run_agent_turn(
     fd: view std.os.Fd,
     mut rx_buf: Vec<u8>,
     mut siblings: Vec<WsClient>,
+    mut active_turns: WsActiveTurnRegistry,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
     turn_prompt: str,
     input_images: Vec<EphemeralImage>,
 ) -> (NativeSession, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    let session_id = session.id.clone()
+    let primary_disconnected = false
     let live_config = config.clone()
     live_config.tools.session_id = session.id.clone()
     live_config.tools.sessions_dir = config.sessions_dir.clone()
     if (refresh_live_chatgpt_oauth(mut live_config, wall_now_ms()) is .Err(msg)) {
-        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
-        let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
-        return (session, http_pool, mcp_reg, false)
+        ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })), mut active_turns, session_id)
+        ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "error"), mut active_turns, session_id)
+        return (session, http_pool, mcp_reg, primary_disconnected)
     }
 
     // Reload from disk before appending so concurrent turns from Web UI or another socket are not clobbered.
@@ -1741,13 +1923,21 @@ fn ws_run_agent_turn(
     let turn_attachments: Vec<WsFrameAttachment> = []
 
     loop {
-        let (pre_c, pre_d) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
-        if (pre_c) {
-            if (!pre_d) {
-                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
-                let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
+        let pre_stop = ws_active_turns_is_stopped(active_turns, session_id)
+        let pre_sib_stop = if (!pre_stop && siblings.len() > 0) { ws_poll_siblings_for_stop(mut siblings) } else { false }
+        let pre_c = pre_stop || pre_sib_stop || check_shutdown(sig_watcher, mut shutdown_requested)
+        if (!pre_c && !primary_disconnected) {
+            let (pc, pd) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
+            if (pd) {
+                primary_disconnected = ws_active_turn_on_write_result(mut active_turns, session_id, false)
+            } else if (pc) {
+                pre_c = true
             }
-            return (session, pool, mcp_reg, pre_d)
+        }
+        if (pre_c) {
+            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"), mut active_turns, session_id)
+            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "stopped"), mut active_turns, session_id)
+            return (session, pool, mcp_reg, primary_disconnected)
         }
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
         let base_body = build_request_body_with_tools(live_config, req_messages.view_of(), tool_specs.view_of())
@@ -1768,9 +1958,9 @@ fn ws_run_agent_turn(
                 )) {
                     .Opened { stream } => stream
                     .Failed { pool: next_pool, message } => {
-                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message })))
-                        let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
-                        return (session, next_pool, mcp_reg, false)
+                        ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message })), mut active_turns, session_id)
+                        ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "error"), mut active_turns, session_id)
+                        return (session, next_pool, mcp_reg, primary_disconnected)
                     }
                 }
 
@@ -1780,18 +1970,25 @@ fn ws_run_agent_turn(
                 let reasoning_buf = ""
                 let tool_calls: Vec<ToolCall> = []
                 let cancelled = false
-                let disconnected = false
                 let transport_failed = false
                 let transport_err = ""
                 let wrote_any_text = false
                 let final_status_code: u64 = 0
 
                 loop {
-                    let (c, d) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
-                    let sib_stop = if (!c && siblings.len() > 0) { ws_poll_siblings_for_stop(mut siblings) } else { false }
-                    if (c || sib_stop) {
+                    let reg_stop = ws_active_turns_is_stopped(active_turns, session_id)
+                    let sib_stop = if (!reg_stop && siblings.len() > 0) { ws_poll_siblings_for_stop(mut siblings) } else { false }
+                    let c = reg_stop || sib_stop || check_shutdown(sig_watcher, mut shutdown_requested)
+                    if (!c && !primary_disconnected) {
+                        let (pc, pd) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
+                        if (pd) {
+                            primary_disconnected = ws_active_turn_on_write_result(mut active_turns, session_id, false)
+                        } else if (pc) {
+                            c = true
+                        }
+                    }
+                    if (c) {
                         cancelled = true
-                        disconnected = d && !sib_stop
                         pool = native_http_stream_abort(move stream)
                         break
                     }
@@ -1820,24 +2017,20 @@ fn ws_run_agent_turn(
                                             match (ev) {
                                                 .ReasoningDelta { delta } => {
                                                     reasoning_buf.push(delta)
-                                                    if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })))) {
-                                                        cancelled = true
-                                                        disconnected = true
-                                                    }
+                                                    ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
+                                                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })), mut active_turns, session_id)
                                                 }
                                                 .TextDelta { delta } => {
                                                     wrote_any_text = true
                                                     reply_buf.push(delta)
-                                                    if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })))) {
-                                                        cancelled = true
-                                                        disconnected = true
-                                                    }
+                                                    ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
+                                                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })), mut active_turns, session_id)
                                                 }
                                                 .ToolCall { id, name, raw_args } => {
                                                     tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
                                                 }
                                                 .Usage { input_tokens, output_tokens } => {
-                                                    let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })))
+                                                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })), mut active_turns, session_id)
                                                 }
                                                 .Error { message } => {
                                                     pstate.failed = true
@@ -1867,24 +2060,20 @@ fn ws_run_agent_turn(
                                         match (ev) {
                                             .ReasoningDelta { delta } => {
                                                 reasoning_buf.push(delta)
-                                                if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })))) {
-                                                    cancelled = true
-                                                    disconnected = true
-                                                }
+                                                ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
+                                                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })), mut active_turns, session_id)
                                             }
                                             .TextDelta { delta } => {
                                                 wrote_any_text = true
                                                 reply_buf.push(delta)
-                                                if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })))) {
-                                                    cancelled = true
-                                                    disconnected = true
-                                                }
+                                                ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
+                                                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })), mut active_turns, session_id)
                                             }
                                             .ToolCall { id, name, raw_args } => {
                                                 tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
                                             }
                                             .Usage { input_tokens, output_tokens } => {
-                                                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })))
+                                                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })), mut active_turns, session_id)
                                             }
                                             .Error { message } => {
                                                 pstate.failed = true
@@ -1893,10 +2082,6 @@ fn ws_run_agent_turn(
                                             _ => {}
                                         }
                                     }
-                                }
-                                if (cancelled) {
-                                    pool = native_http_stream_abort(move stream)
-                                    break
                                 }
                             } else {
                                 if (decoder.error_body.len() < 16384) {
@@ -1909,11 +2094,9 @@ fn ws_run_agent_turn(
 
                 if (cancelled) {
                     ws_persist_partial_reply(config, mut session, mut history, reply_buf, reasoning_buf)
-                    if (!disconnected) {
-                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
-                        let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
-                    }
-                    return (session, pool, mcp_reg, disconnected)
+                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"), mut active_turns, session_id)
+                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "stopped"), mut active_turns, session_id)
+                    return (session, pool, mcp_reg, primary_disconnected)
                 }
                 if (transport_failed) {
                     (failed_round_outcome(transport_err, wrote_any_text || pstate.wrote_text), reasoning_buf)
@@ -1922,10 +2105,11 @@ fn ws_run_agent_turn(
                 }
             }
             _ => {
-                match (gateway_run_round_curl(config, body, .Some((raw_fd_of(fd), turn_id.clone())))) {
+                match (gateway_run_round_curl(config, body, if (primary_disconnected) { .None } else { .Some((raw_fd_of(fd), turn_id.clone())) })) {
                     .Ok(r) => {
                         if (!r.reply_text.is_empty()) {
-                            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: r.reply_text.clone() })))
+                            ws_active_turns_update_buffers(mut active_turns, session_id, r.reply_text, "")
+                            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: r.reply_text.clone() })), mut active_turns, session_id)
                         }
                         (r, "")
                     }
@@ -1936,16 +2120,16 @@ fn ws_run_agent_turn(
 
         if (round.status is .Cancelled) {
             ws_persist_partial_reply(config, mut session, mut history, round.reply_text, round_reasoning)
-            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
-            let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
-            return (session, pool, mcp_reg, false)
+            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"), mut active_turns, session_id)
+            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "stopped"), mut active_turns, session_id)
+            return (session, pool, mcp_reg, primary_disconnected)
         }
         if (round.status is .Failed) {
             ws_persist_partial_reply(config, mut session, mut history, round.reply_text, round_reasoning)
             let err = if (round.error_message.is_empty()) { "Agent turn failed." } else { round.error_message }
-            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: err })))
-            let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
-            return (session, pool, mcp_reg, false)
+            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: err })), mut active_turns, session_id)
+            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "error"), mut active_turns, session_id)
+            return (session, pool, mcp_reg, primary_disconnected)
         }
 
         if (round.status is .Incomplete || round.tool_calls.len() == 0) {
@@ -1959,9 +2143,9 @@ fn ws_run_agent_turn(
             match (save_active_session(config.sessions_dir, session, history.view_of())) {
                 .Ok(saved) => { session = saved }
                 .Err(msg) => {
-                    let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
-                    let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
-                    return (session, pool, mcp_reg, false)
+                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })), mut active_turns, session_id)
+                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "error"), mut active_turns, session_id)
+                    return (session, pool, mcp_reg, primary_disconnected)
                 }
             }
             let done_reason = if (round.status is .Incomplete) {
@@ -1972,15 +2156,17 @@ fn ws_run_agent_turn(
             if (!(round.status is .Incomplete)) {
                 match (record_configured_explicit_memory(config.milo_home, mut mem_store, mem_path, prompt, wall_now_ms())) {
                     .Ok(_) => {}
-                    .Err(msg) => { let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg }))) }
+                    .Err(msg) => {
+                        ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })), mut active_turns, session_id)
+                    }
                 }
             }
-            let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Done { finish_reason: done_reason })))
-            let _ = ws_send_text(fd, ws_turn_end_with_attachments_json(turn_id, "done", turn_attachments.view_of()))
+            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Done { finish_reason: done_reason })), mut active_turns, session_id)
+            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_with_attachments_json(turn_id, "done", turn_attachments.view_of()), mut active_turns, session_id)
             if (turn_attachments.len() > 0) {
-                let _ = ws_send_text(fd, ws_attachment_delivery_json(session.id, turn_attachments.view_of()))
+                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_attachment_delivery_json(session.id, turn_attachments.view_of()), mut active_turns, session_id)
             }
-            return (session, pool, mcp_reg, false)
+            return (session, pool, mcp_reg, primary_disconnected)
         }
 
         let calls = normalize_tool_calls(round.tool_calls.view_of())
@@ -1994,30 +2180,38 @@ fn ws_run_agent_turn(
         match (save_active_session(config.sessions_dir, session, history.view_of())) {
             .Ok(saved) => { session = saved }
             .Err(msg) => {
-                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
-                let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
-                return (session, pool, mcp_reg, false)
+                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })), mut active_turns, session_id)
+                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "error"), mut active_turns, session_id)
+                return (session, pool, mcp_reg, primary_disconnected)
             }
         }
         let results: Vec<ToolResult> = []
         let hit_limit = false
         let ci: u64 = 0
         while (ci < calls.len()) {
-            let (tc_c, tc_d) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
-            if (tc_c) {
-                persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci, mut results, if (tc_d) { "client disconnected." } else { "turn cancelled." })
-                if (!tc_d) {
-                    let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
-                    let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
+            let tc_stop = ws_active_turns_is_stopped(active_turns, session_id)
+            let tc_sib_stop = if (!tc_stop && siblings.len() > 0) { ws_poll_siblings_for_stop(mut siblings) } else { false }
+            let tc_c = tc_stop || tc_sib_stop || check_shutdown(sig_watcher, mut shutdown_requested)
+            if (!tc_c && !primary_disconnected) {
+                let (pc, pd) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
+                if (pd) {
+                    primary_disconnected = ws_active_turn_on_write_result(mut active_turns, session_id, false)
+                } else if (pc) {
+                    tc_c = true
                 }
-                return (session, pool, mcp_reg, tc_d)
+            }
+            if (tc_c) {
+                persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci, mut results, "turn cancelled.")
+                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"), mut active_turns, session_id)
+                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "stopped"), mut active_turns, session_id)
+                return (session, pool, mcp_reg, primary_disconnected)
             }
             let call = calls[ci]
-            let _ = ws_send_text(fd, ws_event_frame_with_says_json(turn_id, ws_agent_event_json(.ToolStart {
+            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_with_says_json(turn_id, ws_agent_event_json(.ToolStart {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 raw_args: call.raw_args.clone(),
-            }), tool_start_says(call.name)))
+            }), tool_start_says(call.name)), mut active_turns, session_id)
             let allowed = true
             let result_text = ""
             let result_is_error = false
@@ -2030,25 +2224,31 @@ fn ws_run_agent_turn(
                     result_is_error = true
                 }
                 .Ask { request } => {
-                    let (ans, disc) = ws_wait_for_approval(fd, mut rx_buf, call.id, call.name, request.summary, request.approval_scope, sig_watcher, mut shutdown_requested)
-                    if (disc) {
-                        persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci, mut results, "client disconnected.")
-                        return (session, pool, mcp_reg, true)
-                    }
-                    if (ans == "cancel") {
-                        persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci, mut results, "turn cancelled.")
-                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"))
-                        let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "stopped"))
-                        return (session, pool, mcp_reg, false)
-                    }
-                    if (ans == "always") {
-                        if (request.approval_scope is .Some(scope)) {
-                            remember_approval(mut perm_store, scope)
-                        }
-                    } else if (ans != "allow") {
+                    if (primary_disconnected) {
                         allowed = false
-                        result_text = "Permission denied by user."
+                        result_text = "Permission denied: client disconnected."
                         result_is_error = true
+                    } else {
+                        let (ans, disc) = ws_wait_for_approval(fd, mut rx_buf, call.id, call.name, request.summary, request.approval_scope, sig_watcher, mut shutdown_requested)
+                        if (disc) {
+                            primary_disconnected = ws_active_turn_on_write_result(mut active_turns, session_id, false)
+                            allowed = false
+                            result_text = "Permission denied: client disconnected."
+                            result_is_error = true
+                        } else if (ans == "cancel") {
+                            persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci, mut results, "turn cancelled.")
+                            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"), mut active_turns, session_id)
+                            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "stopped"), mut active_turns, session_id)
+                            return (session, pool, mcp_reg, primary_disconnected)
+                        } else if (ans == "always") {
+                            if (request.approval_scope is .Some(scope)) {
+                                remember_approval(mut perm_store, scope)
+                            }
+                        } else if (ans != "allow") {
+                            allowed = false
+                            result_text = "Permission denied by user."
+                            result_is_error = true
+                        }
                     }
                 }
             }
@@ -2135,21 +2335,18 @@ fn ws_run_agent_turn(
             match (save_active_session(config.sessions_dir, session, history.view_of())) {
                 .Ok(saved) => { session = saved }
                 .Err(msg) => {
-                    let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
-                    let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
-                    return (session, pool, mcp_reg, false)
+                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })), mut active_turns, session_id)
+                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "error"), mut active_turns, session_id)
+                    return (session, pool, mcp_reg, primary_disconnected)
                 }
             }
-            if (!ws_send_text(fd, ws_event_frame_json(turn_id, ws_tool_end_event_json(
+            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_tool_end_event_json(
                 call.id,
                 call.name,
                 result_text,
                 result_is_error,
                 tool_images.view_of(),
-            )))) {
-                persist_interrupted_batch(config, session, mut history, results_idx, calls.view_of(), ci + 1, mut results, "client disconnected.")
-                return (session, pool, mcp_reg, true)
-            }
+            )), mut active_turns, session_id)
             ci += 1
         }
         match (check_round_pause(mut budget, calls.view_of(), results.view_of(), hit_limit)) {
@@ -2157,17 +2354,17 @@ fn ws_run_agent_turn(
                 match (save_active_session(config.sessions_dir, session, history.view_of())) {
                     .Ok(saved) => { session = saved }
                     .Err(msg) => {
-                        let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })))
-                        let _ = ws_send_text(fd, ws_turn_end_json(turn_id, "error"))
-                        return (session, pool, mcp_reg, false)
+                        ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: msg })), mut active_turns, session_id)
+                        ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "error"), mut active_turns, session_id)
+                        return (session, pool, mcp_reg, primary_disconnected)
                     }
                 }
-                let _ = ws_send_text(fd, ws_event_frame_json(turn_id, ws_agent_event_json(.Paused { message, pause_reason: reason })))
-                let _ = ws_send_text(fd, ws_turn_end_with_attachments_json(turn_id, "done", turn_attachments.view_of()))
+                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Paused { message, pause_reason: reason })), mut active_turns, session_id)
+                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_with_attachments_json(turn_id, "done", turn_attachments.view_of()), mut active_turns, session_id)
                 if (turn_attachments.len() > 0) {
-                    let _ = ws_send_text(fd, ws_attachment_delivery_json(session.id, turn_attachments.view_of()))
+                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_attachment_delivery_json(session.id, turn_attachments.view_of()), mut active_turns, session_id)
                 }
-                return (session, pool, mcp_reg, false)
+                return (session, pool, mcp_reg, primary_disconnected)
             }
             .Warn => {}
             .Continue => {}
@@ -2371,6 +2568,7 @@ fn ws_execute_prompt_turn(
     request_id: Option<str>,
     upload_ids: Vec<str>,
     mut siblings: Vec<WsClient>,
+    mut active_turns: WsActiveTurnRegistry,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
 ) -> (bool, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
@@ -2426,11 +2624,19 @@ fn ws_execute_prompt_turn(
     }
     client.turn_seq += 1
     let turn_id = "turn-${client.turn_seq}"
-    if (!ws_raw_send_text(client.raw_fd, ws_turn_start_json(turn_id, trimmed, request_id))) {
-        return (false, pool, reg, false)
+    let started_at_iso = ios_format_iso8601_utc(wall_now_ms())
+    let turn_session_id = sess.id.clone()
+    ws_active_turns_set(mut active_turns, ws_active_turn_new(turn_session_id.clone(), turn_id.clone(), started_at_iso))
+    let start_ok = ws_raw_send_text(client.raw_fd, ws_turn_start_json(turn_id, trimmed, request_id))
+    let start_detached = if (!start_ok) {
+        ws_active_turn_on_write_result(mut active_turns, turn_session_id, false)
+    } else {
+        false
     }
-    let _ = ws_raw_send_text(client.raw_fd, ws_state_frame_json(true, 0))
-    ws_broadcast_text(client.raw_fd, siblings.view_of(), ws_sessions_changed_json())
+    if (!start_detached) {
+        let _ = ws_raw_send_text(client.raw_fd, ws_state_frame_json(true, 0))
+    }
+    ws_broadcast_text(if (start_detached) { -1 } else { client.raw_fd }, siblings.view_of(), ws_sessions_changed_json())
     let perm_store = get_session_perm_store(session_perms, sess.id)
     let client_fd = std.os.from_raw(client.raw_fd)
     let (next_sess, next_pool, next_reg, disconnected) = ws_run_agent_turn(
@@ -2447,15 +2653,15 @@ fn ws_execute_prompt_turn(
         client_fd,
         mut client.rx_buf,
         mut siblings,
+        mut active_turns,
         sig_watcher,
         mut shutdown_requested,
         prepared.prompt,
         prepared.images,
     )
     let _ = std.os.into_raw(move client_fd)
-    if (!disconnected) {
-        let _ = ws_raw_send_text(client.raw_fd, ws_state_frame_json(false, 0))
-    }
+    let _ = ws_active_turns_remove(mut active_turns, turn_session_id)
+    ws_broadcast_text(if (disconnected) { -1 } else { client.raw_fd }, siblings.view_of(), ws_state_frame_json(false, 0))
     ws_broadcast_text(if (disconnected) { -1 } else { client.raw_fd }, siblings.view_of(), ws_sessions_changed_json())
     session_perms.insert(next_sess.id.clone(), perm_store)
     client.active_session = .Some(next_sess)
@@ -2497,6 +2703,7 @@ fn ws_dispatch_client_text(
     mut client: WsClient,
     text: str,
     mut siblings: Vec<WsClient>,
+    mut active_turns: WsActiveTurnRegistry,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
 ) -> (bool, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
@@ -2519,7 +2726,8 @@ fn ws_dispatch_client_text(
             }
             match (ws_resolve_or_create_session(config.sessions_dir, chat_id)) {
                 .Ok(s) => {
-                    let sent = ws_send_ready_chunked(client.raw_fd, s, config)
+                    let active = ws_active_turns_get(active_turns, s.id)
+                    let sent = ws_send_ready_chunked(client.raw_fd, s, config, active)
                     client.active_session = .Some(s)
                     if (!sent) {
                         return (false, pool, reg, false)
@@ -2545,7 +2753,8 @@ fn ws_dispatch_client_text(
         .NewSession { id } => {
             match (session_create(config.sessions_dir, id, wall_now_ms())) {
                 .Ok(s) => {
-                    let sent = ws_send_ready_chunked(client.raw_fd, s, config)
+                    let active = ws_active_turns_get(active_turns, s.id)
+                    let sent = ws_send_ready_chunked(client.raw_fd, s, config, active)
                     client.active_session = .Some(s)
                     sessions_changed = true
                     if (!sent) {
@@ -2560,7 +2769,8 @@ fn ws_dispatch_client_text(
         .SwitchSession { id } => {
             match (session_load(config.sessions_dir, id)) {
                 .Ok(s) => {
-                    let sent = ws_send_ready_chunked(client.raw_fd, s, config)
+                    let active = ws_active_turns_get(active_turns, s.id)
+                    let sent = ws_send_ready_chunked(client.raw_fd, s, config, active)
                     client.active_session = .Some(s)
                     if (!sent) {
                         return (false, pool, reg, false)
@@ -2583,7 +2793,8 @@ fn ws_dispatch_client_text(
             if (trimmed == "/new") {
                 match (session_create(config.sessions_dir, .None, wall_now_ms())) {
                     .Ok(s) => {
-                        let sent = ws_send_ready_chunked(client.raw_fd, s, config)
+                        let active = ws_active_turns_get(active_turns, s.id)
+                        let sent = ws_send_ready_chunked(client.raw_fd, s, config, active)
                         let sid = s.id.clone()
                         client.active_session = .Some(s)
                         sessions_changed = true
@@ -2620,6 +2831,7 @@ fn ws_dispatch_client_text(
                 request_id,
                 upload_ids,
                 mut siblings,
+                mut active_turns,
                 sig_watcher,
                 mut shutdown_requested,
             )
@@ -2627,7 +2839,15 @@ fn ws_dispatch_client_text(
         .Cancel => {}
         .Control { action, id: _, plan } => {
             if (action == "stop") {
-                let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("Nothing is running to stop."))
+                let target_sid = match (client.active_session) {
+                    .Some(s) => s.id.clone()
+                    .None => ""
+                }
+                if (!target_sid.is_empty() && ws_active_turns_request_stop(mut active_turns, target_sid)) {
+                    // Active turn will observe stop_requested, persist partial output, and broadcast turn-end.
+                } else {
+                    let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json("Nothing is running to stop."))
+                }
             } else if (action == "plan") {
                 let next_plan = match (plan) {
                     .Some(v) => v
@@ -2685,6 +2905,7 @@ fn ws_dispatch_client_text(
                             .None,
                             [],
                             mut siblings,
+                            mut active_turns,
                             sig_watcher,
                             mut shutdown_requested,
                         )
@@ -2743,6 +2964,7 @@ pub fn ws_service_all_clients(
     let reg = move mcp_reg
     let did_work = false
     let kept: Vec<WsClient> = []
+    let active_turns = ws_active_turns_new()
 
     let i: u64 = 0
     while (i < ws_clients.len()) {
@@ -2796,6 +3018,7 @@ pub fn ws_service_all_clients(
                             mut client,
                             text,
                             mut siblings,
+                            mut active_turns,
                             sig_watcher,
                             mut shutdown_requested,
                         )
