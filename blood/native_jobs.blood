@@ -1,0 +1,469 @@
+namespace milo_blood
+
+pub const JOBS_STORE_MAX_BYTES: u64 = 1048576
+pub const JOBS_MAX_RECORDS: u64 = 200
+pub const JOBS_MAX_OUTPUT_BYTES: u64 = 16384
+
+@derive(Copy)
+pub enum JobStatus {
+    Queued
+    Running
+    Completed
+    Failed
+    Cancelled
+}
+
+pub struct JobRecord {
+    id: str
+    kind: str
+    label: str
+    session_id: str
+    status: JobStatus
+    output: str
+    error: str
+    created_at: u64
+    updated_at: u64
+    finished_at: Option<u64>
+}
+
+pub fn jobs_store_path(milo_home: str) -> str {
+    let trimmed = milo_home.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    let base = strip_trailing_slashes_path(trimmed)
+    if (base == "/") {
+        "/jobs.json"
+    } else {
+        "${base}/jobs.json"
+    }
+}
+
+pub fn job_status_label(status: JobStatus) -> str {
+    match (status) {
+        .Queued => "queued"
+        .Running => "running"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+    }
+}
+
+pub fn parse_job_status(raw: str) -> Result<JobStatus, str> {
+    let lower = auto_ascii_lower(raw.trim())
+    if (lower == "queued") {
+        .Ok(.Queued)
+    } else if (lower == "running") {
+        .Ok(.Running)
+    } else if (lower == "completed") {
+        .Ok(.Completed)
+    } else if (lower == "failed") {
+        .Ok(.Failed)
+    } else if (lower == "cancelled") {
+        .Ok(.Cancelled)
+    } else {
+        .Err("Invalid job status \"${raw.trim()}\". Valid values: queued, running, completed, failed, cancelled.")
+    }
+}
+
+pub fn is_terminal_job_status(status: JobStatus) -> bool {
+    match (status) {
+        .Completed | .Failed | .Cancelled => true
+        .Queued | .Running => false
+    }
+}
+
+/// Truncates job output to at most `max_bytes` without splitting a UTF-8 codepoint.
+pub fn truncate_job_output(text: str, max_bytes: u64) -> str {
+    if (text.len() <= max_bytes) {
+        return text.clone()
+    }
+    let marker = "\n... [truncated]"
+    if (max_bytes <= marker.len()) {
+        return ws_truncate_utf8_bytes(text, max_bytes)
+    }
+    let head = ws_truncate_utf8_bytes(text, max_bytes - marker.len())
+    "${head}${marker}"
+}
+
+fn next_unique_job_id(jobs: [JobRecord], kind: str, now_ms: u64) -> str {
+    let seq: u64 = jobs.len() + 1
+    loop {
+        let cand = slugify_automation_name("job", kind, now_ms, seq)
+        let clash = false
+        let i: u64 = 0
+        while (i < jobs.len()) {
+            if (jobs[i].id == cand) {
+                clash = true
+                break
+            }
+            i += 1
+        }
+        if (!clash) {
+            return cand
+        }
+        seq += 1
+    }
+}
+
+pub fn format_job_json(j: JobRecord) -> str {
+    let finished_str = match (j.finished_at) {
+        .Some(ts) => "${ts}"
+        .None => "null"
+    }
+    "{\"id\":${std.json.encode(j.id)},\"kind\":${std.json.encode(j.kind)},\"label\":${std.json.encode(j.label)},\"sessionId\":${std.json.encode(j.session_id)},\"status\":${std.json.encode(job_status_label(j.status))},\"output\":${std.json.encode(j.output)},\"error\":${std.json.encode(j.error)},\"createdAt\":${j.created_at},\"updatedAt\":${j.updated_at},\"finishedAt\":${finished_str}}"
+}
+
+pub fn format_jobs_json(jobs: [JobRecord]) -> str {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while (i < jobs.len()) {
+        parts.push(format_job_json(jobs[i]))
+        i += 1
+    }
+    "{\"jobs\":[${std.text.join(parts, ",")}]}"
+}
+
+fn parse_job_record_cursor(cur: std.json.Cursor) -> Result<JobRecord, str> {
+    let id = parse_required_str(cur, "id", "Job is missing valid string \"id\".")?
+    let kind = parse_required_str(cur, "kind", "Job \"${id}\" is missing valid string \"kind\".")?
+    let label = parse_required_str(cur, "label", "Job \"${id}\" is missing valid string \"label\".")?
+    let session_id = (cur.opt_str("sessionId") catch {
+        std.json.Bad { .. } => { return .Err("Job \"${id}\" has invalid \"sessionId\".") }
+    }) ?? ""
+    let status_str = parse_required_str(cur, "status", "Job \"${id}\" is missing valid string \"status\".")?
+    let status = parse_job_status(status_str)?
+    let raw_output = (cur.opt_str("output") catch {
+        std.json.Bad { .. } => { return .Err("Job \"${id}\" has invalid \"output\".") }
+    }) ?? ""
+    let output = truncate_job_output(raw_output, JOBS_MAX_OUTPUT_BYTES)
+    let error = (cur.opt_str("error") catch {
+        std.json.Bad { .. } => { return .Err("Job \"${id}\" has invalid \"error\".") }
+    }) ?? ""
+    let created_at = (cur.opt_u64("createdAt") catch {
+        std.json.Bad { .. } => { return .Err("Job \"${id}\" has invalid \"createdAt\".") }
+    }) ?? 0
+    let updated_at = (cur.opt_u64("updatedAt") catch {
+        std.json.Bad { .. } => { return .Err("Job \"${id}\" has invalid \"updatedAt\".") }
+    }) ?? created_at
+    let finished_at: Option<u64> = cur.opt_u64("finishedAt") catch {
+        std.json.Bad { .. } => { return .Err("Job \"${id}\" has invalid \"finishedAt\".") }
+    }
+    .Ok(JobRecord {
+        id,
+        kind,
+        label,
+        session_id,
+        status,
+        output,
+        error,
+        created_at,
+        updated_at,
+        finished_at,
+    })
+}
+
+pub fn jobs_load(path: str) -> Result<Vec<JobRecord>, str> needs { std.sys.Fs } {
+    if (path.trim().is_empty()) {
+        return .Ok([])
+    }
+    let text_opt = read_optional_regular_text(path, JOBS_STORE_MAX_BYTES)?
+    let text = match (text_opt) {
+        .Some(t) if !t.trim().is_empty() => t
+        _ => { return .Ok([]) }
+    }
+    let compacted = compact_json(text)?
+    let cur = std.json.Cursor.new(compacted)
+    let arr_opt = cur.opt_field("jobs") catch {
+        std.json.Bad { .. } => { return .Err("Invalid jobs store JSON.") }
+    }
+    let arr_cur = match (arr_opt) {
+        .Some(c) => c
+        .None => { return .Ok([]) }
+    }
+    let out: Vec<JobRecord> = []
+    loop {
+        let elem = arr_cur.next_elem() catch {
+            std.json.Bad { .. } => { return .Err("Jobs store field \"jobs\" must be an array.") }
+        }
+        match (elem) {
+            .None => { break }
+            .Some(item_cur) => {
+                out.push(parse_job_record_cursor(item_cur)?)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn jobs_save(path: str, jobs: [JobRecord]) -> Result<(), str> needs { std.sys.Fs } {
+    if (path.trim().is_empty()) {
+        return .Err("Jobs store path is not configured.")
+    }
+    let body = format_jobs_json(jobs)
+    if (body.len() > JOBS_STORE_MAX_BYTES) {
+        return .Err("Jobs store exceeds the ${JOBS_STORE_MAX_BYTES}-byte limit.")
+    }
+    write_text_atomic(path, body)
+}
+
+pub fn job_create(
+    jobs: [JobRecord],
+    kind: str,
+    label: str,
+    session_id: str,
+    now_ms: u64,
+) -> Result<(Vec<JobRecord>, JobRecord), str> {
+    let clean_kind = kind.trim()
+    if (clean_kind.is_empty()) {
+        return .Err("Job kind is required.")
+    }
+    let clean_label = label.trim()
+    if (clean_label.is_empty()) {
+        return .Err("Job label is required.")
+    }
+    if (jobs.len() >= JOBS_MAX_RECORDS) {
+        return .Err("Maximum number of jobs (${JOBS_MAX_RECORDS}) reached.")
+    }
+    let rec = JobRecord {
+        id: next_unique_job_id(jobs, clean_kind, now_ms),
+        kind: clean_kind.clone(),
+        label: clean_label.clone(),
+        session_id: session_id.trim().clone(),
+        status: .Queued,
+        output: "",
+        error: "",
+        created_at: now_ms,
+        updated_at: now_ms,
+        finished_at: .None,
+    }
+    let next: Vec<JobRecord> = []
+    let i: u64 = 0
+    while (i < jobs.len()) {
+        next.push(jobs[i].clone())
+        i += 1
+    }
+    next.push(rec.clone())
+    .Ok((next, rec))
+}
+
+pub fn job_update(
+    jobs: [JobRecord],
+    id: str,
+    status: JobStatus,
+    output: str,
+    error: str,
+    now_ms: u64,
+) -> Result<(Vec<JobRecord>, JobRecord), str> {
+    let target = id.trim()
+    let capped_output = truncate_job_output(output, JOBS_MAX_OUTPUT_BYTES)
+    let clean_error = truncate_job_output(error.trim(), 1024)
+    let next_list: Vec<JobRecord> = []
+    let updated_opt: Option<JobRecord> = .None
+    let invalid_transition = ""
+    let i: u64 = 0
+    while (i < jobs.len()) {
+        if (jobs[i].id == target) {
+            let cur = jobs[i]
+            if (is_terminal_job_status(cur.status)) {
+                invalid_transition = "Job \"${target}\" is already ${job_status_label(cur.status)}."
+                next_list.push(cur.clone())
+            } else {
+                let next = cur.clone()
+                next.status = status
+                next.output = capped_output.clone()
+                next.error = clean_error.clone()
+                next.updated_at = now_ms
+                if (is_terminal_job_status(status)) {
+                    next.finished_at = .Some(now_ms)
+                }
+                updated_opt = .Some(next.clone())
+                next_list.push(next)
+            }
+        } else {
+            next_list.push(jobs[i].clone())
+        }
+        i += 1
+    }
+    if (!invalid_transition.is_empty()) {
+        return .Err(invalid_transition)
+    }
+    match (updated_opt) {
+        .Some(updated) => .Ok((next_list, updated))
+        .None => .Err("Job \"${target}\" not found.")
+    }
+}
+
+fn job_visible_to_session(job: JobRecord, session_id: str) -> bool {
+    let scope = session_id.trim()
+    if (scope.is_empty()) {
+        return true
+    }
+    job.session_id == scope
+}
+
+pub fn jobs_list_for_session(jobs: [JobRecord], session_id: str) -> Vec<JobRecord> {
+    let out: Vec<JobRecord> = []
+    let i: u64 = 0
+    while (i < jobs.len()) {
+        if (job_visible_to_session(jobs[i], session_id)) {
+            out.push(jobs[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn find_job_for_session(jobs: [JobRecord], id: str, session_id: str) -> Option<JobRecord> {
+    let target = id.trim()
+    let i: u64 = 0
+    while (i < jobs.len()) {
+        if (jobs[i].id == target && job_visible_to_session(jobs[i], session_id)) {
+            return .Some(jobs[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn job_cancel(
+    jobs: [JobRecord],
+    id: str,
+    session_id: str,
+    now_ms: u64,
+) -> Result<(Vec<JobRecord>, JobRecord), str> {
+    let target = id.trim()
+    let found = match (find_job_for_session(jobs, target, session_id)) {
+        .Some(j) => j
+        .None => { return .Err("Job \"${target}\" not found.") }
+    }
+    if (is_terminal_job_status(found.status)) {
+        return .Err("Job \"${target}\" is already ${job_status_label(found.status)}.")
+    }
+    job_update(jobs, target, .Cancelled, found.output, found.error, now_ms)
+}
+
+pub fn format_job_summary(j: JobRecord) -> str {
+    let lines: Vec<str> = [
+        "${j.id} [${job_status_label(j.status)}] (${j.kind}) ${j.label}",
+    ]
+    if (!j.error.is_empty()) {
+        lines.push("Error: ${j.error}")
+    }
+    if (!j.output.is_empty()) {
+        lines.push(j.output.clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+// --- `jobs` tool ---
+
+pub fn jobs_tool_spec() -> NativeToolSpec {
+    NativeToolSpec {
+        kind: .Jobs,
+        name: "jobs",
+        description: "List, inspect, or cancel background job records for the current Session.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"status\",\"cancel\"],\"description\":\"Operation to perform.\"},\"id\":{\"type\":\"string\",\"description\":\"Job id for status or cancel.\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
+    }
+}
+
+pub fn exec_jobs_tool(
+    milo_home: str,
+    session_id: str,
+    raw_args: str,
+    now_ms: u64,
+) -> ToolExecutionResult needs { std.sys.Fs } {
+    let store_path = jobs_store_path(milo_home)
+    if (store_path.is_empty()) {
+        return ToolExecutionResult {
+            content: "Jobs store is not configured (missing MILO_HOME).",
+            is_error: true,
+        }
+    }
+    let trimmed_args = raw_args.trim()
+    let args_text = if (trimmed_args.is_empty()) { "{}" } else { trimmed_args }
+    match (check_tool_object_args(args_text)) {
+        .Ok(_) => {}
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+    let cur = std.json.Cursor.new(args_text)
+    let action_opt = cur.opt_str("action") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult {
+                content: "Invalid \"action\" argument: expected a string. Valid values: list, status, cancel.",
+                is_error: true,
+            }
+        }
+    }
+    let action = match (action_opt) {
+        .Some(a) if !a.trim().is_empty() => auto_ascii_lower(a.trim())
+        _ => {
+            return ToolExecutionResult {
+                content: "Missing required \"action\" argument. Valid values: list, status, cancel.",
+                is_error: true,
+            }
+        }
+    }
+    let id = (cur.opt_str("id") catch {
+        std.json.Bad { .. } => {
+            return ToolExecutionResult { content: "Invalid \"id\" argument: expected a string.", is_error: true }
+        }
+    }) ?? ""
+
+    let jobs = match (jobs_load(store_path)) {
+        .Ok(list) => list
+        .Err(msg) => { return ToolExecutionResult { content: msg, is_error: true } }
+    }
+
+    if (action == "list") {
+        let visible = jobs_list_for_session(jobs.view_of(), session_id)
+        if (visible.len() == 0) {
+            return ToolExecutionResult { content: "No background jobs.", is_error: false }
+        }
+        let lines: Vec<str> = []
+        let i: u64 = 0
+        while (i < visible.len()) {
+            let j = visible[i]
+            lines.push("- ${j.id} [${job_status_label(j.status)}] (${j.kind}) ${j.label}")
+            i += 1
+        }
+        ToolExecutionResult { content: std.text.join(lines, "\n"), is_error: false }
+    } else if (action == "status") {
+        let target = id.trim()
+        if (target.is_empty()) {
+            return ToolExecutionResult {
+                content: "Missing required \"id\" argument for action \"status\".",
+                is_error: true,
+            }
+        }
+        match (find_job_for_session(jobs.view_of(), target, session_id)) {
+            .Some(j) => ToolExecutionResult { content: format_job_summary(j), is_error: false }
+            .None => ToolExecutionResult { content: "Job \"${target}\" not found.", is_error: true }
+        }
+    } else if (action == "cancel") {
+        let target = id.trim()
+        if (target.is_empty()) {
+            return ToolExecutionResult {
+                content: "Missing required \"id\" argument for action \"cancel\".",
+                is_error: true,
+            }
+        }
+        match (job_cancel(jobs.view_of(), target, session_id, now_ms)) {
+            .Ok((next, updated)) => {
+                match (jobs_save(store_path, next.view_of())) {
+                    .Ok(_) => ToolExecutionResult {
+                        content: "Cancelled job \"${updated.id}\".",
+                        is_error: false,
+                    }
+                    .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+                }
+            }
+            .Err(msg) => ToolExecutionResult { content: msg, is_error: true }
+        }
+    } else {
+        ToolExecutionResult {
+            content: "Invalid jobs action \"${action}\". Valid values: list, status, cancel.",
+            is_error: true,
+        }
+    }
+}

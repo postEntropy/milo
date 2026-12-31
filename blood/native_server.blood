@@ -1925,6 +1925,8 @@ fn apply_tool_flag(tools: NativeToolConfig, name: str, enabled: bool) -> Result<
         next.allow_git_commit = enabled
     } else if (name == "routine") {
         next.allow_routine = enabled
+    } else if (name == "jobs") {
+        next.allow_jobs = enabled
     } else if (name == "bot_trigger") {
         next.allow_bot_trigger = enabled
     } else if (name == "read_attachment") {
@@ -1934,7 +1936,7 @@ fn apply_tool_flag(tools: NativeToolConfig, name: str, enabled: bool) -> Result<
     } else if (name == "crew") {
         next.allow_crew = enabled
     } else {
-        return .Err("Unknown tool \"${name}\". Valid tools: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, browser_status, browser_open, browser_snapshot, browser_act, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, bot_trigger, read_attachment, read_x_post, crew.")
+        return .Err("Unknown tool \"${name}\". Valid tools: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, browser_status, browser_open, browser_snapshot, browser_act, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, jobs, bot_trigger, read_attachment, read_x_post, crew.")
     }
     .Ok(next)
 }
@@ -7512,18 +7514,22 @@ fn check_and_run_due_routine(
             return http_pool
         }
     }
-    let due_ids = due_routine_ids(routines.view_of(), now_ms)
-    if (due_ids.len() == 0) {
+    let due_list = routine_due_list(routines.view_of(), now_ms)
+    if (due_list.len() == 0) {
         return http_pool
     }
-    let first_id = due_ids[0]
-    let routine = match (find_routine(routines.view_of(), first_id)) {
-        .Some(r) => r
-        .None => { return http_pool }
+    let routine = due_list[0]
+    let first_id = routine.id.clone()
+    match (validate_routine_grants(routine.allow_tools.view_of())) {
+        .Ok(_) => {}
+        .Err(grant_err) => {
+            std.sys.Stdio.eprintln("Routine scheduler refused routine \"${first_id}\": ${grant_err}")
+            return http_pool
+        }
     }
     let (ok, summary, next_pool) = run_routine_headless(config, routine, move http_pool)
     let status_label = if (ok) { "ok" } else { "error" }
-    match (routine_record_run(routines, first_id, status_label, summary, wall_now_ms())) {
+    match (routine_mark_run(routines, first_id, status_label, summary, wall_now_ms())) {
         .Ok((next_routines, _)) => {
             match (routines_save(store_path, next_routines.view_of())) {
                 .Ok(_) => {}

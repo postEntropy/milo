@@ -1,0 +1,111 @@
+namespace milo_blood
+
+test "persists job store lifecycle and rejects transitions from terminal states" {
+    provide { std.sys.MemFs } {
+        let store = jobs_store_path("/m20-jobs-home")
+        assert store == "/m20-jobs-home/jobs.json"
+
+        let jobs: Vec<JobRecord> = []
+        let .Ok((jobs, j1)) = job_create(jobs.view_of(), "shell", "Build project", "sess-a", 1000) else { assert false }
+        assert j1.status is .Queued
+        assert j1.finished_at is .None
+
+        let .Ok((jobs, j2)) = job_create(jobs.view_of(), "routine", "Morning digest", "sess-b", 1010) else { assert false }
+        assert jobs_save(store, jobs.view_of()) is .Ok(_)
+
+        let .Ok(loaded) = jobs_load(store) else { assert false }
+        assert loaded.len() == 2
+        assert loaded[0].label == "Build project"
+
+        let .Ok((loaded, running)) = job_update(loaded.view_of(), j1.id, .Running, "step 1", "", 1100) else { assert false }
+        assert running.status is .Running
+        assert running.finished_at is .None
+
+        let .Ok((loaded, done)) = job_update(loaded.view_of(), j1.id, .Completed, "ok", "", 1500) else { assert false }
+        assert done.status is .Completed
+        assert done.finished_at is .Some(1500)
+        assert job_update(loaded.view_of(), j1.id, .Running, "retry", "", 1600) is .Err(_)
+        assert job_cancel(loaded.view_of(), j1.id, "sess-a", 1700) is .Err(_)
+
+        // Cross-session cancel is refused cleanly.
+        assert job_cancel(loaded.view_of(), j2.id, "sess-a", 1800) is .Err(_)
+        let .Ok((loaded, cancelled)) = job_cancel(loaded.view_of(), j2.id, "sess-b", 1850) else { assert false }
+        assert cancelled.status is .Cancelled
+        assert cancelled.finished_at is .Some(1850)
+        assert jobs_save(store, loaded.view_of()) is .Ok(_)
+
+        let .Ok(reloaded) = jobs_load(store) else { assert false }
+        assert reloaded[0].status is .Completed
+        assert reloaded[1].status is .Cancelled
+    }
+}
+
+test "truncates job output on valid UTF-8 boundaries within max bytes" {
+    let short = "hello"
+    assert truncate_job_output(short, 20) == "hello"
+
+    // Multi-byte UTF-8 input: each 'é' is 2 bytes, each '🚀' is 4 bytes.
+    let multi = "aaaaéééé🚀🚀🚀🚀"
+    let capped = truncate_job_output(multi, 24)
+    assert capped.len() <= 24
+    assert capped.contains("[truncated]")
+    // Ensure round-trip UTF-8 decoding succeeds without malformed bytes.
+    let decoded = std.text.from_utf8_slice(std.bytes.of_str(capped).view_of()) catch {
+        std.Malformed => { assert false; "" }
+    }
+    assert decoded == capped
+
+    let tiny = truncate_job_output("éééé", 3)
+    assert tiny.len() <= 3
+    let tiny_decoded = std.text.from_utf8_slice(std.bytes.of_str(tiny).view_of()) catch {
+        std.Malformed => { assert false; "" }
+    }
+    assert tiny_decoded == tiny
+}
+
+test "executes jobs tool list status cancel with session scoping and rejects invalid actions" {
+    provide { std.sys.MemFs } {
+        let home = "/m20-jobs-tool"
+        let store = jobs_store_path(home)
+        let jobs: Vec<JobRecord> = []
+        let .Ok((jobs, j1)) = job_create(jobs.view_of(), "shell", "Run tests", "sess-1", 2000) else { assert false }
+        let .Ok((jobs, j2)) = job_create(jobs.view_of(), "shell", "Other session job", "sess-2", 2001) else { assert false }
+        assert jobs_save(store, jobs.view_of()) is .Ok(_)
+
+        let listed = exec_jobs_tool(home, "sess-1", "{\"action\":\"list\"}", 2100)
+        assert !listed.is_error
+        assert listed.content.contains(j1.id)
+        assert !listed.content.contains(j2.id)
+
+        let st = exec_jobs_tool(home, "sess-1", "{\"action\":\"status\",\"id\":\"${j1.id}\"}", 2101)
+        assert !st.is_error
+        assert st.content.contains("queued")
+
+        let other = exec_jobs_tool(home, "sess-1", "{\"action\":\"status\",\"id\":\"${j2.id}\"}", 2102)
+        assert other.is_error
+        assert other.content.contains("not found")
+
+        let bad_act = exec_jobs_tool(home, "sess-1", "{\"action\":\"bogus\"}", 2103)
+        assert bad_act.is_error
+        assert bad_act.content.contains("list, status, cancel")
+
+        let cancelled = exec_jobs_tool(home, "sess-1", "{\"action\":\"cancel\",\"id\":\"${j1.id}\"}", 2200)
+        assert !cancelled.is_error
+        assert cancelled.content.contains("Cancelled job")
+
+        let again = exec_jobs_tool(home, "sess-1", "{\"action\":\"cancel\",\"id\":\"${j1.id}\"}", 2201)
+        assert again.is_error
+        assert again.content.contains("already cancelled")
+    }
+}
+
+test "registers jobs tool risk and authorization flag" {
+    assert classify_tool_risk("jobs") is .Write
+    let empty = empty_native_tool_config()
+    assert check_native_tool_enabled(empty, "jobs") is .Some(_)
+    provide { std.sys.MemFs } {
+        let .Ok(cfg) = resolve_native_tool_config(.Some("jobs"), .None) else { assert false }
+        assert cfg.allow_jobs
+        assert check_native_tool_enabled(cfg, "jobs") is .None
+    }
+}
