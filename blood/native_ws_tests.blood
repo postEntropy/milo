@@ -330,3 +330,98 @@ test "ws_command_result_json includes reply and optional sessionId" {
     let r2 = ws_command_result_json("2 sessions available.", .None)
     assert r2 == "{\"type\":\"command-result\",\"reply\":\"2 sessions available.\"}"
 }
+
+test "replays user text, assistant text, ok and error tool calls, and follow-up prose in one grouped assistant turn" {
+    let messages: Vec<ChatMessage> = [
+        user_message("Check the AppImage path."),
+        assistant_message("I will check the path now.", [
+            ToolCall { id: "call-1", name: "shell_command", raw_args: "{\"command\":\"ls -la app.AppImage\"}" },
+        ]),
+        tool_message([
+            ToolResult { id: "call-1", name: "shell_command", content: "exit 0\n-rwxr-xr-x 1 user user app.AppImage\n", is_error: false },
+        ]),
+        assistant_message("", [
+            ToolCall { id: "call-2", name: "shell_command", raw_args: "{\"command\":\"stat missing\"}" },
+        ]),
+        tool_message([
+            ToolResult { id: "call-2", name: "shell_command", content: "No such file or directory", is_error: true },
+        ]),
+        assistant_message("The AppImage is already at the expected path.", []),
+    ]
+    let wire = ws_wire_messages_list(messages.view_of())
+    assert wire.len() == 2
+    assert wire[0] == "{\"role\":\"user\",\"parts\":[{\"kind\":\"text\",\"text\":\"Check the AppImage path.\"}]}"
+
+    let reply = wire[1]
+    assert reply.starts_with("{\"role\":\"assistant\",\"parts\":[")
+    assert !reply.contains("\"role\":\"tool\"")
+
+    let i_intro = reply.find("\"text\":\"I will check the path now.\"")?
+    let i_call1 = reply.find("\"callId\":\"call-1\"")?
+    let i_call2 = reply.find("\"callId\":\"call-2\"")?
+    let i_final = reply.find("\"text\":\"The AppImage is already at the expected path.\"")?
+    assert i_intro < i_call1
+    assert i_call1 < i_call2
+    assert i_call2 < i_final
+
+    assert reply.contains("\"name\":\"shell_command\",\"text\":\"Run ls -la app.AppImage\",\"callId\":\"call-1\",\"input\":\"{\\\"command\\\":\\\"ls -la app.AppImage\\\"}\",\"state\":\"done\",\"result\":\"exit 0\\n-rwxr-xr-x 1 user user app.AppImage\"")
+    assert reply.contains("\"name\":\"shell_command\",\"text\":\"Run stat missing\",\"callId\":\"call-2\",\"input\":\"{\\\"command\\\":\\\"stat missing\\\"}\",\"state\":\"failed\",\"result\":\"No such file or directory\"")
+}
+
+test "omits tool state for unresolved tool calls and omits blank tool results" {
+    let messages: Vec<ChatMessage> = [
+        assistant_message("", [
+            ToolCall { id: "call-open", name: "computer_screenshot", raw_args: "{}" },
+            ToolCall { id: "call-blank", name: "computer_status", raw_args: "{}" },
+        ]),
+        tool_message([
+            ToolResult { id: "call-blank", name: "computer_status", content: "   \n  ", is_error: false },
+        ]),
+    ]
+    let wire = ws_wire_messages_list(messages.view_of())
+    assert wire.len() == 1
+    assert wire[0].contains("\"name\":\"computer_screenshot\",\"text\":\"Capture the desktop screen\",\"callId\":\"call-open\",\"input\":\"{}\"}")
+    assert wire[0].contains("\"name\":\"computer_status\",\"text\":\"Check desktop capture capabilities\",\"callId\":\"call-blank\",\"input\":\"{}\",\"state\":\"done\"}")
+    assert !wire[0].contains("\"result\":")
+}
+
+test "caps oversized replayed tool results and preserves tool parts across chunked ready frames" {
+    let long_out = ""
+    let i: u64 = 0
+    while (i < 420) {
+        long_out.push("0123456789")
+        i += 1
+    }
+    let formatted = ws_format_tool_result(long_out)
+    assert formatted.ends_with("…")
+    assert formatted.len() < long_out.len()
+
+    let cfg = test_openai_config("http://127.0.0.1:1234/v1", .None)
+    let sess = NativeSession {
+        id: "replay-chunks-1",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [
+            user_message("run check"),
+            assistant_message("Checking now.", [
+                ToolCall { id: "c1", name: "shell_command", raw_args: "{\"command\":\"echo ok\"}" },
+            ]),
+            tool_message([
+                ToolResult { id: "c1", name: "shell_command", content: "exit 0\nok", is_error: false },
+            ]),
+            assistant_message("Done.", []),
+        ],
+        extra_json_fields: Map.new<str, str>(),
+    }
+    let chunks = ws_ready_chunks(sess, cfg, 320)
+    assert chunks.len() > 1
+    let joined = ""
+    for ch in chunks {
+        joined.push(ch)
+    }
+    assert joined.contains("\"callId\":\"c1\"")
+    assert joined.contains("\"state\":\"done\"")
+    assert joined.contains("\"result\":\"exit 0\\nok\"")
+}
