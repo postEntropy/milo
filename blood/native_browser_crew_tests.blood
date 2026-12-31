@@ -920,3 +920,670 @@ test "resolves live refs over loopback CDP WebSocket and rejects invalid fragmen
         std.sys.Net.close_quiet(move listener)
     }
 }
+
+test "parses and encodes Browser Bridge extension protocol messages with strict validation" {
+    let .Ok(.Hello { version, browser, extension_version, auto_attach }) =
+        parse_extension_message("{\"type\":\"hello\",\"version\":1,\"browser\":\"firefox\",\"extensionVersion\":\"1.2.3\",\"autoAttach\":true}")
+        else { assert false }
+    assert version == 1
+    assert browser == "firefox"
+    assert extension_version == "1.2.3"
+    assert auto_attach
+
+    let .Ok(.Lend { tab_id, url, title }) =
+        parse_extension_message("{\"type\":\"lend\",\"tabId\":42,\"url\":\"https://example.com/app\",\"title\":\"Example\"}")
+        else { assert false }
+    assert tab_id == 42
+    assert url == "https://example.com/app"
+    assert title == "Example"
+
+    let .Ok(.TabUpdated { tab_id: u_id, url: u_url, .. }) =
+        parse_extension_message("{\"type\":\"tab_updated\",\"tabId\":42,\"url\":\"https://example.com/next\",\"title\":\"Next\"}")
+        else { assert false }
+    assert u_id == 42
+    assert u_url == "https://example.com/next"
+
+    let .Ok(.Release { tab_id: r_id, reason }) =
+        parse_extension_message("{\"type\":\"release\",\"tabId\":42,\"reason\":\"user_stopped\"}")
+        else { assert false }
+    assert r_id == 42
+    assert reason == "user_stopped"
+
+    let .Ok(.ResponseOk { id: ok_id, result_json }) =
+        parse_extension_message("{\"type\":\"response\",\"id\":\"ext-req-1\",\"ok\":true,\"result\":{\"title\":\"Hi\"}}")
+        else { assert false }
+    assert ok_id == "ext-req-1"
+    assert result_json.contains("\"title\":\"Hi\"")
+
+    let .Ok(.ResponseErr { id: err_id, error }) =
+        parse_extension_message("{\"type\":\"response\",\"id\":\"ext-req-2\",\"ok\":false,\"error\":\"tab closed\"}")
+        else { assert false }
+    assert err_id == "ext-req-2"
+    assert error == "tab closed"
+
+    // Strict rejections: malformed JSON, unknown type, bad browser, bad URL scheme, missing error on ok=false
+    assert parse_extension_message("not json") is .Err(_)
+    assert parse_extension_message("[]") is .Err(_)
+    assert parse_extension_message("{\"type\":\"unknown\"}") is .Err(_)
+    assert parse_extension_message("{\"type\":\"hello\",\"version\":1,\"browser\":\"safari\"}") is .Err(_)
+    assert parse_extension_message("{\"type\":\"lend\",\"tabId\":1,\"url\":\"file:///etc/passwd\",\"title\":\"x\"}") is .Err(_)
+    assert parse_extension_message("{\"type\":\"response\",\"id\":\"r1\",\"ok\":false}") is .Err(_)
+
+    // Server message encoding and validation
+    let .Ok(welcome) = encode_extension_server_message(.Welcome { version: 1, session_active: true }) else { assert false }
+    assert welcome == "{\"type\":\"welcome\",\"version\":1,\"sessionActive\":true}"
+    let .Ok(req) = encode_extension_server_message(.Request { id: "ext-req-1", method: "snapshot", params_json: "{\"tabId\":42}" }) else { assert false }
+    assert req == "{\"type\":\"request\",\"id\":\"ext-req-1\",\"method\":\"snapshot\",\"params\":{\"tabId\":42}}"
+    assert encode_extension_server_message(.Request { id: "ext-req-1", method: "eval_js", params_json: "{}" }) is .Err(_)
+    assert encode_extension_server_message(.Request { id: "", method: "snapshot", params_json: "{}" }) is .Err(_)
+    let .Ok(revoked) = encode_extension_server_message(.Revoked { reason: "stopped" }) else { assert false }
+    assert revoked == "{\"type\":\"revoked\",\"reason\":\"stopped\"}"
+
+    // Extension Origin validation
+    assert is_allowed_extension_origin(.None)
+    assert is_allowed_extension_origin(.Some(""))
+    assert is_allowed_extension_origin(.Some("moz-extension://1234-5678"))
+    assert is_allowed_extension_origin(.Some("chrome-extension://abcdef"))
+    assert !is_allowed_extension_origin(.Some("https://evil.example"))
+    assert !is_allowed_extension_origin(.Some("http://127.0.0.1:8080"))
+    assert !is_allowed_extension_origin(.Some("null"))
+}
+
+test "tracks Browser Bridge status transitions and enforces protocol version" {
+    let session = browser_bridge_session_new(false)
+    let st0 = browser_bridge_session_status(session)
+    assert browser_bridge_state_name(st0.state) == "disconnected"
+    assert st0.mode == "isolated_cdp"
+
+    // Simulated attached fd (not yet welcomed -> still disconnected)
+    session.raw_fd = 99
+    assert browser_bridge_state_name(browser_bridge_session_status(session).state) == "disconnected"
+
+    // Wrong protocol version returns revoked + close 1002 and stays disconnected
+    let (bad_replies, bad_close) = browser_bridge_session_handle_message(
+        mut session,
+        .Hello { version: 99, browser: "firefox", extension_version: "1.0.0", auto_attach: false },
+        1000,
+    )
+    assert bad_replies.len() == 1
+    assert bad_replies[0].contains("\"type\":\"revoked\"")
+    assert bad_close is .Some(1002)
+    assert browser_bridge_state_name(browser_bridge_session_status(session).state) == "disconnected"
+
+    // Valid hello -> connected
+    let (ok_replies, ok_close) = browser_bridge_session_handle_message(
+        mut session,
+        .Hello { version: 1, browser: "chromium", extension_version: "2.1.0", auto_attach: true },
+        2000,
+    )
+    assert ok_replies.len() == 1
+    assert ok_replies[0].contains("\"type\":\"welcome\"")
+    assert ok_close is .None
+    let st_conn = browser_bridge_session_status(session)
+    assert browser_bridge_state_name(st_conn.state) == "connected"
+    assert st_conn.mode == "extension_bridge"
+
+    // Lend -> lent with host only
+    let _ = browser_bridge_session_handle_message(
+        mut session,
+        .Lend { tab_id: 7, url: "https://mail.example.com/inbox?secret=1", title: "Private Inbox" },
+        2100,
+    )
+    let st_lent = browser_bridge_session_status(session)
+    let lent_json = format_browser_bridge_status_json(st_lent)
+    assert browser_bridge_state_name(st_lent.state) == "lent"
+    assert lent_json.contains("\"host\":\"mail.example.com\"")
+    assert !lent_json.contains("secret=1")
+    assert !lent_json.contains("Private Inbox")
+
+    // Queue request and verify matching response resolves it while stale response is ignored
+    let .Ok((req_id, _wire)) = browser_bridge_session_queue_request(mut session, "snapshot", "{\"tabId\":7}") else { assert false }
+    assert session.pending_ids.len() == 1
+    let _ = browser_bridge_session_handle_message(
+        mut session,
+        .ResponseOk { id: "stale-id", result_json: "{\"wrong\":true}" },
+        2150,
+    )
+    assert session.pending_ids.len() == 1
+    let _ = browser_bridge_session_handle_message(
+        mut session,
+        .ResponseOk { id: req_id.clone(), result_json: "{\"ok\":true}" },
+        2200,
+    )
+    assert session.pending_ids.len() == 0
+    assert session.last_response_id == req_id
+    assert session.last_response_ok
+    assert session.last_response_payload == "{\"ok\":true}"
+
+    // Release -> back to connected
+    let _ = browser_bridge_session_handle_message(mut session, .Release { tab_id: 7, reason: "done" }, 2300)
+    assert browser_bridge_state_name(browser_bridge_session_status(session).state) == "connected"
+
+    // Paused overrides live connection status honestly
+    browser_bridge_session_set_paused(mut session, true)
+    assert browser_bridge_state_name(browser_bridge_session_status(session).state) == "paused"
+
+    // Clear state returns disconnected once unpaused
+    browser_bridge_clear_state(mut session)
+    browser_bridge_session_set_paused(mut session, false)
+    assert browser_bridge_state_name(browser_bridge_session_status(session).state) == "disconnected"
+}
+
+test "completes live loopback Browser Bridge WebSocket handshake, hello, request/response, and close" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 4,
+            v6_only: .None,
+        }) catch { _ => { assert false } }
+        let port = std.sys.Net.local_port(listener) catch {
+            _ => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        let ws_url = "ws://127.0.0.1:${port}${BROWSER_EXT_WS_PATH}"
+        let .Ok(parsed) = validate_cdp_ws_url(ws_url) else {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        let cli_fd = match (cdp_connect_ws_socket(parsed, 2000)) {
+            .Ok(fd) => fd
+            .Err(_) => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        let srv_fd = std.sys.Net.accept(listener) catch {
+            _ => {
+                std.sys.Net.close_quiet(move cli_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+        std.sys.Net.set_nonblocking(srv_fd, true) catch {
+            _ => {
+                std.sys.Net.close_quiet(move srv_fd)
+                std.sys.Net.close_quiet(move cli_fd)
+                std.sys.Net.close_quiet(move listener)
+                assert false
+            }
+        }
+
+        // Client sends RFC 6455 upgrade with Firefox extension Origin
+        let key = cdp_ws_client_key(777)
+        let req = "GET ${BROWSER_EXT_WS_PATH} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: moz-extension://test-id\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let _ = native_http_send_all(cli_fd, std.bytes.of_str(req).view_of(), 2000)
+
+        let req_buf = std.bytes.Bytes.new()
+        let _ = std.os.term_poll(raw_fd_of(srv_fd), std.os.POLLIN, 500)
+        let _ = std.sys.Net.recv_upto(srv_fd, mut req_buf, 4096) catch { _ => 0 }
+        let req_text = std.text.from_utf8_lossy(req_buf.view_of())
+        assert req_text.contains(BROWSER_EXT_WS_PATH)
+        assert is_allowed_extension_origin(.Some("moz-extension://test-id"))
+
+        // Server completes 101 handshake and attaches fd to BrowserBridgeSession
+        let _ = ws_send_bytes(srv_fd, std.bytes.of_str(ws_handshake_response(key)).view_of())
+        let cli_hdr = std.bytes.Bytes.new()
+        let _ = std.os.term_poll(raw_fd_of(cli_fd), std.os.POLLIN, 500)
+        let _ = std.sys.Net.recv_upto(cli_fd, mut cli_hdr, 4096) catch { _ => 0 }
+        let cli_hdr_text = std.text.from_utf8_lossy(cli_hdr.view_of())
+        let .Some(h_end) = cdp_find_header_end(cli_hdr.view_of()) else {
+            std.sys.Net.close_quiet(move srv_fd)
+            std.sys.Net.close_quiet(move cli_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert cdp_ws_validate_handshake_response(cli_hdr_text[0..h_end], key) is .Ok(())
+
+        let session = browser_bridge_session_new(false)
+        let srv_raw = std.os.into_raw(move srv_fd)
+        browser_bridge_session_attach_fd(mut session, srv_raw)
+        assert browser_bridge_state_name(browser_bridge_session_status(session).state) == "disconnected"
+
+        // Extension sends hello -> server replies with welcome and transitions to connected
+        let hello = ws_encode_client_text("{\"type\":\"hello\",\"version\":1,\"browser\":\"firefox\",\"extensionVersion\":\"1.0.0\",\"autoAttach\":true}", 1, 2, 3, 4)
+        let _ = ws_send_bytes(cli_fd, hello.view_of())
+        let _ = browser_bridge_service_session(mut session, 5000)
+        assert browser_bridge_state_name(browser_bridge_session_status(session).state) == "connected"
+
+        let welcome_buf = std.bytes.Bytes.new()
+        let _ = std.os.term_poll(raw_fd_of(cli_fd), std.os.POLLIN, 500)
+        let _ = std.sys.Net.recv_upto(cli_fd, mut welcome_buf, 4096) catch { _ => 0 }
+        let .Ok(.Some((w_frame, _))) = ws_decode_server_frame(welcome_buf.view_of()) else {
+            browser_bridge_session_detach(mut session)
+            std.sys.Net.close_quiet(move cli_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert std.text.from_utf8_lossy(w_frame.payload.view_of()).contains("\"type\":\"welcome\"")
+
+        // Server queues request, client responds with ok=true
+        let .Ok((req_id, req_wire)) = browser_bridge_session_queue_request(mut session, "text", "{\"limit\":100}") else {
+            browser_bridge_session_detach(mut session)
+            std.sys.Net.close_quiet(move cli_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        let _ = ws_raw_send_text(session.raw_fd, req_wire)
+        let srv_req_buf = std.bytes.Bytes.new()
+        let _ = std.os.term_poll(raw_fd_of(cli_fd), std.os.POLLIN, 500)
+        let _ = std.sys.Net.recv_upto(cli_fd, mut srv_req_buf, 4096) catch { _ => 0 }
+        let .Ok(.Some((r_frame, _))) = ws_decode_server_frame(srv_req_buf.view_of()) else {
+            browser_bridge_session_detach(mut session)
+            std.sys.Net.close_quiet(move cli_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+        assert std.text.from_utf8_lossy(r_frame.payload.view_of()).contains("\"method\":\"text\"")
+
+        let resp = ws_encode_client_text("{\"type\":\"response\",\"id\":\"${req_id}\",\"ok\":true,\"result\":{\"text\":\"hello\"}}", 5, 6, 7, 8)
+        let _ = ws_send_bytes(cli_fd, resp.view_of())
+        let _ = browser_bridge_service_session(mut session, 5100)
+        assert session.pending_ids.len() == 0
+        assert session.last_response_ok
+        assert session.last_response_payload.contains("\"text\":\"hello\"")
+
+        // Extension sends Close -> server detaches and returns to disconnected
+        let close_f = ws_encode_client_close(1000, "bye", 9, 10, 11, 12)
+        let _ = ws_send_bytes(cli_fd, close_f.view_of())
+        let _ = browser_bridge_service_session(mut session, 5200)
+        assert session.raw_fd < 0
+        assert browser_bridge_state_name(browser_bridge_session_status(session).state) == "disconnected"
+
+        std.sys.Net.close_quiet(move cli_fd)
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+fn bc_test_make_socket_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: 0 }, std.sys.ListenOptions {
+        backlog: 8,
+        reuse_addr: true,
+        reuse_port: false,
+        v6_only: .None,
+    }) catch { _ => { assert false } }
+    let port = std.sys.Net.local_port(listener) catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    let cli_fd = std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port }, .None) catch {
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    let srv_fd = std.sys.Net.accept(listener) catch {
+        _ => {
+            std.sys.Net.close_quiet(move cli_fd)
+            std.sys.Net.close_quiet(move listener)
+            assert false
+        }
+    }
+    std.sys.Net.set_nonblocking(srv_fd, true) catch { _ => {} }
+    std.sys.Net.set_nonblocking(cli_fd, true) catch { _ => {} }
+    std.sys.Net.close_quiet(move listener)
+    (cli_fd, srv_fd)
+}
+
+fn bc_test_encode_client_raw(fin: bool, opcode: u8, payload: [u8], m0: u8, m1: u8, m2: u8, m3: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b0: u64 = if (fin) { 0x80 } else { 0x00 }
+    out.push((b0 | (opcode.to_u64() & 0x0F)).to_u8())
+    let n = payload.len()
+    if (n <= 125) {
+        out.push((0x80 | n).to_u8())
+    } else if (n <= 65535) {
+        out.push(0xFE)
+        out.push(((n >> 8) & 0xFF).to_u8())
+        out.push((n & 0xFF).to_u8())
+    } else {
+        out.push(0xFF)
+        out.push(((n >> 56) & 0xFF).to_u8())
+        out.push(((n >> 48) & 0xFF).to_u8())
+        out.push(((n >> 40) & 0xFF).to_u8())
+        out.push(((n >> 32) & 0xFF).to_u8())
+        out.push(((n >> 24) & 0xFF).to_u8())
+        out.push(((n >> 16) & 0xFF).to_u8())
+        out.push(((n >> 8) & 0xFF).to_u8())
+        out.push((n & 0xFF).to_u8())
+    }
+    out.push(m0)
+    out.push(m1)
+    out.push(m2)
+    out.push(m3)
+    let mask = [m0, m1, m2, m3]
+    let i: u64 = 0
+    while (i < n) {
+        out.push(payload[i] ^ mask[i & 3])
+        i += 1
+    }
+    out
+}
+
+fn bc_test_read_close_code(cli_fd: view std.os.Fd) -> u16 needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    let tries: u64 = 0
+    while (tries < 20) {
+        let _ = std.os.term_poll(raw_fd_of(cli_fd), std.os.POLLIN, 50)
+        let n = std.sys.Net.recv_upto(cli_fd, mut buf, 4096) catch { _ => 0 }
+        if (n > 0) {
+            let view = buf.view_of()
+            let off: u64 = 0
+            while (off < view.len()) {
+                match (ws_decode_server_frame(view[off..view.len()])) {
+                    .Ok(.Some((f, consumed))) => {
+                        if (f.opcode == WS_OP_CLOSE && f.payload.len() >= 2) {
+                            return ((f.payload[0].to_u64() << 8) | f.payload[1].to_u64()).to_u16()
+                        }
+                        off += consumed
+                    }
+                    _ => { break }
+                }
+            }
+        }
+        tries += 1
+    }
+    0
+}
+
+test "browser bridge candidate failing or timing out hello does not displace active session" {
+    provide { std.sys.Host, std.os.Libc } {
+        let session = browser_bridge_session_new(false)
+        let (cli1, srv1) = bc_test_make_socket_pair()
+        let (cli2, srv2) = bc_test_make_socket_pair()
+        let (cli3, srv3) = bc_test_make_socket_pair()
+
+        browser_bridge_session_attach_fd_at(mut session, std.os.into_raw(move srv1), 1000)
+        let hello = ws_encode_client_text("{\"type\":\"hello\",\"version\":1,\"browser\":\"firefox\",\"extensionVersion\":\"1.0.0\"}", 1, 2, 3, 4)
+        let _ = ws_send_bytes(cli1, hello.view_of())
+        let _ = browser_bridge_service_session(mut session, 1100)
+        assert browser_bridge_session_is_available(session)
+        let orig_fd = session.raw_fd
+
+        // Candidate 2 sends invalid non-hello message -> rejected without displacing active session.
+        browser_bridge_session_attach_fd_at(mut session, std.os.into_raw(move srv2), 1200)
+        let bad_msg = ws_encode_client_text("{\"type\":\"lend\",\"tabId\":1,\"url\":\"https://example.com\"}", 5, 6, 7, 8)
+        let _ = ws_send_bytes(cli2, bad_msg.view_of())
+        let _ = browser_bridge_service_session(mut session, 1300)
+        assert session.cand_raw_fd < 0
+        assert session.raw_fd == orig_fd
+        assert browser_bridge_session_is_available(session)
+        assert bc_test_read_close_code(cli2) == 1002
+
+        // Candidate 3 stays silent past hello timeout -> evicted without displacing active session.
+        browser_bridge_session_attach_fd_at(mut session, std.os.into_raw(move srv3), 2000)
+        let _ = browser_bridge_service_session(mut session, 2000 + BROWSER_EXT_HELLO_TIMEOUT_MS + 1)
+        assert session.cand_raw_fd < 0
+        assert session.raw_fd == orig_fd
+        assert browser_bridge_session_is_available(session)
+        assert bc_test_read_close_code(cli3) == 1008
+
+        browser_bridge_session_detach(mut session)
+        std.sys.Net.close_quiet(move cli1)
+        std.sys.Net.close_quiet(move cli2)
+        std.sys.Net.close_quiet(move cli3)
+    }
+}
+
+test "browser bridge reassembles fragmented messages and rejects invalid UTF-8 with 1007" {
+    provide { std.sys.Host, std.os.Libc } {
+        let session = browser_bridge_session_new(false)
+        let (cli1, srv1) = bc_test_make_socket_pair()
+        browser_bridge_session_attach_fd_at(mut session, std.os.into_raw(move srv1), 1000)
+
+        // Split hello message across 2 frames: TEXT(fin=false) + CONT(fin=true)
+        let part1 = std.bytes.of_str("{\"type\":\"hello\",\"version\":1,")
+        let part2 = std.bytes.of_str("\"browser\":\"chromium\",\"extensionVersion\":\"2.0\"}")
+        let f1 = bc_test_encode_client_raw(false, WS_OP_TEXT, part1.view_of(), 1, 2, 3, 4)
+        let f2 = bc_test_encode_client_raw(true, WS_OP_CONT, part2.view_of(), 5, 6, 7, 8)
+        let _ = ws_send_bytes(cli1, f1.view_of())
+        let _ = browser_bridge_service_session(mut session, 1100)
+        assert !browser_bridge_session_is_available(session)
+        let _ = ws_send_bytes(cli1, f2.view_of())
+        let _ = browser_bridge_service_session(mut session, 1200)
+        assert browser_bridge_session_is_available(session)
+        assert session.browser == "chromium"
+
+        // Send invalid UTF-8 sequence in a TEXT frame -> close with 1007
+        let bad_utf8: Vec<u8> = [0xFF, 0xFE, 0xFD]
+        let f_bad = bc_test_encode_client_raw(true, WS_OP_TEXT, bad_utf8.view_of(), 9, 10, 11, 12)
+        let _ = ws_send_bytes(cli1, f_bad.view_of())
+        let _ = browser_bridge_service_session(mut session, 1300)
+        assert session.raw_fd < 0
+        assert bc_test_read_close_code(cli1) == 1007
+
+        browser_bridge_session_detach(mut session)
+        std.sys.Net.close_quiet(move cli1)
+    }
+}
+
+test "browser bridge parses exact-limit 8 MiB buffered text frame before rejecting with 1009" {
+    provide { std.sys.Host, std.os.Libc } {
+        let session = browser_bridge_session_new(false)
+        let (cli1, srv1) = bc_test_make_socket_pair()
+        browser_bridge_session_attach_fd_at(mut session, std.os.into_raw(move srv1), 1000)
+
+        let hello = ws_encode_client_text("{\"type\":\"hello\",\"version\":1,\"browser\":\"firefox\"}", 1, 2, 3, 4)
+        let _ = ws_send_bytes(cli1, hello.view_of())
+        let _ = browser_bridge_service_session(mut session, 1100)
+        assert browser_bridge_session_is_available(session)
+
+        // Pre-fill rx_buf with a valid masked TEXT frame of exactly BROWSER_EXT_MAX_PAYLOAD_BYTES
+        // (14-byte header + 8 MiB JSON payload == max_buf), plus a valid trailing ping frame.
+        let prefix = std.bytes.of_str("{\"type\":\"response\",\"id\":\"other\",\"ok\":true,\"result\":\"")
+        let suffix = std.bytes.of_str("\"}")
+        let payload = std.bytes.Bytes.with_capacity(BROWSER_EXT_MAX_PAYLOAD_BYTES)
+        let pi: u64 = 0
+        while (pi < prefix.len()) {
+            payload.push_byte(prefix.byte(pi))
+            pi += 1
+        }
+        let filler_len = BROWSER_EXT_MAX_PAYLOAD_BYTES - prefix.len() - suffix.len()
+        let i: u64 = 0
+        while (i < filler_len) {
+            payload.push_byte('a')
+            i += 1
+        }
+        let si: u64 = 0
+        while (si < suffix.len()) {
+            payload.push_byte(suffix.byte(si))
+            si += 1
+        }
+        let exact_frame = bc_test_encode_client_raw(true, WS_OP_TEXT, payload.view_of(), 0, 0, 0, 0)
+        assert exact_frame.len() == BROWSER_EXT_MAX_PAYLOAD_BYTES + 14
+        let trailing_ping = bc_test_encode_client_raw(true, WS_OP_PING, std.bytes.of_str("ok").view_of(), 1, 2, 3, 4)
+        let ti: u64 = 0
+        while (ti < trailing_ping.len()) {
+            exact_frame.push(trailing_ping[ti])
+            ti += 1
+        }
+        session.rx_buf = exact_frame
+
+        // Exact-limit text frame must be decoded and drained (along with trailing ping), NOT closed with 1009.
+        let _ = browser_bridge_service_session(mut session, 1200)
+        assert session.raw_fd >= 0
+        assert session.rx_buf.len() == 0
+
+        browser_bridge_session_detach(mut session)
+        std.sys.Net.close_quiet(move cli1)
+    }
+}
+
+test "browser bridge rejects oversized frames with 1009 and invalid control frames or RSV bits" {
+    // Non-zero RSV1 bit rejected
+    let rsv_frame: Vec<u8> = [0xC1, 0x80, 0, 0, 0, 0]
+    assert ws_decode_client_frame_max(rsv_frame.view_of(), BROWSER_EXT_MAX_PAYLOAD_BYTES) is .Err(_)
+
+    // Fragmented control frame (PING with fin=false) rejected
+    let frag_ping: Vec<u8> = [0x09, 0x80, 0, 0, 0, 0]
+    assert ws_decode_client_frame_max(frag_ping.view_of(), BROWSER_EXT_MAX_PAYLOAD_BYTES) is .Err(_)
+
+    // Control frame payload > 125 bytes (126-byte PONG) rejected
+    let big_pong = bc_test_encode_client_raw(true, WS_OP_PONG, std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").view_of(), 0, 0, 0, 0)
+    assert ws_decode_client_frame_max(big_pong.view_of(), BROWSER_EXT_MAX_PAYLOAD_BYTES) is .Err(_)
+
+    // Oversized data frame header (> 8 MiB) closes with 1009, not 1002
+    provide { std.sys.Host, std.os.Libc } {
+        let session = browser_bridge_session_new(false)
+        let (cli1, srv1) = bc_test_make_socket_pair()
+        browser_bridge_session_attach_fd_at(mut session, std.os.into_raw(move srv1), 1000)
+        let hello = ws_encode_client_text("{\"type\":\"hello\",\"version\":1,\"browser\":\"firefox\"}", 1, 2, 3, 4)
+        let _ = ws_send_bytes(cli1, hello.view_of())
+        let _ = browser_bridge_service_session(mut session, 1100)
+        assert browser_bridge_session_is_available(session)
+
+        let over = BROWSER_EXT_MAX_PAYLOAD_BYTES + 1
+        let over_hdr: Vec<u8> = [
+            0x81,
+            0xFF,
+            ((over >> 56) & 0xFF).to_u8(),
+            ((over >> 48) & 0xFF).to_u8(),
+            ((over >> 40) & 0xFF).to_u8(),
+            ((over >> 32) & 0xFF).to_u8(),
+            ((over >> 24) & 0xFF).to_u8(),
+            ((over >> 16) & 0xFF).to_u8(),
+            ((over >> 8) & 0xFF).to_u8(),
+            (over & 0xFF).to_u8(),
+            0, 0, 0, 0,
+        ]
+        let _ = ws_send_bytes(cli1, over_hdr.view_of())
+        let _ = browser_bridge_service_session(mut session, 1200)
+        assert session.raw_fd < 0
+        assert bc_test_read_close_code(cli1) == 1009
+
+        browser_bridge_session_detach(mut session)
+        std.sys.Net.close_quiet(move cli1)
+    }
+}
+
+test "browser bridge preserves in-flight RPC across first lend and uses ActRequest contract" {
+    provide { std.sys.Host, std.os.Libc } {
+        let session = browser_bridge_session_new(false)
+        let (cli1, srv1) = bc_test_make_socket_pair()
+        browser_bridge_session_attach_fd_at(mut session, std.os.into_raw(move srv1), 1000)
+        let hello = ws_encode_client_text("{\"type\":\"hello\",\"version\":1,\"browser\":\"firefox\"}", 1, 2, 3, 4)
+        let _ = ws_send_bytes(cli1, hello.view_of())
+        let _ = browser_bridge_service_session(mut session, 1100)
+
+        // First request -> lend -> response sequence must preserve pending_ids.
+        let .Ok((req_id, _wire)) = browser_bridge_session_queue_request(mut session, "navigate", "{\"url\":\"https://example.com\",\"wait\":\"load\"}") else { assert false }
+        assert session.pending_ids.len() == 1
+        let lend_msg = ws_encode_client_text("{\"type\":\"lend\",\"tabId\":42,\"url\":\"https://example.com\",\"title\":\"Example\"}", 1, 2, 3, 4)
+        let _ = ws_send_bytes(cli1, lend_msg.view_of())
+        let _ = browser_bridge_service_session(mut session, 1200)
+        assert session.lease_tab_id is .Some(42)
+        assert session.pending_ids.len() == 1
+
+        let resp_msg = ws_encode_client_text("{\"type\":\"response\",\"id\":\"${req_id}\",\"ok\":true,\"result\":{\"url\":\"https://example.com\",\"nonce\":\"n-123\"}}", 5, 6, 7, 8)
+        let _ = ws_send_bytes(cli1, resp_msg.view_of())
+        let _ = browser_bridge_service_session(mut session, 1300)
+        assert session.pending_ids.len() == 0
+        assert session.last_response_id == req_id
+        assert session.last_response_ok
+
+        // Replacing an existing lent tab with a DIFFERENT tabId clears in-flight RPCs.
+        let .Ok((_req2, _w2)) = browser_bridge_session_queue_request(mut session, "snapshot", "{}") else { assert false }
+        assert session.pending_ids.len() == 1
+        let lend2 = ws_encode_client_text("{\"type\":\"lend\",\"tabId\":99,\"url\":\"https://other.example\",\"title\":\"Other\"}", 2, 3, 4, 5)
+        let _ = ws_send_bytes(cli1, lend2.view_of())
+        let _ = browser_bridge_service_session(mut session, 1400)
+        assert session.lease_tab_id is .Some(99)
+        assert session.pending_ids.len() == 0
+
+        // Unsupported actions fail closed with clear errors.
+        match (browser_bridge_dispatch_tool(mut session, "browser_act", "{\"action\":\"upload\",\"ref\":\"r1\",\"value\":\"/tmp/a\"}", 200)) {
+            .Some(.Err(msg)) => { assert msg.contains("not supported") }
+            _ => { assert false }
+        }
+        match (browser_bridge_dispatch_tool(mut session, "browser_act", "{\"action\":\"close\",\"target_id\":\"99\"}", 200)) {
+            .Some(.Err(msg)) => { assert msg.contains("not supported") }
+            _ => { assert false }
+        }
+
+        // Valid r1 ref + type sends params.request with action/ref/text and tabId/nonce.
+        session.last_nonce = "snap-nonce-7"
+        let _ = browser_bridge_dispatch_tool(mut session, "browser_act", "{\"action\":\"type\",\"ref\":\"r1\",\"value\":\"hello\"}", 40)
+        let sent_buf = std.bytes.Bytes.new()
+        let _ = std.os.term_poll(raw_fd_of(cli1), std.os.POLLIN, 200)
+        let _ = std.sys.Net.recv_upto(cli1, mut sent_buf, 4096) catch { _ => 0 }
+        let sview = sent_buf.view_of()
+        let off: u64 = 0
+        let act_json = ""
+        while (off < sview.len()) {
+            match (ws_decode_server_frame(sview[off..sview.len()])) {
+                .Ok(.Some((f, consumed))) => {
+                    let txt = std.text.from_utf8_lossy(f.payload.view_of())
+                    if (txt.contains("\"method\":\"act\"")) {
+                        act_json = txt
+                        break
+                    }
+                    off += consumed
+                }
+                _ => { break }
+            }
+        }
+        assert act_json.contains("\"method\":\"act\"")
+        assert act_json.contains("\"tabId\":99")
+        assert act_json.contains("\"nonce\":\"snap-nonce-7\"")
+        assert act_json.contains("\"request\":{\"action\":\"type\",\"ref\":\"r1\",\"text\":\"hello\"}")
+
+        browser_bridge_session_detach(mut session)
+        std.sys.Net.close_quiet(move cli1)
+    }
+}
+
+test "browser bridge dispatches tool requests with correlation, timeout, and paused gating" {
+    provide { std.sys.Host, std.os.Libc } {
+        let session = browser_bridge_session_new(false)
+        assert !should_route_browser_to_bridge(session, true)
+
+        let (cli1, srv1) = bc_test_make_socket_pair()
+        browser_bridge_session_attach_fd_at(mut session, std.os.into_raw(move srv1), 1000)
+        let hello = ws_encode_client_text("{\"type\":\"hello\",\"version\":1,\"browser\":\"firefox\"}", 1, 2, 3, 4)
+        let _ = ws_send_bytes(cli1, hello.view_of())
+        let _ = browser_bridge_service_session(mut session, 1100)
+
+        // Private interactive routes to bridge; non-private (routine/subagent/shared/plan) falls back.
+        assert should_route_browser_to_bridge(session, true)
+        assert !should_route_browser_to_bridge(session, false)
+
+        // Paused falls back to isolated CDP.
+        browser_bridge_session_set_paused(mut session, true)
+        assert !should_route_browser_to_bridge(session, true)
+        browser_bridge_session_set_paused(mut session, false)
+        assert should_route_browser_to_bridge(session, true)
+
+        // Dispatch browser_snapshot: queue, send, answer with a mismatched ID first, then the right ID.
+        let .Ok((req_id, wire)) = browser_bridge_session_queue_request(mut session, "snapshot", "{}") else { assert false }
+        let _ = ws_raw_send_text(session.raw_fd, wire)
+        let wrong_resp = ws_encode_client_text("{\"type\":\"response\",\"id\":\"wrong-id\",\"ok\":true,\"result\":{\"wrong\":true}}", 1, 2, 3, 4)
+        let _ = ws_send_bytes(cli1, wrong_resp.view_of())
+        let _ = browser_bridge_service_session(mut session, 1200)
+        assert session.pending_ids.len() == 1
+        assert session.last_response_id != req_id
+
+        let right_resp = ws_encode_client_text("{\"type\":\"response\",\"id\":\"${req_id}\",\"ok\":true,\"result\":{\"url\":\"https://example.com\"}}", 5, 6, 7, 8)
+        let _ = ws_send_bytes(cli1, right_resp.view_of())
+        let _ = browser_bridge_service_session(mut session, 1300)
+        assert session.pending_ids.len() == 0
+        assert session.last_response_id == req_id
+        assert session.last_response_ok
+        assert session.last_response_payload.contains("example.com")
+
+        // RPC timeout fails closed with a clear error when extension does not reply.
+        let timeout_res = browser_bridge_dispatch_tool(mut session, "browser_snapshot", "{}", 60)
+        match (timeout_res) {
+            .Some(.Err(msg)) => { assert msg.contains("timed out") }
+            _ => { assert false }
+        }
+        assert session.pending_ids.len() == 0
+
+        browser_bridge_session_detach(mut session)
+        std.sys.Net.close_quiet(move cli1)
+    }
+}

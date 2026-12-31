@@ -399,20 +399,27 @@ pub fn ws_decode_server_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
     .Ok(.Some((WsFrame { fin, opcode, payload }, total_len)))
 }
 
-/// Decodes a single client -> server RFC 6455 frame from `rx`.
+/// Decodes a single client -> server RFC 6455 frame from `rx` with a caller-specified payload bound.
 /// Enforces masking bit per RFC 6455 §5.1. Returns `.Ok(.None)` when more bytes are needed.
-pub fn ws_decode_client_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
+pub fn ws_decode_client_frame_max(rx: [u8], max_payload_bytes: u64) -> Result<Option<(WsFrame, u64)>, str> {
     let avail = rx.len()
     if (avail < 2) {
         return .Ok(.None)
     }
     let b0 = rx[0].to_u64()
     let b1 = rx[1].to_u64()
+    if ((b0 & 0x70) != 0) {
+        return .Err("WebSocket reserved bits must be zero.")
+    }
     let fin = (b0 & 0x80) != 0
     let opcode = (b0 & 0x0F).to_u8()
     let masked = (b1 & 0x80) != 0
     if (!masked) {
         return .Err("Client WebSocket frame must be masked.")
+    }
+    let is_control = opcode >= 0x8
+    if (is_control && !fin) {
+        return .Err("WebSocket control frame must not be fragmented.")
     }
     let len7 = b1 & 0x7F
     ws_validate_frame_header(b0, fin, opcode, len7)?
@@ -441,7 +448,7 @@ pub fn ws_decode_client_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
             | rx[9].to_u64()
         header_len = 10
     }
-    if (payload_len > WS_MAX_FRAME_BYTES) {
+    if (payload_len > max_payload_bytes) {
         return .Err("WebSocket frame exceeds maximum size.")
     }
     let mask_off = header_len
@@ -463,6 +470,12 @@ pub fn ws_decode_client_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
         i += 1
     }
     .Ok(.Some((WsFrame { fin, opcode, payload }, total_len)))
+}
+
+/// Decodes a single client -> server RFC 6455 frame from `rx`.
+/// Enforces masking bit per RFC 6455 §5.1. Returns `.Ok(.None)` when more bytes are needed.
+pub fn ws_decode_client_frame(rx: [u8]) -> Result<Option<(WsFrame, u64)>, str> {
+    ws_decode_client_frame_max(rx, WS_MAX_FRAME_BYTES)
 }
 
 pub fn ws_drop_prefix(mut buf: Vec<u8>, count: u64) {
@@ -1402,6 +1415,32 @@ pub fn ws_prepare_uploads(milo_home: str, prompt: str, upload_ids: [str]) -> Res
     .Ok(WsPreparedUploads { prompt: turn_prompt, images, ids })
 }
 
+fn session_is_private_interactive(session: NativeSession) -> bool {
+    if (session.id.is_empty()) {
+        return false
+    }
+    let shared_raw = (session.extra_json_fields.get("shared") ?? "").trim()
+    if (shared_raw == "true") {
+        return false
+    }
+    let is_shared_raw = (session.extra_json_fields.get("isShared") ?? "").trim()
+    if (is_shared_raw == "true") {
+        return false
+    }
+    let mode_raw = (session.extra_json_fields.get("mode") ?? "").trim()
+    if (mode_raw == "plan" || mode_raw == "\"plan\"") {
+        return false
+    }
+    let origin_raw = (session.extra_json_fields.get("origin") ?? "").trim()
+    if (origin_raw == "routine" || origin_raw == "\"routine\""
+        || origin_raw == "subagent" || origin_raw == "\"subagent\""
+        || origin_raw == "telegram" || origin_raw == "\"telegram\""
+        || origin_raw == "discord" || origin_raw == "\"discord\"") {
+        return false
+    }
+    true
+}
+
 fn ws_run_agent_turn(
     config: NativeConfig,
     move session: NativeSession,
@@ -1412,6 +1451,7 @@ fn ws_run_agent_turn(
     mem_path: str,
     move mcp_reg: McpRegistry,
     mut perm_store: PermissionStore,
+    mut bridge_session: BrowserBridgeSession,
     fd: view std.os.Fd,
     mut rx_buf: Vec<u8>,
     mut siblings: Vec<WsClient>,
@@ -1742,6 +1782,23 @@ fn ws_run_agent_turn(
             if (allowed) {
                 let (tool_res, lim) = if (is_memory_tool_name(call.name)) {
                     execute_memory_and_save(live_config, mut mem_store, mem_path, call.name, call.raw_args, mut budget)
+                } else if (is_browser_bridge_tool_name(call.name) && should_route_browser_to_bridge(bridge_session, session_is_private_interactive(session))) {
+                    match (check_native_tool_enabled(live_config.tools, call.name)) {
+                        .Some(disabled_msg) => (ToolExecutionResult { content: disabled_msg, is_error: true }, false)
+                        .None => {
+                            if (budget.total_tool_calls >= budget.max_tool_calls) {
+                                (ToolExecutionResult { content: "Tool call limit (${budget.max_tool_calls}) reached for this turn.", is_error: true }, true)
+                            } else {
+                                budget.total_tool_calls += 1
+                                let bridged = match (browser_bridge_dispatch_tool(mut bridge_session, call.name, call.raw_args, BROWSER_EXT_RPC_TIMEOUT_MS)) {
+                                    .Some(.Ok(payload)) => ToolExecutionResult { content: payload, is_error: false }
+                                    .Some(.Err(err)) => ToolExecutionResult { content: err, is_error: true }
+                                    .None => ToolExecutionResult { content: "Browser Bridge does not support tool \"${call.name}\".", is_error: true }
+                                }
+                                (bridged, false)
+                            }
+                        }
+                    }
                 } else {
                     match (find_mcp_tool(mcp_reg.tools.view_of(), call.name)) {
                         .Some(mcp_entry) => execute_mcp_tool_call(mut mcp_reg, mcp_entry, call.raw_args, mut budget)
@@ -2035,6 +2092,7 @@ fn ws_dispatch_client_text(
     mem_path: str,
     move mcp_reg: McpRegistry,
     mut session_perms: Map<str, PermissionStore>,
+    mut bridge_session: BrowserBridgeSession,
     mut client: WsClient,
     text: str,
     mut siblings: Vec<WsClient>,
@@ -2206,6 +2264,7 @@ fn ws_dispatch_client_text(
                 mem_path,
                 move reg,
                 mut perm_store,
+                mut bridge_session,
                 client_fd,
                 mut client.rx_buf,
                 mut siblings,
@@ -2243,6 +2302,7 @@ pub fn ws_service_all_clients(
     move mcp_reg: McpRegistry,
     mut session_perms: Map<str, PermissionStore>,
     move ws_clients: Vec<WsClient>,
+    mut bridge_session: BrowserBridgeSession,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
 ) -> (NativeHttpPool, McpRegistry, Vec<WsClient>, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
@@ -2299,6 +2359,7 @@ pub fn ws_service_all_clients(
                             mem_path,
                             move reg,
                             mut session_perms,
+                            mut bridge_session,
                             mut client,
                             text,
                             mut siblings,
