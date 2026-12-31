@@ -717,3 +717,21 @@ pub fn compact_messages_with_summary(
         fallback_reason,
     }
 }
+
+pub fn is_compaction_timeout_message(msg: str) -> bool {
+    let i: u64 = 0
+    while (i < msg.len()) {
+        if (starts_with_ascii_ci_at(msg, i, "timed out") || starts_with_ascii_ci_at(msg, i, "timeout")) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn should_retry_compaction_summary(result: ModelSummaryResult) -> bool {
+    match (result) {
+        .Failed(_) => true
+        .Ready(_) | .Unavailable | .TimedOut => false
+    }
+}

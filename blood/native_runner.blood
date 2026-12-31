@@ -708,14 +708,303 @@ fn effective_system_prompt(
     }
 }
 
-fn maybe_compact_history(mut history: Vec<ChatMessage>, system_prompt: Option<str>) {
-    let cfg = default_compaction_config()
-    if (needs_compaction(history.view_of(), system_prompt, cfg)) {
-        let outcome = compact_messages(history.view_of(), cfg)
-        if (outcome.compacted) {
-            history = outcome.messages
+fn build_compaction_request_config(
+    base_config: NativeConfig,
+    system_prompt: str,
+    max_tokens: u64,
+    reasoning_effort: Option<str>,
+) -> NativeConfig {
+    let cfg = base_config.clone()
+    cfg.system_prompt = .Some(system_prompt.clone())
+    cfg.max_tokens = .Some(max_tokens)
+    cfg.reasoning_effort = reasoning_effort.clone()
+    cfg
+}
+
+pub fn classify_compaction_round(round: RoundOutcome) -> ModelSummaryResult {
+    if (round.status is .Failed) {
+        if (is_compaction_timeout_message(round.error_message)) {
+            return .TimedOut
+        }
+        return .Failed(round.error_message.clone())
+    }
+    if (round.status is .Cancelled) {
+        return .TimedOut
+    }
+    if (round.status is .Incomplete) {
+        return .Failed("summary call hit max_tokens before completing (${round.finish_reason})")
+    }
+    if (round.reply_text.trim().is_empty()) {
+        return .Failed("summary call returned empty text")
+    }
+    .Ready(round.reply_text.clone())
+}
+
+priv fn run_compaction_attempt_native_http(
+    config: NativeConfig,
+    url: ParsedHttpUrl,
+    body: str,
+    move pool: NativeHttpPool,
+    timeout_ms: u64,
+) -> (RoundOutcome, NativeHttpPool) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let stream = match (native_http_open_stream(
+        move pool,
+        url,
+        config,
+        body,
+        timeout_ms,
+        timeout_ms,
+        timeout_ms,
+        true,
+    )) {
+        .Opened { stream } => stream
+        .Failed { pool: next_pool, message } => {
+            return (failed_round_outcome(message, false), next_pool)
         }
     }
+
+    let decoder = new_body_http_sse_decoder()
+    let pstate = new_provider_stream_state()
+    let reply_buf = ""
+    let tool_calls: Vec<ToolCall> = []
+
+    loop {
+        match (native_http_stream_poll_body(mut stream, 50)) {
+            .Err(msg) => {
+                let next_pool = native_http_stream_abort(move stream)
+                return (failed_round_outcome(msg, false), next_pool)
+            }
+            .Ok(.Timeout) => {
+                continue
+            }
+            .Ok(.Eof) => {
+                let status_code = stream.decoder.status_code
+                let next_pool = native_http_stream_finish(move stream)
+                if (status_code < 200 || status_code >= 300) {
+                    let body_text = std.text.from_utf8_lossy(decoder.error_body.view_of())
+                    return (
+                        failed_round_outcome(extract_http_error_message(status_code, body_text), false),
+                        next_pool,
+                    )
+                }
+                let tail_msgs = finish_http_sse(mut decoder)
+                if (decoder.failed) {
+                    return (failed_round_outcome(decoder.error_message, false), next_pool)
+                }
+                for sm in tail_msgs {
+                    let events = decode_provider_sse(config.provider, sm, mut pstate)
+                    apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
+                    if (pstate.failed) {
+                        return (failed_round_outcome(pstate.error_message, false), next_pool)
+                    }
+                }
+                let outcome = finalize_native_http_outcome(status_code, decoder, mut pstate, reply_buf, mut tool_calls, false)
+                return (outcome, next_pool)
+            }
+            .Ok(.Data { bytes }) => {
+                let status_code = stream.decoder.status_code
+                if (status_code < 200 || status_code >= 300) {
+                    if (decoder.error_body.len() < 16384) {
+                        decoder.error_body.push_bytes(bytes.view_of())
+                    }
+                    continue
+                }
+                let sse_msgs = feed_http_sse(mut decoder, bytes.view_of())
+                if (decoder.failed) {
+                    let next_pool = native_http_stream_abort(move stream)
+                    return (failed_round_outcome(decoder.error_message, false), next_pool)
+                }
+                for sm in sse_msgs {
+                    let events = decode_provider_sse(config.provider, sm, mut pstate)
+                    apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
+                    if (pstate.failed) {
+                        let next_pool = native_http_stream_abort(move stream)
+                        return (failed_round_outcome(pstate.error_message, false), next_pool)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_compaction_attempt_curl(
+    config: NativeConfig,
+    body: str,
+    timeout_ms: u64,
+) -> RoundOutcome needs { std.sys.Process, std.sys.Clock } {
+    let child = match (spawn_curl(config, body)) {
+        .Ok(c) => c
+        .Err(msg) => { return failed_round_outcome(msg, false) }
+    }
+
+    let decoder = new_http_sse_decoder()
+    let pstate = new_provider_stream_state()
+    let reply_buf = ""
+    let tool_calls: Vec<ToolCall> = []
+    let err_buf = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    let deadline_ns: u64 = std.sys.Clock.now() + timeout_ms * 1000000
+
+    loop {
+        let now_ns = std.sys.Clock.now()
+        if (timeout_ms > 0 && now_ns >= deadline_ns) {
+            child.abort()
+            return failed_round_outcome("HTTP request timed out.", false)
+        }
+        buf.clear()
+        let wait_ns: u64 = if (timeout_ms > 0) {
+            deadline_ns - now_ns
+        } else {
+            COMPACTION_DEFAULT_TIMEOUT_MS * 1000000
+        }
+        let n = child.read_stdout_within(mut buf, wait_ns) catch {
+            err => {
+                child.abort()
+                return failed_round_outcome(format_curl_io_error(err), false)
+            }
+        }
+        if (n == 0) {
+            break
+        }
+        let view = buf.view_of()
+        let sse_msgs = feed_http_sse(mut decoder, view[0..n])
+        if (decoder.failed) {
+            child.abort()
+            return failed_round_outcome(decoder.error_message, false)
+        }
+        for sm in sse_msgs {
+            let events = decode_provider_sse(config.provider, sm, mut pstate)
+            apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
+            if (pstate.failed) {
+                child.abort()
+                return failed_round_outcome(pstate.error_message, false)
+            }
+        }
+    }
+
+    drain_stderr_now(mut child, mut err_buf)
+    let exit_status = child.close_exit() catch {
+        err => { return failed_round_outcome(format_curl_io_error(err), false) }
+    }
+    if (decoder.failed) {
+        return failed_round_outcome(decoder.error_message, false)
+    }
+    if (decoder.headers_done && (decoder.status_code < 200 || decoder.status_code >= 300)) {
+        let body_text = std.text.from_utf8_lossy(decoder.error_body.view_of())
+        return failed_round_outcome(extract_http_error_message(decoder.status_code, body_text), false)
+    }
+    let tail_msgs = finish_http_sse(mut decoder)
+    if (decoder.failed) {
+        return failed_round_outcome(decoder.error_message, false)
+    }
+    for sm in tail_msgs {
+        let events = decode_provider_sse(config.provider, sm, mut pstate)
+        apply_headless_provider_events(events.view_of(), mut reply_buf, mut tool_calls)
+        if (pstate.failed) {
+            return failed_round_outcome(pstate.error_message, false)
+        }
+    }
+    finalize_round_transport(decoder, exit_status, err_buf, mut pstate, reply_buf, mut tool_calls, false)
+}
+
+priv fn run_compaction_model_attempt(
+    config: NativeConfig,
+    prompt: CompactionPrompt,
+    max_tokens: u64,
+    reasoning_effort: Option<str>,
+    move pool: NativeHttpPool,
+    timeout_ms: u64,
+) -> (ModelSummaryResult, NativeHttpPool) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let req_cfg = build_compaction_request_config(config, prompt.system, max_tokens, reasoning_effort)
+    let user_msgs: Vec<ChatMessage> = [user_message(prompt.user_prompt)]
+    let req_messages = with_system_prompt(req_cfg.system_prompt, user_msgs.view_of())
+    let no_tools: Vec<NativeToolSpec> = []
+    let body = build_request_body_with_tools(req_cfg, req_messages.view_of(), no_tools.view_of())
+    let endpoint = provider_endpoint(req_cfg)
+    let (round, next_pool) = match (parse_http_url(endpoint)) {
+        .Ok(url) if native_http_supports_scheme(url.is_https) => {
+            run_compaction_attempt_native_http(req_cfg, url, body, move pool, timeout_ms)
+        }
+        _ => {
+            if (endpoint.trim().is_empty()) {
+                return (.Unavailable, pool)
+            }
+            (run_compaction_attempt_curl(req_cfg, body, timeout_ms), pool)
+        }
+    }
+    (classify_compaction_round(round), next_pool)
+}
+
+// Requests a compaction summary from the configured provider, matching Node's
+// `summarize()` flow: low reasoning effort with COMPACTION_SUMMARY_MAX_TOKENS
+// first, and one retry without effort hint using COMPACTION_SUMMARY_RETRY_MAX_TOKENS
+// on non-timeout failures (such as empty or truncated output).
+pub fn request_compaction_summary(
+    config: NativeConfig,
+    prompt: CompactionPrompt,
+    move pool: NativeHttpPool,
+    timeout_ms: u64,
+) -> (ModelSummaryResult, NativeHttpPool) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if (config.base_url.trim().is_empty() || config.model.trim().is_empty()) {
+        return (.Unavailable, pool)
+    }
+    let (first, pool_after_first) = run_compaction_model_attempt(
+        config,
+        prompt,
+        COMPACTION_SUMMARY_MAX_TOKENS,
+        .Some("low"),
+        move pool,
+        timeout_ms,
+    )
+    if (!should_retry_compaction_summary(first)) {
+        return (first, pool_after_first)
+    }
+    run_compaction_model_attempt(
+        config,
+        prompt,
+        COMPACTION_SUMMARY_RETRY_MAX_TOKENS,
+        .None,
+        move pool_after_first,
+        timeout_ms,
+    )
+}
+
+pub fn compact_history_with_llm(
+    config: NativeConfig,
+    messages: [ChatMessage],
+    cfg: CompactionConfig,
+    move pool: NativeHttpPool,
+    timeout_ms: u64,
+) -> (LlmCompactionOutcome, NativeHttpPool) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let (summary_result, next_pool) = match (build_compaction_prompt(messages, cfg, .None)) {
+        .Some(prompt) => request_compaction_summary(config, prompt, move pool, timeout_ms)
+        .None => (ModelSummaryResult.Unavailable, pool)
+    }
+    let llm_outcome = compact_messages_with_summary(messages, cfg, summary_result)
+    (llm_outcome, next_pool)
+}
+
+fn maybe_compact_history(
+    config: NativeConfig,
+    mut history: Vec<ChatMessage>,
+    system_prompt: Option<str>,
+    move pool: NativeHttpPool,
+) -> NativeHttpPool needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let cfg = default_compaction_config()
+    if (!needs_compaction(history.view_of(), system_prompt, cfg)) {
+        return pool
+    }
+    let (llm_outcome, next_pool) = compact_history_with_llm(
+        config,
+        history.view_of(),
+        cfg,
+        move pool,
+        COMPACTION_DEFAULT_TIMEOUT_MS,
+    )
+    if (llm_outcome.outcome.compacted) {
+        history = llm_outcome.outcome.messages
+    }
+    next_pool
 }
 
 fn execute_memory_and_save(
@@ -1251,7 +1540,7 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
     defer native_http_pool_close(move http_pool)
 
     loop {
-        maybe_compact_history(mut history, turn_system_prompt)
+        http_pool = maybe_compact_history(config, mut history, turn_system_prompt, move http_pool)
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
         let (round, next_pool) = run_oneshot_round(config, req_messages.view_of(), tool_specs.view_of(), pending_images.view_of(), move http_pool, opts.json, mut wrote_any_text)
         pending_images = []
@@ -1828,7 +2117,7 @@ pub fn run_native_turn(
     defer native_http_pool_close(move http_pool)
 
     loop {
-        maybe_compact_history(mut history, turn_system_prompt)
+        http_pool = maybe_compact_history(live_config, mut history, turn_system_prompt, move http_pool)
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
         let (round, next_pool) = run_tui_round(live_config, req_messages.view_of(), tool_specs.view_of(), pending_images.view_of(), move http_pool, mut state, mut input_pending)
         pending_images = []
