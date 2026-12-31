@@ -214,10 +214,13 @@ test "decode_mcp_tools_list_result ignores untrusted server readOnlyHint" {
     ro.insert("safe_read")
     let server = McpServerConfig {
         name: "demo",
+        transport: .Stdio,
         command: "demo-mcp",
         args: [],
         env: Map.new<str, str>(),
         cwd: .None,
+        url: .None,
+        headers: Map.new<str, str>(),
         enabled: true,
         read_only: ro,
         timeout_ms: 5000,
@@ -389,10 +392,13 @@ for line in sys.stdin:
         ro.insert("echo")
         let server = McpServerConfig {
             name: "mock",
+            transport: .Stdio,
             command: "python3",
             args: [script_path.clone()],
             env: Map.new<str, str>(),
             cwd: .Some(dir.clone()),
+            url: .None,
+            headers: Map.new<str, str>(),
             enabled: true,
             read_only: ro,
             timeout_ms: 5000,
@@ -469,10 +475,13 @@ for line in sys.stdin:
 
         let server = McpServerConfig {
             name: "slowmock",
+            transport: .Stdio,
             command: "python3",
             args: [script_path.clone()],
             env: Map.new<str, str>(),
             cwd: .Some(dir.clone()),
+            url: .None,
+            headers: Map.new<str, str>(),
             enabled: true,
             read_only: Set.new<str>(),
             timeout_ms: 250,
@@ -499,5 +508,519 @@ for line in sys.stdin:
 
         std.sys.Fs.remove(script_path)?
         std.sys.Fs.remove(dir)?
+    }
+}
+
+test "validate_mcp_http_url accepts valid http/https URLs and rejects invalid ones" {
+    assert validate_mcp_http_url("https://api.example.com/mcp") is .Ok("https://api.example.com/mcp")
+    assert validate_mcp_http_url("http://127.0.0.1:8080/mcp?v=1") is .Ok("http://127.0.0.1:8080/mcp?v=1")
+    assert validate_mcp_http_url("http://[::1]:3000/mcp") is .Ok("http://[::1]:3000/mcp")
+    assert validate_mcp_http_url("HTTPS://mcp.example.org") is .Ok("HTTPS://mcp.example.org")
+
+    assert validate_mcp_http_url("") is .Err(_)
+    assert validate_mcp_http_url("ftp://example.com/mcp") is .Err(_)
+    assert validate_mcp_http_url("file:///etc/passwd") is .Err(_)
+    assert validate_mcp_http_url("ws://localhost:8080/mcp") is .Err(_)
+    assert validate_mcp_http_url("example.com/mcp") is .Err(_)
+    assert validate_mcp_http_url("https://") is .Err(_)
+    assert validate_mcp_http_url("https://example.com/mcp#frag") is .Err(_)
+    assert validate_mcp_http_url("https://user:pass@example.com/mcp") is .Err(_)
+    assert validate_mcp_http_url("https://example.com:0/mcp") is .Err(_)
+    assert validate_mcp_http_url("https://example.com:99999/mcp") is .Err(_)
+    assert validate_mcp_http_url("https://example.com/has space") is .Err(_)
+}
+
+test "parse_mcp_config parses HTTP servers and rejects invalid transport combinations" {
+    let raw = """
+    {
+      "servers": {
+        "remote": {
+          "url": "https://mcp.example.com/v1",
+          "headers": {
+            "Authorization": "Bearer $${MCP_TOKEN}",
+            "X-Custom": "alpha"
+          },
+          "readOnly": ["search"],
+          "timeoutMs": 15000
+        },
+        "stream": {
+          "transport": "streamable-http",
+          "url": "http://127.0.0.1:9000/mcp"
+        }
+      }
+    }
+    """
+    let cfg = match (parse_mcp_config(raw)) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert cfg.servers.len() == 2
+    let remote = cfg.servers[0]
+    assert remote.transport is .Http
+    assert remote.url is .Some("https://mcp.example.com/v1")
+    assert remote.headers.get("Authorization")? == "Bearer $${MCP_TOKEN}"
+    assert remote.headers.get("X-Custom")? == "alpha"
+    assert remote.read_only.contains("search")
+    assert remote.timeout_ms == 15000
+
+    let stream = cfg.servers[1]
+    assert stream.transport is .Http
+    assert stream.url is .Some("http://127.0.0.1:9000/mcp")
+
+    assert parse_mcp_config("{\"servers\":{\"bad\":{\"transport\":\"grpc\",\"url\":\"https://x.test\"}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"bad\":{\"command\":\"x\",\"url\":\"https://x.test\"}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"bad\":{\"transport\":\"http\"}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"bad\":{\"transport\":\"stdio\",\"url\":\"https://x.test\"}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"bad\":{\"url\":\"file:///tmp/x\"}}}") is .Err(_)
+    assert parse_mcp_config("{\"servers\":{\"bad\":{\"url\":\"https://x.test\",\"headers\":{\"Bad Header\":\"v\"}}}}") is .Err(_)
+}
+
+test "resolve_mcp_headers and build_mcp_http_curl_config interpolate and format headers" {
+    let headers = Map.new<str, str>()
+    headers.insert("Authorization", "Bearer $${API_KEY}")
+    headers.insert("X-Tenant", "acme")
+    let server = McpServerConfig {
+        name: "remote",
+        transport: .Http,
+        command: "",
+        args: [],
+        env: Map.new<str, str>(),
+        cwd: .None,
+        url: .Some("https://example.com/mcp"),
+        headers,
+        enabled: true,
+        read_only: Set.new<str>(),
+        timeout_ms: 5000,
+    }
+
+    let missing = Map.new<str, str>()
+    match (resolve_mcp_headers(server, missing)) {
+        .Ok(_) => { assert false }
+        .Err(msg) => {
+            assert msg.contains("API_KEY")
+            assert msg.contains("servers.remote.headers.Authorization")
+        }
+    }
+
+    let env_vars = Map.new<str, str>()
+    env_vars.insert("API_KEY", "tok-999")
+    let resolved = match (resolve_mcp_headers(server, env_vars)) {
+        .Ok(m) => m
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert resolved.get("Authorization")? == "Bearer tok-999"
+    assert resolved.get("X-Tenant")? == "acme"
+
+    let cfg = match (build_mcp_http_curl_config(
+        "POST",
+        "https://example.com/mcp",
+        resolved,
+        .Some("sess-42"),
+        .Some("2024-11-05"),
+        .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n"),
+    )) {
+        .Ok(c) => c
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert cfg.contains("url = \"https://example.com/mcp\"")
+    assert cfg.contains("request = \"POST\"")
+    assert cfg.contains("Accept: application/json, text/event-stream")
+    assert cfg.contains("Content-Type: application/json")
+    assert cfg.contains("MCP-Protocol-Version: 2024-11-05")
+    assert cfg.contains("Mcp-Session-Id: sess-42")
+    assert cfg.contains("Authorization: Bearer tok-999")
+    assert cfg.contains("X-Tenant: acme")
+    assert cfg.contains("data-raw = \"")
+}
+
+test "parse_mcp_http_response and SSE decoder handle JSON, SSE, session id, and errors" {
+    let raw_json = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nMcp-Session-Id: sid-123\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+    let resp_json = match (parse_mcp_http_response(raw_json)) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert resp_json.status == 200
+    assert resp_json.session_id is .Some("sid-123")
+    match (parse_mcp_http_jsonrpc_response(resp_json, "1")) {
+        .Ok(.Response { id, result_json, .. }) => {
+            assert id == "1"
+            assert result_json is .Some("{\"ok\":true}")
+        }
+        _ => { assert false }
+    }
+
+    let raw_sse = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nmcp-session-id: sid-sse\r\n\r\n: keepalive\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"from-sse\"}]}}\n\n"
+    let resp_sse = match (parse_mcp_http_response(raw_sse)) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert resp_sse.status == 200
+    assert resp_sse.session_id is .Some("sid-sse")
+    match (parse_mcp_http_jsonrpc_response(resp_sse, "7")) {
+        .Ok(.Response { id, result_json, .. }) => {
+            assert id == "7"
+            assert result_json is .Some("{\"content\":[{\"type\":\"text\",\"text\":\"from-sse\"}]}")
+        }
+        _ => { assert false }
+    }
+
+    let raw_err = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nserver exploded"
+    let resp_err = match (parse_mcp_http_response(raw_err)) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    match (parse_mcp_http_jsonrpc_response(resp_err, "1")) {
+        .Err(msg) => {
+            assert msg.contains("500")
+            assert msg.contains("server exploded")
+        }
+        _ => { assert false }
+    }
+
+    let raw_bad_ct = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<h1>nope</h1>"
+    let resp_bad_ct = match (parse_mcp_http_response(raw_bad_ct)) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert parse_mcp_http_jsonrpc_response(resp_bad_ct, "1") is .Err(_)
+
+    let raw_bad_sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: not-json\n\n"
+    let resp_bad_sse = match (parse_mcp_http_response(raw_bad_sse)) {
+        .Ok(r) => r
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert parse_mcp_http_jsonrpc_response(resp_bad_sse, "1") is .Err(_)
+}
+
+test "mcp_connect over HTTP loopback handles initialize, session id, headers, SSE tools/list, tools/call, non-2xx, and close" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir = "/tmp/milo-mcp-http-${std.sys.Clock.now()}"
+        std.sys.Fs.create_dir(dir) catch { std.sys.IoError { .. } => { assert false } }
+        let script_path = "${dir}/mock_mcp_http.py"
+        let port_path = "${dir}/port.txt"
+        let log_path = "${dir}/requests.jsonl"
+        let script = """
+import http.server, json, sys, time
+
+port_file = sys.argv[1]
+log_file = sys.argv[2]
+SESSION_ID = "sess-loop-42"
+
+def log_req(entry):
+    with open(log_file, "a") as f:
+        f.write(json.dumps(entry) + "\\n")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_DELETE(self):
+        sid = self.headers.get("Mcp-Session-Id")
+        log_req({"method": "DELETE", "session_id": sid})
+        self.send_response(204)
+        self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        msg = json.loads(body)
+        rpc_method = msg.get("method")
+        msg_id = msg.get("id")
+        auth = self.headers.get("Authorization")
+        sid = self.headers.get("Mcp-Session-Id")
+        proto = self.headers.get("MCP-Protocol-Version")
+        log_req({"method": "POST", "rpc": rpc_method, "auth": auth, "session_id": sid, "proto": proto})
+
+        if self.path == "/fail":
+            payload = b"unauthorized remote server"
+            self.send_response(401)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if rpc_method == "initialize":
+            resp = json.dumps({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "mock-http", "version": "1.0.0"}
+                }
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Mcp-Session-Id", SESSION_ID)
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+        elif rpc_method == "notifications/initialized":
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif rpc_method == "tools/list":
+            if sid != SESSION_ID or auth != "Bearer http-secret":
+                payload = b"missing session or auth"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/message", "params": {"ok": True}})
+            resp = json.dumps({
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "ping",
+                            "description": "Pings over HTTP.",
+                            "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}}
+                        },
+                        {
+                            "name": "sse_echo",
+                            "description": "Replies via SSE."
+                        },
+                        {
+                            "name": "slow",
+                            "description": "Sleeps past timeout."
+                        }
+                    ]
+                }
+            })
+            sse = f": comment\\n\\ndata: {notif}\\n\\nevent: message\\ndata: {resp}\\n\\n".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+        elif rpc_method == "tools/call":
+            if sid != SESSION_ID or auth != "Bearer http-secret":
+                payload = b"missing session or auth"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            params = msg.get("params") or {}
+            name = params.get("name")
+            args = params.get("arguments") or {}
+            if name == "ping":
+                resp = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": "pong:" + str(args.get("msg", ""))}]
+                    }
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+            elif name == "sse_echo":
+                resp = json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "content": [{"type": "text", "text": "sse:" + str(args.get("msg", ""))}]
+                    }
+                })
+                sse = f"data: {resp}\\n\\n".encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(sse)))
+                self.end_headers()
+                self.wfile.write(sse)
+            elif name == "slow":
+                time.sleep(3)
+                resp = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+port = server.server_address[1]
+with open(port_file, "w") as f:
+    f.write(str(port))
+server.serve_forever()
+"""
+        std.sys.write_text(script_path, script) catch { std.sys.IoError { .. } => { assert false } }
+
+        let cmd = std.sys.command("python3")
+        cmd.args = [script_path.clone(), port_path.clone(), log_path.clone()]
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        let srv_opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let srv = std.sys.spawn_io(cmd, srv_opts) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.remove(script_path)?
+                std.sys.Fs.remove(dir)?
+                assert false
+                return
+            }
+        }
+
+        let port_str = ""
+        let wait_start = mcp_clock_now_ms()
+        while (mcp_clock_now_ms() - wait_start < 5000) {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(port_path, 64) catch {
+                std.sys.IoError { .. } => std.bytes.Bytes.new()
+            }
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            if (!text.trim().is_empty()) {
+                port_str = text.trim().clone()
+                break
+            }
+            let scratch = std.bytes.Bytes.new()
+            let _ = srv.read_stderr_within(mut scratch, 25000000) catch { std.sys.IoError { .. } => 0 }
+        }
+        if (port_str.is_empty()) {
+            srv.abort()
+            std.sys.Fs.remove(script_path) catch { std.sys.IoError { .. } => {} }
+            std.sys.Fs.remove(dir) catch { std.sys.IoError { .. } => {} }
+            assert false
+            return
+        }
+
+        let headers = Map.new<str, str>()
+        headers.insert("Authorization", "Bearer $${HTTP_TOKEN}")
+        let env_vars = Map.new<str, str>()
+        env_vars.insert("HTTP_TOKEN", "http-secret")
+
+        let ro = Set.new<str>()
+        ro.insert("ping")
+        let server_cfg = McpServerConfig {
+            name: "httpmock",
+            transport: .Http,
+            command: "",
+            args: [],
+            env: Map.new<str, str>(),
+            cwd: .None,
+            url: .Some("http://127.0.0.1:${port_str}/mcp"),
+            headers,
+            enabled: true,
+            read_only: ro,
+            timeout_ms: 5000,
+        }
+
+        let client = match (mcp_connect(server_cfg, env_vars)) {
+            .Ok(c) => c
+            .Err(_) => {
+                srv.abort()
+                std.sys.Fs.remove(port_path) catch { std.sys.IoError { .. } => {} }
+                std.sys.Fs.remove(log_path) catch { std.sys.IoError { .. } => {} }
+                std.sys.Fs.remove(script_path) catch { std.sys.IoError { .. } => {} }
+                std.sys.Fs.remove(dir) catch { std.sys.IoError { .. } => {} }
+                assert false
+                return
+            }
+        }
+        assert client.negotiated_version == "2024-11-05"
+
+        let tools = match (mcp_list_tools(mut client)) {
+            .Ok(t) => t
+            .Err(_) => {
+                mcp_close(move client)
+                srv.abort()
+                std.sys.Fs.remove(port_path) catch { std.sys.IoError { .. } => {} }
+                std.sys.Fs.remove(log_path) catch { std.sys.IoError { .. } => {} }
+                std.sys.Fs.remove(script_path) catch { std.sys.IoError { .. } => {} }
+                std.sys.Fs.remove(dir) catch { std.sys.IoError { .. } => {} }
+                assert false
+                return
+            }
+        }
+        assert tools.len() == 3
+        assert tools[0].qualified_name == "mcp__httpmock__ping"
+        assert tools[0].is_read_only
+        assert tools[1].qualified_name == "mcp__httpmock__sse_echo"
+        assert !tools[1].is_read_only
+
+        let ping_res = mcp_call_tool(mut client, "ping", "{\"msg\":\"hello\"}")
+        assert !ping_res.is_error
+        assert ping_res.content == "pong:hello"
+
+        let sse_res = mcp_call_tool(mut client, "sse_echo", "{\"msg\":\"stream\"}")
+        assert !sse_res.is_error
+        assert sse_res.content == "sse:stream"
+
+        mcp_close(move client)
+
+        let fail_cfg = McpServerConfig {
+            name: "failmock",
+            transport: .Http,
+            command: "",
+            args: [],
+            env: Map.new<str, str>(),
+            cwd: .None,
+            url: .Some("http://127.0.0.1:${port_str}/fail"),
+            headers: Map.new<str, str>(),
+            enabled: true,
+            read_only: Set.new<str>(),
+            timeout_ms: 5000,
+        }
+        match (mcp_connect(fail_cfg, env_vars)) {
+            .Ok(c) => {
+                mcp_close(move c)
+                srv.abort()
+                assert false
+                return
+            }
+            .Err(msg) => {
+                assert msg.contains("401")
+                assert msg.contains("unauthorized remote server")
+            }
+        }
+
+        let log_bytes = std.sys.Fs.read_regular_bounded_nofollow(log_path, 65536) catch {
+            std.sys.IoError { .. } => std.bytes.Bytes.new()
+        }
+        let log_text = std.text.from_utf8_lossy(log_bytes.view_of())
+        assert log_text.contains("\"method\": \"DELETE\"")
+        assert log_text.contains("\"session_id\": \"sess-loop-42\"")
+
+        srv.abort()
+        std.sys.Fs.remove(port_path) catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.remove(log_path) catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.remove(script_path) catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.remove(dir) catch { std.sys.IoError { .. } => {} }
     }
 }
