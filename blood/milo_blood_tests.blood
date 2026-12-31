@@ -384,16 +384,27 @@ test "wraps text and renders frame with visible prompt on wide and narrow termin
     assert lines[2] == "milo"
 
     let st = new_tui_state("milo-tui-7", "milo", 80, 24)
+    st.provider = "chatgpt"
+    st.model = "openai/gpt-6.1-terra"
+    st.effort = "medium"
     let frame = render_frame(st)
     assert frame.contains("MILO")
-    assert frame.contains("❯")
+    assert frame.contains("▀")
+    assert frame.contains("▄")
+    assert !frame.contains("🩸")
+    assert !frame.contains("MILO BLOOD")
+    assert !frame.contains("native:")
+    assert frame.contains("›")
     assert frame.contains("milo-tui-7")
+    assert frame.contains("chatgpt")
+    assert frame.contains("gpt-6.1-terra")
+    assert frame.contains("medium")
     assert frame.contains("\x1b[0m")
 
     // Narrow resize should still render cleanly with prompt and footer
     assert tui_resize(mut st, 24, 7)
     let narrow = render_frame(st)
-    assert narrow.contains("❯")
+    assert narrow.contains("›")
     assert narrow.contains("MILO")
 }
 
@@ -1304,4 +1315,122 @@ test "folder registration respects a registry lock held by another writer" {
         assert tui_register_folder("/home", "/work", 1) is .Err(_)
         assert read_optional_regular_text("/home/projects.json", 4096) is .Ok(.None)
     }
+}
+
+test "decodes bracketed paste across chunks and normalizes line endings" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("\x1b[200~line1\r\nline2\x1b[201~")
+    let keys = decode_keys(mut buf, false)
+    assert keys.len() == 1
+    assert keys[0] == .Paste { text: "line1\nline2" }
+    assert buf.len() == 0
+
+    // Split bracketed paste stays buffered until end marker arrives.
+    let split = std.bytes.Bytes.new()
+    split.push_str("\x1b[200~hello ")
+    let part1 = decode_keys(mut split, false)
+    assert part1.len() == 0
+    assert split.len() > 0
+
+    split.push_str("world\rsecond\x1b[201~")
+    let part2 = decode_keys(mut split, false)
+    assert part2.len() == 1
+    assert part2[0] == .Paste { text: "hello world\nsecond" }
+    assert split.len() == 0
+}
+
+test "inserts pasted multiline text into composer without submitting or leaking escape codes" {
+    let st = new_tui_state("", "milo", 60, 18)
+    assert tui_handle_key(mut st, .Paste { text: "first line\nsecond line\nthird line" }) is .Redraw
+    assert !st.busy
+    assert st.input == "first line\nsecond line\nthird line"
+    let frame = render_frame(st)
+    assert frame.contains("first line")
+    assert frame.contains("second line")
+    assert frame.contains("third line")
+    assert !frame.contains("\x1b[200~")
+    assert !frame.contains("\x1b[201~")
+}
+
+test "filters, navigates, completes, and dismisses the slash command popup" {
+    let st = new_tui_state("", "milo", 80, 24)
+    st.provider = "chatgpt"
+    st.model = "openai/gpt-6.1-terra"
+    st.effort = "high"
+    st.cwd = "/home/user/milo"
+
+    // Typing / opens the full command popup with Commands header.
+    let _ = tui_handle_key(mut st, .Char { text: "/" })
+    assert slash_popup_open(st)
+    let popup_frame = render_frame(st)
+    assert popup_frame.contains("Commands (")
+    assert popup_frame.contains("Tab complete")
+    assert popup_frame.contains("/mode")
+    assert popup_frame.contains("/model")
+    assert popup_frame.contains("/yolo")
+    assert popup_frame.contains("/effort")
+    assert !popup_frame.contains("native:")
+    assert !popup_frame.contains("🩸")
+    assert popup_frame.contains("⌂ milo")
+
+    // Filtering narrows the list to /sessions and /settings.
+    let _ = tui_handle_key(mut st, .Char { text: "s" })
+    let s_frame = render_frame(st)
+    assert s_frame.contains("/sessions")
+    assert s_frame.contains("/settings")
+    let _ = tui_handle_key(mut st, .Backspace)
+
+    // Filtering narrows the list.
+    let _ = tui_handle_key(mut st, .Char { text: "m" })
+    let _ = tui_handle_key(mut st, .Char { text: "o" })
+    let matches = slash_matches(st.input)
+    assert matches.len() == 2
+    assert matches[0].name == "mode"
+    assert matches[1].name == "model"
+
+    // Arrow down selects /model, Tab completes with trailing space.
+    let _ = tui_handle_key(mut st, .Down)
+    assert st.slash_index == 1
+    let _ = tui_handle_key(mut st, .Tab)
+    assert st.input == "/model "
+    assert !slash_popup_open(st)
+
+    // Partial match completed on Enter; exact match executes directly.
+    st.input = "/yo"
+    st.cursor = st.input.len()
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.input == "/yolo"
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.mode == "yolo"
+
+    // Escape dismisses popup for the current query.
+    st.input = "/t"
+    st.cursor = st.input.len()
+    assert slash_popup_open(st)
+    assert tui_handle_key(mut st, .Escape) is .Redraw
+    assert !slash_popup_open(st)
+
+    // /thinking toggles reasoning display.
+    st.input = "/thinking expanded"
+    st.cursor = st.input.len()
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert st.show_thinking
+}
+
+test "suppresses native: labels in header, footer, and /status" {
+    let st = new_tui_state("native:responses", "milo", 80, 24)
+    st.provider = "chatgpt"
+    st.model = "gpt-6.1-terra"
+    st.effort = "medium"
+    let frame = render_frame(st)
+    assert !frame.contains("native:responses")
+    assert frame.contains("chatgpt")
+    assert frame.contains("gpt-6.1-terra")
+
+    st.input = "/status"
+    st.cursor = st.input.len()
+    assert tui_handle_key(mut st, .Enter) is .Redraw
+    assert !st.items[0].text.contains("native:")
+    assert st.items[0].text.contains("chatgpt")
+    assert st.items[0].text.contains("gpt-6.1-terra")
 }

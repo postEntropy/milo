@@ -62,8 +62,8 @@ fn write_raw_all(fd: i32, text: str) needs { std.os.Libc, std.os.TermExitBridge 
 }
 
 fn read_input_into(mut pending: std.bytes.Bytes) -> bool needs { std.os.Libc, std.os.TermExitBridge } {
-    let buf: Vec<u8> = Vec.filled(256, 0)
-    let n = std.os.term_read_once(0, mut buf.items.slice_mut(0, 256))
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n = std.os.term_read_once(0, mut buf.items.slice_mut(0, 4096))
     if (n > 0) {
         let count = n.to_u64()
         pending.push_bytes(buf.view_of()[0..count])
@@ -703,18 +703,15 @@ pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys
         }
         defer restore_terminal()
 
-        let on = std.bytes.of_str("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H")
-        let off = std.bytes.of_str("\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l")
+        let on = std.bytes.of_str("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[2J\x1b[H")
+        let off = std.bytes.of_str("\x1b[?2004l\x1b[?1000l\x1b[?1006l\x1b[0m\x1b[?25h\x1b[?1049l")
         if (std.os.term_exit_step_for(1, 1, on.view_of(), off.view_of()) != 0) {
             std.sys.Stdio.eprintln("Could not open the terminal screen.")
             return 1
         }
 
         let (cols, rows) = query_winsize()
-        let label = match (native) {
-            .Some(config) => "native:${provider_name(config.provider)}"
-            .None => ""
-        }
+        let label = ""
         let state = new_tui_state(label, backend, cols, rows)
         state.native_settings = native is .Some(_)
         if (native is .Some(config)) {

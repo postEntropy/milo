@@ -71,6 +71,286 @@ pub struct TuiState {
     viewport: ScrollViewport
     picker: Option<PickerState>
     picker_kind: PickerKind
+    slash_index: u64
+    slash_dismissed: str
+    composer_scroll: u64
+}
+
+pub struct SlashCommand {
+    name: str
+    usage: str
+    hint: str
+}
+
+pub fn slash_commands() -> Vec<SlashCommand> {
+    [
+        SlashCommand { name: "mode", usage: " ask|auto|yolo", hint: "permission mode, saved for every surface" },
+        SlashCommand { name: "yolo", usage: "", hint: "toggle yolo mode" },
+        SlashCommand { name: "thinking", usage: " expanded|collapsed", hint: "open or collapse reasoning display" },
+        SlashCommand { name: "effort", usage: " low|medium|high", hint: "how hard the model thinks" },
+        SlashCommand { name: "model", usage: " [provider] [model]", hint: "pick or switch the active model" },
+        SlashCommand { name: "new", usage: "", hint: "start a new session" },
+        SlashCommand { name: "sessions", usage: "", hint: "list saved sessions" },
+        SlashCommand { name: "folder", usage: " [path|none]", hint: "choose or clear the working folder" },
+        SlashCommand { name: "settings", usage: "", hint: "open settings picker" },
+        SlashCommand { name: "clear", usage: "", hint: "forget this session" },
+        SlashCommand { name: "status", usage: "", hint: "permission mode and display settings" },
+        SlashCommand { name: "exit", usage: "", hint: "exit the terminal UI" },
+        SlashCommand { name: "help", usage: "", hint: "show available commands and keys" },
+    ]
+}
+
+fn tui_ascii_lower(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let len = s.len()
+    while (i < len) {
+        let b = s.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            out.push(std.text.from_utf8_lossy([b + 32]))
+            i += 1
+        } else {
+            let end = next_char_boundary(s, i)
+            out.push(s[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+pub fn slash_matches(input: str) -> Vec<SlashCommand> {
+    let empty: Vec<SlashCommand> = []
+    if (!input.starts_with("/")) {
+        return empty
+    }
+    let i: u64 = 1
+    let len = input.len()
+    while (i < len) {
+        let b = input.byte(i)
+        if (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+            return empty
+        }
+        i += 1
+    }
+    let query = tui_ascii_lower(input[1..len])
+    let all = slash_commands()
+    if (query.is_empty()) {
+        return all
+    }
+    let prefix: Vec<SlashCommand> = []
+    let contains: Vec<SlashCommand> = []
+    for cmd in all {
+        let lower = tui_ascii_lower(cmd.name)
+        if (lower.starts_with(query)) {
+            prefix.push(cmd.clone())
+        } else if (lower.contains(query)) {
+            contains.push(cmd.clone())
+        }
+    }
+    for cmd in contains {
+        prefix.push(cmd.clone())
+    }
+    prefix
+}
+
+pub fn slash_popup_open(state: TuiState) -> bool {
+    if (state.busy || state.picker is .Some(_)) {
+        return false
+    }
+    if (!state.slash_dismissed.is_empty() && state.input == state.slash_dismissed) {
+        return false
+    }
+    !slash_matches(state.input).is_empty()
+}
+
+pub fn short_model_name(model: str) -> str {
+    let len = model.len()
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0
+    while (i < len) {
+        if (model.byte(i) == '/') {
+            last_slash = .Some(i)
+        }
+        i += 1
+    }
+    match (last_slash) {
+        .Some(idx) if idx + 1 < len => model[idx + 1..len].clone()
+        _ => model.clone()
+    }
+}
+
+pub fn folder_basename(path: str) -> str {
+    let trimmed = path.trim()
+    let end = trimmed.len()
+    while (end > 1 && trimmed.byte(end - 1) == '/') {
+        end -= 1
+    }
+    if (end == 0) {
+        return ""
+    }
+    let stripped = trimmed[0..end]
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0
+    while (i < stripped.len()) {
+        if (stripped.byte(i) == '/') {
+            last_slash = .Some(i)
+        }
+        i += 1
+    }
+    match (last_slash) {
+        .Some(idx) if idx + 1 < stripped.len() => stripped[idx + 1..stripped.len()].clone()
+        _ => stripped.clone()
+    }
+}
+
+pub fn sanitize_composer_text(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let len = text.len()
+    while (i < len) {
+        let b = text.byte(i)
+        if (b == 13) {
+            out.push("\n")
+            if (i + 1 < len && text.byte(i + 1) == 10) {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if (b == 10) {
+            out.push("\n")
+            i += 1
+        } else if (b == 9) {
+            out.push("    ")
+            i += 1
+        } else if (b == 27) {
+            if (i + 6 <= len && (text[i..i + 6] == "\x1b[200~" || text[i..i + 6] == "\x1b[201~")) {
+                i += 6
+            } else {
+                i += 1
+            }
+        } else if (b < 32 || b == 127) {
+            i += 1
+        } else {
+            let end = next_char_boundary(text, i)
+            out.push(text[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+pub struct ComposerLine {
+    start: u64
+    end: u64
+    wrapped: bool
+    content: str
+}
+
+pub fn wrap_composer_lines(text: str, width: u64) -> Vec<ComposerLine> {
+    let limit = if (width < 1) { 1 } else { width }
+    let out: Vec<ComposerLine> = []
+    let len = text.len()
+    let para_start: u64 = 0
+    loop {
+        let nl = para_start
+        while (nl < len && text.byte(nl) != '\n') {
+            nl += 1
+        }
+        let para_end = nl
+        if (para_start == para_end) {
+            out.push(ComposerLine { start: para_start, end: para_start, wrapped: false, content: "" })
+        } else {
+            let pos = para_start
+            while (pos < para_end) {
+                let cur = pos
+                let count: u64 = 0
+                let last_space: Option<u64> = .None
+                while (cur < para_end && count < limit) {
+                    let b = text.byte(cur)
+                    if (b == ' ' || b == '\t') {
+                        last_space = .Some(cur + 1)
+                    }
+                    cur = next_char_boundary(text, cur)
+                    count += 1
+                }
+                if (cur >= para_end) {
+                    out.push(ComposerLine {
+                        start: pos,
+                        end: para_end,
+                        wrapped: false,
+                        content: text[pos..para_end].clone(),
+                    })
+                    break
+                }
+                let break_at = match (last_space) {
+                    .Some(sp) if sp > pos => sp
+                    _ => cur
+                }
+                out.push(ComposerLine {
+                    start: pos,
+                    end: break_at,
+                    wrapped: true,
+                    content: text[pos..break_at].clone(),
+                })
+                pos = break_at
+            }
+        }
+        if (nl >= len) {
+            break
+        }
+        para_start = nl + 1
+    }
+    if (out.is_empty()) {
+        out.push(ComposerLine { start: 0, end: 0, wrapped: false, content: "" })
+    }
+    out
+}
+
+fn composer_cursor_pos(lines: Vec<ComposerLine>, cursor: u64) -> (u64, u64) {
+    let row: u64 = 0
+    while (row < lines.len()) {
+        let line = lines[row]
+        if (line.wrapped) {
+            if (cursor >= line.start && cursor < line.end) {
+                return (row, char_count(line.content[0..cursor - line.start]))
+            }
+        } else if (cursor >= line.start && cursor <= line.end) {
+            return (row, char_count(line.content[0..cursor - line.start]))
+        }
+        row += 1
+    }
+    let last_row = lines.len() - 1
+    (last_row, char_count(lines[last_row].content))
+}
+
+fn composer_offset_for_pos(text: str, lines: Vec<ComposerLine>, row: u64, target_col: u64) -> u64 {
+    let safe_row = if (row < lines.len()) { row } else { lines.len() - 1 }
+    let line = lines[safe_row]
+    let max_byte = if (line.wrapped && line.end > line.start) {
+        prev_char_boundary(text, line.end)
+    } else {
+        line.end
+    }
+    let pos = line.start
+    let col: u64 = 0
+    while (pos < max_byte && col < target_col) {
+        pos = next_char_boundary(text, pos)
+        col += 1
+    }
+    pos
+}
+
+fn complete_slash_command(mut state: TuiState, cmd: SlashCommand) {
+    let completed = "/${cmd.name}"
+    if (!cmd.usage.is_empty()) {
+        completed.push(" ")
+    }
+    state.input = completed
+    state.cursor = state.input.len()
+    state.slash_index = 0
+    state.slash_dismissed = ""
+    state.exit_armed = false
+    state.status_note = ""
 }
 
 pub fn new_tui_state(session_id: str, backend: str, cols: u64, rows: u64) -> TuiState {
@@ -107,6 +387,9 @@ pub fn new_tui_state(session_id: str, backend: str, cols: u64, rows: u64) -> Tui
         viewport: new_scroll_viewport(),
         picker: .None,
         picker_kind: .Sessions,
+        slash_index: 0,
+        slash_dismissed: "",
+        composer_scroll: 0,
     }
 }
 
@@ -168,6 +451,8 @@ pub fn input_insert(mut state: TuiState, text: str) {
     next.push(after)
     state.input = next
     state.cursor = cur + text.len()
+    state.slash_index = 0
+    state.slash_dismissed = ""
     state.exit_armed = false
     state.status_note = ""
 }
@@ -184,6 +469,8 @@ pub fn input_backspace(mut state: TuiState) {
     next.push(state.input[cur..len])
     state.input = next
     state.cursor = prev
+    state.slash_index = 0
+    state.slash_dismissed = ""
     state.exit_armed = false
 }
 
@@ -534,15 +821,31 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             }
         }
         .Enter => {
+            if (slash_popup_open(state)) {
+                let matches = slash_matches(state.input)
+                if (!matches.is_empty()) {
+                    let idx = if (state.slash_index < matches.len()) { state.slash_index } else { 0 }
+                    let picked = matches[idx]
+                    let exact = "/${picked.name}"
+                    if (state.input != exact) {
+                        complete_slash_command(mut state, picked)
+                        return .Redraw
+                    }
+                }
+            }
             let trimmed = state.input.trim()
             if (trimmed.is_empty()) {
                 state.input = ""
                 state.cursor = 0
+                state.composer_scroll = 0
                 return .Redraw
             }
             history_push(mut state, trimmed)
             state.input = ""
             state.cursor = 0
+            state.composer_scroll = 0
+            state.slash_index = 0
+            state.slash_dismissed = ""
             state.history_index = .None
             state.history_draft = ""
             state.exit_armed = false
@@ -563,20 +866,47 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
                 return .ListSessions
             }
             if (trimmed == "/status") {
-                let sid = if (state.session_id.is_empty()) { "(new)" } else { state.session_id.clone() }
-                let backend = if (state.backend.is_empty()) { "(native)" } else { state.backend.clone() }
-                let prov = if (state.provider.is_empty()) { "(native)" } else { state.provider.clone() }
-                let model = if (state.model.is_empty()) { "(unset)" } else { state.model.clone() }
+                let sid = if (state.session_id.is_empty() || state.session_id.starts_with("native:")) { "(new)" } else { state.session_id.clone() }
+                let prov = if (state.provider.is_empty()) { "Milo" } else { state.provider.clone() }
+                let model = if (state.model.is_empty()) { "(unset)" } else { short_model_name(state.model) }
                 let effort = if (state.effort.is_empty()) { "(default)" } else { state.effort.clone() }
                 let mode = if (state.mode.is_empty()) { "ask" } else { state.mode.clone() }
+                let thinking = if (state.show_thinking) { "expanded" } else { "collapsed" }
                 state.items.push(TranscriptItem {
                     kind: .Info,
-                    text: "Session: ${sid} · Backend: ${backend} · Provider: ${prov} · Model: ${model} · Effort: ${effort} · Mode: ${mode} · Status: ${if (state.busy) { "running" } else { "idle" }}",
+                    text: "Session: ${sid} · Provider: ${prov} · Model: ${model} · Effort: ${effort} · Mode: ${mode} · Thinking: ${thinking} · Status: ${if (state.busy) { "running" } else { "idle" }}",
                 })
                 return .Redraw
             }
-            if (!state.native_settings && (trimmed == "/model" || trimmed.starts_with("/model ") || trimmed == "/effort" || trimmed.starts_with("/effort ") || trimmed == "/mode" || trimmed.starts_with("/mode ") || trimmed == "/folder" || trimmed.starts_with("/folder "))) {
+            if (!state.native_settings && (trimmed == "/model" || trimmed.starts_with("/model ") || trimmed == "/effort" || trimmed.starts_with("/effort ") || trimmed == "/mode" || trimmed.starts_with("/mode ") || trimmed == "/yolo" || trimmed == "/folder" || trimmed.starts_with("/folder "))) {
                 state.items.push(TranscriptItem { kind: .Error, text: "This setting is unavailable for external backends." })
+                return .Redraw
+            }
+            if (trimmed == "/yolo") {
+                if (state.mode == "yolo") {
+                    state.mode = "ask"
+                    state.items.push(TranscriptItem { kind: .Info, text: "Permission mode set to Ask (ask)." })
+                } else {
+                    state.mode = "yolo"
+                    state.items.push(TranscriptItem { kind: .Info, text: "Permission mode set to Unrestricted (yolo)." })
+                }
+                return .Redraw
+            }
+            if (trimmed == "/thinking" || trimmed.starts_with("/thinking ")) {
+                let arg = if (trimmed.len() > 9) { trimmed[9..trimmed.len()].trim() } else { "" }
+                if (arg.is_empty()) {
+                    state.show_thinking = !state.show_thinking
+                    let label = if (state.show_thinking) { "expanded" } else { "collapsed" }
+                    state.items.push(TranscriptItem { kind: .Info, text: "Thinking display set to ${label}." })
+                } else if (arg == "expanded" || arg == "on" || arg == "show") {
+                    state.show_thinking = true
+                    state.items.push(TranscriptItem { kind: .Info, text: "Thinking display set to expanded." })
+                } else if (arg == "collapsed" || arg == "off" || arg == "hide") {
+                    state.show_thinking = false
+                    state.items.push(TranscriptItem { kind: .Info, text: "Thinking display set to collapsed." })
+                } else {
+                    state.items.push(TranscriptItem { kind: .Error, text: "Invalid thinking display \"${arg}\". Valid values: expanded, collapsed." })
+                }
                 return .Redraw
             }
             if (trimmed == "/model" || trimmed.starts_with("/model ")) {
@@ -669,7 +999,7 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             if (trimmed == "/help") {
                 state.items.push(TranscriptItem {
                     kind: .Info,
-                    text: "Commands: /model, /folder, /settings, /sessions, /effort, /mode, /status, /new, /clear, /exit, /help. Keys: Ctrl+T (toggle thinking), Ctrl+Y (copy last reply), mouse wheel / PageUp / PageDown scroll, Ctrl+A/E/U/K/W edit, Ctrl+C interrupt or exit, Ctrl+D exit.",
+                    text: "Commands: /model, /folder, /settings, /sessions, /effort, /mode, /yolo, /thinking, /status, /new, /clear, /exit, /help. Keys: Tab (complete command), Ctrl+T (toggle thinking), Ctrl+Y (copy last reply), mouse wheel / PageUp / PageDown scroll, Ctrl+A/E/U/K/W edit, Ctrl+C interrupt or exit, Ctrl+D exit.",
                 })
                 return .Redraw
             }
@@ -681,6 +1011,18 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             state.active_thinking_index = .None
             state.active_tool = .None
             .SendPrompt { prompt: trimmed }
+        }
+        .Tab => {
+            if (slash_popup_open(state)) {
+                let matches = slash_matches(state.input)
+                if (!matches.is_empty()) {
+                    let idx = if (state.slash_index < matches.len()) { state.slash_index } else { 0 }
+                    complete_slash_command(mut state, matches[idx])
+                }
+            } else {
+                input_insert(mut state, "    ")
+            }
+            .Redraw
         }
         .Backspace => {
             input_backspace(mut state)
@@ -707,11 +1049,43 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             .Redraw
         }
         .Up => {
-            history_prev(mut state)
+            if (slash_popup_open(state)) {
+                let matches = slash_matches(state.input)
+                if (!matches.is_empty()) {
+                    let count = matches.len()
+                    let cur = if (state.slash_index < count) { state.slash_index } else { 0 }
+                    state.slash_index = (cur + count - 1) % count
+                }
+            } else {
+                let text_w = if (state.cols > 7) { state.cols - 7 } else { 1 }
+                let wrapped = wrap_composer_lines(state.input, text_w)
+                let (cur_row, cur_col) = composer_cursor_pos(wrapped, state.cursor)
+                if (cur_row > 0) {
+                    state.cursor = composer_offset_for_pos(state.input, wrapped, cur_row - 1, cur_col)
+                } else {
+                    history_prev(mut state)
+                }
+            }
             .Redraw
         }
         .Down => {
-            history_next(mut state)
+            if (slash_popup_open(state)) {
+                let matches = slash_matches(state.input)
+                if (!matches.is_empty()) {
+                    let count = matches.len()
+                    let cur = if (state.slash_index < count) { state.slash_index } else { 0 }
+                    state.slash_index = (cur + 1) % count
+                }
+            } else {
+                let text_w = if (state.cols > 7) { state.cols - 7 } else { 1 }
+                let wrapped = wrap_composer_lines(state.input, text_w)
+                let (cur_row, cur_col) = composer_cursor_pos(wrapped, state.cursor)
+                if (cur_row + 1 < wrapped.len()) {
+                    state.cursor = composer_offset_for_pos(state.input, wrapped, cur_row + 1, cur_col)
+                } else {
+                    history_next(mut state)
+                }
+            }
             .Redraw
         }
         .PageUp => {
@@ -753,12 +1127,26 @@ pub fn tui_handle_key(mut state: TuiState, key: KeyEvent) -> TuiAction {
             .Redraw
         }
         .Escape => {
-            state.exit_armed = false
-            state.status_note = ""
+            if (slash_popup_open(state)) {
+                state.slash_dismissed = state.input.clone()
+            } else {
+                state.exit_armed = false
+                state.status_note = ""
+            }
+            .Redraw
+        }
+        .Paste { text } => {
+            let clean = sanitize_composer_text(text)
+            if (!clean.is_empty()) {
+                input_insert(mut state, clean)
+            }
             .Redraw
         }
         .Char { text } => {
-            input_insert(mut state, text)
+            let clean = sanitize_composer_text(text)
+            if (!clean.is_empty()) {
+                input_insert(mut state, clean)
+            }
             .Redraw
         }
     }
@@ -1066,45 +1454,295 @@ fn composer_slice(input: str, cursor: u64, avail: u64) -> (str, u64) {
     (input[start_byte..idx].clone(), cursor_chars - start_chars)
 }
 
+fn build_header_right(state: TuiState, max_width: u64) -> str {
+    let chunks: Vec<str> = []
+    if (!state.session_id.is_empty() && !state.session_id.starts_with("native:")) {
+        chunks.push(display_text(state.session_id))
+    }
+    if (!state.provider.is_empty() && !state.provider.starts_with("native:")) {
+        chunks.push(display_text(state.provider))
+    }
+    if (!state.model.is_empty()) {
+        chunks.push(display_text(short_model_name(state.model)))
+    }
+    if (!state.effort.is_empty()) {
+        chunks.push("effort ${display_text(state.effort)}")
+    }
+    if (chunks.is_empty()) {
+        return ""
+    }
+    let room = if (max_width < 4) { 4 } else { max_width }
+    let start: u64 = 0
+    while (chunks.len() - start > 2) {
+        let joined = ""
+        let j = start
+        while (j < chunks.len()) {
+            if (j > start) { joined.push(" · ") }
+            joined.push(chunks[j])
+            j += 1
+        }
+        if (char_count(joined) <= room) {
+            return joined
+        }
+        start += 1
+    }
+    let full = ""
+    let k = start
+    while (k < chunks.len()) {
+        if (k > start) { full.push(" · ") }
+        full.push(chunks[k])
+        k += 1
+    }
+    if (char_count(full) <= room) {
+        return full
+    }
+    truncate_chars(full, room)
+}
+
+fn render_slash_popup(
+    matches: Vec<SlashCommand>,
+    selected_idx: u64,
+    cols: u64,
+    max_rows: u64,
+    use_color: bool,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if (matches.is_empty() || max_rows == 0) {
+        return out
+    }
+    let safe_w = if (cols < 12) { 12 } else { cols }
+    let popup_w = if (safe_w > 4) { safe_w - 4 } else { 1 }
+    let has_chrome = max_rows >= 3
+    let item_cap = if (has_chrome) { max_rows - 2 } else { max_rows }
+    let total = matches.len()
+    let sel = if (selected_idx < total) { selected_idx } else { 0 }
+
+    let start: u64 = 0
+    if (sel >= item_cap) {
+        start = sel - item_cap + 1
+    }
+    let end = start + item_cap
+    if (end > total) {
+        end = total
+    }
+
+    // Build label strings and compute column alignment width.
+    let labels: Vec<str> = []
+    let max_label_w: u64 = 8
+    let cap_label_w = if (popup_w * 45 / 100 > 8) { popup_w * 45 / 100 } else { 8 }
+    let li = start
+    while (li < end) {
+        let cmd = matches[li]
+        let lbl = "/${cmd.name}${cmd.usage}"
+        let lw = char_count(lbl)
+        if (lw > max_label_w) {
+            max_label_w = lw
+        }
+        labels.push(lbl)
+        li += 1
+    }
+    if (max_label_w > cap_label_w) {
+        max_label_w = cap_label_w
+    }
+
+    // Title row (matching src/gateways/cli/components/composer.tsx)
+    if (has_chrome) {
+        let title = "Commands (${total})"
+        let hint = "Tab complete"
+        let tw = char_count(title)
+        let hw = char_count(hint)
+        let show_hint = popup_w >= tw + hw + 2
+        let row = ""
+        if (use_color) {
+            row.push(bg_surface())
+            row.push(fg_surface_text())
+            row.push("  ")
+            row.push("\x1b[1m")
+            row.push(title)
+            row.push("\x1b[22m")
+            if (show_hint) {
+                push_spaces(mut row, popup_w - tw - hw)
+                row.push(hint)
+            } else if (popup_w > tw) {
+                push_spaces(mut row, popup_w - tw)
+            }
+            row.push("  ")
+            push_ansi_reset(mut row)
+        } else {
+            row.push("  ")
+            row.push(title)
+            if (show_hint) {
+                push_spaces(mut row, popup_w - tw - hw)
+                row.push(hint)
+            }
+        }
+        out.push(row)
+    }
+
+    // Command rows
+    let idx = start
+    while (idx < end) {
+        let cmd = matches[idx]
+        let raw_lbl = labels[idx - start]
+        let is_sel = idx == sel
+        let prefix = if (is_sel) { "▸ " } else { "  " }
+        let lbl_trunc = truncate_chars(raw_lbl, max_label_w)
+        let lbl_w = char_count(lbl_trunc)
+        let pad_lbl = if (max_label_w > lbl_w) { max_label_w - lbl_w } else { 0 }
+        let used = 2 + lbl_w + pad_lbl
+        let hint_room = if (popup_w > used + 2) { popup_w - used - 2 } else { 0 }
+        let hint_text = if (hint_room > 4) { truncate_chars(cmd.hint, hint_room) } else { "" }
+        let hint_w = char_count(hint_text)
+        let row_w = used + (if (hint_w > 0) { 2 + hint_w } else { 0 })
+        let tail_pad = if (popup_w > row_w) { popup_w - row_w } else { 0 }
+
+        let row = ""
+        if (use_color) {
+            row.push(bg_surface())
+            row.push("  ")
+            if (is_sel) {
+                row.push("\x1b[7m\x1b[1m")
+                row.push(prefix)
+                row.push(lbl_trunc)
+                push_spaces(mut row, pad_lbl)
+                if (hint_w > 0) {
+                    row.push("  ")
+                    row.push(hint_text)
+                }
+                push_spaces(mut row, tail_pad)
+                row.push("\x1b[22m\x1b[27m")
+            } else {
+                row.push("\x1b[39m")
+                row.push(prefix)
+                row.push(lbl_trunc)
+                push_spaces(mut row, pad_lbl)
+                if (hint_w > 0) {
+                    row.push(fg_surface_text())
+                    row.push("  ")
+                    row.push(hint_text)
+                }
+                push_spaces(mut row, tail_pad)
+            }
+            row.push("  ")
+            push_ansi_reset(mut row)
+        } else {
+            row.push("  ")
+            row.push(prefix)
+            row.push(lbl_trunc)
+            push_spaces(mut row, pad_lbl)
+            if (hint_w > 0) {
+                row.push("  ")
+                row.push(hint_text)
+            }
+        }
+        out.push(row)
+        idx += 1
+    }
+
+    // Blank margin row between floating popup and composer when chrome fits.
+    if (has_chrome) {
+        out.push("")
+    }
+    out
+}
+
 pub fn render_frame(state: TuiState) -> str {
     let cols = if (state.cols < 12) { 12 } else { state.cols }
     let rows = if (state.rows < 5) { 5 } else { state.rows }
-    let content_w = if (cols > 2) { cols - 2 } else { cols }
+    let content_w = if (cols > 4) { cols - 4 } else { cols }
 
     let out = "\x1b[?25l\x1b[H"
 
-    // Row 1: header (compact Milo Blood mark + status dot + session id)
+    // Row 1: header (compact Milo mark matching src/gateways/cli/components/milo-mark.tsx)
     let dot_color = if (state.busy) { fg_warning() } else { fg_success() }
-    let header_left_plain = "● 🩸 MILO BLOOD"
-    let left_w = char_count(header_left_plain) + 1
-    let right_text = if (cols > left_w + 6) {
-        truncate_chars(display_text(state.session_id), cols - left_w - 6)
+    let mode_badge = if (!state.mode.is_empty() && state.mode != "ask") {
+        let m_label = match (parse_permission_mode(state.mode)) {
+            .Ok(pm) => permission_mode_label(pm)
+            .Err(_) => state.mode.clone()
+        }
+        " · ${m_label}"
     } else {
         ""
     }
+    let header_left_plain = "● ▀▄ MILO${mode_badge}"
+    let left_w = char_count(header_left_plain)
+    let right_room = if (cols > left_w + 6) { cols - left_w - 6 } else { 0 }
+    let right_text = if (right_room >= 4) { build_header_right(state, right_room) } else { "" }
     let right_w = char_count(right_text)
+
     out.push("\x1b[2K")
-    out.push(" ")
-    out.push(dot_color)
-    out.push("● ")
-    push_ansi_reset(mut out)
-    out.push("🩸 ")
-    out.push(fg_logo_top())
-    out.push("\x1b[1mMILO")
-    out.push(fg_secondary())
-    out.push(" BLOOD")
-    push_ansi_reset(mut out)
-    if (right_w > 0) {
-        let gap = if (cols > 2 + left_w + right_w) { cols - 2 - left_w - right_w } else { 1 }
-        push_spaces(mut out, gap)
-        out.push(fg_secondary())
-        out.push(right_text)
+    out.push("  ")
+    if (state.use_color) {
+        out.push(dot_color)
+        out.push("● ")
+        out.push(fg_logo_top())
+        out.push("▀")
+        out.push(fg_logo_bot())
+        out.push("▄")
+        out.push(fg_logo_top())
+        out.push("\x1b[1m MILO")
         push_ansi_reset(mut out)
+        if (!mode_badge.is_empty()) {
+            let b_color = if (state.mode == "yolo") { fg_danger() } else { fg_warning() }
+            out.push(b_color)
+            out.push("\x1b[1m")
+            out.push(mode_badge)
+            push_ansi_reset(mut out)
+        }
+    } else {
+        out.push(header_left_plain)
+    }
+    if (right_w > 0) {
+        let gap = if (cols > 4 + left_w + right_w) { cols - 4 - left_w - right_w } else { 1 }
+        push_spaces(mut out, gap)
+        if (state.use_color) {
+            out.push(fg_secondary())
+            out.push(right_text)
+            push_ansi_reset(mut out)
+        } else {
+            out.push(right_text)
+        }
     }
     out.push("\r\n")
 
-    // Transcript viewport: rows - 3 (header + composer + footer)
-    let body_rows = rows - 3
+    // Dynamic composer sizing (matching src/gateways/cli/components/composer.tsx):
+    // paddingY=1 (2 chrome rows) + 1..6 visible wrapped content lines, clamped to terminal height.
+    let use_padding_y = rows >= 7
+    let composer_chrome: u64 = if (use_padding_y) { 2 } else { 0 }
+    let text_w = if (cols > 7) { cols - 7 } else { 1 }
+    let wrapped = wrap_composer_lines(state.input, text_w)
+    let (cursor_row, cursor_col) = composer_cursor_pos(wrapped, state.cursor)
+    let max_vis_cap: u64 = if (rows > 4 + composer_chrome) {
+        let avail = rows - 4 - composer_chrome
+        if (avail > 6) { 6 } else { avail }
+    } else {
+        1
+    }
+    let vis_count = if (wrapped.len() < max_vis_cap) {
+        if (wrapped.len() < 1) { 1 } else { wrapped.len() }
+    } else {
+        max_vis_cap
+    }
+    let max_scroll = if (wrapped.len() > vis_count) { wrapped.len() - vis_count } else { 0 }
+    let scroll_row = if (state.composer_scroll > max_scroll) { max_scroll } else { state.composer_scroll }
+    if (cursor_row < scroll_row) {
+        scroll_row = cursor_row
+    } else if (cursor_row >= scroll_row + vis_count) {
+        scroll_row = cursor_row - vis_count + 1
+    }
+    let composer_total_rows = vis_count + composer_chrome
+
+    // Body viewport: rows - header(1) - composer - footer(1)
+    let body_rows = if (rows > 2 + composer_total_rows) { rows - 2 - composer_total_rows } else { 1 }
+    let popup_rows: Vec<str> = if (slash_popup_open(state)) {
+        let matches = slash_matches(state.input)
+        let popup_cap = if (body_rows > 8) { 8 } else { body_rows }
+        render_slash_popup(matches, state.slash_index, cols, popup_cap, state.use_color)
+    } else {
+        []
+    }
+    let transcript_rows = if (body_rows > popup_rows.len()) { body_rows - popup_rows.len() } else { 0 }
+
     let scroll_label = ""
     let visible_rows: Vec<str> = match (state.picker) {
         .Some(picker) => {
@@ -1112,13 +1750,32 @@ pub fn render_frame(state: TuiState) -> str {
             render_picker(picker, cols, max_items, state.use_color)
         }
         .None => {
-            let all_rows = build_transcript_rows(state, content_w)
-            let vp = state.viewport
-            let (vis, indicator) = slice_visible_lines(mut vp, all_rows, body_rows)
-            if (indicator is .ScrolledUp { label, .. }) {
-                scroll_label = label
+            if (transcript_rows == 0) {
+                []
+            } else {
+                let all_rows = build_transcript_rows(state, content_w)
+                let vp = state.viewport
+                let (vis, indicator) = slice_visible_lines(mut vp, all_rows, transcript_rows)
+                if (indicator is .ScrolledUp { label, .. }) {
+                    scroll_label = label
+                }
+                // Pad empty-state hero / short transcript toward bottom (matching Ink padToBottom)
+                if (vis.len() < transcript_rows) {
+                    let padded: Vec<str> = []
+                    let pad = transcript_rows - vis.len()
+                    let pi: u64 = 0
+                    while (pi < pad) {
+                        padded.push("")
+                        pi += 1
+                    }
+                    for line in vis {
+                        padded.push(line.clone())
+                    }
+                    padded
+                } else {
+                    vis
+                }
             }
-            vis
         }
     }
 
@@ -1127,68 +1784,185 @@ pub fn render_frame(state: TuiState) -> str {
         out.push("\x1b[2K")
         if (r < visible_rows.len()) {
             out.push(visible_rows[r])
+        } else if (state.picker is .None && r >= transcript_rows) {
+            let p_idx = r - transcript_rows
+            if (p_idx < popup_rows.len()) {
+                out.push(popup_rows[p_idx])
+            }
         }
         out.push("\r\n")
         r += 1
     }
 
-    // Composer row (filled surface bar matching src/gateways/cli)
-    let prefix_w: u64 = 3
-    let input_avail = if (cols > prefix_w + 1) { cols - prefix_w - 1 } else { 1 }
-    let (visible_input, cursor_col_offset) = composer_slice(state.input, state.cursor, input_avail)
+    // Composer box (padded mid-tone neutral surface matching src/gateways/cli/components/composer.tsx)
+    let inner_w = if (cols > 4) { cols - 4 } else { cols }
+    if (use_padding_y) {
+        out.push("\x1b[2K")
+        if (state.use_color) {
+            out.push(bg_surface())
+            push_spaces(mut out, cols)
+            push_ansi_reset(mut out)
+        }
+        out.push("\r\n")
+    }
 
+    let vr: u64 = 0
+    while (vr < vis_count) {
+        let line_idx = scroll_row + vr
+        let prefix = if (line_idx == 0) { "› " } else { "  " }
+        out.push("\x1b[2K")
+        if (state.use_color) {
+            out.push(bg_surface())
+            out.push("  ")
+            if (line_idx == 0) {
+                if (state.busy) {
+                    out.push("\x1b[39m\x1b[1m")
+                } else {
+                    out.push(fg_surface_text())
+                    out.push("\x1b[1m")
+                }
+                out.push(prefix)
+                out.push("\x1b[22m")
+            } else {
+                out.push(prefix)
+            }
+        } else {
+            out.push("  ")
+            out.push(prefix)
+        }
+
+        let drawn_w: u64 = 0
+        if (state.input.is_empty() && line_idx == 0) {
+            let placeholder = if (state.busy) { "Streaming…" } else { "Type a message…" }
+            let p = truncate_chars(placeholder, text_w)
+            if (state.use_color) {
+                out.push(fg_surface_text())
+            }
+            out.push(p)
+            drawn_w = char_count(p)
+        } else if (line_idx < wrapped.len()) {
+            let shown = wrapped[line_idx].content
+            if (state.use_color) {
+                out.push("\x1b[39m")
+            }
+            out.push(shown)
+            drawn_w = char_count(shown)
+        }
+        let used = 2 + drawn_w
+        if (state.use_color) {
+            if (inner_w > used) {
+                push_spaces(mut out, inner_w - used)
+            }
+            out.push("  ")
+            push_ansi_reset(mut out)
+        }
+        out.push("\r\n")
+        vr += 1
+    }
+
+    if (use_padding_y) {
+        out.push("\x1b[2K")
+        if (state.use_color) {
+            out.push(bg_surface())
+            push_spaces(mut out, cols)
+            push_ansi_reset(mut out)
+        }
+        out.push("\r\n")
+    }
+
+    // Footer row (matching src/gateways/cli/footer.ts)
     out.push("\x1b[2K")
-    out.push(bg_surface())
-    out.push(fg_surface_text())
-    if (state.busy) {
-        out.push(" ❯ ")
-    } else {
-        out.push(" ")
-        out.push(fg_surface_text())
-        out.push("\x1b[1m❯")
-        out.push("\x1b[22m")
-        out.push(" ")
-    }
-    let drawn_w: u64 = 0
-    if (state.input.is_empty()) {
-        let placeholder = if (state.busy) { "Streaming…" } else { "Type a message…" }
-        let p = truncate_chars(placeholder, input_avail)
-        out.push(fg_surface_text())
-        out.push(p)
-        drawn_w = char_count(p)
-    } else {
-        out.push("\x1b[39m")
-        out.push(visible_input)
-        drawn_w = char_count(visible_input)
-    }
-    if (cols > prefix_w + drawn_w) {
-        push_spaces(mut out, cols - prefix_w - drawn_w)
-    }
-    push_ansi_reset(mut out)
-    out.push("\r\n")
-
-    // Footer row
-    let footer_row = if (!state.status_note.is_empty()) {
-        state.status_note.clone()
+    out.push("  ")
+    if (!state.status_note.is_empty()) {
+        if (state.use_color) { out.push(fg_muted()) }
+        out.push(truncate_chars(state.status_note, content_w))
+        if (state.use_color) { push_ansi_reset(mut out) }
     } else if (!scroll_label.is_empty()) {
-        "${scroll_label} · PageUp/PageDown"
+        if (state.use_color) { out.push(fg_muted()) }
+        out.push(truncate_chars("${scroll_label} · PageUp/PageDown", content_w))
+        if (state.use_color) { push_ansi_reset(mut out) }
     } else if (state.busy) {
-        "Streaming · Ctrl+C stop"
+        if (state.use_color) { out.push(fg_muted()) }
+        out.push(truncate_chars("Streaming · Ctrl+C stop", content_w))
+        if (state.use_color) { push_ansi_reset(mut out) }
     } else {
-        "/help  Explore commands"
+        let model_label = if (!state.model.is_empty()) {
+            short_model_name(state.model)
+        } else {
+            "Milo"
+        }
+        let left_plain = model_label.clone()
+        if (!state.effort.is_empty()) {
+            left_plain.push(" · ${state.effort}")
+        }
+        if (!state.mode.is_empty() && state.mode != "ask") {
+            let m_label = match (parse_permission_mode(state.mode)) {
+                .Ok(pm) => permission_mode_label(pm)
+                .Err(_) => state.mode.clone()
+            }
+            left_plain.push(" · ${m_label}")
+        }
+        let folder_lbl = if (!state.cwd.is_empty()) {
+            let bn = folder_basename(state.cwd)
+            if (bn.is_empty()) { "" } else { "⌂ ${bn}" }
+        } else {
+            ""
+        }
+
+        let left_w_f = char_count(left_plain)
+        let folder_w = char_count(folder_lbl)
+        let show_folder = folder_w > 0 && content_w > left_w_f + folder_w + 2
+
+        if (state.use_color) {
+            if (!state.model.is_empty()) {
+                out.push("\x1b[1m")
+                out.push(truncate_chars(model_label, content_w))
+                out.push("\x1b[22m")
+            } else {
+                out.push(fg_muted())
+                out.push(truncate_chars(model_label, content_w))
+                push_ansi_reset(mut out)
+            }
+            if (!state.effort.is_empty() && left_w_f <= content_w) {
+                out.push(fg_muted())
+                out.push(" · ${state.effort}")
+                push_ansi_reset(mut out)
+            }
+            if (!state.mode.is_empty() && state.mode != "ask" && left_w_f <= content_w) {
+                let m_label = match (parse_permission_mode(state.mode)) {
+                    .Ok(pm) => permission_mode_label(pm)
+                    .Err(_) => state.mode.clone()
+                }
+                out.push(fg_muted())
+                out.push(" · ")
+                out.push(if (state.mode == "yolo") { fg_danger() } else { fg_warning() })
+                if (state.mode == "yolo") { out.push("\x1b[1m") }
+                out.push(m_label)
+                push_ansi_reset(mut out)
+            }
+            if (show_folder) {
+                push_spaces(mut out, content_w - left_w_f - folder_w)
+                out.push(fg_muted())
+                out.push(folder_lbl)
+                push_ansi_reset(mut out)
+            }
+        } else {
+            out.push(truncate_chars(left_plain, content_w))
+            if (show_folder) {
+                push_spaces(mut out, content_w - left_w_f - folder_w)
+                out.push(folder_lbl)
+            }
+        }
     }
-    out.push("\x1b[2K")
-    out.push(" ")
-    out.push(fg_muted())
-    out.push(truncate_chars(footer_row, if (cols > 2) { cols - 2 } else { cols }))
-    push_ansi_reset(mut out)
 
     // Place terminal cursor inside composer when idle
-    if (!state.busy) {
-        let composer_row = rows - 1
-        let cursor_col = prefix_w + cursor_col_offset + 1
-        let clamped_col = if (cursor_col > cols) { cols } else { cursor_col }
-        out.push("\x1b[${composer_row};${clamped_col}H\x1b[?25h")
+    if (!state.busy && state.picker is .None) {
+        let first_content_row = 1 + body_rows + (if (use_padding_y) { 1 } else { 0 }) + 1
+        let vis_cursor_row = if (cursor_row >= scroll_row) { cursor_row - scroll_row } else { 0 }
+        let clamped_row = first_content_row + (if (vis_cursor_row < vis_count) { vis_cursor_row } else { vis_count - 1 })
+        let cursor_col_1 = 2 + 2 + cursor_col + 1
+        let clamped_col = if (cursor_col_1 > cols) { cols } else { cursor_col_1 }
+        out.push("\x1b[${clamped_row};${clamped_col}H\x1b[?25h")
     }
 
     out
