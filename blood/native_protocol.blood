@@ -13,11 +13,37 @@ pub struct ToolResult {
     is_error: bool
 }
 
+pub struct WsFrameAttachment {
+    id: str
+    name: str
+    mime_type: str
+    size: u64
+    image: bool
+}
+
+pub fn clone_frame_attachments(src: [WsFrameAttachment]) -> Vec<WsFrameAttachment> {
+    let out: Vec<WsFrameAttachment> = []
+    let i: u64 = 0
+    while (i < src.len()) {
+        let a = src[i]
+        out.push(WsFrameAttachment {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            mime_type: a.mime_type.clone(),
+            size: a.size,
+            image: a.image,
+        })
+        i += 1
+    }
+    out
+}
+
 pub struct ChatMessage {
     role: str
     content: str
     tool_calls: Vec<ToolCall>
     tool_results: Vec<ToolResult>
+    attachments: Vec<WsFrameAttachment>
 }
 
 pub fn system_message(content: str) -> ChatMessage {
@@ -26,6 +52,7 @@ pub fn system_message(content: str) -> ChatMessage {
         content: content.clone(),
         tool_calls: [],
         tool_results: [],
+        attachments: [],
     }
 }
 
@@ -35,6 +62,7 @@ pub fn user_message(content: str) -> ChatMessage {
         content: content.clone(),
         tool_calls: [],
         tool_results: [],
+        attachments: [],
     }
 }
 
@@ -44,6 +72,7 @@ pub fn assistant_message(content: str, move tool_calls: Vec<ToolCall>) -> ChatMe
         content: content.clone(),
         tool_calls,
         tool_results: [],
+        attachments: [],
     }
 }
 
@@ -53,6 +82,7 @@ pub fn tool_message(move tool_results: Vec<ToolResult>) -> ChatMessage {
         content: "",
         tool_calls: [],
         tool_results,
+        attachments: [],
     }
 }
 

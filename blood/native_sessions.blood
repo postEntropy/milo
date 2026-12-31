@@ -300,7 +300,11 @@ fn push_encoded_message(mut out: str, msg: ChatMessage) {
     } else {
         out.push("{\"type\":\"text\",\"text\":${std.json.encode(msg.content)}}")
     }
-    out.push("]}")
+    out.push("]")
+    if (msg.attachments.len() > 0) {
+        out.push(",\"attachments\":${ws_frame_attachments_array_json(msg.attachments.view_of())}")
+    }
+    out.push("}")
 }
 
 pub fn encode_session_json(session: NativeSession) -> str {
@@ -354,6 +358,84 @@ fn decode_args_raw(args_cursor: std.json.Cursor) -> Result<str, str> {
     }
 }
 
+const MAX_MESSAGE_ATTACHMENTS: u64 = 64
+
+fn decode_message_attachments(msg_cursor: std.json.Cursor) -> Result<Vec<WsFrameAttachment>, str> {
+    let out: Vec<WsFrameAttachment> = []
+    let att_opt = msg_cursor.opt_field("attachments") catch {
+        std.json.Bad { .. } => {
+            return .Err("Message attachments field is invalid JSON.")
+        }
+    }
+    let att_cursor = match (att_opt) {
+        .Some(c) => c
+        .None => { return .Ok(out) }
+    }
+    let att_kind = att_cursor.kind() catch {
+        std.json.Bad { .. } => {
+            return .Err("Message attachments field is not valid JSON.")
+        }
+    }
+    match (att_kind) {
+        .Null => { return .Ok(out) }
+        .Array => {}
+        _ => {
+            return .Err("Message attachments must be a JSON array.")
+        }
+    }
+    loop {
+        let next = att_cursor.next_elem() catch {
+            std.json.Bad { .. } => {
+                return .Err("Invalid entry inside message attachments.")
+            }
+        }
+        let item = match (next) {
+            .Some(c) => c
+            .None => { break }
+        }
+        if (out.len() >= MAX_MESSAGE_ATTACHMENTS) {
+            return .Err("Message exceeds maximum attachment count (${MAX_MESSAGE_ATTACHMENTS}).")
+        }
+        let item_kind = item.kind() catch {
+            std.json.Bad { .. } => {
+                return .Err("Message attachment entry is not valid JSON.")
+            }
+        }
+        match (item_kind) {
+            .Object => {}
+            _ => {
+                return .Err("Message attachment entry must be a JSON object.")
+            }
+        }
+        let id = match (item.opt_str("id") catch {
+            std.json.Bad { .. } => { return .Err("Message attachment has invalid id field.") }
+        }) {
+            .Some(v) if !v.is_empty() => v
+            _ => { return .Err("Message attachment is missing a valid id.") }
+        }
+        let name = (item.opt_str("name") catch {
+            std.json.Bad { .. } => { return .Err("Message attachment has invalid name field.") }
+        }) ?? id.clone()
+        let mime_type = (item.opt_str("mimeType") catch {
+            std.json.Bad { .. } => { return .Err("Message attachment has invalid mimeType field.") }
+        }) ?? "application/octet-stream"
+        let size = (item.opt_u64("size") catch {
+            std.json.Bad { .. } => { return .Err("Message attachment has invalid size field.") }
+        }) ?? 0
+        let image = (item.opt_bool("image") catch {
+            std.json.Bad { .. } => { return .Err("Message attachment has invalid image field.") }
+        }) ?? false
+        out.push(WsFrameAttachment {
+            id,
+            name,
+            mime_type,
+            size,
+            image,
+        })
+    }
+    .Ok(out)
+}
+
 fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
     let kind = msg_cursor.kind() catch {
         std.json.Bad { .. } => {
@@ -397,6 +479,7 @@ fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
     let text = ""
     let tool_calls: Vec<ToolCall> = []
     let tool_results: Vec<ToolResult> = []
+    let attachments = decode_message_attachments(msg_cursor)?
 
     match (content_kind) {
         .Str => {
@@ -411,6 +494,7 @@ fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
                 content: text,
                 tool_calls,
                 tool_results,
+                attachments,
             })
         }
         .Array => {}
@@ -420,6 +504,7 @@ fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
                 content: text,
                 tool_calls,
                 tool_results,
+                attachments,
             })
         }
     }
@@ -515,6 +600,7 @@ fn decode_message(msg_cursor: std.json.Cursor) -> Result<ChatMessage, str> {
         content: text,
         tool_calls,
         tool_results,
+        attachments,
     })
 }
 
@@ -808,6 +894,7 @@ fn clone_messages(messages: [ChatMessage]) -> Vec<ChatMessage> {
             content: msg.content.clone(),
             tool_calls: calls,
             tool_results: results,
+            attachments: clone_frame_attachments(msg.attachments.view_of()),
         })
         i += 1
     }

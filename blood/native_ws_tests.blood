@@ -314,3 +314,232 @@ test "rejects RSV bits, reserved opcodes, and invalid control frames" {
     let cli_big_ping: Vec<u8> = [0x89, 0x80 | 126, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00]
     assert ws_decode_client_frame(cli_big_ping.view_of()) is .Err(_)
 }
+
+test "replays persisted attachments and groups multi-round tool calls in ready and history frames" {
+    provide { std.sys.MemFs } {
+        let dir = "/milo/ws-sessions"
+        let cfg = test_openai_config("http://127.0.0.1:1234/v1", .None)
+        let .Ok(created) = session_create(dir, .Some("steady-owl-7"), 1700000020000) else { assert false }
+
+        let shot = WsFrameAttachment {
+            id: "shot-77.png",
+            name: "shot-77.png",
+            mime_type: "image/png",
+            size: 2048,
+            image: true,
+        }
+        let round1 = assistant_message("Taking a screenshot first.", [
+            ToolCall { id: "tc-1", name: "computer_screenshot", raw_args: "{}" },
+            ToolCall { id: "tc-2", name: "list_dir", raw_args: "{\"path\":\"/missing\"}" },
+        ])
+        round1.attachments.push(shot)
+        let tool_only = assistant_message("", [
+            ToolCall { id: "tc-3", name: "list_dir", raw_args: "{\"path\":\".\"}" },
+        ])
+        let to_save = NativeSession {
+            id: created.id.clone(),
+            title: .None,
+            created_at: created.created_at,
+            updated_at: 1700000021000,
+            version: created.version,
+            messages: [
+                user_message("Show me the screen"),
+                round1,
+                tool_message([
+                    ToolResult { id: "tc-1", name: "computer_screenshot", content: "Screenshot captured (shot-77.png).", is_error: false },
+                    ToolResult { id: "tc-2", name: "list_dir", content: "Not found", is_error: true },
+                ]),
+                tool_only,
+                tool_message([
+                    ToolResult { id: "tc-3", name: "list_dir", content: "README.md", is_error: false },
+                ]),
+                assistant_message("Done inspecting.", []),
+            ],
+            extra_json_fields: Map.new<str, str>(),
+        }
+        let .Ok(_) = session_save(dir, to_save) else { assert false }
+        let .Ok(reloaded) = session_load(dir, "steady-owl-7") else { assert false }
+
+        let ready = ws_ready_frame_json(reloaded, cfg)
+        // Must contain exactly one user message and one grouped assistant message.
+        let encoded_msgs = ws_encode_wire_messages(reloaded.messages.view_of())
+        assert encoded_msgs.len() == 2
+        assert encoded_msgs[0].starts_with("{\"role\":\"user\",")
+        assert encoded_msgs[1].starts_with("{\"role\":\"assistant\",")
+
+        // Text before, tool calls/results, tool-only round, text after, and attachments are all present.
+        assert ready.contains("\"kind\":\"text\",\"text\":\"Taking a screenshot first.\"")
+        assert ready.contains("\"kind\":\"tool\",\"tool\":{\"name\":\"computer_screenshot\",\"text\":\"Capture the desktop screen\",\"state\":\"done\",\"callId\":\"tc-1\",\"input\":\"{}\",\"result\":\"Screenshot captured (shot-77.png).\"}")
+        assert ready.contains("\"kind\":\"tool\",\"tool\":{\"name\":\"list_dir\",\"text\":\"")
+        assert ready.contains("\"state\":\"failed\",\"callId\":\"tc-2\"")
+        assert ready.contains("\"result\":\"Not found\"")
+        assert ready.contains("\"callId\":\"tc-3\"")
+        assert ready.contains("\"result\":\"README.md\"")
+        assert ready.contains("\"kind\":\"text\",\"text\":\"Done inspecting.\"")
+        assert ready.contains("\"attachments\":[{\"id\":\"shot-77.png\",\"name\":\"shot-77.png\",\"mimeType\":\"image/png\",\"size\":2048,\"image\":true}]")
+
+        // Chunking a long multi-round session into history preserves the grouped assistant message.
+        let chunks = ws_ready_chunks(reloaded, cfg, 320)
+        assert chunks.len() == 2
+        assert chunks[0].contains("\"type\":\"ready\"")
+        assert chunks[0].contains("\"continues\":true")
+        assert chunks[1].starts_with("{\"type\":\"history\",\"messages\":[{\"role\":\"assistant\",")
+        assert chunks[1].contains("\"attachments\":[{\"id\":\"shot-77.png\"")
+    }
+
+    // Legacy session without attachments still serializes cleanly without an empty attachments field.
+    let cfg2 = test_openai_config("http://127.0.0.1:1234/v1", .None)
+    let legacy_raw = "{\"id\":\"noble-fox-2\",\"createdAt\":1,\"updatedAt\":2,\"version\":1,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Hello!\"}]}]}"
+    let .Ok(legacy_sess) = decode_session_json(legacy_raw) else { assert false }
+    let legacy_ready = ws_ready_frame_json(legacy_sess, cfg2)
+    assert legacy_ready.contains("\"role\":\"assistant\",\"parts\":[{\"kind\":\"text\",\"text\":\"Hello!\"}]")
+    assert !legacy_ready.contains("\"attachments\"")
+}
+
+test "truncates oversized tool previews on utf-8 boundaries and caps single ready chunks" {
+    let cfg = test_openai_config("http://127.0.0.1:1234/v1", .None)
+    let big_utf8 = ""
+    let ri: u64 = 0
+    while (ri < 1600) {
+        big_utf8.push("café — 日本語 ")
+        ri += 1
+    }
+    assert big_utf8.len() > WS_TOOL_PREVIEW_MAX_BYTES
+
+    let sess = NativeSession {
+        id: "calm-otter-8",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [
+            user_message("run tool"),
+            assistant_message("running", [
+                ToolCall { id: "big-1", name: "list_dir", raw_args: big_utf8.clone() },
+            ]),
+            tool_message([
+                ToolResult { id: "big-1", name: "list_dir", content: big_utf8.clone(), is_error: false },
+            ]),
+        ],
+        extra_json_fields: Map.new<str, str>(),
+    }
+
+    let encoded = ws_encode_wire_messages(sess.messages.view_of())
+    assert encoded.len() == 2
+    assert encoded[1].contains("… (truncated)")
+    assert encoded[1].len() < WS_READY_MAX_BYTES
+
+    // Every emitted chunk must stay valid UTF-8.
+    let chunks = ws_ready_chunks(sess, cfg, WS_READY_MAX_BYTES)
+    assert chunks.len() == 1
+    assert chunks[0].len() <= WS_READY_MAX_BYTES
+    let decoded = std.text.from_utf8_slice(std.bytes.of_str(chunks[0]).view_of()) catch {
+        _ => { assert false; return }
+    }
+    assert decoded.contains("… (truncated)")
+
+    // When a single grouped message still exceeds max_bytes with previews, chunks drop input/result previews.
+    let tight_chunks = ws_ready_chunks(sess, cfg, 1024)
+    assert tight_chunks.len() == 2
+    assert tight_chunks[1].len() <= 1024
+    assert !tight_chunks[1].contains("\"input\":")
+    assert !tight_chunks[1].contains("\"result\":")
+    assert tight_chunks[1].contains("\"callId\":\"big-1\"")
+
+    // Huge shell_command summaries are capped on UTF-8 boundaries both normally and in compact fallback.
+    let big_cmd = ""
+    let ci: u64 = 0
+    while (ci < 80) {
+        big_cmd.push("echo café ")
+        ci += 1
+    }
+    let big_cmd_args = "{\"command\":${std.json.encode(big_cmd)}}"
+    let shell_sess = NativeSession {
+        id: "calm-otter-9",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [
+            user_message("run shell"),
+            assistant_message("executing", [
+                ToolCall { id: "sh-1", name: "shell_command", raw_args: big_cmd_args },
+            ]),
+        ],
+        extra_json_fields: Map.new<str, str>(),
+    }
+    let shell_normal = ws_encode_wire_messages(shell_sess.messages.view_of())
+    assert shell_normal.len() == 2
+    assert shell_normal[1].contains("… (truncated)")
+    let shell_normal_len = shell_normal[1].len()
+    let shell_compact = ws_encode_wire_messages_with_limit(shell_sess.messages.view_of(), 0)
+    assert shell_compact.len() == 2
+    assert shell_compact[1].contains("… (truncated)")
+    assert !shell_compact[1].contains("\"input\":")
+    assert shell_compact[1].len() < shell_normal_len
+    let shell_chunks = ws_ready_chunks(shell_sess, cfg, 320)
+    assert shell_chunks.len() == 2
+    assert shell_chunks[0].contains("\"type\":\"ready\"")
+    assert shell_chunks[0].contains("\"continues\":true")
+    assert shell_chunks[1].len() <= 320
+    assert shell_chunks[1].contains("\"callId\":\"sh-1\"")
+    assert shell_chunks[1].contains("… (truncated)")
+}
+
+test "deduplicates repeated attachment ids across folded assistant rounds" {
+    let dup = WsFrameAttachment {
+        id: "shot-dup.png",
+        name: "shot-dup.png",
+        mime_type: "image/png",
+        size: 100,
+        image: true,
+    }
+    let other = WsFrameAttachment {
+        id: "shot-other.png",
+        name: "shot-other.png",
+        mime_type: "image/png",
+        size: 200,
+        image: true,
+    }
+    let r1 = assistant_message("round 1", [])
+    r1.attachments.push(dup.clone())
+    r1.attachments.push(other)
+    let r2 = assistant_message("round 2", [])
+    r2.attachments.push(WsFrameAttachment {
+        id: "shot-dup.png",
+        name: "shot-dup-copy.png",
+        mime_type: "image/png",
+        size: 999,
+        image: true,
+    })
+
+    let encoded = ws_encode_wire_messages([r1, r2])
+    assert encoded.len() == 1
+    assert encoded[0].contains("\"attachments\":[{\"id\":\"shot-dup.png\",\"name\":\"shot-dup.png\",\"mimeType\":\"image/png\",\"size\":100,\"image\":true},{\"id\":\"shot-other.png\",\"name\":\"shot-other.png\",\"mimeType\":\"image/png\",\"size\":200,\"image\":true}]")
+    assert !encoded[0].contains("shot-dup-copy.png")
+}
+
+test "omits state for unmatched tool calls and preserves orphan tool results" {
+    let msgs = [
+        assistant_message("starting", [
+            ToolCall { id: "missing-res", name: "list_dir", raw_args: "{\"path\":\".\"}" },
+        ]),
+        assistant_message("continuing", []),
+        tool_message([
+            ToolResult { id: "orphan-res", name: "read_file", content: "orphan body", is_error: false },
+            ToolResult { id: "missing-res", name: "list_dir", content: "late body", is_error: false },
+        ]),
+    ]
+
+    let encoded = ws_encode_wire_messages(msgs)
+    assert encoded.len() == 1
+    // Unmatched call omits "state" instead of emitting an invalid ToolState value.
+    assert encoded[0].contains("\"callId\":\"missing-res\"")
+    assert !encoded[0].contains("\"state\":\"unknown\"")
+    assert !encoded[0].contains("\"state\":\"failed\"")
+    assert encoded[0].contains("{\"kind\":\"tool\",\"tool\":{\"name\":\"list_dir\",\"text\":${std.json.encode(summarize_permission_request("list_dir", "{\"path\":\".\"}"))},\"callId\":\"missing-res\"")
+    // Orphan and out-of-order tool results are emitted instead of dropped silently.
+    assert encoded[0].contains("\"callId\":\"orphan-res\"")
+    assert encoded[0].contains("\"result\":\"orphan body\"")
+    assert encoded[0].contains("\"result\":\"late body\"")
+}

@@ -243,6 +243,7 @@ priv fn clone_chat_message(m: ChatMessage) -> ChatMessage {
         content: m.content.clone(),
         tool_calls: calls,
         tool_results: results,
+        attachments: clone_frame_attachments(m.attachments.view_of()),
     }
 }
 
