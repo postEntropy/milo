@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { api } from '../lib/api.js'
 import { message } from '../lib/format.js'
-import { formatWhen } from '../../../src/core/time.js'
+import { formatWhen } from '../../shared/core/time.js'
 import { usePhone } from '../lib/phone.js'
 import { Field } from '../ui/Form.js'
 import { confirm } from '../ui/Confirm.js'

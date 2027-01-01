@@ -1,7 +1,7 @@
-import { thoughtLabel } from '../../../src/core/sessions/format.ts'
+import { thoughtLabel } from '../../shared/core/sessions/format.ts'
 import type { AgentEvent, TranscriptPart, TurnWaitState } from '@protocol'
-import { finalThoughtMs, reduceTurnWaitState } from '../../../src/gateways/web/protocol.ts'
-import { drawsToolFailure, toolText } from '../../../src/gateways/tool-line.ts'
+import { finalThoughtMs, reduceTurnWaitState } from '../../shared/gateways/web/protocol.ts'
+import { drawsToolFailure, toolText } from '../../shared/gateways/tool-line.ts'
 import type { ChatMessage } from './message.js'
 import { appendDeltas, withWidget, type PendingDelta } from './parts.js'
 

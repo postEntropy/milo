@@ -69,34 +69,10 @@ BLOOD_DB=/tmp/milo-blood.db BLOOD_TOOLCHAIN=local blood test
 ./milo_blood serve --allow-lan --port 7717
 ```
 
-## Quick install (Node legacy installer)
+## Legacy Node backend
 
-Clones Milo from GitHub, builds both the CLI and Web UI, and installs `milo` and `milo-web` on `PATH`.
-
-**Linux & macOS** (`~/.local/share/milo`, or `/opt/milo` as root):
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/postEntropy/milo/main/install.sh | bash
-```
-
-**Windows (PowerShell)** (`%LOCALAPPDATA%\milo`, shims in `%USERPROFILE%\.local\bin`):
-
-```powershell
-irm https://raw.githubusercontent.com/postEntropy/milo/main/install.ps1 | iex
-```
-
-`install.sh` also works in Git Bash on Windows. Requires `git`, `npm`, and Node.js >= 22.13.
-During installation, the installer offers a fresh setup (`milo setup`, default) or importing a backup
-(`milo import`), and can install `milo serve` as a background service (`--import <archive>`,
-`--service` / `--no-service`, or `MILO_SERVICE=1` for unattended installs).
-
-## From a local checkout
-
-```bash
-npm install
-npm run dev                                        # start the interactive CLI chat
-npm run dev -- --model deepseek/deepseek-v4-flash  # override the model for one session
-```
+The previous Node/TypeScript backend has been removed from `main` and preserved on the
+[`legacy/node`](https://github.com/postEntropy/milo/tree/legacy/node) branch.
 
 On the first run an onboarding wizard asks for a provider, API key and model, and saves them to
 `~/.milo/`.

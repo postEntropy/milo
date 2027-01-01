@@ -1033,7 +1033,7 @@ pub fn upd_check_for_updates(
             detached: false,
             commits: [],
             can_update: false,
-            disabled_reason: .Some("This Milo install (${install_root}) is not a Git checkout. Install via install.sh to update from GitHub."),
+            disabled_reason: .Some("This Milo install (${install_root}) is not a Git checkout. Install via install-blood.sh to update from GitHub."),
         })
     }
 
@@ -1231,7 +1231,7 @@ pub fn upd_read_overview_json(
     let disabled_reason: Option<str> = .None
     if (!installed.is_git_repo) {
         can_update = false
-        disabled_reason = .Some("This Milo install (${installed.install_root}) is not a Git checkout. Install via install.sh to update from GitHub.")
+        disabled_reason = .Some("This Milo install (${installed.install_root}) is not a Git checkout. Install via install-blood.sh to update from GitHub.")
     } else if (installed.dirty is .Some(true)) {
         can_update = false
         disabled_reason = .Some("The working tree has uncommitted changes. Commit or stash them before updating.")
@@ -1328,7 +1328,7 @@ pub fn upd_perform_update(
         return upd_fail_snapshot(milo_home, mut snap, .None, "Another Milo update is in progress. Wait for it to finish before retrying.", now_ms)
     }
     if (!installed.is_git_repo) {
-        return upd_fail_snapshot(milo_home, mut snap, .Some("fetch"), "This Milo install (${install_root}) is not a Git checkout. Install via install.sh to update from GitHub.", now_ms)
+        return upd_fail_snapshot(milo_home, mut snap, .Some("fetch"), "This Milo install (${install_root}) is not a Git checkout. Install via install-blood.sh to update from GitHub.", now_ms)
     }
     if (installed.dirty is .Some(true)) {
         return upd_fail_snapshot(milo_home, mut snap, .Some("fetch"), "The working tree has uncommitted changes. Commit or stash them before updating.", now_ms)

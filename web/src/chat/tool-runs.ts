@@ -1,4 +1,4 @@
-import type { ToolMark, TranscriptPart } from '../../../src/gateways/web/protocol.js'
+import type { ToolMark, TranscriptPart } from '../../shared/gateways/web/protocol.js'
 
 /** A part of a turn together with the stable name it is drawn under. */
 export interface KeyedPart {

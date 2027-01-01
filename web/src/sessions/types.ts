@@ -1,1 +1,1 @@
-export type { WorkSessionSummary as SessionSummary } from '../../../src/core/work-sessions.js'
+export type { WorkSessionSummary as SessionSummary } from '../../shared/core/work-sessions.js'

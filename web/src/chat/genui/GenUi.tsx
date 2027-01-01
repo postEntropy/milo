@@ -13,7 +13,7 @@ import type {
   GenUiStat,
   GenUiTabs,
   GenUiTextInput,
-} from '../../../../src/core/genui.ts'
+} from '../../../shared/core/genui.ts'
 import { Code } from '../../ui/Code.js'
 import { Select } from '../../ui/Select.js'
 import { Chart, Sparkline } from './Chart.js'

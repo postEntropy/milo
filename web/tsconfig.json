@@ -15,7 +15,7 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "baseUrl": ".",
-    "paths": { "@protocol": ["../src/gateways/web/protocol.ts"] }
+    "paths": { "@protocol": ["./shared/gateways/web/protocol.ts"] }
   },
   "include": ["src", "vite.config.ts"]
 }

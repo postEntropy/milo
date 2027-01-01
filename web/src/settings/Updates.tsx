@@ -13,7 +13,7 @@ import {
   type UpdateProgressSnapshot,
   type UpdateServiceInfo,
   type UpdateStep,
-} from '../../../src/core/update.ts'
+} from '../../shared/core/update.ts'
 import { api } from '../lib/api.js'
 import { useCopy } from '../lib/clipboard.js'
 import { message } from '../lib/format.js'

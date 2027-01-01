@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { formatWhen } from '../../../src/core/time.js'
+import { formatWhen } from '../../shared/core/time.js'
 import { Icon } from '../ui/Icons.js'
 import { useFloatingMenu } from '../ui/useFloatingMenu.js'
 import { BotAvatar, botAvatarOf } from '../crew/BotAvatar.js'
