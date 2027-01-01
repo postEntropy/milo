@@ -64,6 +64,7 @@ pub enum NativeToolKind {
     SendFile
     Panel
     Crew
+    ManageMcp
     Mcp
 }
 
@@ -133,6 +134,7 @@ pub struct NativeToolConfig {
     allow_send_file: bool
     allow_panel: bool
     allow_crew: bool
+    allow_manage_mcp: bool
     sandbox_mode: SandboxMode
     milo_home: str
 }
@@ -212,6 +214,7 @@ pub fn empty_native_tool_config() -> NativeToolConfig {
         allow_send_file: false,
         allow_panel: false,
         allow_crew: false,
+        allow_manage_mcp: false,
         sandbox_mode: .Off,
         milo_home: "",
     }
@@ -384,6 +387,7 @@ pub fn active_native_tool_specs(cfg: NativeToolConfig) -> Vec<NativeToolSpec> {
         cfg.allow_read_x_post,
         cfg.allow_send_file,
         cfg.allow_panel,
+        cfg.allow_manage_mcp,
     )
     for p2 in p2_specs {
         specs.push(p2.clone())
@@ -512,6 +516,7 @@ pub fn resolve_native_tool_config(
     let allow_send_file = false
     let allow_panel = false
     let allow_crew = false
+    let allow_manage_mcp = false
     let entries = raw_tools.split(",")
     for raw_entry in entries {
         let name = raw_entry.trim()
@@ -628,6 +633,8 @@ pub fn resolve_native_tool_config(
             allow_panel = true
         } else if (name == "crew") {
             allow_crew = true
+        } else if (name == "manage_mcp") {
+            allow_manage_mcp = true
         } else if (name == "browser") {
             allow_browser_status = true
             allow_browser_open = true
@@ -732,13 +739,14 @@ pub fn resolve_native_tool_config(
             allow_send_file = true
             allow_panel = true
             allow_crew = true
+            allow_manage_mcp = true
         } else {
-            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, google, browser_status, browser_open, browser_snapshot, browser_act, browser, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, computer, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, jobs, job_status, job_wait, job_kill, job_input, bot_trigger, read_attachment, read_x_post, send_file, panel, crew, readonly, all.")
+            return .Err("Invalid tool \"${name}\" in MILO_NATIVE_TOOLS. Valid values: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, google, browser_status, browser_open, browser_snapshot, browser_act, browser, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, computer, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, jobs, job_status, job_wait, job_kill, job_input, bot_trigger, read_attachment, read_x_post, send_file, panel, crew, manage_mcp, readonly, all.")
         }
     }
 
     let allow_any_google = allow_gmail_search || allow_gmail_read || allow_gmail_modify || allow_gmail_draft || allow_gmail_send || allow_mail_labels || allow_drive_search || allow_drive_read
-    let allow_any_browser_crew = allow_browser_status || allow_browser_open || allow_browser_snapshot || allow_browser_act || allow_computer_status || allow_computer_screenshot || allow_computer_list || allow_computer_open || allow_computer_snapshot || allow_computer_act || allow_computer_run || allow_task_lists || allow_memories || allow_sessions || allow_search_history || allow_instructions || allow_providers || allow_settings || allow_routine || allow_jobs || allow_job_status || allow_job_wait || allow_job_kill || allow_job_input || allow_bot_trigger || allow_read_attachment || allow_read_x_post || allow_send_file || allow_panel || allow_crew
+    let allow_any_browser_crew = allow_browser_status || allow_browser_open || allow_browser_snapshot || allow_browser_act || allow_computer_status || allow_computer_screenshot || allow_computer_list || allow_computer_open || allow_computer_snapshot || allow_computer_act || allow_computer_run || allow_task_lists || allow_memories || allow_sessions || allow_search_history || allow_instructions || allow_providers || allow_settings || allow_routine || allow_jobs || allow_job_status || allow_job_wait || allow_job_kill || allow_job_input || allow_bot_trigger || allow_read_attachment || allow_read_x_post || allow_send_file || allow_panel || allow_crew || allow_manage_mcp
     let needs_fs_root = allow_read_file || allow_list_dir || allow_glob || allow_grep || allow_git || allow_write_file || allow_edit_file || allow_apply_patch || allow_shell_command || allow_view_image || allow_format || allow_git_commit || allow_send_file || allow_panel
     if (!needs_fs_root && !allow_memory && !allow_fetch_url && !allow_web_search && !allow_read_skill && !allow_todo && !allow_any_google && !allow_any_browser_crew) {
         return .Ok(empty_native_tool_config())
@@ -803,6 +811,7 @@ pub fn resolve_native_tool_config(
             allow_send_file,
             allow_panel,
             allow_crew,
+            allow_manage_mcp,
             sandbox_mode: .Off,
             milo_home: "",
         })
@@ -923,6 +932,7 @@ pub fn resolve_native_tool_config(
         allow_send_file,
         allow_panel,
         allow_crew,
+        allow_manage_mcp,
         sandbox_mode: .Off,
         milo_home: "",
     })
@@ -1511,6 +1521,8 @@ pub fn check_native_tool_enabled(cfg: NativeToolConfig, name: str) -> Option<str
         if (!cfg.allow_panel) { .Some("Tool \"panel\" is not authorized.") } else { .None }
     } else if (name == "crew") {
         if (!cfg.allow_crew) { .Some("Tool \"crew\" is not authorized.") } else { .None }
+    } else if (name == "manage_mcp") {
+        if (!cfg.allow_manage_mcp) { .Some("Tool \"manage_mcp\" is not authorized.") } else { .None }
     } else {
         .Some("Tool \"${name}\" is not supported in native mode.")
     }
@@ -1848,6 +1860,11 @@ pub fn execute_native_tool(
             return ToolExecutionResult { content: "Tool \"crew\" is not authorized.", is_error: true }
         }
         exec_crew_tool(cfg.milo_home, raw_args, wall_now_ms())
+    } else if (name == "manage_mcp") {
+        if (!cfg.allow_manage_mcp) {
+            return ToolExecutionResult { content: "Tool \"manage_mcp\" is not authorized.", is_error: true }
+        }
+        exec_manage_mcp_tool(cfg.milo_home, raw_args)
     } else if (name == "glob" || name == "grep" || name == "write_file" || name == "edit_file" || name == "shell_command") {
         execute_extended_tool(to_extended_tool_config(cfg), name, raw_args)
     } else {

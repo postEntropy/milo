@@ -8,6 +8,7 @@ pub fn p2_tool_specs(
     allow_read_x_post: bool,
     allow_send_file: bool,
     allow_panel: bool,
+    allow_manage_mcp: bool,
 ) -> Vec<NativeToolSpec> {
     let specs: Vec<NativeToolSpec> = []
     if (allow_bot_trigger) {
@@ -50,7 +51,244 @@ pub fn p2_tool_specs(
             parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"open\",\"close\"],\"description\":\"'open' (the default) shows something in the panel; 'close' takes it down.\"},\"path\":{\"type\":\"string\",\"description\":\"The file to show, relative to the working directory (or absolute within it).\"},\"browser\":{\"type\":\"boolean\",\"description\":\"Show the live browser instead of a file.\"},\"title\":{\"type\":\"string\",\"description\":\"A title for the panel header; the file name is used when absent.\"}},\"additionalProperties\":false}",
         })
     }
+    if (allow_manage_mcp) {
+        specs.push(NativeToolSpec {
+            kind: .ManageMcp,
+            name: "manage_mcp",
+            description: "List, add, remove, enable, disable, or check MCP servers in MILO_HOME/mcp.json. Supports stdio (command + args + env + cwd) and HTTP (url + headers) servers. Pass overwrite: true to replace an existing server and check: true to connect and list its tools right after adding. New servers take effect after reloading MCP.",
+            parameters_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"add\",\"remove\",\"enable\",\"disable\",\"check\"]},\"name\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"env\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"cwd\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"headers\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"readOnly\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"enabled\":{\"type\":\"boolean\"},\"timeoutMs\":{\"type\":\"integer\",\"minimum\":1},\"overwrite\":{\"type\":\"boolean\"},\"check\":{\"type\":\"boolean\"}},\"required\":[\"action\"],\"additionalProperties\":false}",
+        })
+    }
     specs
+}
+
+struct ParsedManageMcpArgs {
+    action: str
+    name: Option<str>
+    command: Option<str>
+    url: Option<str>
+    cwd: Option<str>
+    args: Vec<str>
+    env: Map<str, str>
+    headers: Map<str, str>
+    read_only: Set<str>
+    enabled: bool
+    overwrite: bool
+    do_check: bool
+    timeout_ms: u64
+}
+
+fn parse_manage_mcp_args(args_text: str) -> Result<ParsedManageMcpArgs, str> {
+    let r = McpJsonReader { src: args_text.clone(), pos: 0 }
+    match (mj_peek(mut r)) {
+        .Some('{') => { r.pos += 1 }
+        _ => { return .Err("manage_mcp arguments must be a JSON object.") }
+    }
+    let seen = Set.new<str>()
+    let action: Option<str> = .None
+    let name: Option<str> = .None
+    let command: Option<str> = .None
+    let url_opt: Option<str> = .None
+    let cwd_opt: Option<str> = .None
+    let args: Vec<str> = []
+    let env = Map.new<str, str>()
+    let headers = Map.new<str, str>()
+    let read_only = Set.new<str>()
+    let enabled = true
+    let overwrite = false
+    let do_check = false
+    let timeout_ms: u64 = MCP_DEFAULT_TIMEOUT_MS
+
+    if (mj_peek(mut r) is .Some('}')) {
+        r.pos += 1
+    } else {
+        loop {
+            let field = mj_parse_string(mut r)?
+            if (seen.contains(field)) {
+                return .Err("Duplicate field \"${field}\" in manage_mcp arguments.")
+            }
+            seen.insert(field.clone())
+            match (mj_peek(mut r)) {
+                .Some(':') => { r.pos += 1 }
+                _ => { return .Err("Expected ':' after \"${field}\".") }
+            }
+            if (field == "action") {
+                action = .Some(mj_parse_string(mut r)?.trim().lower())
+            } else if (field == "name") {
+                let n = mj_parse_string(mut r)?.trim().clone()
+                if (n.is_empty()) {
+                    return .Err("Field \"name\" must not be empty.")
+                }
+                name = .Some(n)
+            } else if (field == "command") {
+                let c = mj_parse_string(mut r)?
+                if (!c.trim().is_empty()) {
+                    command = .Some(c.trim().clone())
+                }
+            } else if (field == "url") {
+                let u = mj_parse_string(mut r)?
+                if (!u.trim().is_empty()) {
+                    url_opt = .Some(validate_mcp_http_url(u.trim())?)
+                }
+            } else if (field == "cwd") {
+                let d = mj_parse_string(mut r)?
+                if (!d.trim().is_empty()) {
+                    cwd_opt = .Some(d.trim().clone())
+                }
+            } else if (field == "args") {
+                args = mj_parse_string_array(mut r, "args")?
+            } else if (field == "env") {
+                env = mj_parse_string_map(mut r, "env")?
+            } else if (field == "headers") {
+                let raw_headers = mj_parse_string_map(mut r, "headers")?
+                for (hk, hv) in raw_headers.entries() {
+                    validate_mcp_header_name(hk)?
+                    headers.insert(hk.clone(), hv.clone())
+                }
+            } else if (field == "readOnly") {
+                let list = mj_parse_string_array(mut r, "readOnly")?
+                for item in list {
+                    read_only.insert(item.clone())
+                }
+            } else if (field == "enabled") {
+                enabled = mj_parse_bool(mut r)?
+            } else if (field == "overwrite") {
+                overwrite = mj_parse_bool(mut r)?
+            } else if (field == "check") {
+                do_check = mj_parse_bool(mut r)?
+            } else if (field == "timeoutMs") {
+                timeout_ms = mj_parse_positive_u64(mut r)?
+            } else {
+                return .Err("Unknown field \"${field}\" for manage_mcp. Valid fields: action, name, command, args, env, cwd, url, headers, readOnly, enabled, timeoutMs, overwrite, check.")
+            }
+            match (mj_peek(mut r)) {
+                .Some(',') => { r.pos += 1 }
+                .Some('}') => {
+                    r.pos += 1
+                    break
+                }
+                _ => { return .Err("Expected ',' or '}' in manage_mcp arguments.") }
+            }
+        }
+    }
+    if (mj_peek(mut r) is .Some(_)) {
+        return .Err("Unexpected trailing content in manage_mcp arguments.")
+    }
+    let final_action = match (action) {
+        .Some(a) if !a.is_empty() => a
+        _ => { return .Err("manage_mcp requires \"action\". Valid values: list, add, remove, enable, disable, check.") }
+    }
+    .Ok(ParsedManageMcpArgs {
+        action: final_action,
+        name,
+        command,
+        url: url_opt,
+        cwd: cwd_opt,
+        args,
+        env,
+        headers,
+        read_only,
+        enabled,
+        overwrite,
+        do_check,
+        timeout_ms,
+    })
+}
+
+pub fn exec_manage_mcp_tool(milo_home: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if (milo_home.trim().is_empty()) {
+        return ToolExecutionResult { content: "MCP config is not available (missing MILO_HOME).", is_error: true }
+    }
+    let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
+    let parsed = match (parse_manage_mcp_args(args_text)) {
+        .Ok(p) => p
+        .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
+    }
+    let action = parsed.action
+
+    if (action == "list") {
+        match (format_mcp_servers_list(milo_home)) {
+            .Ok(out) => ToolExecutionResult { content: out.trim(), is_error: false }
+            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+        }
+    } else if (action == "remove") {
+        let name = match (parsed.name) {
+            .Some(n) => n
+            .None => { return ToolExecutionResult { content: "manage_mcp remove requires \"name\".", is_error: true } }
+        }
+        match (remove_mcp_server(milo_home, name)) {
+            .Ok(()) => ToolExecutionResult { content: "Removed MCP server \"${name}\".", is_error: false }
+            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+        }
+    } else if (action == "enable" || action == "disable") {
+        let name = match (parsed.name) {
+            .Some(n) => n
+            .None => { return ToolExecutionResult { content: "manage_mcp ${action} requires \"name\".", is_error: true } }
+        }
+        let enabled = action == "enable"
+        match (toggle_mcp_server_enabled(milo_home, name, enabled)) {
+            .Ok(()) => {
+                let verb = if (enabled) { "Enabled" } else { "Disabled" }
+                ToolExecutionResult { content: "${verb} MCP server \"${name}\".", is_error: false }
+            }
+            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+        }
+    } else if (action == "check") {
+        match (check_mcp_servers(milo_home, parsed.name)) {
+            .Ok(out) => ToolExecutionResult { content: out.trim(), is_error: false }
+            .Err(err) => ToolExecutionResult { content: err.trim(), is_error: true }
+        }
+    } else if (action == "add") {
+        let name = match (parsed.name) {
+            .Some(n) => n
+            .None => { return ToolExecutionResult { content: "manage_mcp add requires \"name\".", is_error: true } }
+        }
+        if (parsed.command is .Some(_) && parsed.url is .Some(_)) {
+            return ToolExecutionResult { content: "manage_mcp add cannot set both \"command\" and \"url\".", is_error: true }
+        }
+        let transport: McpTransport = if (parsed.url is .Some(_)) { .Http } else { .Stdio }
+        let final_cmd = match (transport) {
+            .Http => ""
+            .Stdio => match (parsed.command) {
+                .Some(c) => c
+                .None => { return ToolExecutionResult { content: "manage_mcp add requires \"command\" or \"url\".", is_error: true } }
+            }
+        }
+        let entry = McpServerConfig {
+            name: name.clone(),
+            transport,
+            command: final_cmd,
+            args: parsed.args,
+            env: parsed.env,
+            cwd: parsed.cwd,
+            url: parsed.url,
+            headers: parsed.headers,
+            enabled: parsed.enabled,
+            read_only: parsed.read_only,
+            timeout_ms: parsed.timeout_ms,
+        }
+        let overwrite = parsed.overwrite
+        let do_check = parsed.do_check
+        match (add_mcp_server(milo_home, move entry, overwrite)) {
+            .Ok(()) => {
+                let verb = if (overwrite) { "Saved" } else { "Added" }
+                if (do_check) {
+                    match (check_mcp_servers(milo_home, .Some(name.clone()))) {
+                        .Ok(out) => ToolExecutionResult { content: "${verb} MCP server \"${name}\".\n${out.trim()}", is_error: false }
+                        .Err(err) => ToolExecutionResult { content: "${verb} MCP server \"${name}\", but check failed:\n${err.trim()}", is_error: true }
+                    }
+                } else {
+                    ToolExecutionResult { content: "${verb} MCP server \"${name}\".", is_error: false }
+                }
+            }
+            .Err(err) => ToolExecutionResult { content: err, is_error: true }
+        }
+    } else {
+        ToolExecutionResult {
+            content: "Invalid manage_mcp action \"${action}\". Valid values: list, add, remove, enable, disable, check.",
+            is_error: true,
+        }
+    }
 }
 
 pub fn exec_bot_trigger_tool(milo_home: str, raw_args: str) -> ToolExecutionResult needs { std.sys.Fs } {
