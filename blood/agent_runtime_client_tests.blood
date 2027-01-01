@@ -115,3 +115,125 @@ test "exec_computer_status includes explicit fallback notice when agent-runtime 
         assert res.content.contains("Agent Runtime:")
     }
 }
+
+test "encodes all 5 PR 5b input and atspi RPC requests with canonical u64 window_id above 2^53" {
+    let wid = "18446744073709551614"
+
+    let .Ok(key_req) = encode_key_request("req-key", wid, 30, true) else { assert false }
+    assert key_req == "{\"version\":1,\"request_id\":\"req-key\",\"op\":\"key\",\"window_id\":\"18446744073709551614\",\"keycode\":30,\"pressed\":true}\n"
+
+    let .Ok(move_req) = encode_pointer_move_request("req-move", wid, 120, 240) else { assert false }
+    assert move_req == "{\"version\":1,\"request_id\":\"req-move\",\"op\":\"pointer_move\",\"window_id\":\"18446744073709551614\",\"x\":120,\"y\":240}\n"
+
+    let .Ok(btn_req) = encode_pointer_button_request("req-btn", wid, 272, false) else { assert false }
+    assert btn_req == "{\"version\":1,\"request_id\":\"req-btn\",\"op\":\"pointer_button\",\"window_id\":\"18446744073709551614\",\"button\":272,\"pressed\":false}\n"
+
+    let rel_req = encode_release_agent_request("req-rel")
+    assert rel_req == "{\"version\":1,\"request_id\":\"req-rel\",\"op\":\"release_agent\"}\n"
+
+    let atspi_req = encode_atspi_list_apps_request("req-atspi")
+    assert atspi_req == "{\"version\":1,\"request_id\":\"req-atspi\",\"op\":\"atspi_list_apps\"}\n"
+
+    assert encode_key_request("bad", "007", 30, true) is .Err(.Protocol(_))
+    assert encode_pointer_move_request("bad", "18446744073709551616", 0, 0) is .Err(.Protocol(_))
+    assert encode_pointer_button_request("bad", "", 272, true) is .Err(.Protocol(_))
+}
+
+test "decodes input_delivered with honest 5-level execution evidence and refusal codes" {
+    let raw = "{\"version\":1,\"request_id\":\"req-key\",\"ok\":\"true\",\"result\":{\"kind\":\"input_delivered\",\"delivered_events\":2,\"evidence\":{\"accepted\":{\"status\":\"confirmed\",\"provenance\":\"lease_valid\"},\"dispatched\":{\"status\":\"confirmed\",\"provenance\":\"agent_socket_write\"},\"delivered\":{\"status\":\"confirmed\",\"provenance\":\"compositor_ack\"},\"processed\":{\"status\":\"unsupported\",\"provenance\":\"wayland_raw_input\"},\"verified\":{\"status\":\"unknown\",\"provenance\":\"not_observed\"}}}}"
+    let .Ok(res) = parse_input_delivered_response(raw) else { assert false }
+    assert res.delivered_events == 2
+    assert res.evidence.accepted.status is .Confirmed
+    assert res.evidence.dispatched.status is .Confirmed
+    assert res.evidence.delivered.status is .Confirmed
+    assert res.evidence.processed.status is .Unsupported
+    assert res.evidence.processed.provenance == "wayland_raw_input"
+    assert res.evidence.verified.status is .Unknown
+    assert evidence_must_not_auto_retry(res.evidence)
+
+    let locked = "{\"version\":1,\"request_id\":\"req-key\",\"ok\":\"false\",\"code\":\"session_locked\",\"message\":\"session is locked\",\"evidence\":null}"
+    match (parse_input_delivered_response(locked)) {
+        .Err(.Refused(code, msg)) => {
+            assert code == "session_locked"
+            assert msg == "session is locked"
+        }
+        _ => { assert false }
+    }
+
+    let xwayland = "{\"version\":1,\"request_id\":\"req-key\",\"ok\":\"false\",\"code\":\"unsupported_xwayland\",\"message\":\"xwayland window not supported\",\"evidence\":null}"
+    match (parse_input_delivered_response(xwayland)) {
+        .Err(.Refused(code, msg)) => {
+            assert code == "unsupported_xwayland"
+            assert msg == "xwayland window not supported"
+        }
+        _ => { assert false }
+    }
+}
+
+test "evidence_must_not_auto_retry guards dispatched unverified actions only" {
+    let dispatched_unverified = ExecutionEvidence {
+        accepted: StageRecord { status: .Confirmed, provenance: "a" },
+        dispatched: StageRecord { status: .Confirmed, provenance: "d" },
+        delivered: StageRecord { status: .Unknown, provenance: "l" },
+        processed: StageRecord { status: .Unsupported, provenance: "p" },
+        verified: StageRecord { status: .Unknown, provenance: "v" },
+    }
+    assert evidence_must_not_auto_retry(dispatched_unverified)
+
+    let dispatch_unknown = ExecutionEvidence {
+        accepted: StageRecord { status: .Confirmed, provenance: "a" },
+        dispatched: StageRecord { status: .Unknown, provenance: "socket_timeout" },
+        delivered: StageRecord { status: .Unknown, provenance: "l" },
+        processed: StageRecord { status: .Unsupported, provenance: "p" },
+        verified: StageRecord { status: .Failed, provenance: "v" },
+    }
+    assert evidence_must_not_auto_retry(dispatch_unknown)
+
+    let refused_before_dispatch = ExecutionEvidence {
+        accepted: StageRecord { status: .Failed, provenance: "session_locked" },
+        dispatched: StageRecord { status: .Failed, provenance: "not_dispatched" },
+        delivered: StageRecord { status: .Failed, provenance: "not_dispatched" },
+        processed: StageRecord { status: .Unsupported, provenance: "not_dispatched" },
+        verified: StageRecord { status: .Failed, provenance: "session_locked" },
+    }
+    assert !evidence_must_not_auto_retry(refused_before_dispatch)
+
+    let verified_confirmed = ExecutionEvidence {
+        accepted: StageRecord { status: .Confirmed, provenance: "a" },
+        dispatched: StageRecord { status: .Confirmed, provenance: "d" },
+        delivered: StageRecord { status: .Confirmed, provenance: "l" },
+        processed: StageRecord { status: .Unsupported, provenance: "p" },
+        verified: StageRecord { status: .Confirmed, provenance: "screenshot_diff" },
+    }
+    assert !evidence_must_not_auto_retry(verified_confirmed)
+}
+
+test "decodes atspi_apps response including disabled bus state" {
+    let raw_ready = "{\"version\":1,\"request_id\":\"req-atspi\",\"ok\":\"true\",\"result\":{\"kind\":\"atspi_apps\",\"bus_state\":{\"state\":\"ready\"},\"apps\":[{\"bus_name\":\":1.42\",\"path\":\"/org/a11y/atspi/accessible/root\",\"name\":\"foot\",\"role\":\"application\",\"child_count\":1}]}}"
+    let .Ok(res_ready) = parse_atspi_apps_response(raw_ready) else { assert false }
+    assert res_ready.bus_state is .Ready
+    assert res_ready.apps.len() == 1
+    assert res_ready.apps[0].bus_name == ":1.42"
+    assert res_ready.apps[0].name == "foot"
+    assert res_ready.apps[0].role == "application"
+    assert res_ready.apps[0].child_count == 1
+
+    let raw_disabled = "{\"version\":1,\"request_id\":\"req-atspi\",\"ok\":\"true\",\"result\":{\"kind\":\"atspi_apps\",\"bus_state\":{\"state\":\"disabled\",\"reason\":\"NO_AT_BRIDGE=1\",\"no_at_bridge\":true,\"bus_enabled\":false},\"apps\":[]}}"
+    let .Ok(res_disabled) = parse_atspi_apps_response(raw_disabled) else { assert false }
+    match (res_disabled.bus_state) {
+        .Disabled(reason, no_at_bridge, has_bus_enabled, bus_enabled) => {
+            assert reason == "NO_AT_BRIDGE=1"
+            assert no_at_bridge
+            assert has_bus_enabled
+            assert !bus_enabled
+        }
+        _ => { assert false }
+    }
+    assert res_disabled.apps.len() == 0
+}
+
+test "decodes agent_released response" {
+    let raw = "{\"version\":1,\"request_id\":\"req-rel\",\"ok\":\"true\",\"result\":{\"kind\":\"agent_released\",\"released\":true}}"
+    let .Ok(res) = parse_agent_released_response(raw) else { assert false }
+    assert res.released
+}
