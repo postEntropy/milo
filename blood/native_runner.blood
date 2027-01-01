@@ -1541,16 +1541,53 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
     let pending_images: Vec<EphemeralImage> = []
     let http_pool = new_native_http_pool()
     defer native_http_pool_close(move http_pool)
+    let trace_session_id = match (active_session) {
+        .Some(s) => s.id.clone()
+        .None => config.tools.session_id.clone()
+    }
+    let trace_turn_started_ms = wall_now_ms()
+    let trace_turn_id = "tr-${trace_turn_started_ms}-${trace_session_id}"
+    let trace_round_seq: u64 = 0
+    let trace_tool_seq: u64 = 0
 
     loop {
         http_pool = maybe_compact_history(config, mut history, turn_system_prompt, move http_pool)
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
+        let req_started_ms = wall_now_ms()
+        let req_body_json = build_request_body_with_tools(config, req_messages.view_of(), tool_specs.view_of())
+        trace_round_seq += 1
         let (round, next_pool) = run_oneshot_round(config, req_messages.view_of(), tool_specs.view_of(), pending_images.view_of(), move http_pool, opts.json, mut wrote_any_text)
+        emit_model_request_trace(
+            config.milo_home,
+            "${trace_turn_id}-req-${trace_round_seq}",
+            trace_session_id,
+            trace_turn_id,
+            "cli",
+            "chat",
+            provider_name(config.provider),
+            config.model,
+            req_started_ms,
+            wall_now_ms(),
+            false,
+            0,
+            false,
+            0,
+            false,
+            0,
+            round.finish_reason,
+            !(round.status is .Failed) && !(round.status is .Cancelled),
+            round.error_message,
+            req_body_json,
+            round.reply_text,
+            "",
+            round.tool_calls.view_of(),
+        )
         pending_images = []
         http_pool = next_pool
         wrote_any_text = round.wrote_text
 
         if (round.status is .Failed) {
+            emit_turn_trace(config.milo_home, trace_turn_id, trace_session_id, "cli", provider_name(config.provider), config.model, trace_turn_started_ms, wall_now_ms(), 0, 0, "error")
             if (!round.error_message.is_empty()) {
                 emit_oneshot_error(round.error_message, opts.json, wrote_any_text)
             }
@@ -1565,11 +1602,13 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
                 match (save_active_session(config.sessions_dir, s, history.view_of())) {
                     .Ok(saved) => { active_session = .Some(saved) }
                     .Err(msg) => {
+                        emit_turn_trace(config.milo_home, trace_turn_id, trace_session_id, "cli", provider_name(config.provider), config.model, trace_turn_started_ms, wall_now_ms(), 0, 0, "error")
                         emit_oneshot_error(msg, opts.json, wrote_any_text)
                         return 1
                     }
                 }
             }
+            emit_turn_trace(config.milo_home, trace_turn_id, trace_session_id, "cli", provider_name(config.provider), config.model, trace_turn_started_ms, wall_now_ms(), 0, 0, "ok")
             emit_oneshot_event(.Done { finish_reason: round.finish_reason }, opts.json, mut wrote_any_text) catch {
                 err => {
                     emit_oneshot_error(format_curl_io_error(err), opts.json, wrote_any_text)
@@ -1596,6 +1635,8 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
         let i: u64 = 0
         while (i < calls.len()) {
             let call = calls[i]
+            trace_tool_seq += 1
+            let tool_started_ms = wall_now_ms()
             let did_side_effect = false
             emit_oneshot_event(.ToolStart {
                 id: call.id.clone(),
@@ -1679,6 +1720,20 @@ pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { 
                     }
                 }
             }
+            emit_tool_call_trace(
+                config.milo_home,
+                "${trace_turn_id}-tool-${trace_tool_seq}",
+                trace_session_id,
+                trace_turn_id,
+                "cli",
+                call.name,
+                call.id,
+                call.raw_args,
+                res.content,
+                res.is_error,
+                tool_started_ms,
+                wall_now_ms(),
+            )
             collect_turn_screenshot(config.milo_home, call.name, mut res, mut pending_images)
             if (limited) {
                 hit_limit = true
@@ -2097,7 +2152,7 @@ pub fn run_native_turn(
     mut mem_store: MemoryStore,
     mem_path: str,
     mut mcp_reg: McpRegistry,
-) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.os.Libc, std.os.TermExitBridge, std.os.TermWaitBridge } {
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio, std.os.Libc, std.os.TermExitBridge, std.os.TermWaitBridge } {
     if (config.use_sessions && active_session is .None) {
         match (session_create(config.sessions_dir, .None, wall_now_ms())) {
             .Ok(s) => {
@@ -2137,14 +2192,51 @@ pub fn run_native_turn(
     let pending_images: Vec<EphemeralImage> = []
     let http_pool = new_native_http_pool()
     defer native_http_pool_close(move http_pool)
+    let trace_session_id = match (active_session) {
+        .Some(s) => s.id.clone()
+        .None => state.session_id.clone()
+    }
+    let trace_turn_started_ms = wall_now_ms()
+    let trace_turn_id = "tr-${trace_turn_started_ms}-${trace_session_id}"
+    let trace_round_seq: u64 = 0
+    let trace_tool_seq: u64 = 0
 
     loop {
         http_pool = maybe_compact_history(live_config, mut history, turn_system_prompt, move http_pool)
         let req_messages = with_system_prompt(turn_system_prompt, history.view_of())
+        let req_started_ms = wall_now_ms()
+        let req_body_json = build_request_body_with_tools(live_config, req_messages.view_of(), tool_specs.view_of())
+        trace_round_seq += 1
         let (round, next_pool) = run_tui_round(live_config, req_messages.view_of(), tool_specs.view_of(), pending_images.view_of(), move http_pool, mut state, mut input_pending)
+        emit_model_request_trace(
+            config.milo_home,
+            "${trace_turn_id}-req-${trace_round_seq}",
+            trace_session_id,
+            trace_turn_id,
+            "tui",
+            "chat",
+            provider_name(live_config.provider),
+            live_config.model,
+            req_started_ms,
+            wall_now_ms(),
+            false,
+            0,
+            false,
+            0,
+            false,
+            0,
+            round.finish_reason,
+            !(round.status is .Failed) && !(round.status is .Cancelled),
+            round.error_message,
+            req_body_json,
+            round.reply_text,
+            "",
+            round.tool_calls.view_of(),
+        )
         pending_images = []
         http_pool = next_pool
         if (round.status is .Cancelled) {
+            emit_turn_trace(config.milo_home, trace_turn_id, trace_session_id, "tui", provider_name(live_config.provider), live_config.model, trace_turn_started_ms, wall_now_ms(), 0, 0, "cancelled")
             truncate_history_to(mut history, history_checkpoint)
             push_item(mut state, .Info, "Turn interrupted.")
             tui_finish_turn(mut state)
@@ -2152,6 +2244,7 @@ pub fn run_native_turn(
             return
         }
         if (round.status is .Failed) {
+            emit_turn_trace(config.milo_home, trace_turn_id, trace_session_id, "tui", provider_name(live_config.provider), live_config.model, trace_turn_started_ms, wall_now_ms(), 0, 0, "error")
             truncate_history_to(mut history, history_checkpoint)
             if (!round.error_message.is_empty()) {
                 push_item(mut state, .Error, round.error_message)
@@ -2191,6 +2284,7 @@ pub fn run_native_turn(
                 .Ok(_) => {}
                 .Err(msg) => { push_item(mut state, .Error, msg) }
             }
+            emit_turn_trace(config.milo_home, trace_turn_id, trace_session_id, "tui", provider_name(live_config.provider), live_config.model, trace_turn_started_ms, wall_now_ms(), 0, 0, "ok")
             tui_finish_turn(mut state)
             write_raw_all(1, render_frame(state))
             return
@@ -2212,6 +2306,8 @@ pub fn run_native_turn(
                 return
             }
             let call = calls[i]
+            trace_tool_seq += 1
+            let tool_started_ms = wall_now_ms()
             let did_side_effect = false
             tui_handle_event(mut state, .ToolStart { name: call.name.clone() })
             tui_set_tool_clock(mut state, wall_now_ms())
@@ -2340,6 +2436,20 @@ pub fn run_native_turn(
             if (limited) {
                 hit_limit = true
             }
+            emit_tool_call_trace(
+                config.milo_home,
+                "${trace_turn_id}-tool-${trace_tool_seq}",
+                trace_session_id,
+                trace_turn_id,
+                "tui",
+                call.name,
+                call.id,
+                call.raw_args,
+                res.content,
+                res.is_error,
+                wall_now_ms(),
+                wall_now_ms(),
+            )
             tui_finish_tool_clock(mut state, wall_now_ms())
             tui_handle_event(mut state, .ToolEnd { name: call.name.clone(), is_error: res.is_error })
             write_raw_all(1, render_frame(state))

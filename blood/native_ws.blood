@@ -1921,6 +1921,11 @@ fn ws_run_agent_turn(
     let budget = loop_budget_for_config(live_config)
     let pool = move http_pool
     let turn_attachments: Vec<WsFrameAttachment> = []
+    let turn_started_ms = wall_now_ms()
+    let turn_in_tokens: u64 = 0
+    let turn_out_tokens: u64 = 0
+    let ws_round_seq: u64 = 0
+    let ws_tool_seq: u64 = 0
 
     loop {
         let pre_stop = ws_active_turns_is_stopped(active_turns, session_id)
@@ -1944,6 +1949,12 @@ fn ws_run_agent_turn(
         let body = append_ephemeral_images_to_body(live_config, base_body, pending_images.view_of())
         pending_images = []
         let endpoint = provider_endpoint(live_config)
+        let req_started_ms = wall_now_ms()
+        let req_in_tokens: u64 = 0
+        let req_out_tokens: u64 = 0
+        let req_first_token_ms: u64 = 0
+        let req_has_ttft = false
+        ws_round_seq += 1
         let (round, round_reasoning): (RoundOutcome, str) = match (parse_http_url(endpoint)) {
             .Ok(url) if native_http_supports_scheme(url.is_https) => {
                 let stream = match (native_http_open_stream(
@@ -2021,6 +2032,11 @@ fn ws_run_agent_turn(
                                                     ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })), mut active_turns, session_id)
                                                 }
                                                 .TextDelta { delta } => {
+                                                    if (!req_has_ttft) {
+                                                        req_has_ttft = true
+                                                        let now_t = wall_now_ms()
+                                                        req_first_token_ms = if (now_t >= req_started_ms) { now_t - req_started_ms } else { 0 }
+                                                    }
                                                     wrote_any_text = true
                                                     reply_buf.push(delta)
                                                     ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
@@ -2030,6 +2046,10 @@ fn ws_run_agent_turn(
                                                     tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
                                                 }
                                                 .Usage { input_tokens, output_tokens } => {
+                                                    req_in_tokens += input_tokens
+                                                    req_out_tokens += output_tokens
+                                                    turn_in_tokens += input_tokens
+                                                    turn_out_tokens += output_tokens
                                                     ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })), mut active_turns, session_id)
                                                 }
                                                 .Error { message } => {
@@ -2118,13 +2138,43 @@ fn ws_run_agent_turn(
             }
         }
 
+        let req_ended_ms = wall_now_ms()
+        let req_ok = !(round.status is .Failed) && !(round.status is .Cancelled)
+        emit_model_request_trace(
+            eff_home,
+            "${turn_id}-req-${ws_round_seq}",
+            session_id,
+            turn_id,
+            "web",
+            "chat",
+            provider_name(live_config.provider),
+            live_config.model,
+            req_started_ms,
+            req_ended_ms,
+            req_has_ttft,
+            req_first_token_ms,
+            req_in_tokens > 0,
+            req_in_tokens,
+            req_out_tokens > 0,
+            req_out_tokens,
+            round.finish_reason,
+            req_ok,
+            round.error_message,
+            body,
+            round.reply_text,
+            round_reasoning,
+            round.tool_calls.view_of(),
+        )
+
         if (round.status is .Cancelled) {
+            emit_turn_trace(eff_home, turn_id, session_id, "web", provider_name(live_config.provider), live_config.model, turn_started_ms, wall_now_ms(), turn_in_tokens, turn_out_tokens, "cancelled")
             ws_persist_partial_reply(config, mut session, mut history, round.reply_text, round_reasoning)
             ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, "{\"type\":\"aborted\"}"), mut active_turns, session_id)
             ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_json(turn_id, "stopped"), mut active_turns, session_id)
             return (session, pool, mcp_reg, primary_disconnected)
         }
         if (round.status is .Failed) {
+            emit_turn_trace(eff_home, turn_id, session_id, "web", provider_name(live_config.provider), live_config.model, turn_started_ms, wall_now_ms(), turn_in_tokens, turn_out_tokens, "error")
             ws_persist_partial_reply(config, mut session, mut history, round.reply_text, round_reasoning)
             let err = if (round.error_message.is_empty()) { "Agent turn failed." } else { round.error_message }
             ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Error { message: err })), mut active_turns, session_id)
@@ -2161,6 +2211,7 @@ fn ws_run_agent_turn(
                     }
                 }
             }
+            emit_turn_trace(eff_home, turn_id, session_id, "web", provider_name(live_config.provider), live_config.model, turn_started_ms, wall_now_ms(), turn_in_tokens, turn_out_tokens, "ok")
             ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Done { finish_reason: done_reason })), mut active_turns, session_id)
             ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_turn_end_with_attachments_json(turn_id, "done", turn_attachments.view_of()), mut active_turns, session_id)
             if (turn_attachments.len() > 0) {
@@ -2207,6 +2258,8 @@ fn ws_run_agent_turn(
                 return (session, pool, mcp_reg, primary_disconnected)
             }
             let call = calls[ci]
+            ws_tool_seq += 1
+            let tool_started_ms = wall_now_ms()
             ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_with_says_json(turn_id, ws_agent_event_json(.ToolStart {
                 id: call.id.clone(),
                 name: call.name.clone(),
@@ -2284,6 +2337,20 @@ fn ws_run_agent_turn(
                 result_text = tool_res.content
                 result_is_error = tool_res.is_error
             }
+            emit_tool_call_trace(
+                eff_home,
+                "${turn_id}-tool-${ws_tool_seq}",
+                session_id,
+                turn_id,
+                "web",
+                call.name,
+                call.id,
+                call.raw_args,
+                result_text,
+                result_is_error,
+                tool_started_ms,
+                wall_now_ms(),
+            )
             let tool_images: Vec<WsFrameAttachment> = []
             if (call.name == "view_image" && !result_is_error && !config.tools.root.trim().is_empty()) {
                 let raw_path = (parse_json_str_field(call.raw_args, "path") ?? "").trim()

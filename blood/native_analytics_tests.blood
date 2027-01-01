@@ -238,3 +238,133 @@ test "formats analytics series matching React contract with query and days filte
     assert empty_json.contains("\"unit\":\"day\"")
     assert empty_json.contains("\"latency\":{\"count\":0,\"p50\":null,\"p90\":null,\"p99\":null}")
 }
+
+test "redacts secrets, appends, and reads model.request, tool.call, and turn events in traces.jsonl" {
+    let raw = "{\"apiKey\":\"sk-proj-1234567890abcdef\",\"authorization\":\"Bearer my-secret-jwt-token-xyz\",\"note\":\"ok — em-dash sk-test-not-too-short-key\"}"
+    let redacted = redact_trace_secrets(raw)
+    assert !redacted.contains("sk-proj-1234567890abcdef")
+    assert !redacted.contains("my-secret-jwt-token-xyz")
+    assert !redacted.contains("sk-test-not-too-short-key")
+    assert redacted.contains("[redacted]")
+    assert redacted.contains("ok — em-dash")
+
+    provide { std.sys.MemFs } {
+        let home = "/traces-test-home"
+        let base_ms: u64 = 1704153600000 // 2024-01-02T00:00:00.000Z
+
+        let req_ev = new_trace_event("model.request", "req-1", base_ms, base_ms + 250, true)
+        req_ev.purpose = "chat"
+        req_ev.model = "gpt-5"
+        req_ev.provider = "openai"
+        req_ev.surface = "web"
+        req_ev.session = "sess-1"
+        req_ev.turn = "turn-1"
+        req_ev.has_ttft_ms = true
+        req_ev.ttft_ms = 80
+        req_ev.has_input_tokens = true
+        req_ev.input_tokens = 120
+        req_ev.has_output_tokens = true
+        req_ev.output_tokens = 45
+        req_ev.finish = "tool_calls"
+        req_ev.input_json = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"token\":\"secret-tok-12345\"}"
+        req_ev.output_json = "[{\"type\":\"text\",\"delta\":\"Checking...\"},{\"type\":\"done\",\"finishReason\":\"tool_calls\"}]"
+
+        let tool_ev = new_trace_event("tool.call", "tool-1", base_ms + 260, base_ms + 310, true)
+        tool_ev.purpose = "chat"
+        tool_ev.tool = "read_file"
+        tool_ev.call_id = "call-1"
+        tool_ev.surface = "web"
+        tool_ev.session = "sess-1"
+        tool_ev.turn = "turn-1"
+        tool_ev.input_json = "{\"path\":\"README.md\"}"
+        tool_ev.output_json = "{\"result\":\"hello world\"}"
+
+        let turn_ev = new_trace_event("turn", "turn-1", base_ms, base_ms + 320, true)
+        turn_ev.purpose = "chat"
+        turn_ev.model = "gpt-5"
+        turn_ev.provider = "openai"
+        turn_ev.surface = "web"
+        turn_ev.session = "sess-1"
+        turn_ev.turn = "turn-1"
+
+        assert trace_event_append(home, req_ev) is .Ok(())
+        assert trace_event_append(home, tool_ev) is .Ok(())
+        assert trace_event_append(home, turn_ev) is .Ok(())
+
+        // Raw file must not leak secret tokens.
+        let raw_file = std.sys.Fs.read_text(traces_store_path(home)) catch {
+            _ => { assert false }
+        }
+        assert !raw_file.contains("secret-tok-12345")
+        assert raw_file.contains("[redacted]")
+
+        let .Ok(loaded) = load_trace_events(home, false) else { assert false }
+        assert loaded.len() == 3
+
+        let report = format_trace_events_report_json(loaded.view_of(), "", "all", 0, 0, base_ms + 1000)
+        assert report.contains("\"total\":3")
+        assert report.contains("\"requests\":1")
+        assert report.contains("\"requestsWithUsage\":1")
+        assert report.contains("\"inputTokens\":120")
+        assert report.contains("\"outputTokens\":45")
+
+        let only_tools = format_trace_events_report_json(loaded.view_of(), "", "tool.call", 0, 0, base_ms + 1000)
+        assert only_tools.contains("\"total\":1")
+        assert only_tools.contains("\"tool\":\"read_file\"")
+
+        let series = format_trace_events_series_json(loaded.view_of(), .None, .Some(2), base_ms + 1000)
+        assert series.contains("\"latency\":{\"count\":1,\"p50\":250,\"p90\":250,\"p99\":250}")
+
+        let turns = format_trace_events_turns_json(loaded.view_of(), "", "all", 0, 0, base_ms + 1000)
+        assert turns.contains("\"total\":1")
+        assert turns.contains("\"totalEvents\":3")
+        assert turns.contains("\"toolCalls\":1")
+        assert turns.contains("\"events\":[")
+
+        let sess = format_trace_session_traces_json(loaded.view_of(), "sess-1")
+        assert sess.contains("\"turnsCount\":1")
+        assert sess.contains("\"requests\":1")
+        assert sess.contains("\"toolCalls\":1")
+
+        let .Ok(detail_events) = load_trace_events_for_detail(home, "req-1") else { assert false }
+        let .Some(detail) = format_trace_event_detail_json(detail_events.view_of(), "req-1") else { assert false }
+        assert detail.contains("\"input\":")
+        assert detail.contains("\"output\":")
+        assert detail.contains("\"ttftMs\":80")
+        assert detail.contains("\"finish\":\"tool_calls\"")
+        assert detail.contains("\"related\":[")
+        assert detail.contains("\"id\":\"tool-1\"")
+        assert detail.contains("\"id\":\"turn-1\"")
+        assert !detail.contains("secret-tok-12345")
+
+        assert format_trace_event_detail_json(detail_events.view_of(), "does-not-exist") is .None
+    }
+}
+
+test "falls back to analytics/native.jsonl when traces.jsonl is absent" {
+    provide { std.sys.MemFs } {
+        let home = "/traces-fallback-home"
+        let t1 = TurnTrace {
+            id: "fb-1",
+            session_id: "sess-fb",
+            provider: "anthropic",
+            model: "claude-sonnet",
+            started_at: 1704153600000,
+            duration_ms: 180,
+            input_tokens: 90,
+            output_tokens: 30,
+            tool_calls: 0,
+            status: "ok",
+        }
+        assert analytics_record_turn(home, t1) is .Ok(())
+        let .Ok(events) = load_trace_events(home, false) else { assert false }
+        assert events.len() == 1
+        assert events[0].id == "fb-1"
+        assert events[0].event == "turn"
+        assert events[0].session == "sess-fb"
+
+        let .Some(detail) = format_trace_event_detail_json(events.view_of(), "fb-1") else { assert false }
+        assert detail.contains("\"id\":\"fb-1\"")
+        assert detail.contains("\"model\":\"claude-sonnet\"")
+    }
+}
