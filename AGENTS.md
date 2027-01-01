@@ -120,6 +120,11 @@ For each port milestone, save the before and after measurements in [docs/blood.m
 with the raw reports under `docs/blood-results/`. Use the same fixture and host for both paths.
 State which work each path performs, the test coverage and any regressions. Keep prior entries.
 
+## T3 Code workflow
+
+- Whenever possible, split independent implementations, audits, and reviews into separate T3 child tasks (`delegate_task`, using `isolation: "worktree"` for code edits) instead of doing everything inside the main thread, so each piece stays isolated and context stays small.
+- Keep the main thread focused on coordination, decisions, reviews, and summarizing results.
+
 ## Commits
 
 - Implement changes on a dedicated branch, open a pull request, and merge it into `main`
