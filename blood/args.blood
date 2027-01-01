@@ -57,6 +57,18 @@ pub fn default_backend() -> str {
     "milo"
 }
 
+pub fn should_default_native(backend_env: Option<str>, native_env: Option<str>) -> bool {
+    let has_explicit_backend = match (backend_env) {
+        .Some(v) => !v.trim().is_empty()
+        .None => false
+    }
+    let native_disabled = match (native_env) {
+        .Some(v) => v.trim() == "0"
+        .None => false
+    }
+    !has_explicit_backend && !native_disabled
+}
+
 pub fn resolve_backend(env_value: Option<str>) -> str {
     match (env_value) {
         .Some(v) => {
@@ -80,43 +92,43 @@ pub fn help_text() -> str {
     🩸 Milo Blood · 0.1.0 (native Blood runtime)
 
     Usage:
-      milo-blood                          Open interactive chat (when attached to a TTY)
-      milo-blood chat                     Open interactive chat
-      milo-blood run [options] "prompt"   Run one turn via `milo run --json`
-      milo-blood run --help               Show options for `run`
-      milo-blood serve [options]          Start the native HTTP/SSE API server
-      milo-blood serve --help             Show options for `serve`
-      milo-blood gateway [telegram|discord]  Run the native chat gateway loop
-      milo-blood gateway --help           Show options for `gateway`
-      milo-blood pair                     Open a 6-digit device pairing code
-      milo-blood devices                  List paired devices
-      milo-blood web [--port <port>]      Print the authenticated Web UI URL
-      milo-blood service <action>         Manage the milo-blood.service systemd user unit
-      milo-blood service --help           Show options for `service`
-      milo-blood setup [options]          Configure provider, model, or inspect setup status
-      milo-blood model [new-model]        Show or update the default model
-      milo-blood history [list|show|delete]  Manage saved Sessions
-      milo-blood skills [list|show|remove]  Manage installed skills
-      milo-blood routines [list|create|toggle|delete]  Manage routines
-      milo-blood mcp [list|enable|disable]  Manage MCP servers
-      milo-blood chatgpt [status|accounts|use]  Manage ChatGPT accounts
-      milo-blood accounts [list|use]      List providers or switch active provider
-      milo-blood google [status]          Show Google account status
-      milo-blood projects [list|add|rename|move|icon|remove]  Manage saved projects
-      milo-blood spotlight [--help]       Run the desktop popup bridge (NDJSON over stdio)
-      milo-blood export <id> [--json]     Export a Session as Markdown or JSON
-      milo-blood import <archive> [options]  Inspect or restore a backup archive
-      milo-blood trim [--apply]           Find or delete empty Sessions
-      milo-blood prune-memory             Remove empty and duplicate memories
-      milo-blood log [-n|--lines <count>] Show recent lines from milo.log
-      milo-blood update [--check]         Pull latest commits and rebuild
-      milo-blood completions <bash|zsh|fish>  Print a shell completion script
-      milo-blood --help, -h               Show this help
-      milo-blood --version, -v            Show the version
+      milo                                Open interactive chat (when attached to a TTY)
+      milo chat                           Open interactive chat
+      milo run [options] "prompt"         Run one turn natively
+      milo run --help                     Show options for `run`
+      milo serve [options]                Start the native HTTP/SSE API server
+      milo serve --help                   Show options for `serve`
+      milo gateway [telegram|discord]     Run the native chat gateway loop
+      milo gateway --help                 Show options for `gateway`
+      milo pair                           Open a 6-digit device pairing code
+      milo devices                        List paired devices
+      milo web [--port <port>]            Print the authenticated Web UI URL
+      milo service <action>               Manage the milo-blood.service systemd user unit
+      milo service --help                 Show options for `service`
+      milo setup [options]                Configure provider, model, or inspect setup status
+      milo model [new-model]              Show or update the default model
+      milo history [list|show|delete]     Manage saved Sessions
+      milo skills [list|show|remove]      Manage installed skills
+      milo routines [list|create|toggle|delete]  Manage routines
+      milo mcp [list|enable|disable]      Manage MCP servers
+      milo chatgpt [status|accounts|use]  Manage ChatGPT accounts
+      milo accounts [list|use]            List providers or switch active provider
+      milo google [status]                Show Google account status
+      milo projects [list|add|rename|move|icon|remove]  Manage saved projects
+      milo spotlight [--help]             Run the desktop popup bridge (NDJSON over stdio)
+      milo export <id> [--json]           Export a Session as Markdown or JSON
+      milo import <archive> [options]     Inspect or restore a backup archive
+      milo trim [--apply]                 Find or delete empty Sessions
+      milo prune-memory                   Remove empty and duplicate memories
+      milo log [-n|--lines <count>]       Show recent lines from milo.log
+      milo update [--check]               Pull latest commits and rebuild
+      milo completions <bash|zsh|fish>    Print a shell completion script
+      milo --help, -h                     Show this help
+      milo --version, -v                  Show the version
 
     Environment:
-      MILO_BACKEND          Path or name of the Milo executable (default: milo)
-      MILO_NATIVE           Set to 1 to read config.yml, system prompt, and save Sessions natively
+      MILO_BACKEND          Optional custom backend executable path (disables default native mode)
+      MILO_NATIVE           Set to 0 to fall back to MILO_BACKEND (native mode is default)
       MILO_NATIVE_PROVIDER  Direct native mode: openai | anthropic | responses
       MILO_NATIVE_BASE_URL  Base URL (https://, or http:// on loopback only)
       MILO_NATIVE_MODEL     Model id for direct native mode
@@ -129,21 +141,21 @@ pub fn help_text() -> str {
 pub fn run_help_text() -> str {
     """
     Usage:
-      milo-blood run "prompt"                   Stream the assistant answer on stdout
-      milo-blood run --json "prompt"            Stream raw JSON events from the backend
-      milo-blood run --session <id> "prompt"    Continue a specific session (--resume also accepted)
-      milo-blood run --continue "prompt"        Continue the last terminal session
-      milo-blood run --project <ref> "prompt"   Work in a registered project folder
-      milo-blood run --cwd <folder> "prompt"    Work in a folder as it is
-      milo-blood run --provider <id> "prompt"   Use a configured provider
-      milo-blood run --model <id> "prompt"      Override the model (-m also accepted)
-      milo-blood run --mode <mode> "prompt"     Permission mode: ask | auto | yolo
-      milo-blood run --yolo "prompt"            Allow unrestricted actions
-      milo-blood run --allow <tools> "prompt"   Grant tools for this unattended run
+      milo run "prompt"                   Stream the assistant answer on stdout
+      milo run --json "prompt"            Stream raw JSON events from the run
+      milo run --session <id> "prompt"    Continue a specific session (--resume also accepted)
+      milo run --continue "prompt"        Continue the last terminal session
+      milo run --project <ref> "prompt"   Work in a registered project folder
+      milo run --cwd <folder> "prompt"    Work in a folder as it is
+      milo run --provider <id> "prompt"   Use a configured provider
+      milo run --model <id> "prompt"      Override the model (-m also accepted)
+      milo run --mode <mode> "prompt"     Permission mode: ask | auto | yolo
+      milo run --yolo "prompt"            Allow unrestricted actions
+      milo run --allow <tools> "prompt"   Grant tools for this unattended run
 
     Environment:
-      MILO_BACKEND          Path or name of the Milo executable (default: milo)
-      MILO_NATIVE           Set to 1 to read config.yml, system prompt, and save Sessions natively
+      MILO_BACKEND          Optional custom backend executable path (disables default native mode)
+      MILO_NATIVE           Set to 0 to fall back to MILO_BACKEND (native mode is default)
       MILO_NATIVE_PROVIDER  Direct native mode: openai | anthropic | responses
       MILO_NATIVE_BASE_URL  Base URL (https://, or http:// on loopback only)
       MILO_NATIVE_MODEL     Model id for direct native mode
