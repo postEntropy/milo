@@ -843,7 +843,74 @@ pub fn ws_sessions_changed_json() -> str {
 }
 
 pub fn ws_commands_catalog_json() -> str {
-    "[{\"name\":\"new\",\"hint\":\"start a new session\"},{\"name\":\"sessions\",\"hint\":\"list saved sessions\"}]"
+    "[{\"name\":\"new\",\"hint\":\"start a new session\"},{\"name\":\"sessions\",\"hint\":\"list saved sessions\"},{\"name\":\"help\",\"hint\":\"list available commands\"},{\"name\":\"status\",\"hint\":\"show session and model status\"},{\"name\":\"model\",\"hint\":\"show or switch the model\"},{\"name\":\"effort\",\"hint\":\"show or switch reasoning effort\"},{\"name\":\"compact\",\"hint\":\"compact session history\"}]"
+}
+
+pub fn ws_format_help_reply() -> str {
+    "Commands: /new, /sessions, /help, /status, /model [model], /effort [low|medium|high], /compact"
+}
+
+pub fn ws_format_status_reply(session: Option<NativeSession>, config: NativeConfig) -> str {
+    let sid = match (session) {
+        .Some(s) if !s.id.is_empty() => s.id.clone()
+        _ => "(new)"
+    }
+    let prov = if (config.provider_id.trim().is_empty()) {
+        provider_name(config.provider)
+    } else {
+        config.provider_id.clone()
+    }
+    let model = if (config.model.trim().is_empty()) { "(unset)" } else { config.model.clone() }
+    let effort = match (config.reasoning_effort) {
+        .Some(eff) if !eff.trim().is_empty() => eff.trim().clone()
+        _ => "(default)"
+    }
+    let msg_count: u64 = match (session) {
+        .Some(s) => s.messages.len()
+        .None => 0
+    }
+    let plan = match (session) {
+        .Some(s) if session_plan_mode(s) => "on"
+        _ => "off"
+    }
+    "Session: ${sid} · Provider: ${prov} · Model: ${model} · Effort: ${effort} · Messages: ${msg_count} · Plan: ${plan}"
+}
+
+pub fn ws_handle_model_command(trimmed: str, current_model: str) -> (str, Option<str>) {
+    let arg = if (trimmed.len() > 6) { trimmed[6..trimmed.len()].trim() } else { "" }
+    if (arg.is_empty()) {
+        let shown = if (current_model.trim().is_empty()) { "(unset)" } else { current_model.trim().clone() }
+        return ("Current model: ${shown}. Usage: /model <model>", .None)
+    }
+    if (has_whitespace(arg)) {
+        return ("Use /model <model>.", .None)
+    }
+    ("Model set to ${arg}.", .Some(arg.clone()))
+}
+
+pub fn ws_handle_effort_command(trimmed: str, current_effort: Option<str>) -> (str, Option<str>) {
+    let arg = if (trimmed.len() > 7) { trimmed[7..trimmed.len()].trim().lower() } else { "" }
+    if (arg.is_empty()) {
+        let cur = match (current_effort) {
+            .Some(eff) if !eff.trim().is_empty() => eff.trim().clone()
+            _ => "(default)"
+        }
+        return ("Reasoning effort: ${cur}. Valid values: low, medium, high.", .None)
+    }
+    if (arg == "low" || arg == "medium" || arg == "high") {
+        return ("Reasoning effort set to ${arg}.", .Some(arg))
+    }
+    ("Invalid reasoning effort \"${arg}\". Valid values: low, medium, high.", .None)
+}
+
+pub fn ws_format_compact_status(messages: [ChatMessage], cfg: CompactionConfig) -> str {
+    let count = messages.len()
+    if (count == 0) {
+        return "Nothing to compact: session is empty."
+    }
+    let est = estimate_messages_tokens(messages)
+    let budget = compaction_budget(cfg)
+    "Session is already compact (${count} messages, ~${est} tokens / ${budget} budget)."
 }
 
 fn ws_broadcast_text(primary_fd: i32, siblings: [WsClient], text: str) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
@@ -1537,12 +1604,43 @@ pub fn ws_command_result_json(reply: str, session_id: Option<str>) -> str {
     out
 }
 
-pub fn ws_drain_buf_for_cancel(mut rx_buf: Vec<u8>) -> (bool, bool, Vec<Vec<u8>>) {
+pub struct WsQueuedPrompt {
+    text: str
+    request_id: Option<str>
+    upload_ids: Vec<str>
+}
+
+pub fn ws_queue_push(mut queue: Vec<WsQueuedPrompt>, item: WsQueuedPrompt) -> u64 {
+    queue.push(item.clone())
+    queue.len()
+}
+
+pub fn ws_queue_pop_front(mut queue: Vec<WsQueuedPrompt>) -> Option<WsQueuedPrompt> {
+    if (queue.len() == 0) {
+        return .None
+    }
+    let first = queue[0].clone()
+    let next: Vec<WsQueuedPrompt> = []
+    let i: u64 = 1
+    while (i < queue.len()) {
+        next.push(queue[i].clone())
+        i += 1
+    }
+    queue = next
+    .Some(first)
+}
+
+pub fn ws_drain_buf_for_busy_turn(
+    mut rx_buf: Vec<u8>,
+    mut queue: Vec<WsQueuedPrompt>,
+) -> (bool, bool, Vec<Vec<u8>>, Vec<str>, Vec<str>) {
     let pongs: Vec<Vec<u8>> = []
+    let acks: Vec<str> = []
+    let state_frames: Vec<str> = []
     loop {
         match (ws_decode_client_frame(rx_buf.view_of())) {
-            .Err(_) => { return (true, true, pongs) }
-            .Ok(.None) => { return (false, false, pongs) }
+            .Err(_) => { return (true, true, pongs, acks, state_frames) }
+            .Ok(.None) => { return (false, false, pongs, acks, state_frames) }
             .Ok(.Some((frame, consumed))) => {
                 ws_drop_prefix(mut rx_buf, consumed)
                 if (frame.opcode == WS_OP_PING) {
@@ -1550,19 +1648,45 @@ pub fn ws_drain_buf_for_cancel(mut rx_buf: Vec<u8>) -> (bool, bool, Vec<Vec<u8>>
                     continue
                 }
                 if (frame.opcode == WS_OP_CLOSE) {
-                    return (true, true, pongs)
+                    return (true, true, pongs, acks, state_frames)
                 }
                 if (frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY) {
                     let text = std.text.from_utf8_lossy(frame.payload.view_of())
                     match (ws_parse_client_frame(text)) {
-                        .Ok(.Cancel) => { return (true, false, pongs) }
-                        .Ok(.Control { action, .. }) if action == "stop" => { return (true, false, pongs) }
+                        .Ok(.Cancel) => { return (true, false, pongs, acks, state_frames) }
+                        .Ok(.Control { action, .. }) if action == "stop" => { return (true, false, pongs, acks, state_frames) }
+                        .Ok(.Send { text: prompt, request_id, upload_ids, intent: _ }) => {
+                            let trimmed = prompt.trim().clone()
+                            let rid = match (request_id) {
+                                .Some(r) => r
+                                .None => ""
+                            }
+                            if (trimmed.is_empty() && upload_ids.len() == 0) {
+                                acks.push(ws_send_result_err_json(rid, "Message text must not be empty."))
+                            } else {
+                                let qlen = ws_queue_push(mut queue, WsQueuedPrompt {
+                                    text: trimmed,
+                                    request_id: request_id.clone(),
+                                    upload_ids,
+                                })
+                                if (!rid.is_empty()) {
+                                    acks.push(ws_send_result_ok_json(rid, false))
+                                }
+                                state_frames.push(ws_state_frame_json(true, qlen))
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
         }
     }
+}
+
+pub fn ws_drain_buf_for_cancel(mut rx_buf: Vec<u8>) -> (bool, bool, Vec<Vec<u8>>) {
+    let ignored_queue: Vec<WsQueuedPrompt> = []
+    let (cancel, disc, pongs, _acks, _states) = ws_drain_buf_for_busy_turn(mut rx_buf, mut ignored_queue)
+    (cancel, disc, pongs)
 }
 
 pub fn ws_state_frame_json(busy: bool, queued: u64) -> str {
@@ -1655,24 +1779,37 @@ fn ws_poll_siblings_for_stop(mut siblings: Vec<WsClient>) -> bool needs { std.sy
     false
 }
 
-fn ws_poll_cancel_nonblocking(
+fn ws_poll_cancel_nonblocking_with_queue(
     fd: view std.os.Fd,
     mut rx_buf: Vec<u8>,
+    mut queue: Vec<WsQueuedPrompt>,
+    siblings: [WsClient],
+    mut active_turns: WsActiveTurnRegistry,
+    session_id: str,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
 ) -> (bool, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     if (check_shutdown(sig_watcher, mut shutdown_requested)) {
         return (true, true)
     }
-    // Check already-buffered frames FIRST so a coalesced/early stop frame is never missed.
+    let primary_disc = false
+    // Check already-buffered frames FIRST so a coalesced/early stop or queued send is never missed.
     if (rx_buf.len() > 0) {
-        let (bc, bd, bpongs) = ws_drain_buf_for_cancel(mut rx_buf)
+        let (bc, bd, bpongs, backs, bstates) = ws_drain_buf_for_busy_turn(mut rx_buf, mut queue)
         for pong in bpongs {
             let _ = ws_send_bytes(fd, pong.view_of())
         }
+        for ack in backs {
+            if (!primary_disc && !ws_send_text(fd, ack)) {
+                primary_disc = true
+            }
+        }
+        for sf in bstates {
+            ws_turn_broadcast_frame(fd, mut primary_disc, siblings, sf, mut active_turns, session_id)
+        }
         if (bc) {
             if (bd) { ws_send_close(fd, 1000, "") }
-            return (true, bd)
+            return (true, bd || primary_disc)
         }
     }
     let raw_fd = raw_fd_of(fd)
@@ -1681,13 +1818,13 @@ fn ws_poll_cancel_nonblocking(
         return (true, true)
     }
     if (p == 0) {
-        return (false, false)
+        return (false, primary_disc)
     }
     let chunk = std.bytes.Bytes.new()
     let n = std.sys.Net.recv_upto(fd, mut chunk, 4096) catch {
         err => {
             if (err.kind is .WouldBlock) {
-                return (false, false)
+                return (false, primary_disc)
             }
             return (true, true)
         }
@@ -1700,14 +1837,22 @@ fn ws_poll_cancel_nonblocking(
         rx_buf.push(chunk.byte(i))
         i += 1
     }
-    let (c, d, pongs) = ws_drain_buf_for_cancel(mut rx_buf)
+    let (c, d, pongs, acks, states) = ws_drain_buf_for_busy_turn(mut rx_buf, mut queue)
     for pong in pongs {
         let _ = ws_send_bytes(fd, pong.view_of())
+    }
+    for ack in acks {
+        if (!primary_disc && !ws_send_text(fd, ack)) {
+            primary_disc = true
+        }
+    }
+    for sf in states {
+        ws_turn_broadcast_frame(fd, mut primary_disc, siblings, sf, mut active_turns, session_id)
     }
     if (c && d) {
         ws_send_close(fd, 1000, "")
     }
-    (c, d)
+    (c, d || primary_disc)
 }
 
 fn ws_wait_for_approval(
@@ -1871,6 +2016,209 @@ fn ws_persist_partial_reply(
     }
 }
 
+fn ws_run_round_curl(
+    live_config: NativeConfig,
+    body: str,
+    turn_id: str,
+    session_id: str,
+    fd: view std.os.Fd,
+    mut primary_disconnected: bool,
+    mut rx_buf: Vec<u8>,
+    mut queue: Vec<WsQueuedPrompt>,
+    mut siblings: Vec<WsClient>,
+    mut active_turns: WsActiveTurnRegistry,
+    sig_watcher: view std.sys.SignalWatcher,
+    mut shutdown_requested: bool,
+    req_started_ms: u64,
+    mut req_has_ttft: bool,
+    mut req_first_token_ms: u64,
+    mut req_in_tokens: u64,
+    mut req_out_tokens: u64,
+    mut turn_in_tokens: u64,
+    mut turn_out_tokens: u64,
+) -> (RoundOutcome, str) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    let child = match (spawn_curl(live_config, body)) {
+        .Ok(c) => c
+        .Err(msg) => { return (failed_round_outcome(msg, false), "") }
+    }
+    let decoder = new_http_sse_decoder()
+    let pstate = new_provider_stream_state()
+    let reply_buf = ""
+    let reasoning_buf = ""
+    let tool_calls: Vec<ToolCall> = []
+    let cancelled = false
+    let read_failed = false
+    let read_error = ""
+    let wrote_any_text = false
+    let chunk = std.bytes.Bytes.new()
+    let err_chunk = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+
+    loop {
+        let reg_stop = ws_active_turns_is_stopped(active_turns, session_id)
+        let sib_stop = if (!reg_stop && siblings.len() > 0) { ws_poll_siblings_for_stop(mut siblings) } else { false }
+        let c = reg_stop || sib_stop || check_shutdown(sig_watcher, mut shutdown_requested)
+        if (!c && !primary_disconnected) {
+            let (pc, pd) = ws_poll_cancel_nonblocking_with_queue(
+                fd,
+                mut rx_buf,
+                mut queue,
+                siblings.view_of(),
+                mut active_turns,
+                session_id,
+                sig_watcher,
+                mut shutdown_requested,
+            )
+            if (pd) {
+                primary_disconnected = ws_active_turn_on_write_result(mut active_turns, session_id, false)
+            } else if (pc) {
+                c = true
+            }
+        }
+        if (c) {
+            cancelled = true
+            break
+        }
+
+        err_chunk.clear()
+        let _en = child.read_stderr_within(mut err_chunk, 0) catch {
+            std.sys.IoError { .. } => 0
+        }
+        if (err_chunk.len() > 0 && err_buf.len() < 16384) {
+            err_buf.push_bytes(err_chunk.view_of())
+        }
+
+        chunk.clear()
+        let timed_out = false
+        let n = child.read_stdout_within(mut chunk, 20000000) catch {
+            err => {
+                if (err.kind is .TimedOut) {
+                    timed_out = true
+                    0
+                } else {
+                    read_failed = true
+                    read_error = format_curl_io_error(err)
+                    break
+                }
+            }
+        }
+        if (n > 0) {
+            let view = chunk.view_of()
+            let sse_evs = feed_http_sse(mut decoder, view[0..n])
+            if (decoder.failed) {
+                child.abort()
+                return (failed_round_outcome(decoder.error_message, wrote_any_text || pstate.wrote_text), reasoning_buf)
+            }
+            for sm in sse_evs {
+                let evs = decode_provider_sse(live_config.provider, sm, mut pstate)
+                for ev in evs {
+                    match (ev) {
+                        .ReasoningDelta { delta } => {
+                            reasoning_buf.push(delta)
+                            ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
+                            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })), mut active_turns, session_id)
+                        }
+                        .TextDelta { delta } => {
+                            if (!req_has_ttft) {
+                                req_has_ttft = true
+                                let now_t = wall_now_ms()
+                                req_first_token_ms = if (now_t >= req_started_ms) { now_t - req_started_ms } else { 0 }
+                            }
+                            wrote_any_text = true
+                            reply_buf.push(delta)
+                            ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
+                            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })), mut active_turns, session_id)
+                        }
+                        .ToolCall { id, name, raw_args } => {
+                            tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
+                        }
+                        .Usage { input_tokens, output_tokens } => {
+                            req_in_tokens += input_tokens
+                            req_out_tokens += output_tokens
+                            turn_in_tokens += input_tokens
+                            turn_out_tokens += output_tokens
+                            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })), mut active_turns, session_id)
+                        }
+                        .Error { message } => {
+                            pstate.failed = true
+                            pstate.error_message = message.clone()
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if (!timed_out) {
+            break
+        }
+    }
+
+    if (cancelled) {
+        child.abort()
+        return (RoundOutcome {
+            status: .Cancelled,
+            reply_text: reply_buf,
+            tool_calls: [],
+            finish_reason: "stop",
+            error_message: "",
+            wrote_text: wrote_any_text || pstate.wrote_text,
+        }, reasoning_buf)
+    }
+    if (read_failed) {
+        child.abort()
+        return (failed_round_outcome(read_error, wrote_any_text || pstate.wrote_text), reasoning_buf)
+    }
+
+    drain_stderr_now(mut child, mut err_buf)
+    let _exit_status = child.close_exit() catch {
+        err => {
+            return (failed_round_outcome(format_curl_io_error(err), wrote_any_text || pstate.wrote_text), reasoning_buf)
+        }
+    }
+    let tail = finish_http_sse(mut decoder)
+    if (decoder.failed) {
+        return (failed_round_outcome(decoder.error_message, wrote_any_text || pstate.wrote_text), reasoning_buf)
+    }
+    for sm in tail {
+        let evs = decode_provider_sse(live_config.provider, sm, mut pstate)
+        for ev in evs {
+            match (ev) {
+                .ReasoningDelta { delta } => {
+                    reasoning_buf.push(delta)
+                    ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
+                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })), mut active_turns, session_id)
+                }
+                .TextDelta { delta } => {
+                    if (!req_has_ttft) {
+                        req_has_ttft = true
+                        let now_t = wall_now_ms()
+                        req_first_token_ms = if (now_t >= req_started_ms) { now_t - req_started_ms } else { 0 }
+                    }
+                    wrote_any_text = true
+                    reply_buf.push(delta)
+                    ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
+                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })), mut active_turns, session_id)
+                }
+                .ToolCall { id, name, raw_args } => {
+                    tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
+                }
+                .Usage { input_tokens, output_tokens } => {
+                    req_in_tokens += input_tokens
+                    req_out_tokens += output_tokens
+                    turn_in_tokens += input_tokens
+                    turn_out_tokens += output_tokens
+                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })), mut active_turns, session_id)
+                }
+                .Error { message } => {
+                    pstate.failed = true
+                    pstate.error_message = message.clone()
+                }
+                _ => {}
+            }
+        }
+    }
+    (finalize_native_http_outcome(decoder.status_code, decoder, mut pstate, reply_buf, mut tool_calls, wrote_any_text), reasoning_buf)
+}
+
 fn ws_run_agent_turn(
     config: NativeConfig,
     move session: NativeSession,
@@ -1884,6 +2232,7 @@ fn ws_run_agent_turn(
     mut bridge_session: BrowserBridgeSession,
     fd: view std.os.Fd,
     mut rx_buf: Vec<u8>,
+    mut queue: Vec<WsQueuedPrompt>,
     mut siblings: Vec<WsClient>,
     mut active_turns: WsActiveTurnRegistry,
     sig_watcher: view std.sys.SignalWatcher,
@@ -1932,7 +2281,16 @@ fn ws_run_agent_turn(
         let pre_sib_stop = if (!pre_stop && siblings.len() > 0) { ws_poll_siblings_for_stop(mut siblings) } else { false }
         let pre_c = pre_stop || pre_sib_stop || check_shutdown(sig_watcher, mut shutdown_requested)
         if (!pre_c && !primary_disconnected) {
-            let (pc, pd) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
+            let (pc, pd) = ws_poll_cancel_nonblocking_with_queue(
+                fd,
+                mut rx_buf,
+                mut queue,
+                siblings.view_of(),
+                mut active_turns,
+                session_id,
+                sig_watcher,
+                mut shutdown_requested,
+            )
             if (pd) {
                 primary_disconnected = ws_active_turn_on_write_result(mut active_turns, session_id, false)
             } else if (pc) {
@@ -1991,7 +2349,16 @@ fn ws_run_agent_turn(
                     let sib_stop = if (!reg_stop && siblings.len() > 0) { ws_poll_siblings_for_stop(mut siblings) } else { false }
                     let c = reg_stop || sib_stop || check_shutdown(sig_watcher, mut shutdown_requested)
                     if (!c && !primary_disconnected) {
-                        let (pc, pd) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
+                        let (pc, pd) = ws_poll_cancel_nonblocking_with_queue(
+                            fd,
+                            mut rx_buf,
+                            mut queue,
+                            siblings.view_of(),
+                            mut active_turns,
+                            session_id,
+                            sig_watcher,
+                            mut shutdown_requested,
+                        )
                         if (pd) {
                             primary_disconnected = ws_active_turn_on_write_result(mut active_turns, session_id, false)
                         } else if (pc) {
@@ -2084,6 +2451,11 @@ fn ws_run_agent_turn(
                                                 ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.ReasoningDelta { delta: delta.clone() })), mut active_turns, session_id)
                                             }
                                             .TextDelta { delta } => {
+                                                if (!req_has_ttft) {
+                                                    req_has_ttft = true
+                                                    let now_t = wall_now_ms()
+                                                    req_first_token_ms = if (now_t >= req_started_ms) { now_t - req_started_ms } else { 0 }
+                                                }
                                                 wrote_any_text = true
                                                 reply_buf.push(delta)
                                                 ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
@@ -2093,6 +2465,10 @@ fn ws_run_agent_turn(
                                                 tool_calls.push(ToolCall { id: id.clone(), name: name.clone(), raw_args: raw_args.clone() })
                                             }
                                             .Usage { input_tokens, output_tokens } => {
+                                                req_in_tokens += input_tokens
+                                                req_out_tokens += output_tokens
+                                                turn_in_tokens += input_tokens
+                                                turn_out_tokens += output_tokens
                                                 ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.Usage { input_tokens, output_tokens })), mut active_turns, session_id)
                                             }
                                             .Error { message } => {
@@ -2125,16 +2501,27 @@ fn ws_run_agent_turn(
                 }
             }
             _ => {
-                match (gateway_run_round_curl(config, body, if (primary_disconnected) { .None } else { .Some((raw_fd_of(fd), turn_id.clone())) })) {
-                    .Ok(r) => {
-                        if (!r.reply_text.is_empty()) {
-                            ws_active_turns_update_buffers(mut active_turns, session_id, r.reply_text, "")
-                            ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: r.reply_text.clone() })), mut active_turns, session_id)
-                        }
-                        (r, "")
-                    }
-                    .Err(msg) => (failed_round_outcome(msg, false), "")
-                }
+                ws_run_round_curl(
+                    live_config,
+                    body,
+                    turn_id,
+                    session_id,
+                    fd,
+                    mut primary_disconnected,
+                    mut rx_buf,
+                    mut queue,
+                    mut siblings,
+                    mut active_turns,
+                    sig_watcher,
+                    mut shutdown_requested,
+                    req_started_ms,
+                    mut req_has_ttft,
+                    mut req_first_token_ms,
+                    mut req_in_tokens,
+                    mut req_out_tokens,
+                    mut turn_in_tokens,
+                    mut turn_out_tokens,
+                )
             }
         }
 
@@ -2244,7 +2631,16 @@ fn ws_run_agent_turn(
             let tc_sib_stop = if (!tc_stop && siblings.len() > 0) { ws_poll_siblings_for_stop(mut siblings) } else { false }
             let tc_c = tc_stop || tc_sib_stop || check_shutdown(sig_watcher, mut shutdown_requested)
             if (!tc_c && !primary_disconnected) {
-                let (pc, pd) = ws_poll_cancel_nonblocking(fd, mut rx_buf, sig_watcher, mut shutdown_requested)
+                let (pc, pd) = ws_poll_cancel_nonblocking_with_queue(
+                    fd,
+                    mut rx_buf,
+                    mut queue,
+                    siblings.view_of(),
+                    mut active_turns,
+                    session_id,
+                    sig_watcher,
+                    mut shutdown_requested,
+                )
                 if (pd) {
                     primary_disconnected = ws_active_turn_on_write_result(mut active_turns, session_id, false)
                 } else if (pc) {
@@ -2447,6 +2843,9 @@ pub struct WsClient {
     frag_payload: Vec<u8>
     active_session: Option<NativeSession>
     turn_seq: u64
+    queued_prompts: Vec<WsQueuedPrompt>
+    model_override: Option<str>
+    effort_override: Option<str>
 }
 
 pub fn ws_client_new(raw_fd: i32) -> WsClient {
@@ -2458,7 +2857,27 @@ pub fn ws_client_new(raw_fd: i32) -> WsClient {
         frag_payload: [],
         active_session: .None,
         turn_seq: 0,
+        queued_prompts: [],
+        model_override: .None,
+        effort_override: .None,
     }
+}
+
+pub fn ws_effective_config(config: NativeConfig, client: WsClient) -> NativeConfig {
+    let eff = config.clone()
+    match (client.model_override) {
+        .Some(m) if !m.trim().is_empty() => {
+            eff.model = m.trim().clone()
+        }
+        _ => {}
+    }
+    match (client.effort_override) {
+        .Some(e) if !e.trim().is_empty() => {
+            eff.reasoning_effort = .Some(e.trim().clone())
+        }
+        _ => {}
+    }
+    eff
 }
 
 pub fn ws_close_raw_fd(raw_fd: i32) needs { std.sys.Net, std.sys.Stdio } {
@@ -2641,99 +3060,142 @@ fn ws_execute_prompt_turn(
 ) -> (bool, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let pool = move http_pool
     let reg = move mcp_reg
-    let rid = match (request_id) {
-        .Some(r) => r
-        .None => ""
-    }
-    if (trimmed.is_empty() && upload_ids.len() == 0) {
-        let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, "Message text must not be empty."))
-        return (true, pool, reg, false)
-    }
-    let sess = match (client.active_session) {
-        .Some(s) => s.clone()
-        .None => {
-            match (ws_resolve_or_create_session(config.sessions_dir, .None)) {
-                .Ok(s) => s
-                .Err(msg) => {
-                    let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, msg))
-                    return (true, pool, reg, false)
+    let cur_trimmed = trimmed.clone()
+    let cur_request_id = request_id.clone()
+    let cur_upload_ids = upload_ids.clone()
+    let first_turn = true
+    let disconnected = false
+
+    loop {
+        let rid = match (cur_request_id) {
+            .Some(r) => r
+            .None => ""
+        }
+        if (cur_trimmed.is_empty() && cur_upload_ids.len() == 0) {
+            let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, "Message text must not be empty."))
+            if (first_turn) {
+                return (true, pool, reg, false)
+            }
+            if (ws_queue_pop_front(mut client.queued_prompts) is .Some(next_item)) {
+                cur_trimmed = next_item.text
+                cur_request_id = next_item.request_id
+                cur_upload_ids = next_item.upload_ids
+                continue
+            }
+            break
+        }
+        let sess = match (client.active_session) {
+            .Some(s) => s.clone()
+            .None => {
+                match (ws_resolve_or_create_session(config.sessions_dir, .None)) {
+                    .Ok(s) => s
+                    .Err(msg) => {
+                        let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, msg))
+                        return (true, pool, reg, !first_turn)
+                    }
                 }
             }
         }
-    }
-    let eff_home = if (!config.milo_home.trim().is_empty()) { config.milo_home.clone() } else { config.tools.milo_home.clone() }
-    let prepared = match (ws_prepare_uploads(eff_home, trimmed, upload_ids.view_of())) {
-        .Ok(value) => value
-        .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, false) }
-    }
-    if (prepared.ids.len() > 0) {
-        sess = match (session_load(config.sessions_dir, sess.id)) {
+        let eff_config = ws_effective_config(config, client)
+        let eff_home = if (!eff_config.milo_home.trim().is_empty()) { eff_config.milo_home.clone() } else { eff_config.tools.milo_home.clone() }
+        let prepared = match (ws_prepare_uploads(eff_home, cur_trimmed, cur_upload_ids.view_of())) {
             .Ok(value) => value
-            .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, false) }
+            .Err(err) => {
+                let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err))
+                if (first_turn) {
+                    return (true, pool, reg, false)
+                }
+                if (ws_queue_pop_front(mut client.queued_prompts) is .Some(next_item)) {
+                    cur_trimmed = next_item.text
+                    cur_request_id = next_item.request_id
+                    cur_upload_ids = next_item.upload_ids
+                    continue
+                }
+                break
+            }
         }
-        let allowed = match (session_upload_ids(sess)) {
-            .Ok(value) => value
-            .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, false) }
+        if (prepared.ids.len() > 0) {
+            sess = match (session_load(eff_config.sessions_dir, sess.id)) {
+                .Ok(value) => value
+                .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, !first_turn) }
+            }
+            let allowed = match (session_upload_ids(sess)) {
+                .Ok(value) => value
+                .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, !first_turn) }
+            }
+            for id in prepared.ids {
+                if (!allowed.contains(id)) { allowed.push(id.clone()) }
+            }
+            set_session_upload_ids(mut sess, allowed.view_of())
+            sess = match (session_save(eff_config.sessions_dir, sess)) {
+                .Ok(value) => value
+                .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, !first_turn) }
+            }
         }
-        for id in prepared.ids {
-            if (!allowed.contains(id)) { allowed.push(id.clone()) }
+        if (first_turn && !rid.is_empty()) {
+            if (!ws_raw_send_text(client.raw_fd, ws_send_result_ok_json(rid, false))) {
+                return (false, pool, reg, false)
+            }
         }
-        set_session_upload_ids(mut sess, allowed.view_of())
-        sess = match (session_save(config.sessions_dir, sess)) {
-            .Ok(value) => value
-            .Err(err) => { let _ = ws_raw_send_text(client.raw_fd, ws_send_result_err_json(rid, err)); return (true, pool, reg, false) }
+        first_turn = false
+        client.turn_seq += 1
+        let turn_id = "turn-${client.turn_seq}"
+        let started_at_iso = ios_format_iso8601_utc(wall_now_ms())
+        let turn_session_id = sess.id.clone()
+        ws_active_turns_set(mut active_turns, ws_active_turn_new(turn_session_id.clone(), turn_id.clone(), started_at_iso))
+        let start_ok = ws_raw_send_text(client.raw_fd, ws_turn_start_json(turn_id, cur_trimmed, cur_request_id))
+        let start_detached = if (!start_ok) {
+            ws_active_turn_on_write_result(mut active_turns, turn_session_id, false)
+        } else {
+            false
         }
+        if (!start_detached) {
+            let _ = ws_raw_send_text(client.raw_fd, ws_state_frame_json(true, client.queued_prompts.len()))
+        }
+        ws_broadcast_text(if (start_detached) { -1 } else { client.raw_fd }, siblings.view_of(), ws_sessions_changed_json())
+        let perm_store = get_session_perm_store(session_perms, sess.id)
+        let client_fd = std.os.from_raw(client.raw_fd)
+        let (next_sess, next_pool, next_reg, turn_disc) = ws_run_agent_turn(
+            eff_config,
+            move sess,
+            cur_trimmed,
+            turn_id,
+            move pool,
+            mut mem_store,
+            mem_path,
+            move reg,
+            mut perm_store,
+            mut bridge_session,
+            client_fd,
+            mut client.rx_buf,
+            mut client.queued_prompts,
+            mut siblings,
+            mut active_turns,
+            sig_watcher,
+            mut shutdown_requested,
+            prepared.prompt,
+            prepared.images,
+        )
+        let _ = std.os.into_raw(move client_fd)
+        let _ = ws_active_turns_remove(mut active_turns, turn_session_id)
+        session_perms.insert(next_sess.id.clone(), perm_store)
+        client.active_session = .Some(next_sess)
+        pool = next_pool
+        reg = next_reg
+        disconnected = turn_disc
+        if (disconnected || check_shutdown(sig_watcher, mut shutdown_requested)) {
+            break
+        }
+        if (ws_queue_pop_front(mut client.queued_prompts) is .Some(next_item)) {
+            cur_trimmed = next_item.text
+            cur_request_id = next_item.request_id
+            cur_upload_ids = next_item.upload_ids
+            continue
+        }
+        break
     }
-    if (!rid.is_empty()) {
-        if (!ws_raw_send_text(client.raw_fd, ws_send_result_ok_json(rid, false))) {
-            return (false, pool, reg, false)
-        }
-    }
-    client.turn_seq += 1
-    let turn_id = "turn-${client.turn_seq}"
-    let started_at_iso = ios_format_iso8601_utc(wall_now_ms())
-    let turn_session_id = sess.id.clone()
-    ws_active_turns_set(mut active_turns, ws_active_turn_new(turn_session_id.clone(), turn_id.clone(), started_at_iso))
-    let start_ok = ws_raw_send_text(client.raw_fd, ws_turn_start_json(turn_id, trimmed, request_id))
-    let start_detached = if (!start_ok) {
-        ws_active_turn_on_write_result(mut active_turns, turn_session_id, false)
-    } else {
-        false
-    }
-    if (!start_detached) {
-        let _ = ws_raw_send_text(client.raw_fd, ws_state_frame_json(true, 0))
-    }
-    ws_broadcast_text(if (start_detached) { -1 } else { client.raw_fd }, siblings.view_of(), ws_sessions_changed_json())
-    let perm_store = get_session_perm_store(session_perms, sess.id)
-    let client_fd = std.os.from_raw(client.raw_fd)
-    let (next_sess, next_pool, next_reg, disconnected) = ws_run_agent_turn(
-        config,
-        move sess,
-        trimmed,
-        turn_id,
-        move pool,
-        mut mem_store,
-        mem_path,
-        move reg,
-        mut perm_store,
-        mut bridge_session,
-        client_fd,
-        mut client.rx_buf,
-        mut siblings,
-        mut active_turns,
-        sig_watcher,
-        mut shutdown_requested,
-        prepared.prompt,
-        prepared.images,
-    )
-    let _ = std.os.into_raw(move client_fd)
-    let _ = ws_active_turns_remove(mut active_turns, turn_session_id)
     ws_broadcast_text(if (disconnected) { -1 } else { client.raw_fd }, siblings.view_of(), ws_state_frame_json(false, 0))
     ws_broadcast_text(if (disconnected) { -1 } else { client.raw_fd }, siblings.view_of(), ws_sessions_changed_json())
-    session_perms.insert(next_sess.id.clone(), perm_store)
-    client.active_session = .Some(next_sess)
-    pool = next_pool
-    reg = next_reg
     if (disconnected) {
         return (false, pool, reg, true)
     }
@@ -2794,7 +3256,8 @@ fn ws_dispatch_client_text(
             match (ws_resolve_or_create_session(config.sessions_dir, chat_id)) {
                 .Ok(s) => {
                     let active = ws_active_turns_get(active_turns, s.id)
-                    let sent = ws_send_ready_chunked(client.raw_fd, s, config, active)
+                    let eff_config = ws_effective_config(config, client)
+                    let sent = ws_send_ready_chunked(client.raw_fd, s, eff_config, active)
                     client.active_session = .Some(s)
                     if (!sent) {
                         return (false, pool, reg, false)
@@ -2821,7 +3284,8 @@ fn ws_dispatch_client_text(
             match (session_create(config.sessions_dir, id, wall_now_ms())) {
                 .Ok(s) => {
                     let active = ws_active_turns_get(active_turns, s.id)
-                    let sent = ws_send_ready_chunked(client.raw_fd, s, config, active)
+                    let eff_config = ws_effective_config(config, client)
+                    let sent = ws_send_ready_chunked(client.raw_fd, s, eff_config, active)
                     client.active_session = .Some(s)
                     sessions_changed = true
                     if (!sent) {
@@ -2837,7 +3301,8 @@ fn ws_dispatch_client_text(
             match (session_load(config.sessions_dir, id)) {
                 .Ok(s) => {
                     let active = ws_active_turns_get(active_turns, s.id)
-                    let sent = ws_send_ready_chunked(client.raw_fd, s, config, active)
+                    let eff_config = ws_effective_config(config, client)
+                    let sent = ws_send_ready_chunked(client.raw_fd, s, eff_config, active)
                     client.active_session = .Some(s)
                     if (!sent) {
                         return (false, pool, reg, false)
@@ -2861,7 +3326,8 @@ fn ws_dispatch_client_text(
                 match (session_create(config.sessions_dir, .None, wall_now_ms())) {
                     .Ok(s) => {
                         let active = ws_active_turns_get(active_turns, s.id)
-                        let sent = ws_send_ready_chunked(client.raw_fd, s, config, active)
+                        let eff_config = ws_effective_config(config, client)
+                        let sent = ws_send_ready_chunked(client.raw_fd, s, eff_config, active)
                         let sid = s.id.clone()
                         client.active_session = .Some(s)
                         sessions_changed = true
@@ -2879,6 +3345,92 @@ fn ws_dispatch_client_text(
             } else if (trimmed == "/sessions") {
                 if (!ws_dispatch_list_sessions_command(config, client.raw_fd)) {
                     return (false, pool, reg, false)
+                }
+            } else if (trimmed == "/help") {
+                if (!ws_raw_send_text(client.raw_fd, ws_command_result_json(ws_format_help_reply(), .None))) {
+                    return (false, pool, reg, false)
+                }
+            } else if (trimmed == "/status") {
+                let eff_config = ws_effective_config(config, client)
+                let reply = ws_format_status_reply(client.active_session, eff_config)
+                let sid: Option<str> = match (client.active_session) {
+                    .Some(s) => .Some(s.id.clone())
+                    .None => .None
+                }
+                if (!ws_raw_send_text(client.raw_fd, ws_command_result_json(reply, sid))) {
+                    return (false, pool, reg, false)
+                }
+            } else if (trimmed == "/model" || trimmed.starts_with("/model ")) {
+                let eff_config = ws_effective_config(config, client)
+                let (reply, next_model) = ws_handle_model_command(trimmed, eff_config.model)
+                if (next_model is .Some(m)) {
+                    client.model_override = .Some(m)
+                }
+                let sid: Option<str> = match (client.active_session) {
+                    .Some(s) => .Some(s.id.clone())
+                    .None => .None
+                }
+                if (!ws_raw_send_text(client.raw_fd, ws_command_result_json(reply, sid))) {
+                    return (false, pool, reg, false)
+                }
+            } else if (trimmed == "/effort" || trimmed.starts_with("/effort ")) {
+                let eff_config = ws_effective_config(config, client)
+                let (reply, next_effort) = ws_handle_effort_command(trimmed, eff_config.reasoning_effort)
+                if (next_effort is .Some(e)) {
+                    client.effort_override = .Some(e)
+                }
+                let sid: Option<str> = match (client.active_session) {
+                    .Some(s) => .Some(s.id.clone())
+                    .None => .None
+                }
+                if (!ws_raw_send_text(client.raw_fd, ws_command_result_json(reply, sid))) {
+                    return (false, pool, reg, false)
+                }
+            } else if (trimmed == "/compact") {
+                let eff_config = ws_effective_config(config, client)
+                match (client.active_session) {
+                    .None => {
+                        if (!ws_raw_send_text(client.raw_fd, ws_command_result_json("Nothing to compact: no active session.", .None))) {
+                            return (false, pool, reg, false)
+                        }
+                    }
+                    .Some(s) => {
+                        let sess = s.clone()
+                        let sid = sess.id.clone()
+                        let comp_cfg = default_compaction_config()
+                        if (!needs_compaction(sess.messages.view_of(), .None, comp_cfg)) {
+                            let reply = ws_format_compact_status(sess.messages.view_of(), comp_cfg)
+                            if (!ws_raw_send_text(client.raw_fd, ws_command_result_json(reply, .Some(sid)))) {
+                                return (false, pool, reg, false)
+                            }
+                        } else {
+                            let before_count = sess.messages.len()
+                            let (llm_outcome, next_pool) = compact_history_with_llm(
+                                eff_config,
+                                sess.messages.view_of(),
+                                comp_cfg,
+                                move pool,
+                                COMPACTION_DEFAULT_TIMEOUT_MS,
+                            )
+                            pool = next_pool
+                            let reply = if (llm_outcome.outcome.compacted) {
+                                let after_count = llm_outcome.outcome.messages.len()
+                                match (save_active_session(eff_config.sessions_dir, sess, llm_outcome.outcome.messages.view_of())) {
+                                    .Ok(saved) => {
+                                        client.active_session = .Some(saved)
+                                        sessions_changed = true
+                                        "Compacted session (${before_count} -> ${after_count} messages)."
+                                    }
+                                    .Err(msg) => "Compaction failed to save: ${msg}"
+                                }
+                            } else {
+                                ws_format_compact_status(sess.messages.view_of(), comp_cfg)
+                            }
+                            if (!ws_raw_send_text(client.raw_fd, ws_command_result_json(reply, .Some(sid)))) {
+                                return (false, pool, reg, sessions_changed)
+                            }
+                        }
+                    }
                 }
             } else {
                 let _ = ws_raw_send_text(client.raw_fd, ws_command_result_json("Unknown command: ${trimmed}", .None))
