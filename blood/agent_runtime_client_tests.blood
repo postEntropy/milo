@@ -1,0 +1,402 @@
+namespace milo_blood
+
+test "resolves agent-runtime socket path from XDG_RUNTIME_DIR with tmp fallback" {
+    assert agent_runtime_socket_path_from_env("/run/user/1000") == "/run/user/1000/agent-runtime.sock"
+    assert agent_runtime_socket_path_from_env("/run/user/1000/") == "/run/user/1000/agent-runtime.sock"
+    assert agent_runtime_socket_path_from_env("") == "/tmp/agent-runtime.sock"
+    assert agent_runtime_socket_path_from_env("   ") == "/tmp/agent-runtime.sock"
+}
+
+test "encodes protocol v1 NDJSON requests with escaped strings" {
+    let status_req = encode_agent_runtime_request("req-1", "status")
+    assert status_req == "{\"version\":1,\"request_id\":\"req-1\",\"op\":\"status\"}\n"
+
+    let list_req = encode_agent_runtime_request("req\"2", "list_windows")
+    assert list_req == "{\"version\":1,\"request_id\":\"req\\\"2\",\"op\":\"list_windows\"}\n"
+}
+
+test "validates canonical decimal u64 window identity strings" {
+    assert parse_canonical_u64_id("0") is .Ok("0")
+    assert parse_canonical_u64_id("42") is .Ok("42")
+    assert parse_canonical_u64_id("18446744073709551615") is .Ok("18446744073709551615")
+    assert parse_canonical_u64_id("") is .Err(_)
+    assert parse_canonical_u64_id("01") is .Err(_)
+    assert parse_canonical_u64_id("12a") is .Err(_)
+    assert parse_canonical_u64_id("-1") is .Err(_)
+    assert parse_canonical_u64_id("18446744073709551616") is .Err(_)
+}
+
+test "decodes agent-runtime status response with both string and boolean ok tags" {
+    let raw_str_ok = "{\"version\":1,\"request_id\":\"milo-status\",\"ok\":\"true\",\"result\":{\"kind\":\"status\",\"status\":{\"compositor_instance_id\":\"inst-1\",\"hyprland_socket_available\":true,\"plugin_state\":\"loaded_discovery_only\",\"plugin_version\":\"0.1.0\",\"abi_match\":true,\"input_lanes\":0,\"session_locked\":false,\"event_stream_synced\":true,\"active_leases\":2,\"revocations_total\":5,\"window_count\":3}}}"
+    let .Ok(st) = parse_agent_runtime_status_response(raw_str_ok) else { assert false }
+    assert st.compositor_instance_id == "inst-1"
+    assert st.hyprland_socket_available
+    assert st.plugin_state == "loaded_discovery_only"
+    assert st.has_plugin_version
+    assert st.plugin_version == "0.1.0"
+    assert st.has_abi_match
+    assert st.abi_match
+    assert st.input_lanes == 0
+    assert !st.session_locked
+    assert st.event_stream_synced
+    assert st.active_leases == 2
+    assert st.revocations_total == 5
+    assert st.window_count == 3
+
+    let raw_bool_ok = "{\"version\":1,\"request_id\":\"milo-status\",\"ok\":true,\"result\":{\"kind\":\"status\",\"status\":{\"compositor_instance_id\":\"inst-2\",\"hyprland_socket_available\":false,\"plugin_state\":\"not_installed\",\"plugin_version\":null,\"abi_match\":null,\"input_lanes\":0,\"session_locked\":false,\"event_stream_synced\":false,\"active_leases\":0,\"revocations_total\":0,\"window_count\":0}}}"
+    let .Ok(st2) = parse_agent_runtime_status_response(raw_bool_ok) else { assert false }
+    assert st2.compositor_instance_id == "inst-2"
+    assert !st2.has_plugin_version
+    assert !st2.has_abi_match
+}
+
+test "decodes agent-runtime windows response preserving u64 decimal string IDs above 2^53" {
+    let raw = "{\"version\":1,\"request_id\":\"milo-list-windows\",\"ok\":\"true\",\"result\":{\"kind\":\"windows\",\"windows\":[{\"identity\":{\"compositor_instance_id\":\"inst-abc\",\"window_id\":\"18446744073709551614\",\"surface_id\":\"9007199254740993\",\"mapping_generation\":\"7\"},\"pid\":4321,\"class\":\"foot\",\"title\":\"Terminal\",\"workspace_name\":\"1\",\"workspace_id\":1,\"mapped\":true,\"visible\":true,\"hidden\":false,\"xwayland\":false,\"at\":[12,34],\"size\":[1200,800],\"focus_history_id\":0}]}}"
+    let .Ok(ws) = parse_agent_runtime_windows_response(raw) else { assert false }
+    assert ws.len() == 1
+    let w = ws[0]
+    assert w.identity.compositor_instance_id == "inst-abc"
+    assert w.identity.window_id == "18446744073709551614"
+    assert w.identity.surface_id == "9007199254740993"
+    assert w.identity.mapping_generation == "7"
+    assert w.pid == 4321
+    assert w.class_name == "foot"
+    assert w.title == "Terminal"
+    assert w.x == 12
+    assert w.y == 34
+    assert w.width == 1200
+    assert w.height == 800
+
+    let cw = agent_runtime_window_to_computer_window(w)
+    assert cw.window_id == "18446744073709551614"
+    assert cw.app_name == "foot"
+    assert cw.on_screen
+}
+
+test "rejects protocol mismatch, refusal responses, and non-canonical u64 ids" {
+    let bad_ver = "{\"version\":2,\"request_id\":\"r\",\"ok\":\"true\",\"result\":{\"kind\":\"status\",\"status\":{}}}"
+    assert parse_agent_runtime_status_response(bad_ver) is .Err(.Protocol(_))
+
+    let refused = "{\"version\":1,\"request_id\":\"r\",\"ok\":\"false\",\"code\":\"backend_unavailable\",\"message\":\"hyprland socket missing\",\"evidence\":null}"
+    match (parse_agent_runtime_status_response(refused)) {
+        .Err(.Refused(code, msg)) => {
+            assert code == "backend_unavailable"
+            assert msg == "hyprland socket missing"
+        }
+        _ => { assert false }
+    }
+
+    let bad_id = "{\"version\":1,\"request_id\":\"r\",\"ok\":\"true\",\"result\":{\"kind\":\"windows\",\"windows\":[{\"identity\":{\"compositor_instance_id\":\"i\",\"window_id\":\"007\",\"surface_id\":\"1\",\"mapping_generation\":\"1\"},\"pid\":1,\"class\":\"app\",\"title\":\"t\",\"workspace_name\":\"1\",\"workspace_id\":1,\"mapped\":true,\"visible\":true,\"hidden\":false,\"xwayland\":false,\"at\":[0,0],\"size\":[10,10],\"focus_history_id\":0}]}}"
+    assert parse_agent_runtime_windows_response(bad_id) is .Err(.Protocol(_))
+}
+
+test "returns unavailable error cleanly when agent-runtime socket is absent" {
+    let missing = "/tmp/milo-nonexistent-agent-runtime-test-999999.sock"
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
+        match (query_runtime_status_at(missing)) {
+            .Err(.Unavailable(msg)) => {
+                assert msg.contains(missing)
+            }
+            _ => { assert false }
+        }
+        match (query_runtime_windows_at(missing)) {
+            .Err(.Unavailable(msg)) => {
+                assert msg.contains(missing)
+            }
+            _ => { assert false }
+        }
+    }
+}
+
+test "exec_computer_status includes explicit fallback notice when agent-runtime socket is absent" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
+        let res = exec_computer_status()
+        assert !res.is_error
+        assert res.content.contains("Agent Runtime:")
+    }
+}
+
+test "encodes all 5 PR 5b input and atspi RPC requests with canonical u64 window_id above 2^53" {
+    let wid = "18446744073709551614"
+
+    let .Ok(key_req) = encode_key_request("req-key", wid, 30, true) else { assert false }
+    assert key_req == "{\"version\":1,\"request_id\":\"req-key\",\"op\":\"key\",\"window_id\":\"18446744073709551614\",\"keycode\":30,\"pressed\":true}\n"
+
+    let .Ok(move_req) = encode_pointer_move_request("req-move", wid, 120, 240) else { assert false }
+    assert move_req == "{\"version\":1,\"request_id\":\"req-move\",\"op\":\"pointer_move\",\"window_id\":\"18446744073709551614\",\"x\":120,\"y\":240}\n"
+
+    let .Ok(btn_req) = encode_pointer_button_request("req-btn", wid, 272, false) else { assert false }
+    assert btn_req == "{\"version\":1,\"request_id\":\"req-btn\",\"op\":\"pointer_button\",\"window_id\":\"18446744073709551614\",\"button\":272,\"pressed\":false}\n"
+
+    let rel_req = encode_release_agent_request("req-rel")
+    assert rel_req == "{\"version\":1,\"request_id\":\"req-rel\",\"op\":\"release_agent\"}\n"
+
+    let atspi_req = encode_atspi_list_apps_request("req-atspi")
+    assert atspi_req == "{\"version\":1,\"request_id\":\"req-atspi\",\"op\":\"atspi_list_apps\"}\n"
+
+    assert encode_key_request("bad", "007", 30, true) is .Err(.Protocol(_))
+    assert encode_pointer_move_request("bad", "18446744073709551616", 0, 0) is .Err(.Protocol(_))
+    assert encode_pointer_button_request("bad", "", 272, true) is .Err(.Protocol(_))
+}
+
+test "decodes input_delivered with honest 5-level execution evidence and refusal codes" {
+    let raw = "{\"version\":1,\"request_id\":\"req-key\",\"ok\":\"true\",\"result\":{\"kind\":\"input_delivered\",\"delivered_events\":2,\"evidence\":{\"accepted\":{\"status\":\"confirmed\",\"provenance\":\"lease_valid\"},\"dispatched\":{\"status\":\"confirmed\",\"provenance\":\"agent_socket_write\"},\"delivered\":{\"status\":\"confirmed\",\"provenance\":\"compositor_ack\"},\"processed\":{\"status\":\"unsupported\",\"provenance\":\"wayland_raw_input\"},\"verified\":{\"status\":\"unknown\",\"provenance\":\"not_observed\"}}}}"
+    let .Ok(res) = parse_input_delivered_response(raw) else { assert false }
+    assert res.delivered_events == 2
+    assert res.evidence.accepted.status is .Confirmed
+    assert res.evidence.dispatched.status is .Confirmed
+    assert res.evidence.delivered.status is .Confirmed
+    assert res.evidence.processed.status is .Unsupported
+    assert res.evidence.processed.provenance == "wayland_raw_input"
+    assert res.evidence.verified.status is .Unknown
+    assert evidence_must_not_auto_retry(res.evidence)
+
+    let locked = "{\"version\":1,\"request_id\":\"req-key\",\"ok\":\"false\",\"code\":\"session_locked\",\"message\":\"session is locked\",\"evidence\":null}"
+    match (parse_input_delivered_response(locked)) {
+        .Err(.Refused(code, msg)) => {
+            assert code == "session_locked"
+            assert msg == "session is locked"
+        }
+        _ => { assert false }
+    }
+
+    let xwayland = "{\"version\":1,\"request_id\":\"req-key\",\"ok\":\"false\",\"code\":\"unsupported_xwayland\",\"message\":\"xwayland window not supported\",\"evidence\":null}"
+    match (parse_input_delivered_response(xwayland)) {
+        .Err(.Refused(code, msg)) => {
+            assert code == "unsupported_xwayland"
+            assert msg == "xwayland window not supported"
+        }
+        _ => { assert false }
+    }
+}
+
+test "evidence_must_not_auto_retry guards dispatched unverified actions only" {
+    let dispatched_unverified = ExecutionEvidence {
+        accepted: StageRecord { status: .Confirmed, provenance: "a" },
+        dispatched: StageRecord { status: .Confirmed, provenance: "d" },
+        delivered: StageRecord { status: .Unknown, provenance: "l" },
+        processed: StageRecord { status: .Unsupported, provenance: "p" },
+        verified: StageRecord { status: .Unknown, provenance: "v" },
+    }
+    assert evidence_must_not_auto_retry(dispatched_unverified)
+
+    let dispatch_unknown = ExecutionEvidence {
+        accepted: StageRecord { status: .Confirmed, provenance: "a" },
+        dispatched: StageRecord { status: .Unknown, provenance: "socket_timeout" },
+        delivered: StageRecord { status: .Unknown, provenance: "l" },
+        processed: StageRecord { status: .Unsupported, provenance: "p" },
+        verified: StageRecord { status: .Failed, provenance: "v" },
+    }
+    assert evidence_must_not_auto_retry(dispatch_unknown)
+
+    let refused_before_dispatch = ExecutionEvidence {
+        accepted: StageRecord { status: .Failed, provenance: "session_locked" },
+        dispatched: StageRecord { status: .Failed, provenance: "not_dispatched" },
+        delivered: StageRecord { status: .Failed, provenance: "not_dispatched" },
+        processed: StageRecord { status: .Unsupported, provenance: "not_dispatched" },
+        verified: StageRecord { status: .Failed, provenance: "session_locked" },
+    }
+    assert !evidence_must_not_auto_retry(refused_before_dispatch)
+
+    let verified_confirmed = ExecutionEvidence {
+        accepted: StageRecord { status: .Confirmed, provenance: "a" },
+        dispatched: StageRecord { status: .Confirmed, provenance: "d" },
+        delivered: StageRecord { status: .Confirmed, provenance: "l" },
+        processed: StageRecord { status: .Unsupported, provenance: "p" },
+        verified: StageRecord { status: .Confirmed, provenance: "screenshot_diff" },
+    }
+    assert !evidence_must_not_auto_retry(verified_confirmed)
+}
+
+test "decodes atspi_apps response in Rust v1 status/reason format including disabled bus state" {
+    let raw_ready = "{\"version\":1,\"request_id\":\"req-atspi\",\"ok\":\"true\",\"result\":{\"kind\":\"atspi_apps\",\"status\":\"ready\",\"reason\":null,\"apps\":[{\"bus_name\":\":1.42\",\"path\":\"/org/a11y/atspi/accessible/root\",\"name\":\"foot\",\"role\":\"application\",\"child_count\":1}]}}"
+    let .Ok(res_ready) = parse_atspi_apps_response_for(raw_ready, "req-atspi") else { assert false }
+    assert res_ready.bus_state is .Ready
+    assert res_ready.apps.len() == 1
+    assert res_ready.apps[0].bus_name == ":1.42"
+    assert res_ready.apps[0].name == "foot"
+    assert res_ready.apps[0].role == "application"
+    assert res_ready.apps[0].child_count == 1
+
+    let raw_disabled = "{\"version\":1,\"request_id\":\"req-atspi\",\"ok\":\"true\",\"result\":{\"kind\":\"atspi_apps\",\"status\":\"disabled\",\"reason\":\"NO_AT_BRIDGE=1, IsEnabled=false\",\"apps\":[]}}"
+    let .Ok(res_disabled) = parse_atspi_apps_response_for(raw_disabled, "req-atspi") else { assert false }
+    match (res_disabled.bus_state) {
+        .Disabled(reason, no_at_bridge, has_bus_enabled, bus_enabled) => {
+            assert reason == "NO_AT_BRIDGE=1, IsEnabled=false"
+            assert no_at_bridge
+            assert has_bus_enabled
+            assert !bus_enabled
+        }
+        _ => { assert false }
+    }
+    assert res_disabled.apps.len() == 0
+}
+
+test "decodes agent_released response with required release_actions and delivered_events" {
+    let raw = "{\"version\":1,\"request_id\":\"req-rel\",\"ok\":\"true\",\"result\":{\"kind\":\"agent_released\",\"release_actions\":2,\"delivered_events\":2}}"
+    let .Ok(res) = parse_agent_released_response_for(raw, "req-rel") else { assert false }
+    assert res.release_actions == 2
+    assert res.delivered_events == 2
+
+    // Missing required fields or non-boolean optional `released` are rejected.
+    let missing_counts = "{\"version\":1,\"request_id\":\"req-rel\",\"ok\":\"true\",\"result\":{\"kind\":\"agent_released\",\"released\":true}}"
+    assert parse_agent_released_response_for(missing_counts, "req-rel") is .Err(.Protocol(_))
+
+    let bad_released = "{\"version\":1,\"request_id\":\"req-rel\",\"ok\":\"true\",\"result\":{\"kind\":\"agent_released\",\"release_actions\":1,\"delivered_events\":1,\"released\":\"yes\"}}"
+    assert parse_agent_released_response_for(bad_released, "req-rel") is .Err(.Protocol(_))
+}
+
+test "rejects mismatched or missing request_id in response envelopes" {
+    let raw = "{\"version\":1,\"request_id\":\"other-req\",\"ok\":\"true\",\"result\":{\"kind\":\"agent_released\",\"release_actions\":0,\"delivered_events\":0}}"
+    assert parse_agent_released_response_for(raw, "req-rel") is .Err(.Protocol(_))
+
+    let missing_id = "{\"version\":1,\"ok\":\"true\",\"result\":{\"kind\":\"agent_released\",\"release_actions\":0,\"delivered_events\":0}}"
+    assert parse_agent_released_response_for(missing_id, "req-rel") is .Err(.Protocol(_))
+}
+
+test "maps key, modifier, and button names strictly to Linux evdev codes" {
+    assert key_name_to_evdev("enter") is .Some(28)
+    assert key_name_to_evdev("Return") is .Some(28)
+    assert key_name_to_evdev("escape") is .Some(1)
+    assert key_name_to_evdev("esc") is .Some(1)
+    assert key_name_to_evdev("tab") is .Some(15)
+    assert key_name_to_evdev("backspace") is .Some(14)
+    assert key_name_to_evdev("space") is .Some(57)
+    assert key_name_to_evdev(" ") is .Some(57)
+    assert key_name_to_evdev("up") is .Some(103)
+    assert key_name_to_evdev("down") is .Some(108)
+    assert key_name_to_evdev("left") is .Some(105)
+    assert key_name_to_evdev("right") is .Some(106)
+    assert key_name_to_evdev("home") is .Some(102)
+    assert key_name_to_evdev("end") is .Some(107)
+    assert key_name_to_evdev("pageup") is .Some(104)
+    assert key_name_to_evdev("pagedown") is .Some(109)
+    assert key_name_to_evdev("delete") is .Some(111)
+    assert key_name_to_evdev("ctrl") is .Some(29)
+    assert key_name_to_evdev("control") is .Some(29)
+    assert key_name_to_evdev("shift") is .Some(42)
+    assert key_name_to_evdev("alt") is .Some(56)
+    assert key_name_to_evdev("super") is .Some(125)
+    assert key_name_to_evdev("meta") is .Some(125)
+    assert key_name_to_evdev("a") is .Some(30)
+    assert key_name_to_evdev("Z") is .Some(44)
+    assert key_name_to_evdev("1") is .Some(2)
+    assert key_name_to_evdev("0") is .Some(11)
+    assert key_name_to_evdev("nonexistent_key") is .None
+
+    assert modifier_name_to_evdev("ctrl") is .Some(29)
+    assert modifier_name_to_evdev("Control") is .Some(29)
+    assert modifier_name_to_evdev("shift") is .Some(42)
+    assert modifier_name_to_evdev("alt") is .Some(56)
+    assert modifier_name_to_evdev("super") is .Some(125)
+    assert modifier_name_to_evdev("meta") is .Some(125)
+    assert modifier_name_to_evdev("a") is .None
+    assert modifier_name_to_evdev("enter") is .None
+    assert modifier_name_to_evdev("bogus") is .None
+
+    assert button_name_to_evdev("left") is .Some(272)
+    assert button_name_to_evdev("right") is .Some(273)
+    assert button_name_to_evdev("middle") is .Some(274)
+    assert button_name_to_evdev("LEFT") is .Some(272)
+    assert button_name_to_evdev("side") is .None
+    assert button_name_to_evdev("") is .None
+}
+
+test "classify_agent_dispatch_error forbids fallback on safety refusals, backend_unavailable, and uncertain delivery" {
+    assert classify_agent_dispatch_error(.Refused("session_locked", "locked"), false) is .RefusedNoFallback { code: "session_locked", .. }
+    assert classify_agent_dispatch_error(.Refused("unsupported_xwayland", "xwayland"), false) is .RefusedNoFallback { code: "unsupported_xwayland", .. }
+    assert classify_agent_dispatch_error(.Refused("identity_mismatch", "mismatch"), false) is .RefusedNoFallback { code: "identity_mismatch", .. }
+    assert classify_agent_dispatch_error(.Refused("lease_revoked", "revoked"), false) is .RefusedNoFallback { code: "lease_revoked", .. }
+    assert classify_agent_dispatch_error(.Refused("event_stream_desynced", "desync"), false) is .RefusedNoFallback { code: "event_stream_desynced", .. }
+    assert classify_agent_dispatch_error(.Refused("duplicate_request_id", "dup"), false) is .RefusedNoFallback { code: "duplicate_request_id", .. }
+    assert classify_agent_dispatch_error(.Refused("backend_unavailable", "post-write failure"), false) is .RefusedNoFallback { code: "backend_unavailable", .. }
+    assert classify_agent_dispatch_error(.Protocol("bad json"), false) is .RefusedNoFallback { code: "protocol_error", .. }
+
+    // First-event lost reply / send timeout NEVER allows fallback even before ack
+    assert classify_agent_dispatch_error(.UncertainDelivery("timed out after 100ms"), false) is .RefusedNoFallback { code: "uncertain_delivery", .. }
+
+    // Post-dispatch failures NEVER allow fallback
+    assert classify_agent_dispatch_error(.Unavailable("timeout"), true) is .RefusedNoFallback { code: "uncertain_post_dispatch", .. }
+
+    // Pre-dispatch unavailable / explicit tier2_stock allow fallback
+    assert classify_agent_dispatch_error(.Unavailable("no socket"), false) is .FallbackAllowed { .. }
+    assert classify_agent_dispatch_error(.Refused("tier2_stock", "no plugin"), false) is .FallbackAllowed { .. }
+}
+
+test "validate_input_delivered rejects zero events and unconfirmed delivery stages" {
+    let ok_ev = ExecutionEvidence {
+        accepted: StageRecord { status: .Confirmed, provenance: "lease_valid" },
+        dispatched: StageRecord { status: .Confirmed, provenance: "agent_socket_write" },
+        delivered: StageRecord { status: .Confirmed, provenance: "compositor_ack" },
+        processed: StageRecord { status: .Unsupported, provenance: "wayland_raw_input" },
+        verified: StageRecord { status: .Unknown, provenance: "not_observed" },
+    }
+    assert validate_input_delivered(InputDeliveredResult { delivered_events: 1, evidence: ok_ev.clone() }) is .Ok(())
+    assert validate_input_delivered(InputDeliveredResult { delivered_events: 0, evidence: ok_ev.clone() }) is .Err(.UncertainDelivery(_))
+
+    let unconfirmed_delivered = ExecutionEvidence {
+        accepted: StageRecord { status: .Confirmed, provenance: "lease_valid" },
+        dispatched: StageRecord { status: .Confirmed, provenance: "agent_socket_write" },
+        delivered: StageRecord { status: .Unknown, provenance: "missing_ack" },
+        processed: StageRecord { status: .Unsupported, provenance: "wayland_raw_input" },
+        verified: StageRecord { status: .Unknown, provenance: "not_observed" },
+    }
+    assert validate_input_delivered(InputDeliveredResult { delivered_events: 1, evidence: unconfirmed_delivered }) is .Err(.UncertainDelivery(_))
+
+    let failed_accepted = ExecutionEvidence {
+        accepted: StageRecord { status: .Failed, provenance: "rejected" },
+        dispatched: StageRecord { status: .Confirmed, provenance: "agent_socket_write" },
+        delivered: StageRecord { status: .Confirmed, provenance: "compositor_ack" },
+        processed: StageRecord { status: .Unsupported, provenance: "wayland_raw_input" },
+        verified: StageRecord { status: .Unknown, provenance: "not_observed" },
+    }
+    assert validate_input_delivered(InputDeliveredResult { delivered_events: 1, evidence: failed_accepted }) is .Err(.UncertainDelivery(_))
+}
+
+test "propagates release cleanup failures alongside original error and forbids fallback" {
+    assert format_release_cleanup_result(.Ok(AgentReleasedResult { release_actions: 2, delivered_events: 2 })) == ""
+    let incomplete_note = format_release_cleanup_result(.Ok(AgentReleasedResult { release_actions: 2, delivered_events: 1 }))
+    assert incomplete_note.contains("incomplete")
+    assert incomplete_note.contains("uncertain")
+
+    let err_note = format_release_cleanup_result(.Err(.UncertainDelivery("timed out")))
+    assert err_note.contains("release cleanup failed")
+    assert err_note.contains("timed out")
+    assert err_note.contains("uncertain")
+
+    let combined = apply_release_cleanup_note(
+        .RefusedNoFallback { code: "uncertain_delivery", message: "first event lost" },
+        err_note,
+    )
+    match (combined) {
+        .RefusedNoFallback { code, message } => {
+            assert code == "uncertain_delivery"
+            assert message.contains("first event lost")
+            assert message.contains("release cleanup failed")
+            assert message.contains("uncertain")
+        }
+        _ => { assert false }
+    }
+
+    let upgraded = apply_release_cleanup_note(
+        .FallbackAllowed { reason: "socket missing" },
+        incomplete_note,
+    )
+    assert upgraded is .RefusedNoFallback { code: "uncertain_cleanup", .. }
+}
+
+test "formats 5-stage execution evidence and atspi bus state cleanly" {
+    let ev = ExecutionEvidence {
+        accepted: StageRecord { status: .Confirmed, provenance: "lease_valid" },
+        dispatched: StageRecord { status: .Confirmed, provenance: "agent_socket_write" },
+        delivered: StageRecord { status: .Confirmed, provenance: "compositor_ack" },
+        processed: StageRecord { status: .Unsupported, provenance: "wayland_raw_input" },
+        verified: StageRecord { status: .Unknown, provenance: "not_observed" },
+    }
+    assert format_execution_evidence(ev) == "accepted=confirmed dispatched=confirmed delivered=confirmed processed=unsupported verified=unknown"
+
+    assert format_atspi_bus_state(.Ready) == "ready"
+    assert format_atspi_bus_state(.Disabled("NO_AT_BRIDGE=1", true, true, false)) == "disabled (NO_AT_BRIDGE=1)"
+    assert format_atspi_bus_state(.Unavailable("no bus")) == "unavailable (no bus)"
+    assert format_atspi_bus_state(.Degraded("partial")) == "degraded (partial)"
+}

@@ -1065,7 +1065,7 @@ fn execute_memory_and_save(
     (res, false)
 }
 
-fn execute_live_or_regular_tool(config: NativeConfig, mut store: MemoryStore, path: str, call: ToolCall, mut budget: LoopBudget) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.os.Libc } {
+fn execute_live_or_regular_tool(config: NativeConfig, mut store: MemoryStore, path: str, call: ToolCall, mut budget: LoopBudget) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
     if (call.name == "memories") {
         execute_memory_and_save(config, mut store, path, call.name, call.raw_args, mut budget)
     } else {
@@ -1136,7 +1136,7 @@ fn execute_single_tool_call(
     cfg: NativeToolConfig,
     call: ToolCall,
     mut budget: LoopBudget,
-) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Net, std.os.Libc } {
+) -> (ToolExecutionResult, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
     if (budget.total_tool_calls >= budget.max_tool_calls) {
         (
             ToolExecutionResult {
@@ -1456,7 +1456,7 @@ priv fn run_oneshot_round(
     (finalize_round_transport(decoder, exit_status, err_buf, mut pstate, reply_buf, mut tool_calls, wrote_any_text), pool)
 }
 
-pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.os.Libc } {
+pub fn run_native_oneshot(config: NativeConfig, opts: RunOptions) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let active_session: Option<NativeSession> = .None
     let history: Vec<ChatMessage> = []
 
@@ -2152,7 +2152,7 @@ pub fn run_native_turn(
     mut mem_store: MemoryStore,
     mem_path: str,
     mut mcp_reg: McpRegistry,
-) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio, std.os.Libc, std.os.TermExitBridge, std.os.TermWaitBridge } {
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.os.Libc, std.os.TermExitBridge, std.os.TermWaitBridge } {
     if (config.use_sessions && active_session is .None) {
         match (session_create(config.sessions_dir, .None, wall_now_ms())) {
             .Ok(s) => {

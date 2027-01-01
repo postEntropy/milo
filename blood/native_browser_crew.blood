@@ -4251,7 +4251,7 @@ fn tool_bool_label(available: bool) -> str {
     if (available) { "available" } else { "missing" }
 }
 
-pub fn exec_computer_status() -> ToolExecutionResult needs { std.sys.Env, std.sys.Process } {
+pub fn exec_computer_status() -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let display = std.sys.Env.var("DISPLAY").unwrap_or("")
     let wayland = std.sys.Env.var("WAYLAND_DISPLAY").unwrap_or("")
     let has_hyprctl = has_command_in_path("hyprctl")
@@ -4272,8 +4272,24 @@ pub fn exec_computer_status() -> ToolExecutionResult needs { std.sys.Env, std.sy
     } else {
         "headless (neither DISPLAY nor WAYLAND_DISPLAY is set)"
     }
+    let rt_line = match (query_runtime_status()) {
+        .Ok(st) => {
+            let atspi_part = match (query_atspi_apps("milo-status-atspi")) {
+                .Ok(res) => "AT-SPI: ${format_atspi_bus_state(res.bus_state)} (apps=${res.apps.len()})"
+                .Err(err) => "AT-SPI: unavailable (${format_agent_runtime_error(err)})"
+            }
+            "Agent Runtime: connected (instance=${st.compositor_instance_id}, plugin=${st.plugin_state}, windows=${st.window_count}, leases=${st.active_leases}, locked=${st.session_locked}, synced=${st.event_stream_synced})\n${atspi_part}"
+        }
+        .Err(err) => {
+            if (has_hyprctl) {
+                "Agent Runtime: fallback to stock hyprctl (agent-runtime unavailable: ${format_agent_runtime_error(err)})"
+            } else {
+                "Agent Runtime: unavailable (hyprctl not found in PATH; ${format_agent_runtime_error(err)})"
+            }
+        }
+    }
     let can_shot = (!wayland.is_empty() && has_grim) || (!display.is_empty() && has_scrot)
-    let out = "Desktop: ${display_line}\nScreenshot capture: ${if (can_shot) { "ready" } else { "unavailable" }}\nTools:\n- hyprctl: ${tool_bool_label(has_hyprctl)}\n- grim: ${tool_bool_label(has_grim)}\n- scrot: ${tool_bool_label(has_scrot)}\n- wtype: ${tool_bool_label(has_wtype)}\n- xdotool: ${tool_bool_label(has_xdotool)}\n- ydotool: ${tool_bool_label(has_ydotool)}"
+    let out = "Desktop: ${display_line}\n${rt_line}\nScreenshot capture: ${if (can_shot) { "ready" } else { "unavailable" }}\nTools:\n- hyprctl: ${tool_bool_label(has_hyprctl)}\n- grim: ${tool_bool_label(has_grim)}\n- scrot: ${tool_bool_label(has_scrot)}\n- wtype: ${tool_bool_label(has_wtype)}\n- xdotool: ${tool_bool_label(has_xdotool)}\n- ydotool: ${tool_bool_label(has_ydotool)}"
     ToolExecutionResult { content: out, is_error: false }
 }
 

@@ -804,7 +804,7 @@ test "batch 3 mcp report, skills detail/install/remove, and traversal rejection"
 }
 
 test "batch 3 provider accounts, web token, computer status, browsers, profiles, jobs, and updates" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let home = "/tmp/milo-ios-b3-settings"
         std.sys.Fs.make_dir_all(home)?
 
@@ -1094,7 +1094,7 @@ test "detects real git repo commit branch dirty state and cached update summary"
 }
 
 test "overview JSON includes every field required by web Settings and iOS SettingsOverview" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let home = "/tmp/milo-ios-overview-parity"
         let sessions_dir = "${home}/sessions"
         std.sys.Fs.make_dir_all(sessions_dir)?
@@ -1198,7 +1198,7 @@ test "overview JSON includes every field required by web Settings and iOS Settin
 }
 
 test "web rpc shape parity for routines, save-config, profiles, triggers, mcp, and overview" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let home = "/tmp/milo-web-rpc-shapes"
         std.sys.Fs.make_dir_all("${home}/routines")?
         std.sys.Fs.make_dir_all("${home}/browser-profiles/chrome")?

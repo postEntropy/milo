@@ -1425,7 +1425,7 @@ fn gateway_authorize_and_execute_tool(
     gw_cfg: NativeConfig,
     perm_store: PermissionStore,
     call: ToolCall,
-) -> ToolExecutionResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.os.Libc } {
+) -> ToolExecutionResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
     match (gateway_check_tool_permission(gw_cfg, perm_store, call)) {
         .Ok(()) => execute_native_tool(gw_cfg.tools, call.name, call.raw_args)
         .Err(denied) => denied
@@ -1436,7 +1436,7 @@ pub fn gateway_process_message(
     base_config: NativeConfig,
     msg: GatewayInboundMessage,
     now_ms: u64,
-) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.os.Libc } {
+) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let sessions_dir = base_config.sessions_dir
     let sid = if (!sessions_dir.is_empty()) {
         gateway_resolve_or_rotate_session(sessions_dir, msg.gateway, msg.chat_id, false, now_ms)?
@@ -1557,7 +1557,7 @@ fn gateway_is_allowed_id(allowed: [str], id: str) -> bool {
 pub fn run_gateway_loop(
     config: NativeConfig,
     opts: GatewayRunOptions,
-) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.os.Libc } {
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Signals, std.os.Libc } {
     let gw_auth = load_gateway_auth_config(config.milo_home)
     let run_tg = (opts.target == "all" || opts.target == "telegram") && gw_auth.telegram_enabled && gw_auth.telegram_token is .Some(_)
     let run_dc = (opts.target == "all" || opts.target == "discord") && gw_auth.discord_enabled && gw_auth.discord_token is .Some(_)

@@ -3529,7 +3529,7 @@ priv fn handle_post_session_message(
     client_fd: view std.os.Fd,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> NativeHttpPool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> NativeHttpPool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     if (!is_valid_session_id(session_id)) {
         let _ = server_send_all(client_fd, format_json_error(400, "Bad Request", "Invalid Session id \"${session_id}\".", allow_origin))
         return http_pool
@@ -3979,7 +3979,7 @@ priv fn handle_client_connection(
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
     ws_can_accept: bool,
-) -> (NativeHttpPool, McpRegistry, HandleClientOutcome) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> (NativeHttpPool, McpRegistry, HandleClientOutcome) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let req = match (read_http_request(client_fd, sig_watcher, mut shutdown_requested)) {
         .Ok(r) => r
         .Err(err) => {
@@ -4454,7 +4454,7 @@ fn handle_http_route(
     client_fd: view std.os.Fd,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> (NativeHttpPool, McpRegistry) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let bridge_status = browser_bridge_session_status(bridge_session)
     match (route) {
         .WebUi => {
@@ -9061,7 +9061,7 @@ fn run_routine_headless(
     base_config: NativeConfig,
     routine: RoutineRecord,
     move http_pool: NativeHttpPool,
-) -> (bool, str, NativeHttpPool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.os.Libc } {
+) -> (bool, str, NativeHttpPool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let routine_cfg = base_config.clone()
     routine_cfg.tools = routine_tool_config(base_config.tools, routine.allow_tools.view_of())
     let tool_specs = active_native_tool_specs(routine_cfg.tools)
@@ -9122,7 +9122,7 @@ fn check_and_run_due_routine(
     config: NativeConfig,
     now_ms: u64,
     move http_pool: NativeHttpPool,
-) -> NativeHttpPool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+) -> NativeHttpPool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.os.Libc } {
     let store_path = routines_store_path(config.milo_home)
     if (store_path.is_empty()) {
         return http_pool
@@ -9245,7 +9245,7 @@ fn display_host_for_url(host: str) -> str {
     }
 }
 
-pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.os.Libc } {
+pub fn run_native_server(config: NativeConfig, opts: ServeOptions) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Signals, std.os.Libc } {
     let addr = match (bind_addr_for_serve(opts.host, opts.port)) {
         .Ok(a) => a
         .Err(msg) => {

@@ -139,7 +139,7 @@ priv fn native_environment(
     }
 }
 
-priv fn launch_tui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.os.Libc } {
+priv fn launch_tui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let has_explicit_backend = match (std.sys.Env.var("MILO_BACKEND")) {
         .Some(v) => !v.trim().is_empty()
         .None => false
@@ -164,7 +164,7 @@ priv fn launch_tui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Signals, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Signals, std.os.Libc } {
     let args = std.os.args()
     if (should_launch_tui(args, std.sys.Stdio.is_tty(0), std.sys.Stdio.is_tty(1))) {
         return launch_tui()

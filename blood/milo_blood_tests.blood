@@ -660,7 +660,7 @@ test "validates native tool allowlist and root configuration" {
 }
 
 test "scopes read_file and list_dir to root and blocks escapes and binaries" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.os.Libc } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         std.sys.Fs.create_dir("/root") catch { std.sys.IoError { .. } => { assert false } }
         std.sys.Fs.create_dir("/root/sub") catch { std.sys.IoError { .. } => { assert false } }
         std.sys.write_text("/root/hello.txt", "alpha\nbeta\ngamma\n") catch { std.sys.IoError { .. } => { assert false } }
@@ -953,7 +953,7 @@ test "normalizes empty tool call ids and preserves pause events and curl timeout
 }
 
 test "rejects non-object and malformed trailing json tool args" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.os.Libc } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         std.sys.Fs.create_dir("/root") catch { std.sys.IoError { .. } => { assert false } }
         let .Ok(cfg) = resolve_native_tool_config(.Some("list_dir,write_file,edit_file,glob,grep,shell_command"), .Some("/root")) else { assert false }
         let bad = execute_native_tool(cfg, "list_dir", "{} trailing")

@@ -76,7 +76,7 @@ test "parses image metadata and rejects non-images and symlinks" {
     assert parse_image_metadata(txt.view_of()) is .Err(_)
 
     // Filesystem check: valid PNG + escape rejection + symlink rejection
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.os.Libc } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
         let dir = "/work-m19-img"
         std.sys.Fs.create_dir(dir) catch { std.sys.IoError { .. } => { assert false } }
         let img_path = "${dir}/sample.png"

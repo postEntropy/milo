@@ -728,7 +728,7 @@ fn tui_copy_to_clipboard(text: str) -> Result<(), str> needs { std.sys.Process, 
     .Err("No clipboard utility found (install wl-copy, xclip, or pbcopy).")
 }
 
-pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.os.Libc } {
+pub fn run_tui(backend: str, native: Option<NativeConfig>) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let native: Option<NativeConfig> = match (native) {
         .Some(config) if !config.use_sessions => {
             let next = config.clone()
