@@ -4274,10 +4274,18 @@ pub fn exec_computer_status() -> ToolExecutionResult needs { std.sys.Env, std.sy
     }
     let rt_line = match (query_runtime_status()) {
         .Ok(st) => {
-            "Agent Runtime: connected (instance=${st.compositor_instance_id}, plugin=${st.plugin_state}, windows=${st.window_count}, leases=${st.active_leases}, locked=${st.session_locked}, synced=${st.event_stream_synced})"
+            let atspi_part = match (query_atspi_apps("milo-status-atspi")) {
+                .Ok(res) => "AT-SPI: ${format_atspi_bus_state(res.bus_state)} (apps=${res.apps.len()})"
+                .Err(err) => "AT-SPI: unavailable (${format_agent_runtime_error(err)})"
+            }
+            "Agent Runtime: connected (instance=${st.compositor_instance_id}, plugin=${st.plugin_state}, windows=${st.window_count}, leases=${st.active_leases}, locked=${st.session_locked}, synced=${st.event_stream_synced})\n${atspi_part}"
         }
         .Err(err) => {
-            "Agent Runtime: fallback to stock hyprctl (agent-runtime unavailable: ${format_agent_runtime_error(err)})"
+            if (has_hyprctl) {
+                "Agent Runtime: fallback to stock hyprctl (agent-runtime unavailable: ${format_agent_runtime_error(err)})"
+            } else {
+                "Agent Runtime: unavailable (hyprctl not found in PATH; ${format_agent_runtime_error(err)})"
+            }
         }
     }
     let can_shot = (!wayland.is_empty() && has_grim) || (!display.is_empty() && has_scrot)

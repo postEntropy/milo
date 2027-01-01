@@ -55,7 +55,10 @@ pub struct AgentRuntimeStatus {
 }
 
 pub enum AgentRuntimeError {
+    /// Connection could not be established before any request bytes were sent.
     Unavailable(str)
+    /// Writing started, or the reply timed out, errored, or hit EOF after sending.
+    UncertainDelivery(str)
     Protocol(str)
     Refused(str, str)
 }
@@ -63,6 +66,7 @@ pub enum AgentRuntimeError {
 pub fn format_agent_runtime_error(err: AgentRuntimeError) -> str {
     match (err) {
         .Unavailable(msg) => msg.clone()
+        .UncertainDelivery(msg) => "uncertain delivery: ${msg}"
         .Protocol(msg) => "protocol error: ${msg}"
         .Refused(code, msg) => "${code}: ${msg}"
     }
@@ -160,7 +164,7 @@ priv fn art_parse_i64_pair(cur: std.json.Cursor, key: str) -> (i64, i64) {
     (first, second)
 }
 
-priv fn art_parse_envelope_result(compacted: str) -> Result<std.json.Cursor, AgentRuntimeError> from { compacted } {
+priv fn art_parse_envelope_result(compacted: str, expected_request_id: str) -> Result<std.json.Cursor, AgentRuntimeError> from { compacted } {
     let cur = std.json.Cursor.new(compacted)
     let root_kind = cur.kind() catch {
         std.json.Bad { .. } => { return .Err(.Protocol("malformed JSON envelope")) }
@@ -171,6 +175,24 @@ priv fn art_parse_envelope_result(compacted: str) -> Result<std.json.Cursor, Age
     let version = (cur.opt_u64("version") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
     if (version != AGENT_RUNTIME_PROTOCOL_VERSION) {
         return .Err(.Protocol("unsupported protocol version ${version} (expected ${AGENT_RUNTIME_PROTOCOL_VERSION})"))
+    }
+    let req_id_cur = cur.field("request_id") catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("missing \"request_id\" field in response")) }
+    }
+    let req_id_kind = req_id_cur.kind() catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("invalid \"request_id\" field in response")) }
+    }
+    if (!(req_id_kind is .Str)) {
+        return .Err(.Protocol("\"request_id\" field must be a string"))
+    }
+    let echoed_req_id = req_id_cur.as_str() catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("invalid \"request_id\" string in response")) }
+    }
+    if (echoed_req_id.is_empty()) {
+        return .Err(.Protocol("empty \"request_id\" field in response"))
+    }
+    if (!expected_request_id.is_empty() && echoed_req_id != expected_request_id) {
+        return .Err(.Protocol("request_id mismatch: expected \"${expected_request_id}\", got \"${echoed_req_id}\""))
     }
     let ok_cur = cur.field("ok") catch {
         std.json.Bad { .. } => { return .Err(.Protocol("missing \"ok\" field in response")) }
@@ -203,7 +225,7 @@ priv fn art_parse_envelope_result(compacted: str) -> Result<std.json.Cursor, Age
     .Ok(result_cur)
 }
 
-pub fn parse_agent_runtime_status_response(line: str) -> Result<AgentRuntimeStatus, AgentRuntimeError> {
+pub fn parse_agent_runtime_status_response_for(line: str, expected_request_id: str) -> Result<AgentRuntimeStatus, AgentRuntimeError> {
     let trimmed = line.trim()
     if (trimmed.is_empty()) {
         return .Err(.Protocol("empty response from agent-runtime"))
@@ -212,7 +234,7 @@ pub fn parse_agent_runtime_status_response(line: str) -> Result<AgentRuntimeStat
         .Ok(s) => s
         .Err(msg) => { return .Err(.Protocol("invalid JSON: ${msg}")) }
     }
-    let result_cur = art_parse_envelope_result(compacted)?
+    let result_cur = art_parse_envelope_result(compacted, expected_request_id)?
     let kind_s = (result_cur.opt_str("kind") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     if (kind_s != "status") {
         return .Err(.Protocol("expected result kind \"status\", got \"${kind_s}\""))
@@ -252,7 +274,11 @@ pub fn parse_agent_runtime_status_response(line: str) -> Result<AgentRuntimeStat
     })
 }
 
-pub fn parse_agent_runtime_windows_response(line: str) -> Result<Vec<AgentRuntimeWindow>, AgentRuntimeError> {
+pub fn parse_agent_runtime_status_response(line: str) -> Result<AgentRuntimeStatus, AgentRuntimeError> {
+    parse_agent_runtime_status_response_for(line, "")
+}
+
+pub fn parse_agent_runtime_windows_response_for(line: str, expected_request_id: str) -> Result<Vec<AgentRuntimeWindow>, AgentRuntimeError> {
     let trimmed = line.trim()
     if (trimmed.is_empty()) {
         return .Err(.Protocol("empty response from agent-runtime"))
@@ -261,7 +287,7 @@ pub fn parse_agent_runtime_windows_response(line: str) -> Result<Vec<AgentRuntim
         .Ok(s) => s
         .Err(msg) => { return .Err(.Protocol("invalid JSON: ${msg}")) }
     }
-    let result_cur = art_parse_envelope_result(compacted)?
+    let result_cur = art_parse_envelope_result(compacted, expected_request_id)?
     let kind_s = (result_cur.opt_str("kind") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     if (kind_s != "windows") {
         return .Err(.Protocol("expected result kind \"windows\", got \"${kind_s}\""))
@@ -335,6 +361,10 @@ pub fn parse_agent_runtime_windows_response(line: str) -> Result<Vec<AgentRuntim
     .Ok(out)
 }
 
+pub fn parse_agent_runtime_windows_response(line: str) -> Result<Vec<AgentRuntimeWindow>, AgentRuntimeError> {
+    parse_agent_runtime_windows_response_for(line, "")
+}
+
 pub fn agent_runtime_window_to_computer_window(w: AgentRuntimeWindow) -> ComputerWindow {
     ComputerWindow {
         window_id: w.identity.window_id.clone(),
@@ -372,7 +402,7 @@ pub fn send_agent_raw_request(
     std.sys.Net.send(conn, req_bytes.view_of()) catch {
         err => {
             std.sys.Net.close_quiet(move conn)
-            return .Err(.Unavailable("send failed: ${format_fs_error(err)}"))
+            return .Err(.UncertainDelivery("send failed: ${format_fs_error(err)}"))
         }
     }
     let buf = std.bytes.Bytes.new()
@@ -380,15 +410,15 @@ pub fn send_agent_raw_request(
         let ready = std.os.term_poll(conn.borrow().raw_fd(), std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR, timeout_ms)
         if (ready < 0) {
             std.sys.Net.close_quiet(move conn)
-            return .Err(.Unavailable("poll failed (errno ${0 - ready})"))
+            return .Err(.UncertainDelivery("poll failed (errno ${0 - ready})"))
         }
         if (ready == 0) {
             std.sys.Net.close_quiet(move conn)
-            return .Err(.Unavailable("timed out after ${timeout_ms}ms"))
+            return .Err(.UncertainDelivery("timed out after ${timeout_ms}ms"))
         }
         let room = if (buf.len() >= AGENT_RUNTIME_MAX_RESPONSE_BYTES) {
             std.sys.Net.close_quiet(move conn)
-            return .Err(.Protocol("response exceeded ${AGENT_RUNTIME_MAX_RESPONSE_BYTES} bytes"))
+            return .Err(.UncertainDelivery("response exceeded ${AGENT_RUNTIME_MAX_RESPONSE_BYTES} bytes"))
         } else {
             let rem = AGENT_RUNTIME_MAX_RESPONSE_BYTES - buf.len()
             if (rem > 8192) { 8192 } else { rem }
@@ -396,7 +426,7 @@ pub fn send_agent_raw_request(
         let n = std.sys.Net.recv_upto(conn, mut buf, room) catch {
             err => {
                 std.sys.Net.close_quiet(move conn)
-                return .Err(.Unavailable("read failed: ${format_fs_error(err)}"))
+                return .Err(.UncertainDelivery("read failed: ${format_fs_error(err)}"))
             }
         }
         if (n == 0) {
@@ -414,14 +444,15 @@ pub fn send_agent_raw_request(
     std.sys.Net.close_quiet(move conn)
     let partial = std.text.from_utf8_lossy(buf.view_of()).trim()
     if (partial.is_empty()) {
-        return .Err(.Unavailable("daemon closed connection without responding"))
+        return .Err(.UncertainDelivery("daemon closed connection without responding"))
     }
     .Ok(partial.clone())
 }
 
 pub fn query_runtime_status_at(socket_path: str) -> Result<AgentRuntimeStatus, AgentRuntimeError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    let line = send_agent_runtime_request(socket_path, "milo-status", "status", AGENT_RUNTIME_READ_TIMEOUT_MS)?
-    parse_agent_runtime_status_response(line)
+    let req_id = "milo-status"
+    let line = send_agent_runtime_request(socket_path, req_id, "status", AGENT_RUNTIME_READ_TIMEOUT_MS)?
+    parse_agent_runtime_status_response_for(line, req_id)
 }
 
 pub fn query_runtime_status() -> Result<AgentRuntimeStatus, AgentRuntimeError> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
@@ -429,8 +460,9 @@ pub fn query_runtime_status() -> Result<AgentRuntimeStatus, AgentRuntimeError> n
 }
 
 pub fn query_runtime_windows_at(socket_path: str) -> Result<Vec<AgentRuntimeWindow>, AgentRuntimeError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    let line = send_agent_runtime_request(socket_path, "milo-list-windows", "list_windows", AGENT_RUNTIME_READ_TIMEOUT_MS)?
-    parse_agent_runtime_windows_response(line)
+    let req_id = "milo-list-windows"
+    let line = send_agent_runtime_request(socket_path, req_id, "list_windows", AGENT_RUNTIME_READ_TIMEOUT_MS)?
+    parse_agent_runtime_windows_response_for(line, req_id)
 }
 
 pub fn query_runtime_windows() -> Result<Vec<AgentRuntimeWindow>, AgentRuntimeError> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
@@ -477,7 +509,8 @@ pub struct InputDeliveredResult {
 }
 
 pub struct AgentReleasedResult {
-    released: bool
+    release_actions: u64
+    delivered_events: u64
 }
 
 pub struct AtspiApp {
@@ -571,9 +604,29 @@ priv fn art_parse_execution_evidence(cur: std.json.Cursor, key: str) -> Result<E
 }
 
 priv fn art_parse_atspi_bus_state(result_cur: std.json.Cursor) -> Result<AtspiBusState, AgentRuntimeError> {
+    // Support both agent-runtime v1 (`"status"` + optional `"reason"`) and nested `"bus_state"`.
+    let status_opt = result_cur.opt_str("status") catch {
+        std.json.Bad { .. } => .None
+    }
+    if (status_opt.is_some()) {
+        let s = status_opt.unwrap_or("")
+        let reason = (result_cur.opt_str("reason") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+        return match (s) {
+            "ready" => .Ok(.Ready)
+            "disabled" => {
+                let no_at_bridge = reason.contains("NO_AT_BRIDGE=1")
+                let has_bus_enabled = reason.contains("IsEnabled=")
+                let bus_enabled = reason.contains("IsEnabled=true")
+                .Ok(.Disabled(reason, no_at_bridge, has_bus_enabled, bus_enabled))
+            }
+            "unavailable" => .Ok(.Unavailable(reason))
+            "degraded" => .Ok(.Degraded(reason))
+            _ => .Err(.Protocol("unknown atspi status \"${s}\""))
+        }
+    }
     let bs = result_cur.field("bus_state") catch {
         std.json.Bad { .. } => {
-            return .Ok(.Ready)
+            return .Err(.Protocol("missing \"status\" or \"bus_state\" in atspi_apps response"))
         }
     }
     let kind = bs.kind() catch {
@@ -652,7 +705,7 @@ pub fn encode_atspi_list_apps_request(request_id: str) -> str {
     encode_agent_runtime_request(request_id, "atspi_list_apps")
 }
 
-pub fn parse_input_delivered_response(line: str) -> Result<InputDeliveredResult, AgentRuntimeError> {
+pub fn parse_input_delivered_response_for(line: str, expected_request_id: str) -> Result<InputDeliveredResult, AgentRuntimeError> {
     let trimmed = line.trim()
     if (trimmed.is_empty()) {
         return .Err(.Protocol("empty response from agent-runtime"))
@@ -661,12 +714,17 @@ pub fn parse_input_delivered_response(line: str) -> Result<InputDeliveredResult,
         .Ok(s) => s
         .Err(msg) => { return .Err(.Protocol("invalid JSON: ${msg}")) }
     }
-    let result_cur = art_parse_envelope_result(compacted)?
+    let result_cur = art_parse_envelope_result(compacted, expected_request_id)?
     let kind_s = (result_cur.opt_str("kind") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     if (kind_s != "input_delivered") {
         return .Err(.Protocol("expected result kind \"input_delivered\", got \"${kind_s}\""))
     }
-    let delivered_events = (result_cur.opt_u64("delivered_events") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+    let delivered_cur = result_cur.field("delivered_events") catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("missing \"delivered_events\" in input_delivered response")) }
+    }
+    let delivered_events = delivered_cur.as_u64() catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("\"delivered_events\" must be an unsigned integer")) }
+    }
     let evidence = art_parse_execution_evidence(result_cur, "evidence")?
     .Ok(InputDeliveredResult {
         delivered_events,
@@ -674,7 +732,11 @@ pub fn parse_input_delivered_response(line: str) -> Result<InputDeliveredResult,
     })
 }
 
-pub fn parse_agent_released_response(line: str) -> Result<AgentReleasedResult, AgentRuntimeError> {
+pub fn parse_input_delivered_response(line: str) -> Result<InputDeliveredResult, AgentRuntimeError> {
+    parse_input_delivered_response_for(line, "")
+}
+
+pub fn parse_agent_released_response_for(line: str, expected_request_id: str) -> Result<AgentReleasedResult, AgentRuntimeError> {
     let trimmed = line.trim()
     if (trimmed.is_empty()) {
         return .Err(.Protocol("empty response from agent-runtime"))
@@ -683,18 +745,48 @@ pub fn parse_agent_released_response(line: str) -> Result<AgentReleasedResult, A
         .Ok(s) => s
         .Err(msg) => { return .Err(.Protocol("invalid JSON: ${msg}")) }
     }
-    let result_cur = art_parse_envelope_result(compacted)?
+    let result_cur = art_parse_envelope_result(compacted, expected_request_id)?
     let kind_s = (result_cur.opt_str("kind") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     if (kind_s != "agent_released") {
         return .Err(.Protocol("expected result kind \"agent_released\", got \"${kind_s}\""))
     }
-    let released = (result_cur.opt_bool("released") catch { std.json.Bad { .. } => .None }).unwrap_or(true)
+    let ra_cur = result_cur.field("release_actions") catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("missing \"release_actions\" in agent_released response")) }
+    }
+    let release_actions = ra_cur.as_u64() catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("\"release_actions\" must be an unsigned integer")) }
+    }
+    let de_cur = result_cur.field("delivered_events") catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("missing \"delivered_events\" in agent_released response")) }
+    }
+    let delivered_events = de_cur.as_u64() catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("\"delivered_events\" must be an unsigned integer")) }
+    }
+    let rel_opt = result_cur.opt_field("released") catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("invalid \"released\" field in agent_released response")) }
+    }
+    match (rel_opt) {
+        .Some(rc) => {
+            let rk = rc.kind() catch {
+                std.json.Bad { .. } => { return .Err(.Protocol("invalid \"released\" field in agent_released response")) }
+            }
+            if (!(rk is .Bool)) {
+                return .Err(.Protocol("\"released\" field must be a boolean"))
+            }
+        }
+        .None => {}
+    }
     .Ok(AgentReleasedResult {
-        released,
+        release_actions,
+        delivered_events,
     })
 }
 
-pub fn parse_atspi_apps_response(line: str) -> Result<AtspiAppsResult, AgentRuntimeError> {
+pub fn parse_agent_released_response(line: str) -> Result<AgentReleasedResult, AgentRuntimeError> {
+    parse_agent_released_response_for(line, "")
+}
+
+pub fn parse_atspi_apps_response_for(line: str, expected_request_id: str) -> Result<AtspiAppsResult, AgentRuntimeError> {
     let trimmed = line.trim()
     if (trimmed.is_empty()) {
         return .Err(.Protocol("empty response from agent-runtime"))
@@ -703,7 +795,7 @@ pub fn parse_atspi_apps_response(line: str) -> Result<AtspiAppsResult, AgentRunt
         .Ok(s) => s
         .Err(msg) => { return .Err(.Protocol("invalid JSON: ${msg}")) }
     }
-    let result_cur = art_parse_envelope_result(compacted)?
+    let result_cur = art_parse_envelope_result(compacted, expected_request_id)?
     let kind_s = (result_cur.opt_str("kind") catch { std.json.Bad { .. } => .None }).unwrap_or("")
     if (kind_s != "atspi_apps") {
         return .Err(.Protocol("expected result kind \"atspi_apps\", got \"${kind_s}\""))
@@ -754,6 +846,10 @@ pub fn parse_atspi_apps_response(line: str) -> Result<AtspiAppsResult, AgentRunt
     })
 }
 
+pub fn parse_atspi_apps_response(line: str) -> Result<AtspiAppsResult, AgentRuntimeError> {
+    parse_atspi_apps_response_for(line, "")
+}
+
 pub fn send_agent_key_at(
     socket_path: str,
     request_id: str,
@@ -763,16 +859,7 @@ pub fn send_agent_key_at(
 ) -> Result<InputDeliveredResult, AgentRuntimeError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     let req = encode_key_request(request_id, window_id, keycode, pressed)?
     let line = send_agent_raw_request(socket_path, req, AGENT_RUNTIME_READ_TIMEOUT_MS)?
-    parse_input_delivered_response(line)
-}
-
-pub fn send_agent_key(
-    request_id: str,
-    window_id: str,
-    keycode: u32,
-    pressed: bool,
-) -> Result<InputDeliveredResult, AgentRuntimeError> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
-    send_agent_key_at(resolve_agent_runtime_socket_path(), request_id, window_id, keycode, pressed)
+    parse_input_delivered_response_for(line, request_id)
 }
 
 pub fn send_agent_pointer_move_at(
@@ -784,16 +871,7 @@ pub fn send_agent_pointer_move_at(
 ) -> Result<InputDeliveredResult, AgentRuntimeError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     let req = encode_pointer_move_request(request_id, window_id, x, y)?
     let line = send_agent_raw_request(socket_path, req, AGENT_RUNTIME_READ_TIMEOUT_MS)?
-    parse_input_delivered_response(line)
-}
-
-pub fn send_agent_pointer_move(
-    request_id: str,
-    window_id: str,
-    x: i64,
-    y: i64,
-) -> Result<InputDeliveredResult, AgentRuntimeError> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
-    send_agent_pointer_move_at(resolve_agent_runtime_socket_path(), request_id, window_id, x, y)
+    parse_input_delivered_response_for(line, request_id)
 }
 
 pub fn send_agent_pointer_button_at(
@@ -805,16 +883,7 @@ pub fn send_agent_pointer_button_at(
 ) -> Result<InputDeliveredResult, AgentRuntimeError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     let req = encode_pointer_button_request(request_id, window_id, button, pressed)?
     let line = send_agent_raw_request(socket_path, req, AGENT_RUNTIME_READ_TIMEOUT_MS)?
-    parse_input_delivered_response(line)
-}
-
-pub fn send_agent_pointer_button(
-    request_id: str,
-    window_id: str,
-    button: u32,
-    pressed: bool,
-) -> Result<InputDeliveredResult, AgentRuntimeError> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
-    send_agent_pointer_button_at(resolve_agent_runtime_socket_path(), request_id, window_id, button, pressed)
+    parse_input_delivered_response_for(line, request_id)
 }
 
 pub fn send_agent_release_at(
@@ -823,13 +892,7 @@ pub fn send_agent_release_at(
 ) -> Result<AgentReleasedResult, AgentRuntimeError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     let req = encode_release_agent_request(request_id)
     let line = send_agent_raw_request(socket_path, req, AGENT_RUNTIME_READ_TIMEOUT_MS)?
-    parse_agent_released_response(line)
-}
-
-pub fn send_agent_release(
-    request_id: str,
-) -> Result<AgentReleasedResult, AgentRuntimeError> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
-    send_agent_release_at(resolve_agent_runtime_socket_path(), request_id)
+    parse_agent_released_response_for(line, request_id)
 }
 
 pub fn query_atspi_apps_at(
@@ -838,11 +901,514 @@ pub fn query_atspi_apps_at(
 ) -> Result<AtspiAppsResult, AgentRuntimeError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     let req = encode_atspi_list_apps_request(request_id)
     let line = send_agent_raw_request(socket_path, req, AGENT_RUNTIME_READ_TIMEOUT_MS)?
-    parse_atspi_apps_response(line)
+    parse_atspi_apps_response_for(line, request_id)
 }
 
 pub fn query_atspi_apps(
     request_id: str,
 ) -> Result<AtspiAppsResult, AgentRuntimeError> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
     query_atspi_apps_at(resolve_agent_runtime_socket_path(), request_id)
+}
+
+// ============================================================================
+// Routing, evdev mapping, and evidence formatting helpers
+// ============================================================================
+
+/// Outcome of attempting to dispatch a desktop input action via `agent-runtime`.
+pub enum AgentDispatchDecision {
+    Delivered {
+        delivered_events: u64
+        evidence: ExecutionEvidence
+        summary: str
+    }
+    RefusedNoFallback {
+        code: str
+        message: str
+    }
+    FallbackAllowed {
+        reason: str
+    }
+}
+
+pub fn format_execution_evidence(ev: ExecutionEvidence) -> str {
+    "accepted=${stage_status_name(ev.accepted.status)} dispatched=${stage_status_name(ev.dispatched.status)} delivered=${stage_status_name(ev.delivered.status)} processed=${stage_status_name(ev.processed.status)} verified=${stage_status_name(ev.verified.status)}"
+}
+
+pub fn format_atspi_bus_state(state: AtspiBusState) -> str {
+    match (state) {
+        .Ready => "ready"
+        .Disabled(reason, _, _, _) => "disabled (${reason})"
+        .Unavailable(reason) => "unavailable (${reason})"
+        .Degraded(reason) => "degraded (${reason})"
+    }
+}
+
+priv fn art_ascii_lower(text: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while (i < text.len()) {
+        let b = text.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Maps common key and modifier names used by `computer_act` `press` to Linux evdev keycodes.
+pub fn key_name_to_evdev(name: str) -> Option<u32> {
+    if (name == " ") {
+        return .Some(57)
+    }
+    let k = art_ascii_lower(name.trim())
+    match (k) {
+        "enter" => .Some(28)
+        "return" => .Some(28)
+        "escape" => .Some(1)
+        "esc" => .Some(1)
+        "tab" => .Some(15)
+        "backspace" => .Some(14)
+        "bs" => .Some(14)
+        "space" => .Some(57)
+        "up" => .Some(103)
+        "arrowup" => .Some(103)
+        "down" => .Some(108)
+        "arrowdown" => .Some(108)
+        "left" => .Some(105)
+        "arrowleft" => .Some(105)
+        "right" => .Some(106)
+        "arrowright" => .Some(106)
+        "home" => .Some(102)
+        "end" => .Some(107)
+        "pageup" => .Some(104)
+        "page_up" => .Some(104)
+        "pgup" => .Some(104)
+        "pagedown" => .Some(109)
+        "page_down" => .Some(109)
+        "pgdn" => .Some(109)
+        "delete" => .Some(111)
+        "del" => .Some(111)
+        "ctrl" => .Some(29)
+        "control" => .Some(29)
+        "shift" => .Some(42)
+        "alt" => .Some(56)
+        "option" => .Some(56)
+        "super" => .Some(125)
+        "meta" => .Some(125)
+        "win" => .Some(125)
+        "cmd" => .Some(125)
+        "logo" => .Some(125)
+        "a" => .Some(30)
+        "b" => .Some(48)
+        "c" => .Some(46)
+        "d" => .Some(32)
+        "e" => .Some(18)
+        "f" => .Some(33)
+        "g" => .Some(34)
+        "h" => .Some(35)
+        "i" => .Some(23)
+        "j" => .Some(36)
+        "k" => .Some(37)
+        "l" => .Some(38)
+        "m" => .Some(50)
+        "n" => .Some(49)
+        "o" => .Some(24)
+        "p" => .Some(25)
+        "q" => .Some(16)
+        "r" => .Some(19)
+        "s" => .Some(31)
+        "t" => .Some(20)
+        "u" => .Some(22)
+        "v" => .Some(47)
+        "w" => .Some(17)
+        "x" => .Some(45)
+        "y" => .Some(21)
+        "z" => .Some(44)
+        "1" => .Some(2)
+        "2" => .Some(3)
+        "3" => .Some(4)
+        "4" => .Some(5)
+        "5" => .Some(6)
+        "6" => .Some(7)
+        "7" => .Some(8)
+        "8" => .Some(9)
+        "9" => .Some(10)
+        "0" => .Some(11)
+        _ => .None
+    }
+}
+
+/// Maps modifier key names strictly to Linux evdev keycodes.
+pub fn modifier_name_to_evdev(name: str) -> Option<u32> {
+    let k = art_ascii_lower(name.trim())
+    match (k) {
+        "ctrl" => .Some(29)
+        "control" => .Some(29)
+        "shift" => .Some(42)
+        "alt" => .Some(56)
+        "option" => .Some(56)
+        "super" => .Some(125)
+        "meta" => .Some(125)
+        "win" => .Some(125)
+        "cmd" => .Some(125)
+        "logo" => .Some(125)
+        _ => .None
+    }
+}
+
+/// Maps pointer button names used by `computer_act` `click` strictly to Linux evdev button codes.
+pub fn button_name_to_evdev(button: str) -> Option<u32> {
+    let b = art_ascii_lower(button.trim())
+    match (b) {
+        "left" => .Some(272)
+        "right" => .Some(273)
+        "middle" => .Some(274)
+        _ => .None
+    }
+}
+
+/// Validates that an `input_delivered` reply actually delivered at least one event
+/// with confirmed delivery and non-failed/non-unknown acceptance and dispatch stages.
+pub fn validate_input_delivered(res: InputDeliveredResult) -> Result<(), AgentRuntimeError> {
+    if (res.delivered_events == 0) {
+        return .Err(.UncertainDelivery("input_delivered reported 0 delivered_events (${format_execution_evidence(res.evidence)})"))
+    }
+    if (res.evidence.accepted.status is .Failed || res.evidence.accepted.status is .Unknown) {
+        return .Err(.UncertainDelivery("input accepted stage is ${stage_status_name(res.evidence.accepted.status)} (${format_execution_evidence(res.evidence)})"))
+    }
+    if (res.evidence.dispatched.status is .Failed || res.evidence.dispatched.status is .Unknown) {
+        return .Err(.UncertainDelivery("input dispatched stage is ${stage_status_name(res.evidence.dispatched.status)} (${format_execution_evidence(res.evidence)})"))
+    }
+    if (!(res.evidence.delivered.status is .Confirmed)) {
+        return .Err(.UncertainDelivery("input delivered stage is ${stage_status_name(res.evidence.delivered.status)}, expected confirmed (${format_execution_evidence(res.evidence)})"))
+    }
+    .Ok(())
+}
+
+/// Formats a cleanup error note if `send_agent_release_at` failed or was incomplete.
+/// Returns `""` when cleanup completed cleanly.
+pub fn format_release_cleanup_result(res: Result<AgentReleasedResult, AgentRuntimeError>) -> str {
+    match (res) {
+        .Ok(rel) => {
+            if (rel.delivered_events < rel.release_actions) {
+                "release cleanup incomplete (delivered_events=${rel.delivered_events} < release_actions=${rel.release_actions}; input state uncertain)"
+            } else {
+                ""
+            }
+        }
+        .Err(rel_err) => {
+            "release cleanup failed: ${format_agent_runtime_error(rel_err)} (input state uncertain)"
+        }
+    }
+}
+
+/// Attaches a cleanup failure note to a dispatch decision, forbidding fallback whenever
+/// release cleanup failed or was incomplete.
+pub fn apply_release_cleanup_note(decision: AgentDispatchDecision, cleanup_note: str) -> AgentDispatchDecision {
+    if (cleanup_note.is_empty()) {
+        return decision.clone()
+    }
+    match (decision) {
+        .RefusedNoFallback { code, message } => .RefusedNoFallback {
+            code: code.clone(),
+            message: "${message}; ${cleanup_note}",
+        }
+        .FallbackAllowed { reason } => .RefusedNoFallback {
+            code: "uncertain_cleanup",
+            message: "${reason}; ${cleanup_note}",
+        }
+        .Delivered { .. } => decision.clone()
+    }
+}
+
+priv fn cleanup_after_event_error(
+    sock: str,
+    req_id: str,
+    decision: AgentDispatchDecision,
+) -> AgentDispatchDecision needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let note = format_release_cleanup_result(send_agent_release_at(sock, req_id))
+    apply_release_cleanup_note(decision, note)
+}
+
+/// Classifies an `agent-runtime` error according to whether fallback to stock tools is allowed.
+/// OS safety-rail refusals, protocol errors, `backend_unavailable`, and any uncertain/post-dispatch
+/// failure NEVER allow fallback.
+pub fn classify_agent_dispatch_error(err: AgentRuntimeError, any_event_dispatched: bool) -> AgentDispatchDecision {
+    if (any_event_dispatched) {
+        return .RefusedNoFallback {
+            code: "uncertain_post_dispatch",
+            message: "${format_agent_runtime_error(err)} (must_not_auto_retry)",
+        }
+    }
+    match (err) {
+        .Unavailable(msg) => .FallbackAllowed { reason: msg.clone() }
+        .UncertainDelivery(msg) => .RefusedNoFallback {
+            code: "uncertain_delivery",
+            message: "${msg} (must_not_auto_retry)",
+        }
+        .Refused(code, msg) => {
+            if (code == "tier2_stock") {
+                .FallbackAllowed { reason: "${code}: ${msg}" }
+            } else {
+                .RefusedNoFallback { code: code.clone(), message: msg.clone() }
+            }
+        }
+        .Protocol(msg) => .RefusedNoFallback {
+            code: "protocol_error",
+            message: msg.clone(),
+        }
+    }
+}
+
+/// Dispatches a key press (with optional modifiers) to `agent-runtime`.
+/// Sends mod downs -> key down -> key up -> mod ups (reverse order), calling
+/// `send_agent_release_at` on any error once sending has begun.
+pub fn try_agent_press(
+    window_id: str,
+    key: str,
+    modifiers: [str],
+    req_prefix: str,
+) -> AgentDispatchDecision needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    match (parse_canonical_u64_id(window_id)) {
+        .Ok(_) => {}
+        .Err(_) => {
+            return .FallbackAllowed { reason: "window_id is not a canonical decimal u64" }
+        }
+    }
+    let key_code = match (key_name_to_evdev(key)) {
+        .Some(c) => c
+        .None => {
+            return .FallbackAllowed { reason: "key \"${key}\" has no evdev mapping" }
+        }
+    }
+    let mod_codes: Vec<u32> = []
+    for raw_m in modifiers {
+        match (modifier_name_to_evdev(raw_m)) {
+            .Some(mc) => mod_codes.push(mc)
+            .None => {
+                return .RefusedNoFallback {
+                    code: "invalid_modifier",
+                    message: "Invalid modifier \"${raw_m}\". Valid modifiers: ctrl, control, shift, alt, option, super, meta, win, cmd, logo.",
+                }
+            }
+        }
+    }
+
+    let sock = resolve_agent_runtime_socket_path()
+    let any_dispatched = false
+    let total_events: u64 = 0
+    let seq: u64 = 0
+    let last_ev = ExecutionEvidence {
+        accepted: StageRecord { status: .Unknown, provenance: "not_sent" },
+        dispatched: StageRecord { status: .Unknown, provenance: "not_sent" },
+        delivered: StageRecord { status: .Unknown, provenance: "not_sent" },
+        processed: StageRecord { status: .Unsupported, provenance: "wayland_raw_input" },
+        verified: StageRecord { status: .Unknown, provenance: "not_observed" },
+    }
+
+    let mi: u64 = 0
+    while (mi < mod_codes.len()) {
+        seq += 1
+        match (send_agent_key_at(sock, "${req_prefix}-md-${seq}", window_id, mod_codes[mi], true)) {
+            .Ok(res) => {
+                match (validate_input_delivered(res.clone())) {
+                    .Ok(_) => {
+                        any_dispatched = true
+                        total_events += res.delivered_events
+                        last_ev = res.evidence
+                    }
+                    .Err(verr) => {
+                        let decision = classify_agent_dispatch_error(verr, any_dispatched)
+                        return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+                    }
+                }
+            }
+            .Err(err) => {
+                let needs_cleanup = any_dispatched || (err is .UncertainDelivery(_))
+                let decision = classify_agent_dispatch_error(err, any_dispatched)
+                if (needs_cleanup) {
+                    return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+                }
+                return decision
+            }
+        }
+        mi += 1
+    }
+
+    seq += 1
+    match (send_agent_key_at(sock, "${req_prefix}-kd-${seq}", window_id, key_code, true)) {
+        .Ok(res) => {
+            match (validate_input_delivered(res.clone())) {
+                .Ok(_) => {
+                    any_dispatched = true
+                    total_events += res.delivered_events
+                    last_ev = res.evidence
+                }
+                .Err(verr) => {
+                    let decision = classify_agent_dispatch_error(verr, any_dispatched)
+                    return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+                }
+            }
+        }
+        .Err(err) => {
+            let needs_cleanup = any_dispatched || (err is .UncertainDelivery(_))
+            let decision = classify_agent_dispatch_error(err, any_dispatched)
+            if (needs_cleanup) {
+                return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+            }
+            return decision
+        }
+    }
+
+    seq += 1
+    match (send_agent_key_at(sock, "${req_prefix}-ku-${seq}", window_id, key_code, false)) {
+        .Ok(res) => {
+            match (validate_input_delivered(res.clone())) {
+                .Ok(_) => {
+                    any_dispatched = true
+                    total_events += res.delivered_events
+                    last_ev = res.evidence
+                }
+                .Err(verr) => {
+                    let decision = classify_agent_dispatch_error(verr, true)
+                    return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+                }
+            }
+        }
+        .Err(err) => {
+            let decision = classify_agent_dispatch_error(err, true)
+            return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+        }
+    }
+
+    let ri = mod_codes.len()
+    while (ri > 0) {
+        ri -= 1
+        seq += 1
+        match (send_agent_key_at(sock, "${req_prefix}-mu-${seq}", window_id, mod_codes[ri], false)) {
+            .Ok(res) => {
+                match (validate_input_delivered(res.clone())) {
+                    .Ok(_) => {
+                        total_events += res.delivered_events
+                        last_ev = res.evidence
+                    }
+                    .Err(verr) => {
+                        let decision = classify_agent_dispatch_error(verr, true)
+                        return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+                    }
+                }
+            }
+            .Err(err) => {
+                let decision = classify_agent_dispatch_error(err, true)
+                return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+            }
+        }
+    }
+
+    .Delivered {
+        delivered_events: total_events,
+        evidence: last_ev,
+        summary: "Pressed key \"${key}\" via agent-runtime (agent-0).",
+    }
+}
+
+/// Dispatches a pointer move + button click sequence to `agent-runtime`.
+pub fn try_agent_click(
+    window_id: str,
+    x: i64,
+    y: i64,
+    button: str,
+    count: i64,
+    req_prefix: str,
+) -> AgentDispatchDecision needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    match (parse_canonical_u64_id(window_id)) {
+        .Ok(_) => {}
+        .Err(_) => {
+            return .FallbackAllowed { reason: "window_id is not a canonical decimal u64" }
+        }
+    }
+    let btn_code = match (button_name_to_evdev(button)) {
+        .Some(c) => c
+        .None => {
+            return .RefusedNoFallback {
+                code: "invalid_button",
+                message: "Invalid mouse button \"${button}\". Valid buttons: left, right, middle.",
+            }
+        }
+    }
+    let clicks: i64 = if (count < 1) { 1 } else if (count > 3) { 3 } else { count }
+    let sock = resolve_agent_runtime_socket_path()
+    let total_events: u64 = 0
+    let last_ev = match (send_agent_pointer_move_at(sock, "${req_prefix}-mv", window_id, x, y)) {
+        .Ok(res) => {
+            match (validate_input_delivered(res.clone())) {
+                .Ok(_) => {
+                    total_events += res.delivered_events
+                    res.evidence
+                }
+                .Err(verr) => {
+                    let decision = classify_agent_dispatch_error(verr, false)
+                    return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+                }
+            }
+        }
+        .Err(err) => {
+            let needs_cleanup = err is .UncertainDelivery(_)
+            let decision = classify_agent_dispatch_error(err, false)
+            if (needs_cleanup) {
+                return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+            }
+            return decision
+        }
+    }
+
+    let ci: i64 = 0
+    while (ci < clicks) {
+        ci += 1
+        match (send_agent_pointer_button_at(sock, "${req_prefix}-bd-${ci}", window_id, btn_code, true)) {
+            .Ok(res) => {
+                match (validate_input_delivered(res.clone())) {
+                    .Ok(_) => {
+                        total_events += res.delivered_events
+                        last_ev = res.evidence
+                    }
+                    .Err(verr) => {
+                        let decision = classify_agent_dispatch_error(verr, true)
+                        return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+                    }
+                }
+            }
+            .Err(err) => {
+                let decision = classify_agent_dispatch_error(err, true)
+                return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+            }
+        }
+        match (send_agent_pointer_button_at(sock, "${req_prefix}-bu-${ci}", window_id, btn_code, false)) {
+            .Ok(res) => {
+                match (validate_input_delivered(res.clone())) {
+                    .Ok(_) => {
+                        total_events += res.delivered_events
+                        last_ev = res.evidence
+                    }
+                    .Err(verr) => {
+                        let decision = classify_agent_dispatch_error(verr, true)
+                        return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+                    }
+                }
+            }
+            .Err(err) => {
+                let decision = classify_agent_dispatch_error(err, true)
+                return cleanup_after_event_error(sock, "${req_prefix}-rel", decision)
+            }
+        }
+    }
+
+    .Delivered {
+        delivered_events: total_events,
+        evidence: last_ev,
+        summary: "Clicked ${button} (${clicks}x) at (${x},${y}) via agent-runtime (agent-0).",
+    }
 }

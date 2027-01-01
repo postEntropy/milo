@@ -904,16 +904,49 @@ pub fn load_computer_state(milo_home: str, session_id: str) -> Option<ComputerBo
 
 // --- System probes & desktop discovery ---
 
-priv fn query_live_windows() -> Result<Vec<ComputerWindow>, str> needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
+priv fn is_hypr_address(raw: str) -> bool {
+    let s = raw.trim()
+    if (s.len() < 3) {
+        return false
+    }
+    if (!s.starts_with("0x") && !s.starts_with("0X")) {
+        return false
+    }
+    let i: u64 = 2
+    while (i < s.len()) {
+        let b = s.byte(i)
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if (!is_hex) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn query_live_windows_with_source() -> Result<(Vec<ComputerWindow>, str), str> needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let rt_notice = match (query_runtime_windows()) {
         .Ok(rt_windows) => {
             let mapped: Vec<ComputerWindow> = []
             for w in rt_windows {
                 mapped.push(agent_runtime_window_to_computer_window(w))
             }
-            return .Ok(mapped)
+            return .Ok((mapped, "agent-runtime"))
         }
-        .Err(err) => "agent-runtime unavailable: ${format_agent_runtime_error(err)}"
+        .Err(.Unavailable(msg)) => "agent-runtime unavailable: ${msg}"
+        .Err(.Refused(code, msg)) => {
+            if (code == "tier2_stock") {
+                "agent-runtime tier2_stock: ${msg}"
+            } else {
+                return .Err("agent-runtime refused window discovery (${code}): ${msg} [no fallback]")
+            }
+        }
+        .Err(.Protocol(msg)) => {
+            return .Err("agent-runtime protocol error during window discovery: ${msg} [no fallback]")
+        }
+        .Err(.UncertainDelivery(msg)) => {
+            return .Err("agent-runtime transport error during window discovery: ${msg} [no fallback]")
+        }
     }
     if (!has_command_in_path("hyprctl")) {
         let wayland = std.sys.Env.var("WAYLAND_DISPLAY").unwrap_or("")
@@ -937,7 +970,13 @@ priv fn query_live_windows() -> Result<Vec<ComputerWindow>, str> needs { std.sys
             return .Err("Failed to run hyprctl: ${format_fs_error(err)} (${rt_notice}).")
         }
     }
-    parse_hyprctl_clients_json(std.text.from_utf8_lossy(out.stdout))
+    let parsed = parse_hyprctl_clients_json(std.text.from_utf8_lossy(out.stdout))?
+    .Ok((parsed, "hyprctl"))
+}
+
+priv fn query_live_windows() -> Result<Vec<ComputerWindow>, str> needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let (ws, _src) = query_live_windows_with_source()?
+    .Ok(ws)
 }
 
 priv fn scan_desktop_dir(dir: str, mut out: Vec<ComputerApp>) needs { std.sys.Fs } {
@@ -1053,6 +1092,9 @@ priv fn capture_region_screenshot(
 }
 
 priv fn focus_hypr_window(window_id: str) -> Result<(), str> needs { std.sys.Process } {
+    if (!is_hypr_address(window_id)) {
+        return .Err("Cannot focus window \"${window_id}\" via hyprctl: not a verified Hyprland hex address (runtime stable ID cannot be passed to focuswindow address:).")
+    }
     if (!has_command_in_path("hyprctl")) {
         return .Err("Cannot focus window: hyprctl is not available.")
     }
@@ -1655,8 +1697,8 @@ pub fn exec_computer_list(raw_args: str) -> ToolExecutionResult needs { std.sys.
             is_error: true,
         }
     }
-    let all_windows = match (query_live_windows()) {
-        .Ok(ws) => ws
+    let (all_windows, win_source) = match (query_live_windows_with_source()) {
+        .Ok(res) => res
         .Err(err) => { return ToolExecutionResult { content: err, is_error: true } }
     }
     let windows = filter_computer_windows(all_windows.view_of(), query)
@@ -1676,7 +1718,7 @@ pub fn exec_computer_list(raw_args: str) -> ToolExecutionResult needs { std.sys.
     if (!has_ydotool) {
         out.push("\n\nLimitations:\n- Pointer click/scroll requires ydotool (or xdotool on X11); keyboard input uses wtype.")
     }
-    out.push("\n\nOpen windows (${windows.len()}):\n${format_computer_window_list(windows.view_of())}")
+    out.push("\n\nOpen windows (${windows.len()}, source=${win_source}):\n${format_computer_window_list(windows.view_of())}")
     if (apps.len() > 0) {
         let cap: u64 = if (apps.len() > 25) { 25 } else { apps.len() }
         out.push("\n\nApps (${apps.len()}):")
@@ -1862,11 +1904,12 @@ priv fn run_wtype_press(key: str, modifiers: [str]) -> Result<str, str> needs { 
     let mods_used: Vec<str> = []
     for raw_m in modifiers {
         let m = map_wtype_modifier(raw_m)
-        if (!m.is_empty()) {
-            args.push("-M")
-            args.push(m.clone())
-            mods_used.push(m)
+        if (m.is_empty()) {
+            return .Err("Invalid modifier \"${raw_m}\". Valid modifiers: ctrl, control, alt, option, shift, super, meta, win, cmd, logo.")
         }
+        args.push("-M")
+        args.push(m.clone())
+        mods_used.push(m)
     }
     args.push("-k")
     args.push(mapped_key.clone())
@@ -1951,7 +1994,8 @@ priv fn run_single_computer_action(
     win: ComputerWindow,
     bound: ComputerBoundState,
     step: std.json.Cursor,
-) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    req_prefix: str,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let action = comp_ascii_lower((step.opt_str("action") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim())
     if (action.is_empty()) {
         return .Err("computer_act requires an action (click, type, press, scroll, or menu).")
@@ -1968,6 +2012,9 @@ priv fn run_single_computer_action(
         let ref_id = (step.opt_str("ref") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
         let action_name_opt = parse_computer_action_name(step)?
         let btn = comp_ascii_lower((step.opt_str("button") catch { std.json.Bad { .. } => .None }).unwrap_or("left").trim())
+        if (button_name_to_evdev(btn) is .None) {
+            return .Err("Invalid mouse button \"${btn}\". Valid buttons: left, right, middle.")
+        }
         let count = comp_clamp_i64((step.opt_i64("count") catch { std.json.Bad { .. } => .None }).unwrap_or(1), 1, 3)
         if (!ref_id.is_empty()) {
             if (!is_valid_computer_element_ref(ref_id)) {
@@ -2021,6 +2068,131 @@ priv fn run_single_computer_action(
             return .Err("action_name requires an element ref (e.g. \"c1\").")
         }
     }
+    let press_fallback_reason = ""
+    if (action == "press") {
+        let key = (step.opt_str("key") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+        let mods: Vec<str> = []
+        let mod_opt = step.opt_field("modifiers") catch { std.json.Bad { .. } => .None }
+        match (mod_opt) {
+            .Some(mc_raw) => {
+                let mc = mc_raw
+                let mk = mc.kind() catch { std.json.Bad { .. } => .Null }
+                if (!(mk is .Array)) {
+                    return .Err("modifiers must be an array of modifier key names.")
+                }
+                loop {
+                    let el_opt = mc.next_elem() catch { std.json.Bad { .. } => .None }
+                    match (el_opt) {
+                        .Some(el) => {
+                            let ek = el.kind() catch { std.json.Bad { .. } => .Null }
+                            if (!(ek is .Str)) {
+                                return .Err("modifiers entries must be strings.")
+                            }
+                            let ms = (el.as_str() catch { std.json.Bad { .. } => "" }).trim()
+                            if (ms.is_empty() || modifier_name_to_evdev(ms) is .None) {
+                                return .Err("Invalid modifier \"${ms}\". Valid modifiers: ctrl, control, shift, alt, option, super, meta, win, cmd, logo.")
+                            }
+                            mods.push(ms.clone())
+                        }
+                        .None => { break }
+                    }
+                }
+            }
+            .None => {}
+        }
+        match (try_agent_press(win.window_id, key, mods.view_of(), req_prefix)) {
+            .Delivered { delivered_events, evidence, summary } => {
+                return .Ok("${summary}\nEvidence: ${format_execution_evidence(evidence)} (delivered_events=${delivered_events})")
+            }
+            .RefusedNoFallback { code, message } => {
+                return .Err("Refused by agent-runtime (${code}): ${message} [no fallback]")
+            }
+            .FallbackAllowed { reason } => {
+                press_fallback_reason = reason
+            }
+        }
+        focus_hypr_window(win.window_id)?
+        if (has_command_in_path("wtype")) {
+            let msg = run_wtype_press(key, mods.view_of())?
+            return .Ok("${msg}\nBackend: stock fallback (${press_fallback_reason})")
+        }
+        return .Err("Refused: key press requires wtype on Wayland.")
+    }
+
+    if (action == "click") {
+        let ref_id = (step.opt_str("ref") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
+        let local_x: i64 = 0
+        let local_y: i64 = 0
+        let gx: i64 = 0
+        let gy: i64 = 0
+        let target_desc = ""
+        if (!ref_id.is_empty()) {
+            let (rx, ry, el) = resolve_computer_element_ref(bound.clone(), win.clone(), cap_id, ref_id)?
+            let current = query_atspi_elements(win.clone(), COMPUTER_MAX_ELEMENTS)?
+            if (!computer_ref_still_matches(el.clone(), current.view_of())) {
+                return .Err("Element changed since capture. Call computer_snapshot again.")
+            }
+            local_x = rx
+            local_y = ry
+            gx = win.x + rx
+            gy = win.y + ry
+            target_desc = "ref ${ref_id} (${element_display_label(el)}) "
+        } else {
+            let lx = (step.opt_i64("x") catch { std.json.Bad { .. } => .None }).unwrap_or(-1)
+            let ly = (step.opt_i64("y") catch { std.json.Bad { .. } => .None }).unwrap_or(-1)
+            if (lx < 0 || ly < 0) {
+                return .Err("click requires window-local x and y coordinates or an element ref.")
+            }
+            let from_zoom = (step.opt_bool("from_zoom") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+            let ox = if (from_zoom && bound.has_zoom) { bound.zoom_x1 + lx } else { lx }
+            let oy = if (from_zoom && bound.has_zoom) { bound.zoom_y1 + ly } else { ly }
+            local_x = comp_clamp_i64(ox, 0, win.width - 1)
+            local_y = comp_clamp_i64(oy, 0, win.height - 1)
+            gx = win.x + local_x
+            gy = win.y + local_y
+        }
+        let btn = comp_ascii_lower((step.opt_str("button") catch { std.json.Bad { .. } => .None }).unwrap_or("left").trim())
+        if (button_name_to_evdev(btn) is .None) {
+            return .Err("Invalid mouse button \"${btn}\". Valid buttons: left, right, middle.")
+        }
+        let count = comp_clamp_i64((step.opt_i64("count") catch { std.json.Bad { .. } => .None }).unwrap_or(1), 1, 3)
+        let click_fallback_reason = ""
+        match (try_agent_click(win.window_id, local_x, local_y, btn, count, req_prefix)) {
+            .Delivered { delivered_events, evidence, summary } => {
+                return .Ok("${summary}\nEvidence: ${format_execution_evidence(evidence)} (delivered_events=${delivered_events})")
+            }
+            .RefusedNoFallback { code, message } => {
+                return .Err("Refused by agent-runtime (${code}): ${message} [no fallback]")
+            }
+            .FallbackAllowed { reason } => {
+                click_fallback_reason = reason
+            }
+        }
+        focus_hypr_window(win.window_id)?
+        move_hypr_cursor(gx, gy)?
+        if (has_command_in_path("ydotool")) {
+            let code = if (btn == "right") { "0xC1" } else if (btn == "middle") { "0xC2" } else { "0xC0" }
+            let i: i64 = 0
+            while (i < count) {
+                let cmd = std.sys.command("ydotool")
+                cmd.args = ["click", code.clone()]
+                cmd.stdout = .Null
+                cmd.stderr = .Capture
+                cmd.timeout_ns = 5000000000
+                let _out = std.sys.Process.run(cmd) catch {
+                    std.sys.Nonzero { output } => {
+                        let err_t = std.text.from_utf8_lossy(output.stderr).trim()
+                        return .Err("ydotool click failed: ${if (err_t.is_empty()) { "nonzero exit" } else { err_t }}.")
+                    }
+                    err => { return .Err("Failed to run ydotool: ${format_fs_error(err)}.") }
+                }
+                i += 1
+            }
+            return .Ok("Clicked ${target_desc}${btn} (${count}x) at (${gx},${gy}) via ydotool.\nBackend: stock fallback (${click_fallback_reason})")
+        }
+        return .Err("Refused: moved cursor to (${gx},${gy}), but pointer clicking requires ydotool (not installed).")
+    }
+
     focus_hypr_window(win.window_id)?
 
     if (action == "type") {
@@ -2059,87 +2231,6 @@ priv fn run_single_computer_action(
             return .Ok("Typed ${text.len()} byte(s) via ydotool.")
         }
         return .Err("Refused: no Wayland text input tool (wtype or ydotool) is installed.")
-    }
-
-    if (action == "press") {
-        let key = (step.opt_str("key") catch { std.json.Bad { .. } => .None }).unwrap_or("")
-        let mods: Vec<str> = []
-        let mod_opt = step.opt_field("modifiers") catch { std.json.Bad { .. } => .None }
-        match (mod_opt) {
-            .Some(mc_raw) => {
-                let mc = mc_raw
-                let mk = mc.kind() catch { std.json.Bad { .. } => .Null }
-                if (mk is .Array) {
-                    loop {
-                        let el_opt = mc.next_elem() catch { std.json.Bad { .. } => .None }
-                        match (el_opt) {
-                            .Some(el) => {
-                                let ms = el.as_str() catch { std.json.Bad { .. } => "" }
-                                if (!ms.trim().is_empty()) { mods.push(ms) }
-                            }
-                            .None => { break }
-                        }
-                    }
-                }
-            }
-            .None => {}
-        }
-        if (has_command_in_path("wtype")) {
-            return run_wtype_press(key, mods.view_of())
-        }
-        return .Err("Refused: key press requires wtype on Wayland.")
-    }
-
-    if (action == "click") {
-        let ref_id = (step.opt_str("ref") catch { std.json.Bad { .. } => .None }).unwrap_or("").trim()
-        let gx: i64 = 0
-        let gy: i64 = 0
-        let target_desc = ""
-        if (!ref_id.is_empty()) {
-            let (rx, ry, el) = resolve_computer_element_ref(bound.clone(), win.clone(), cap_id, ref_id)?
-            let current = query_atspi_elements(win.clone(), COMPUTER_MAX_ELEMENTS)?
-            if (!computer_ref_still_matches(el.clone(), current.view_of())) {
-                return .Err("Element changed since capture. Call computer_snapshot again.")
-            }
-            gx = win.x + rx
-            gy = win.y + ry
-            target_desc = "ref ${ref_id} (${element_display_label(el)}) "
-        } else {
-            let lx = (step.opt_i64("x") catch { std.json.Bad { .. } => .None }).unwrap_or(-1)
-            let ly = (step.opt_i64("y") catch { std.json.Bad { .. } => .None }).unwrap_or(-1)
-            if (lx < 0 || ly < 0) {
-                return .Err("click requires window-local x and y coordinates or an element ref.")
-            }
-            let from_zoom = (step.opt_bool("from_zoom") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
-            let ox = if (from_zoom && bound.has_zoom) { bound.zoom_x1 + lx } else { lx }
-            let oy = if (from_zoom && bound.has_zoom) { bound.zoom_y1 + ly } else { ly }
-            gx = win.x + comp_clamp_i64(ox, 0, win.width - 1)
-            gy = win.y + comp_clamp_i64(oy, 0, win.height - 1)
-        }
-        move_hypr_cursor(gx, gy)?
-        let btn = comp_ascii_lower((step.opt_str("button") catch { std.json.Bad { .. } => .None }).unwrap_or("left"))
-        let count = comp_clamp_i64((step.opt_i64("count") catch { std.json.Bad { .. } => .None }).unwrap_or(1), 1, 3)
-        if (has_command_in_path("ydotool")) {
-            let code = if (btn == "right") { "0xC1" } else if (btn == "middle") { "0xC2" } else { "0xC0" }
-            let i: i64 = 0
-            while (i < count) {
-                let cmd = std.sys.command("ydotool")
-                cmd.args = ["click", code.clone()]
-                cmd.stdout = .Null
-                cmd.stderr = .Capture
-                cmd.timeout_ns = 5000000000
-                let _out = std.sys.Process.run(cmd) catch {
-                    std.sys.Nonzero { output } => {
-                        let err_t = std.text.from_utf8_lossy(output.stderr).trim()
-                        return .Err("ydotool click failed: ${if (err_t.is_empty()) { "nonzero exit" } else { err_t }}.")
-                    }
-                    err => { return .Err("Failed to run ydotool: ${format_fs_error(err)}.") }
-                }
-                i += 1
-            }
-            return .Ok("Clicked ${target_desc}${btn} (${count}x) at (${gx},${gy}) via ydotool.")
-        }
-        return .Err("Refused: moved cursor to (${gx},${gy}), but pointer clicking requires ydotool (not installed).")
     }
 
     if (action == "scroll") {
@@ -2224,7 +2315,7 @@ pub fn exec_computer_act(milo_home: str, session_id: str, raw_args: str, now_ms:
                         had_error = true
                         break
                     }
-                    match (run_single_computer_action(win.clone(), bound.clone(), el)) {
+                    match (run_single_computer_action(win.clone(), bound.clone(), el, "milo-${session_id}-${now_ms}-${count}")) {
                         .Ok(msg) => logs.push("${count}. ${msg}")
                         .Err(err) => {
                             logs.push("${count}. ${err}")
@@ -2236,7 +2327,7 @@ pub fn exec_computer_act(milo_home: str, session_id: str, raw_args: str, now_ms:
             }
         }
         .None => {
-            match (run_single_computer_action(win.clone(), bound.clone(), cur)) {
+            match (run_single_computer_action(win.clone(), bound.clone(), cur, "milo-${session_id}-${now_ms}-1")) {
                 .Ok(msg) => logs.push(msg)
                 .Err(err) => {
                     logs.push(err)
