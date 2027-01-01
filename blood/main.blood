@@ -140,15 +140,10 @@ priv fn native_environment(
 }
 
 priv fn launch_tui() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.os.Libc } {
-    let has_explicit_backend = match (std.sys.Env.var("MILO_BACKEND")) {
-        .Some(v) => !v.trim().is_empty()
-        .None => false
-    }
-    let native_disabled = match (std.sys.Env.var("MILO_NATIVE")) {
-        .Some(v) => v.trim() == "0"
-        .None => false
-    }
-    let default_native_tui = !has_explicit_backend && !native_disabled
+    let default_native_tui = should_default_native(
+        std.sys.Env.var("MILO_BACKEND"),
+        std.sys.Env.var("MILO_NATIVE"),
+    )
     match (native_environment(.None, .None, .None, false, default_native_tui)) {
         .Enabled { config } => {
             return run_tui("", .Some(config.clone()))
@@ -400,7 +395,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
                 return 1
             }
             let explicit_session = opts.session is .Some(_) || opts.continue_session
-            match (native_environment(opts.provider, opts.model, opts.cwd, explicit_session, false)) {
+            let default_native_run = should_default_native(
+                std.sys.Env.var("MILO_BACKEND"),
+                std.sys.Env.var("MILO_NATIVE"),
+            )
+            match (native_environment(opts.provider, opts.model, opts.cwd, explicit_session, default_native_run)) {
                 .Enabled { config } => {
                     match (validate_native_run_options(opts, config.from_milo_config)) {
                         .Ok(_) => {

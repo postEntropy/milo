@@ -1775,7 +1775,58 @@ pub fn parse_skill_frontmatter(text: str, fallback_name: str) -> (str, str) {
             }
         } else if (trimmed.starts_with("description:")) {
             let val = trimmed[12..trimmed.len()].trim()
-            if (val.len() >= 2 && ((val.byte(0) == '"' && val.byte(val.len() - 1) == '"') || (val.byte(0) == '\'' && val.byte(val.len() - 1) == '\''))) {
+            if (val == ">" || val == ">-" || val == "|" || val == "|-") {
+                let fold = val.starts_with(">")
+                let parts: Vec<str> = []
+                while (i < lines.len()) {
+                    let next_line = lines[i]
+                    let next_trimmed = next_line.trim()
+                    if (next_trimmed == "---") {
+                        break
+                    }
+                    if (next_trimmed.is_empty()) {
+                        parts.push("")
+                        i += 1
+                    } else if (next_line.byte(0) == ' ' || next_line.byte(0) == '\t') {
+                        parts.push(next_trimmed)
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                let end = parts.len()
+                while (end > 0 && parts[end - 1].is_empty()) {
+                    end -= 1
+                }
+                if (fold) {
+                    let unfolded = ""
+                    let pi: u64 = 0
+                    while (pi < end) {
+                        let part = parts[pi]
+                        if (part.is_empty()) {
+                            unfolded.push("\n")
+                        } else {
+                            if (!unfolded.is_empty() && !unfolded.ends_with("\n")) {
+                                unfolded.push(" ")
+                            }
+                            unfolded.push(part)
+                        }
+                        pi += 1
+                    }
+                    val = unfolded.trim()
+                } else {
+                    let lit = ""
+                    let pi: u64 = 0
+                    while (pi < end) {
+                        if (pi > 0) {
+                            lit.push("\n")
+                        }
+                        lit.push(parts[pi])
+                        pi += 1
+                    }
+                    val = lit.trim()
+                }
+            } else if (val.len() >= 2 && ((val.byte(0) == '"' && val.byte(val.len() - 1) == '"') || (val.byte(0) == '\'' && val.byte(val.len() - 1) == '\''))) {
                 val = val[1..val.len() - 1].trim()
             }
             if (!val.is_empty()) {

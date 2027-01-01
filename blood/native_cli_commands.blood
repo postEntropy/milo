@@ -398,7 +398,17 @@ pub fn cli_history_command(sessions_dir: str, sub_args: [str]) -> Result<str, st
             let i: u64 = 0
             while (i < sess.messages.len()) {
                 let m = sess.messages[i]
-                out.push("\n[${m.role}]\n${m.content}\n")
+                out.push("\n[${m.role}]\n")
+                if (!m.content.trim().is_empty()) {
+                    out.push("${m.content}\n")
+                }
+                for call in m.tool_calls {
+                    out.push("Tool call: ${call.name}\n")
+                }
+                for result in m.tool_results {
+                    let status = if (result.is_error) { "error" } else { "success" }
+                    out.push("Tool result: ${result.name} (${status})\n")
+                }
                 i += 1
             }
             .Ok(out)

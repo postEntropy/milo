@@ -777,3 +777,121 @@ test "formats CLI update title range commits finish and failure messages matchin
     assert format_update_failure("git fetch failed: timeout", false, 5000) == "\n  git fetch failed: timeout\n\n  Update failed after 5.0s"
     assert format_update_failure("bad snapshot", true, 2100) == "\n  bad snapshot\n\n  Rollback failed after 2.1s"
 }
+
+test "defaults milo run and tui to native mode unless MILO_BACKEND is set or MILO_NATIVE is 0" {
+    assert should_default_native(.None, .None)
+    assert should_default_native(.Some("   "), .None)
+    assert should_default_native(.None, .Some("1"))
+    assert !should_default_native(.Some("/custom/milo"), .None)
+    assert !should_default_native(.Some("milo-legacy"), .Some("1"))
+    assert !should_default_native(.None, .Some("0"))
+    assert !should_default_native(.None, .Some(" 0 "))
+}
+
+test "renders tool call and tool result lines in history show without blank bodies" {
+    provide { std.sys.MemFs } {
+        let dir = "/cli-test-history-tools"
+        let sess = NativeSession {
+            id: "tool-session-1",
+            title: .Some("Tool run"),
+            created_at: 1000,
+            updated_at: 2000,
+            version: 1,
+            messages: [
+                user_message("Add alpha"),
+                assistant_message("", [ToolCall { id: "c1", name: "todo", raw_args: "{\"action\":\"add\"}" }]),
+                tool_message([
+                    ToolResult { id: "c1", name: "todo", content: "ok", is_error: false },
+                    ToolResult { id: "c2", name: "shell_command", content: "boom", is_error: true },
+                ]),
+                assistant_message("Done.", []),
+            ],
+            extra_json_fields: Map.new<str, str>(),
+        }
+        assert session_save(dir, sess) is .Ok(_)
+
+        let .Ok(out) = cli_history_command(dir, ["show", "tool-session-1"]) else { assert false }
+        assert out.contains("\n[assistant]\nTool call: todo\n")
+        assert out.contains("\n[tool]\nTool result: todo (success)\nTool result: shell_command (error)\n")
+        assert out.contains("\n[assistant]\nDone.\n")
+        assert !out.contains("[assistant]\n\n")
+        assert !out.contains("[tool]\n\n")
+    }
+}
+
+test "unfolds multi-line YAML scalars in skill frontmatter descriptions" {
+    let folded_strip = """
+        ---
+        name: demo-folded
+        description: >-
+          First line of
+          the description.
+        other: ignored
+        ---
+        # Body
+        """
+    let (n1, d1) = parse_skill_frontmatter(folded_strip, "fallback")
+    assert n1 == "demo-folded"
+    assert d1 == "First line of the description."
+
+    let folded_keep = """
+        ---
+        name: demo-folded-para
+        description: >
+          Paragraph one
+          line two.
+
+          Paragraph two.
+        ---
+        """
+    let (n2, d2) = parse_skill_frontmatter(folded_keep, "fallback")
+    assert n2 == "demo-folded-para"
+    assert d2 == "Paragraph one line two.\nParagraph two."
+
+    let literal_strip = """
+        ---
+        name: demo-literal
+        description: |-
+          Line one
+          Line two
+        ---
+        """
+    let (n3, d3) = parse_skill_frontmatter(literal_strip, "fallback")
+    assert n3 == "demo-literal"
+    assert d3 == "Line one\nLine two"
+
+    let literal_keep = """
+        ---
+        name: demo-literal-keep
+        description: |
+          Alpha
+          Beta
+        ---
+        """
+    let (n4, d4) = parse_skill_frontmatter(literal_keep, "fallback")
+    assert n4 == "demo-literal-keep"
+    assert d4 == "Alpha\nBeta"
+}
+
+test "uses milo branding and native turn copy in help_text and run_help_text" {
+    let help = help_text()
+    assert help.contains("milo run [options] \"prompt\"")
+    assert help.contains("Run one turn natively")
+    assert !help.contains("Run one turn via `milo run --json`")
+    assert !help.contains("  milo-blood")
+    assert help.contains("milo-blood.service")
+
+    let run_help = run_help_text()
+    assert run_help.contains("milo run \"prompt\"")
+    assert !run_help.contains("  milo-blood")
+    assert run_help.contains("native mode is default")
+}
+
+test "separates distinct assistant text blocks across tool rounds in oneshot stdout" {
+    assert !oneshot_text_needs_separator(false, false, true, "hello")
+    assert !oneshot_text_needs_separator(false, true, false, "world")
+    assert oneshot_text_needs_separator(false, true, true, "TODO_OK")
+    assert !oneshot_text_needs_separator(false, true, true, "\nTODO_OK")
+    assert !oneshot_text_needs_separator(false, true, true, "")
+    assert !oneshot_text_needs_separator(true, true, true, "TODO_OK")
+}

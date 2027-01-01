@@ -54,7 +54,9 @@ priv fn emit_oneshot_event(ev: ProviderEvent, json_mode: bool, mut wrote_text: b
     }
     match (ev) {
         .TextDelta { delta } => {
-            wrote_text = true
+            if (!delta.is_empty()) {
+                wrote_text = true
+            }
             std.sys.Stdio.write_out(delta)?
         }
         .Paused { message, .. } => {
@@ -1151,6 +1153,10 @@ fn execute_single_tool_call(
     }
 }
 
+pub fn oneshot_text_needs_separator(json_mode: bool, wrote_any_text: bool, reply_buf_empty: bool, delta: str) -> bool {
+    !json_mode && wrote_any_text && reply_buf_empty && !delta.is_empty() && !delta.starts_with("\n")
+}
+
 priv fn apply_oneshot_provider_events(
     events: [ProviderEvent],
     mut reply_buf: str,
@@ -1166,8 +1172,15 @@ priv fn apply_oneshot_provider_events(
                 }
             }
             .TextDelta { delta } => {
+                if (oneshot_text_needs_separator(json_mode, wrote_any_text, reply_buf.is_empty(), delta)) {
+                    std.sys.Stdio.write_out("\n") catch {
+                        err => { return .Err(format_curl_io_error(err)) }
+                    }
+                }
                 reply_buf.push(delta)
-                wrote_any_text = true
+                if (!delta.is_empty()) {
+                    wrote_any_text = true
+                }
                 emit_oneshot_event(.TextDelta { delta: delta.clone() }, json_mode, mut wrote_any_text) catch {
                     err => { return .Err(format_curl_io_error(err)) }
                 }
