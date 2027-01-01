@@ -466,7 +466,7 @@ test "replays persisted reasoning before text and tool parts and keeps it across
     assert chunks.len() > 1
     assert chunks[0].contains("\"plan\":false")
     assert chunks[0].contains("\"jobs\":[]")
-    assert chunks[0].contains("\"commands\":[{\"name\":\"new\",\"hint\":\"start a new session\"},{\"name\":\"sessions\",\"hint\":\"list saved sessions\"}]")
+    assert chunks[0].contains("\"commands\":[{\"name\":\"new\",\"hint\":\"start a new session\"},{\"name\":\"sessions\",\"hint\":\"list saved sessions\"},{\"name\":\"help\",\"hint\":\"list available commands\"},{\"name\":\"status\",\"hint\":\"show session and model status\"},{\"name\":\"model\",\"hint\":\"show or switch the model\"},{\"name\":\"effort\",\"hint\":\"show or switch reasoning effort\"},{\"name\":\"compact\",\"hint\":\"compact session history\"}]")
     assert !chunks[0].contains("\"activeTurn\"")
     let joined = ""
     for ch in chunks {
@@ -616,4 +616,145 @@ test "active turn registry tracks add, lookup, buffers, detach on write error, s
     assert removed.turn_id == "turn-1"
     assert ws_active_turns_get(reg, "sess-a") is .None
     assert ws_active_turns_remove(mut reg, "sess-a") is .None
+}
+
+test "ready commands catalog includes help, status, model, effort, and compact" {
+    let cat = ws_commands_catalog_json()
+    assert cat.contains("\"name\":\"new\"")
+    assert cat.contains("\"name\":\"sessions\"")
+    assert cat.contains("\"name\":\"help\"")
+    assert cat.contains("\"name\":\"status\"")
+    assert cat.contains("\"name\":\"model\"")
+    assert cat.contains("\"name\":\"effort\"")
+    assert cat.contains("\"name\":\"compact\"")
+}
+
+test "ws slash command helpers format help, status, model, effort, and compact responses" {
+    let help = ws_format_help_reply()
+    assert help.contains("/new")
+    assert help.contains("/sessions")
+    assert help.contains("/help")
+    assert help.contains("/status")
+    assert help.contains("/model")
+    assert help.contains("/effort")
+    assert help.contains("/compact")
+
+    let cfg = test_openai_config("http://127.0.0.1:1234/v1", .None)
+    cfg.provider_id = "openrouter"
+    cfg.model = "gpt-test-1"
+    cfg.reasoning_effort = .Some("medium")
+    let sess = NativeSession {
+        id: "cmd-test-1",
+        title: .None,
+        created_at: 1,
+        updated_at: 2,
+        version: 1,
+        messages: [user_message("hello")],
+        extra_json_fields: Map.new<str, str>(),
+    }
+    let status = ws_format_status_reply(.Some(sess.clone()), cfg)
+    assert status.contains("Session: cmd-test-1")
+    assert status.contains("Provider: openrouter")
+    assert status.contains("Model: gpt-test-1")
+    assert status.contains("Effort: medium")
+    assert status.contains("Messages: 1")
+    assert status.contains("Plan: off")
+
+    let status_none = ws_format_status_reply(.None, cfg)
+    assert status_none.contains("Session: (new)")
+    assert status_none.contains("Messages: 0")
+
+    let (m_show, m_none) = ws_handle_model_command("/model", "gpt-test-1")
+    assert m_show.contains("gpt-test-1")
+    assert m_none is .None
+    let (m_set, m_next) = ws_handle_model_command("/model gpt-6.1-terra", "gpt-test-1")
+    assert m_set == "Model set to gpt-6.1-terra."
+    assert m_next is .Some("gpt-6.1-terra")
+    let (m_bad, m_bad_opt) = ws_handle_model_command("/model too many args", "gpt-test-1")
+    assert m_bad == "Use /model <model>."
+    assert m_bad_opt is .None
+
+    let (e_show, e_none) = ws_handle_effort_command("/effort", .Some("low"))
+    assert e_show.contains("low")
+    assert e_none is .None
+    let (e_set, e_next) = ws_handle_effort_command("/effort HIGH", .Some("low"))
+    assert e_set == "Reasoning effort set to high."
+    assert e_next is .Some("high")
+    let (e_bad, e_bad_opt) = ws_handle_effort_command("/effort turbo", .Some("low"))
+    assert e_bad.contains("Invalid reasoning effort")
+    assert e_bad_opt is .None
+
+    let comp_cfg = default_compaction_config()
+    let empty_comp = ws_format_compact_status([], comp_cfg)
+    assert empty_comp == "Nothing to compact: session is empty."
+    let small_comp = ws_format_compact_status(sess.messages.view_of(), comp_cfg)
+    assert small_comp.contains("Session is already compact (1 messages")
+
+    let client = ws_client_new(-1)
+    client.model_override = .Some("gpt-6.1-terra")
+    client.effort_override = .Some("high")
+    let eff = ws_effective_config(cfg, client)
+    assert eff.model == "gpt-6.1-terra"
+    assert eff.reasoning_effort is .Some("high")
+    assert cfg.model == "gpt-test-1"
+}
+
+test "busy turn drain queues send frames with state updates and still catches stop" {
+    let queue: Vec<WsQueuedPrompt> = []
+    let f1 = ws_test_mask_client_frame(
+        WS_OP_TEXT,
+        std.bytes.of_str("{\"type\":\"send\",\"intent\":\"queue\",\"text\":\"second turn\",\"requestId\":\"r2\"}").view_of(),
+        0x11, 0x22, 0x33, 0x44,
+    )
+    let f2 = ws_test_mask_client_frame(
+        WS_OP_TEXT,
+        std.bytes.of_str("{\"type\":\"send\",\"intent\":\"queue\",\"text\":\"third turn\",\"requestId\":\"r3\"}").view_of(),
+        0x55, 0x66, 0x77, 0x88,
+    )
+    let rx: Vec<u8> = []
+    for b in f1 { rx.push(b) }
+    for b in f2 { rx.push(b) }
+
+    let (cancel, disc, pongs, acks, states) = ws_drain_buf_for_busy_turn(mut rx, mut queue)
+    assert !cancel
+    assert !disc
+    assert pongs.len() == 0
+    assert rx.len() == 0
+    assert queue.len() == 2
+    assert acks.len() == 2
+    assert acks[0] == "{\"type\":\"send-result\",\"requestId\":\"r2\",\"ok\":true,\"steered\":false}"
+    assert acks[1] == "{\"type\":\"send-result\",\"requestId\":\"r3\",\"ok\":true,\"steered\":false}"
+    assert states.len() == 2
+    assert states[0] == "{\"type\":\"state\",\"busy\":true,\"queued\":1}"
+    assert states[1] == "{\"type\":\"state\",\"busy\":true,\"queued\":2}"
+
+    let .Some(pop1) = ws_queue_pop_front(mut queue) else { assert false; return }
+    assert pop1.text == "second turn"
+    assert pop1.request_id is .Some("r2")
+    assert queue.len() == 1
+    let .Some(pop2) = ws_queue_pop_front(mut queue) else { assert false; return }
+    assert pop2.text == "third turn"
+    assert queue.len() == 0
+    assert ws_queue_pop_front(mut queue) is .None
+
+    let f_empty = ws_test_mask_client_frame(
+        WS_OP_TEXT,
+        std.bytes.of_str("{\"type\":\"send\",\"intent\":\"queue\",\"text\":\"   \",\"requestId\":\"r4\"}").view_of(),
+        0x01, 0x02, 0x03, 0x04,
+    )
+    let f_stop = ws_test_mask_client_frame(
+        WS_OP_TEXT,
+        std.bytes.of_str("{\"type\":\"control\",\"action\":\"stop\"}").view_of(),
+        0xAA, 0xBB, 0xCC, 0xDD,
+    )
+    let rx2: Vec<u8> = []
+    for b in f_empty { rx2.push(b) }
+    for b in f_stop { rx2.push(b) }
+    let (cancel2, disc2, _p2, acks2, states2) = ws_drain_buf_for_busy_turn(mut rx2, mut queue)
+    assert cancel2
+    assert !disc2
+    assert queue.len() == 0
+    assert acks2.len() == 1
+    assert acks2[0].contains("\"ok\":false")
+    assert states2.len() == 0
 }
