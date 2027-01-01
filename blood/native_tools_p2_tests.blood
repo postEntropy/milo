@@ -9,6 +9,7 @@ test "resolves p2 tools and classifies risks correctly" {
         assert all_cfg.allow_read_x_post
         assert all_cfg.allow_send_file
         assert all_cfg.allow_panel
+        assert all_cfg.allow_manage_mcp
 
         let .Ok(ro_cfg) = resolve_native_tool_config(.Some("readonly"), .Some("/work")) else { assert false }
         assert ro_cfg.allow_read_attachment
@@ -16,6 +17,7 @@ test "resolves p2 tools and classifies risks correctly" {
         assert !ro_cfg.allow_bot_trigger
         assert !ro_cfg.allow_send_file
         assert !ro_cfg.allow_panel
+        assert !ro_cfg.allow_manage_mcp
     }
 
     assert classify_tool_risk("read_attachment") is .ReadOnly
@@ -23,6 +25,64 @@ test "resolves p2 tools and classifies risks correctly" {
     assert classify_tool_risk("panel") is .ReadOnly
     assert classify_tool_risk("bot_trigger") is .Write
     assert classify_tool_risk("send_file") is .Write
+    assert classify_tool_risk("manage_mcp") is .Shell
+    assert compute_approval_scope("manage_mcp", "{\"action\":\"list\"}", "/work") is .None
+}
+
+test "manage_mcp adds lists toggles and removes MCP servers" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let home = "/mem-manage-mcp"
+        let empty = exec_manage_mcp_tool(home, "{\"action\":\"list\"}")
+        assert !empty.is_error
+        assert empty.content.contains("No MCP servers configured")
+
+        assert exec_manage_mcp_tool(home, "{}").is_error
+        assert exec_manage_mcp_tool(home, "{\"action\":\"check\",\"name\":123}").is_error
+        assert exec_manage_mcp_tool(home, "{\"action\":\"list\",\"action\":\"remove\"}").is_error
+        assert exec_manage_mcp_tool(home, "{\"action\":\"check\",\"name\":\"missing\"}").is_error
+
+        let added = exec_manage_mcp_tool(home, "{\"action\":\"add\",\"name\":\"horizon\",\"command\":\"/opt/horizon\",\"args\":[\"mcp\"],\"env\":{\"FOO\":\"bar\"},\"readOnly\":[\"status\"]}")
+        assert !added.is_error
+        assert added.content.contains("Added MCP server \"horizon\"")
+
+        let dup = exec_manage_mcp_tool(home, "{\"action\":\"add\",\"name\":\"horizon\",\"command\":\"/opt/horizon\"}")
+        assert dup.is_error
+
+        let dis = exec_manage_mcp_tool(home, "{\"action\":\"disable\",\"name\":\"horizon\"}")
+        assert !dis.is_error
+        let en = exec_manage_mcp_tool(home, "{\"action\":\"enable\",\"name\":\"horizon\"}")
+        assert !en.is_error
+
+        let bad = exec_manage_mcp_tool(home, "{\"action\":\"bogus\"}")
+        assert bad.is_error
+        assert bad.content.contains("Valid values:")
+
+        let rm = exec_manage_mcp_tool(home, "{\"action\":\"remove\",\"name\":\"horizon\"}")
+        assert !rm.is_error
+        assert rm.content.contains("Removed MCP server \"horizon\"")
+    }
+}
+
+test "collect_mcp_env_vars scans header placeholders" {
+    provide { std.sys.SystemEnv } {
+        let headers = Map.new<str, str>()
+        headers.insert("Authorization", "Bearer $${PATH}")
+        let s = McpServerConfig {
+            name: "remote",
+            transport: .Http,
+            command: "",
+            args: [],
+            env: Map.new<str, str>(),
+            cwd: .None,
+            url: .Some("https://example.com/mcp"),
+            headers,
+            enabled: true,
+            read_only: Set.new<str>(),
+            timeout_ms: MCP_DEFAULT_TIMEOUT_MS,
+        }
+        let vars = collect_mcp_env_vars(s)
+        assert vars.contains("PATH")
+    }
 }
 
 test "cli export, devices, and trim work cleanly on MemFs" {

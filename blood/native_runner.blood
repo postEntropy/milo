@@ -361,6 +361,9 @@ priv fn collect_mcp_env_vars(server: McpServerConfig) -> Map<str, str> needs { s
     for (_k, raw_val) in server.env.entries() {
         collect_mcp_env_refs(raw_val, mut env_vars)
     }
+    for (_hk, raw_hval) in server.headers.entries() {
+        collect_mcp_env_refs(raw_hval, mut env_vars)
+    }
     env_vars
 }
 

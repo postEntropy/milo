@@ -288,7 +288,7 @@ pub fn compute_approval_scope(tool: str, args_json: str, root: str) -> Option<st
         let resolved_cwd = perm_resolve_cwd(root, raw_cwd)
         return .Some("shell:${resolved_cwd}:${cmd}")
     }
-    if (tool == "gmail_send") {
+    if (tool == "gmail_send" || tool == "manage_mcp") {
         return .None
     }
     .Some("tool:${tool}")

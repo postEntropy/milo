@@ -1350,29 +1350,50 @@ pub fn encode_mcp_config_json(cfg: McpConfig) -> str {
     while (i < cfg.servers.len()) {
         if (i > 0) { out.push(",") }
         let s = cfg.servers[i]
-        out.push("${std.json.encode(s.name)}:{\"command\":${std.json.encode(s.command)}")
-        if (s.args.len() > 0) {
-            out.push(",\"args\":[")
-            let j: u64 = 0
-            while (j < s.args.len()) {
-                if (j > 0) { out.push(",") }
-                out.push(std.json.encode(s.args[j]))
-                j += 1
+        out.push("${std.json.encode(s.name)}:{")
+        match (s.transport) {
+            .Http => {
+                out.push("\"transport\":\"http\"")
+                if (s.url is .Some(u)) {
+                    out.push(",\"url\":${std.json.encode(u)}")
+                }
+                if (s.headers.len() > 0) {
+                    out.push(",\"headers\":{")
+                    let hfirst = true
+                    for (hk, hv) in s.headers.entries() {
+                        if (!hfirst) { out.push(",") }
+                        hfirst = false
+                        out.push("${std.json.encode(hk)}:${std.json.encode(hv)}")
+                    }
+                    out.push("}")
+                }
             }
-            out.push("]")
-        }
-        if (s.env.len() > 0) {
-            out.push(",\"env\":{")
-            let efirst = true
-            for (ek, ev) in s.env.entries() {
-                if (!efirst) { out.push(",") }
-                efirst = false
-                out.push("${std.json.encode(ek)}:${std.json.encode(ev)}")
+            .Stdio => {
+                out.push("\"command\":${std.json.encode(s.command)}")
+                if (s.args.len() > 0) {
+                    out.push(",\"args\":[")
+                    let j: u64 = 0
+                    while (j < s.args.len()) {
+                        if (j > 0) { out.push(",") }
+                        out.push(std.json.encode(s.args[j]))
+                        j += 1
+                    }
+                    out.push("]")
+                }
+                if (s.env.len() > 0) {
+                    out.push(",\"env\":{")
+                    let efirst = true
+                    for (ek, ev) in s.env.entries() {
+                        if (!efirst) { out.push(",") }
+                        efirst = false
+                        out.push("${std.json.encode(ek)}:${std.json.encode(ev)}")
+                    }
+                    out.push("}")
+                }
+                if (s.cwd is .Some(dir)) {
+                    out.push(",\"cwd\":${std.json.encode(dir)}")
+                }
             }
-            out.push("}")
-        }
-        if (s.cwd is .Some(dir)) {
-            out.push(",\"cwd\":${std.json.encode(dir)}")
         }
         let en_s = if (s.enabled) { "true" } else { "false" }
         out.push(",\"enabled\":${en_s}")
@@ -1424,6 +1445,17 @@ pub fn parse_mcp_toggle_body(body: str) -> Result<(str, bool), str> {
     .Ok((name, enabled))
 }
 
+fn save_mcp_config(milo_home: str, cfg: McpConfig) -> Result<(), str> needs { std.sys.Fs } {
+    let encoded = encode_mcp_config_json(cfg)
+    if (encoded.len() > MCP_MAX_CONFIG_BYTES) {
+        return .Err("Encoded mcp.json exceeds maximum size of ${MCP_MAX_CONFIG_BYTES} bytes.")
+    }
+    parse_mcp_config(encoded)?
+    let base = strip_trailing_slashes_path(milo_home.trim())
+    let path = if (base == "/") { "/mcp.json" } else { "${base}/mcp.json" }
+    write_text_atomic(path, encoded)
+}
+
 pub fn toggle_mcp_server_enabled(milo_home: str, name: str, enabled: bool) -> Result<(), str> needs { std.sys.Fs } {
     if (milo_home.trim().is_empty()) {
         return .Err("Milo home directory is not configured.")
@@ -1442,9 +1474,232 @@ pub fn toggle_mcp_server_enabled(milo_home: str, name: str, enabled: bool) -> Re
     if (!found) {
         return .Err("MCP server \"${name}\" not found in mcp.json.")
     }
-    let base = strip_trailing_slashes_path(milo_home.trim())
-    let path = if (base == "/") { "/mcp.json" } else { "${base}/mcp.json" }
-    write_text_atomic(path, encode_mcp_config_json(cfg))
+    save_mcp_config(milo_home, cfg)
+}
+
+pub fn add_mcp_server(milo_home: str, move entry: McpServerConfig, overwrite: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Err("Milo home directory is not configured.")
+    }
+    let name = entry.name.trim()
+    if (!is_valid_mcp_server_name(name)) {
+        return .Err("\"${name}\" is not a valid MCP server name. Use lowercase letters, digits, and single underscores or hyphens.")
+    }
+    match (entry.transport) {
+        .Stdio => {
+            if (entry.url is .Some(_)) {
+                return .Err("Stdio MCP server \"${name}\" cannot set \"url\".")
+            }
+            if (entry.headers.len() > 0) {
+                return .Err("Stdio MCP server \"${name}\" cannot set \"headers\".")
+            }
+            if (entry.command.trim().is_empty()) {
+                return .Err("MCP server \"${name}\" requires a non-empty \"command\".")
+            }
+            if (mcp_has_control_or_nul(entry.command)) {
+                return .Err("MCP server \"${name}\" command must not contain control characters.")
+            }
+            if (entry.cwd is .Some(dir) && mcp_has_control_or_nul(dir)) {
+                return .Err("MCP server \"${name}\" cwd must not contain control characters.")
+            }
+        }
+        .Http => {
+            if (!entry.command.trim().is_empty()) {
+                return .Err("HTTP MCP server \"${name}\" cannot set \"command\".")
+            }
+            if (entry.args.len() > 0) {
+                return .Err("HTTP MCP server \"${name}\" cannot set \"args\".")
+            }
+            if (entry.env.len() > 0) {
+                return .Err("HTTP MCP server \"${name}\" cannot set \"env\".")
+            }
+            if (entry.cwd is .Some(_)) {
+                return .Err("HTTP MCP server \"${name}\" cannot set \"cwd\".")
+            }
+            match (entry.url) {
+                .Some(raw_url) => {
+                    validate_mcp_http_url(raw_url)?
+                }
+                .None => {
+                    return .Err("HTTP MCP server \"${name}\" requires \"url\".")
+                }
+            }
+            for (hname, hval) in entry.headers.entries() {
+                validate_mcp_header_name(hname)?
+                if (mcp_has_control_or_nul(hval)) {
+                    return .Err("MCP server \"${name}\" header \"${hname}\" must not contain control characters.")
+                }
+            }
+        }
+    }
+    if (entry.timeout_ms == 0) {
+        return .Err("MCP server \"${name}\" timeoutMs must be a positive integer.")
+    }
+    let cfg = read_mcp_config(milo_home)?
+    let existing_idx: Option<u64> = .None
+    let i: u64 = 0
+    while (i < cfg.servers.len()) {
+        if (cfg.servers[i].name == name) {
+            existing_idx = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let stored = McpServerConfig {
+        name: name.clone(),
+        transport: entry.transport,
+        command: entry.command.clone(),
+        args: entry.args,
+        env: entry.env,
+        cwd: entry.cwd,
+        url: entry.url,
+        headers: entry.headers,
+        enabled: entry.enabled,
+        read_only: entry.read_only,
+        timeout_ms: entry.timeout_ms,
+    }
+    match (existing_idx) {
+        .Some(idx) => {
+            if (!overwrite) {
+                return .Err("MCP server \"${name}\" already exists in mcp.json. Pass --replace (or overwrite: true) to update it.")
+            }
+            cfg.servers[idx] = stored
+        }
+        .None => {
+            cfg.servers.push(stored)
+        }
+    }
+    save_mcp_config(milo_home, cfg)
+}
+
+pub fn remove_mcp_server(milo_home: str, name: str) -> Result<(), str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Err("Milo home directory is not configured.")
+    }
+    let cfg = read_mcp_config(milo_home)?
+    let kept: Vec<McpServerConfig> = []
+    let found = false
+    let i: u64 = 0
+    while (i < cfg.servers.len()) {
+        if (cfg.servers[i].name == name) {
+            found = true
+        } else {
+            kept.push(cfg.servers[i].clone())
+        }
+        i += 1
+    }
+    if (!found) {
+        return .Err("MCP server \"${name}\" not found in mcp.json.")
+    }
+    save_mcp_config(milo_home, McpConfig { servers: kept })
+}
+
+pub fn format_mcp_servers_list(milo_home: str) -> Result<str, str> needs { std.sys.Fs } {
+    let cfg = read_mcp_config(milo_home)?
+    if (cfg.servers.len() == 0) {
+        return .Ok("No MCP servers configured.\n")
+    }
+    let out = ""
+    let i: u64 = 0
+    while (i < cfg.servers.len()) {
+        let s = cfg.servers[i]
+        let state = if (s.enabled) { "enabled" } else { "disabled" }
+        let target = match (s.transport) {
+            .Http => match (s.url) {
+                .Some(u) => u.clone()
+                .None => ""
+            }
+            .Stdio => s.command.clone()
+        }
+        out.push("${s.name}\t${state}\t${target}\n")
+        i += 1
+    }
+    .Ok(out)
+}
+
+pub fn check_mcp_servers(milo_home: str, only_name: Option<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cfg = read_mcp_config(milo_home)?
+    let targets: Vec<McpServerConfig> = []
+    match (only_name) {
+        .Some(raw) => {
+            let name = raw.trim()
+            let found = false
+            let i: u64 = 0
+            while (i < cfg.servers.len()) {
+                if (cfg.servers[i].name == name) {
+                    targets.push(cfg.servers[i].clone())
+                    found = true
+                    break
+                }
+                i += 1
+            }
+            if (!found) {
+                if (cfg.servers.len() == 0) {
+                    return .Err("mcp.json has no server named \"${name}\".")
+                }
+                let names: Vec<str> = []
+                let j: u64 = 0
+                while (j < cfg.servers.len()) {
+                    names.push(cfg.servers[j].name.clone())
+                    j += 1
+                }
+                let joined = std.text.join(names, ", ")
+                return .Err("mcp.json has no server named \"${name}\". It has: ${joined}.")
+            }
+        }
+        .None => {
+            if (cfg.servers.len() == 0) {
+                return .Ok("No MCP servers configured.\n")
+            }
+            let i: u64 = 0
+            while (i < cfg.servers.len()) {
+                targets.push(cfg.servers[i].clone())
+                i += 1
+            }
+        }
+    }
+    let out = ""
+    let failed: u64 = 0
+    let ti: u64 = 0
+    while (ti < targets.len()) {
+        let s = targets[ti]
+        if (!s.enabled) {
+            out.push("off  ${s.name}  (disabled)\n")
+            ti += 1
+            continue
+        }
+        let env_vars = collect_mcp_env_vars(s)
+        match (mcp_connect(s, env_vars)) {
+            .Err(err) => {
+                failed += 1
+                out.push("down ${s.name}  ${err}\n")
+            }
+            .Ok(client) => {
+                match (mcp_list_tools(mut client)) {
+                    .Err(err) => {
+                        failed += 1
+                        out.push("down ${s.name}  ${err}\n")
+                    }
+                    .Ok(tools) => {
+                        let noun = if (tools.len() == 1) { "tool" } else { "tools" }
+                        out.push("up   ${s.name}  ${tools.len()} ${noun}\n")
+                        let k: u64 = 0
+                        while (k < tools.len()) {
+                            let t = tools[k]
+                            out.push("     ${s.name}.${t.remote_name}\n")
+                            k += 1
+                        }
+                    }
+                }
+                mcp_close(move client)
+            }
+        }
+        ti += 1
+    }
+    if (failed > 0) {
+        return .Err(out)
+    }
+    .Ok(out)
 }
 
 pub fn format_mcp_status_json(
@@ -1839,6 +2094,7 @@ pub fn format_settings_json_full(
     push_tool_item_json(mut out, "routine", config.tools.allow_routine, false, has_root, false)
     push_tool_item_json(mut out, "jobs", config.tools.allow_jobs, false, has_root, false)
     push_tool_item_json(mut out, "bot_trigger", config.tools.allow_bot_trigger, false, has_root, false)
+    push_tool_item_json(mut out, "manage_mcp", config.tools.allow_manage_mcp, false, has_root, false)
     push_tool_item_json(mut out, "read_attachment", config.tools.allow_read_attachment, false, has_root, false)
     push_tool_item_json(mut out, "read_x_post", config.tools.allow_read_x_post, false, has_root, false)
     push_tool_item_json(mut out, "send_file", config.tools.allow_send_file, true, has_root, false)

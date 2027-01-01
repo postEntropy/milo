@@ -172,7 +172,7 @@ test "creates lists toggles and deletes routines via CLI handler" {
 }
 
 test "lists enables and disables MCP servers via CLI handler" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let home = "/cli-test-mcp"
         let cfg_json = "{\"servers\":{\"fs\":{\"command\":\"node\",\"args\":[\"fs.js\"],\"enabled\":true}}}\n"
         assert write_text_atomic("${home}/mcp.json", cfg_json) is .Ok(())
@@ -190,7 +190,49 @@ test "lists enables and disables MCP servers via CLI handler" {
         let .Ok(en_out) = cli_mcp_command(home, ["enable", "fs"]) else { assert false }
         assert en_out.contains("Enabled MCP server \"fs\".")
 
-        assert cli_mcp_command(home, ["remove", "fs"]) is .Err(_)
+        let .Ok(add_out) = cli_mcp_command(home, ["add", "horizon", "--env", "FOO=bar", "--read-only", "status", "--", "/opt/horizon", "mcp"]) else { assert false }
+        assert add_out.contains("Added MCP server \"horizon\".")
+        assert cli_mcp_command(home, ["add", "horizon", "/opt/horizon"]) is .Err(_)
+
+        let .Ok(rep_out) = cli_mcp_command(home, ["add", "horizon", "--replace", "--url", "https://example.com/mcp", "--header", "X-Test=1"]) else { assert false }
+        assert rep_out.contains("Saved MCP server \"horizon\".")
+
+        let .Ok(list_http) = cli_mcp_command(home, ["list"]) else { assert false }
+        assert list_http.contains("https://example.com/mcp")
+
+        let .Ok(cfg_after) = read_mcp_config(home) else { assert false }
+        assert cfg_after.servers.len() == 2
+        assert cfg_after.servers[1].transport is .Http
+        assert cfg_after.servers[1].url == .Some("https://example.com/mcp")
+
+        assert cli_mcp_command(home, ["disable", "horizon"]) is .Ok(_)
+        assert cli_mcp_command(home, ["enable", "horizon"]) is .Ok(_)
+        let .Ok(cfg_toggled) = read_mcp_config(home) else { assert false }
+        assert cfg_toggled.servers[1].transport is .Http
+        assert cfg_toggled.servers[1].url == .Some("https://example.com/mcp")
+        assert cfg_toggled.servers[1].headers.len() == 1
+
+        // Transport-incompatible options are rejected without corrupting mcp.json.
+        assert cli_mcp_command(home, ["add", "bad-http", "--url", "https://example.com/mcp", "--env", "A=1"]) is .Err(_)
+        assert cli_mcp_command(home, ["add", "bad-stdio", "--header", "X-Test=1", "/bin/true"]) is .Err(_)
+        assert cli_mcp_command(home, ["add", "bad-hdr", "--url", "https://example.com/mcp", "--header", "X-Bad=a\nb"]) is .Err(_)
+
+        // Forwarded `--` after executable is preserved in args.
+        let .Ok(_) = cli_mcp_command(home, ["add", "fwd", "npm", "exec", "--", "server"]) else { assert false }
+        let .Ok(cfg_fwd) = read_mcp_config(home) else { assert false }
+        assert cfg_fwd.servers[2].command == "npm"
+        assert cfg_fwd.servers[2].args.len() == 3
+        assert cfg_fwd.servers[2].args[1] == "--"
+        assert cfg_fwd.servers[2].args[2] == "server"
+
+        let .Ok(rm_out) = cli_mcp_command(home, ["remove", "horizon"]) else { assert false }
+        assert rm_out.contains("Removed MCP server \"horizon\".")
+        assert cli_mcp_command(home, ["remove", "horizon"]) is .Err(_)
+        assert cli_mcp_command(home, ["bogus"]) is .Err(_)
+    }
+
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        assert cli_mcp_command("/empty-mcp-check", ["check", "missing"]) is .Err(_)
     }
 }
 

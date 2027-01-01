@@ -2127,8 +2127,10 @@ fn apply_tool_flag(tools: NativeToolConfig, name: str, enabled: bool) -> Result<
         next.allow_panel = enabled
     } else if (name == "crew") {
         next.allow_crew = enabled
+    } else if (name == "manage_mcp") {
+        next.allow_manage_mcp = enabled
     } else {
-        return .Err("Unknown tool \"${name}\". Valid tools: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, browser_status, browser_open, browser_snapshot, browser_act, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, jobs, bot_trigger, read_attachment, read_x_post, send_file, panel, crew.")
+        return .Err("Unknown tool \"${name}\". Valid tools: read_file, list_dir, glob, grep, git, write_file, edit_file, apply_patch, shell_command, remember, recall, fetch_url, web_search, view_image, read_skill, todo, gmail_search, gmail_read, gmail_modify, gmail_draft, gmail_send, mail_labels, drive_search, drive_read, browser_status, browser_open, browser_snapshot, browser_act, computer_status, computer_screenshot, computer_list, computer_open, computer_snapshot, computer_act, computer_run, task_lists, memories, sessions, search_history, instructions, providers, settings, format, git_commit, routine, jobs, bot_trigger, read_attachment, read_x_post, send_file, panel, crew, manage_mcp.")
     }
     .Ok(next)
 }
