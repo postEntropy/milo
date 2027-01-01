@@ -128,21 +128,34 @@ enum ClipboardAttachmentReader {
 struct DraftStrip: View {
     let drafts: [AttachmentDraft]
     let onRemove: (AttachmentDraft) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let thumbSpan: CGFloat = 68
+
+    private var itemTransition: AnyTransition {
+        reduceMotion
+            ? .opacity
+            : .asymmetric(
+                insertion: .scale(scale: 0.76, anchor: .bottom).combined(with: .opacity),
+                removal: .scale(scale: 0.72, anchor: .center).combined(with: .opacity)
+            )
+    }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(alignment: .bottom, spacing: MiloTheme.Space.two) {
                 ForEach(drafts) { draft in
                     item(draft)
+                        .transition(itemTransition)
                 }
             }
             .padding(.horizontal, MiloTheme.Space.three)
             .padding(.top, MiloTheme.Space.two)
             .padding(.bottom, MiloTheme.Space.one)
+            .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.18), value: drafts)
         }
         .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.lg))
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.45), trigger: drafts.count)
     }
 
     @ViewBuilder
@@ -192,6 +205,8 @@ struct DraftStrip: View {
 struct DraftAttachments: View {
     let items: [AttachmentDraft]
     var alignment: HorizontalAlignment = .leading
+    var sending = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var zoom
     @State private var presentation: DraftPresentation?
 
@@ -224,7 +239,8 @@ struct DraftAttachments: View {
                 DraftPicture(
                     picture: picture,
                     alt: item.name,
-                    alignment: alignment == .trailing ? .trailing : .leading
+                    alignment: alignment == .trailing ? .trailing : .leading,
+                    sending: sending
                 )
             } else if images.count == 2 {
                 HStack(alignment: .top, spacing: MiloTheme.Space.two) {
@@ -278,7 +294,20 @@ struct DraftAttachments: View {
             Image(uiImage: picture)
                 .resizable()
                 .scaledToFit()
+                .opacity(sending ? 0.78 : 1)
+                .overlay(alignment: .bottomTrailing) {
+                    if sending {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                            .padding(6)
+                            .background(.black.opacity(0.45), in: Circle())
+                            .padding(MiloTheme.Space.two)
+                            .transition(.opacity.combined(with: .scale(scale: 0.75)))
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: sending)
         }
         .buttonStyle(PressableStyle())
         .matchedTransitionSource(id: item.id.uuidString, in: zoom)
@@ -336,6 +365,8 @@ private struct DraftPicture: View {
     let alt: String
     var maxWidth: CGFloat? = Picture.chatMaxWidth
     var alignment: Alignment = .leading
+    var sending = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var zoom
     @State private var open = false
 
@@ -344,7 +375,20 @@ private struct DraftPicture: View {
             Image(uiImage: picture)
                 .resizable()
                 .scaledToFit()
+                .opacity(sending ? 0.78 : 1)
+                .overlay(alignment: .bottomTrailing) {
+                    if sending {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(.white)
+                            .padding(6)
+                            .background(.black.opacity(0.45), in: Circle())
+                            .padding(MiloTheme.Space.two)
+                            .transition(.opacity.combined(with: .scale(scale: 0.75)))
+                    }
+                }
                 .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: sending)
         }
         .buttonStyle(PressableStyle())
         .matchedTransitionSource(id: "picture", in: zoom)

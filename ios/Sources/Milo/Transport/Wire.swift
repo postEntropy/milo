@@ -653,7 +653,7 @@ enum ServerFrame: Decodable {
     case event(turnId: String, event: AgentEvent, says: String?)
     case permission(id: String, request: PermissionRequest, expiresAt: Double)
     case permissionResult(id: String, allowed: Bool)
-    case turnEnd(id: String, status: String, raw: String?, rawNoOutput: String?, sources: [TurnSource]?, says: String?)
+    case turnEnd(id: String, status: String, raw: String?, rawNoOutput: String?, sources: [TurnSource]?, says: String?, attachments: [FrameAttachment]?)
     case commandResult(CommandResult)
     case state(busy: Bool, queued: Int)
     /// The session's planning turn went on or off, for every screen watching it.
@@ -683,7 +683,7 @@ enum ServerFrame: Decodable {
     private enum CodingKeys: String, CodingKey {
         case type, id, text, turnId, event, request, expiresAt, allowed, status, raw, rawNoOutput, sources, says
         case busy, queued, plan, jobs, items, message, panel, messages, retryPendingId, requestId, ok, error, steered
-        case sync, palette, project, summary
+        case sync, palette, project, summary, attachments
     }
 
     init(from decoder: Decoder) throws {
@@ -722,13 +722,21 @@ enum ServerFrame: Decodable {
                 allowed: try container.decode(Bool.self, forKey: .allowed)
             )
         case "turn-end":
+            let turnAttachments: [FrameAttachment]?
+            do {
+                turnAttachments = try container.decodeIfPresent([FrameAttachment].self, forKey: .attachments)
+            } catch {
+                NSLog("Milo Wire: failed to decode turn-end attachments: \(error)")
+                turnAttachments = nil
+            }
             self = .turnEnd(
                 id: try container.decode(String.self, forKey: .id),
                 status: try container.decode(String.self, forKey: .status),
                 raw: try container.decodeIfPresent(String.self, forKey: .raw),
                 rawNoOutput: try container.decodeIfPresent(String.self, forKey: .rawNoOutput),
                 sources: try container.decodeIfPresent([TurnSource].self, forKey: .sources),
-                says: try container.decodeIfPresent(String.self, forKey: .says)
+                says: try container.decodeIfPresent(String.self, forKey: .says),
+                attachments: turnAttachments
             )
         case "command-result": self = .commandResult(try CommandResult(from: decoder))
         case "state":

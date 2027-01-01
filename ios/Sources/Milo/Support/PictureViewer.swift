@@ -30,8 +30,10 @@ struct Picture: View {
     var alignment: Alignment = .leading
     /// The picture's own travel into the full screen: it grows out of where it stands
     /// rather than another screen sliding over it.
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var zoom
     @State private var open = false
+    @State private var revealed = false
 
     var body: some View {
         AsyncImage(url: url) { phase in
@@ -42,6 +44,18 @@ struct Picture: View {
                         .resizable()
                         .scaledToFit()
                         .clipShape(RoundedRectangle(cornerRadius: MiloTheme.Radius.md))
+                        .opacity(revealed || reduceMotion ? 1 : 0)
+                        .scaleEffect(revealed || reduceMotion ? 1 : 0.96)
+                        .onAppear {
+                            guard !revealed else { return }
+                            if reduceMotion {
+                                revealed = true
+                            } else {
+                                withAnimation(.smooth(duration: 0.28)) {
+                                    revealed = true
+                                }
+                            }
+                        }
                 }
                 .buttonStyle(PressableStyle())
                 .matchedTransitionSource(id: "picture", in: zoom)
@@ -52,12 +66,14 @@ struct Picture: View {
                     .fill(MiloTheme.surface)
                     .frame(height: min(160, maxHeight ?? 160))
                     .overlay { ProgressView().controlSize(.small) }
+                    .transition(.opacity)
             case .failure:
                 // A picture that will not load says so, rather than leaving an empty box
                 // standing in its place.
                 Text("That picture could not be shown.")
                     .font(MiloTheme.Text.small)
                     .foregroundStyle(MiloTheme.muted)
+                    .transition(.opacity)
             @unknown default:
                 EmptyView()
             }
