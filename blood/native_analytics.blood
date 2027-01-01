@@ -1684,8 +1684,54 @@ pub fn trace_event_append(milo_home: str, ev: TraceEvent) -> Result<(), str> nee
     .Ok(())
 }
 
+// Full payload event logging to `<milo_home>/traces.jsonl` is opt-in and
+// defaults to false. Users can enable it with `traces:\n  enabled: true` in
+// `<milo_home>/config.yml`. Reading an existing `traces.jsonl` stays active.
+pub fn traces_logging_enabled_from_yaml(yaml_text: str) -> bool {
+    let lines = yaml_text.split("\n")
+    let in_traces = false
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if (trimmed.is_empty() || trimmed.starts_with("#")) {
+            i += 1
+            continue
+        }
+        let is_indented = raw.starts_with(" ") || raw.starts_with("\t")
+        if (!is_indented) {
+            in_traces = trimmed == "traces:" || trimmed.starts_with("traces:")
+            i += 1
+            continue
+        }
+        if (in_traces && trimmed.starts_with("enabled:")) {
+            let val = trimmed[8..trimmed.len()].trim().lower()
+            let parts = val.split("#")
+            let clean = parts[0].trim()
+            return clean == "true"
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn traces_logging_enabled(milo_home: str) -> bool needs { std.sys.Fs } {
+    let base = strip_trailing_slashes_path(milo_home.trim())
+    if (base.is_empty()) {
+        return false
+    }
+    let cfg_path = if (base == "/") { "/config.yml" } else { "${base}/config.yml" }
+    match (read_optional_regular_text(cfg_path, 262144)) {
+        .Ok(.Some(content)) => traces_logging_enabled_from_yaml(content)
+        _ => false
+    }
+}
+
 pub fn record_trace_event_best_effort(milo_home: str, ev: TraceEvent) needs { std.sys.Fs, std.sys.Stdio } {
     if (milo_home.trim().is_empty()) {
+        return
+    }
+    if (!traces_logging_enabled(milo_home)) {
         return
     }
     match (trace_event_append(milo_home, ev)) {

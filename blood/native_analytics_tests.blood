@@ -368,3 +368,22 @@ test "falls back to analytics/native.jsonl when traces.jsonl is absent" {
         assert detail.contains("\"model\":\"claude-sonnet\"")
     }
 }
+
+test "full traces logging defaults to false and honors config.yml traces.enabled" {
+    assert !traces_logging_enabled_from_yaml("")
+    assert !traces_logging_enabled_from_yaml("display:\n  tools: full\n")
+    assert !traces_logging_enabled_from_yaml("traces:\n  enabled: false\n")
+    assert traces_logging_enabled_from_yaml("traces:\n  enabled: true\n")
+    assert traces_logging_enabled_from_yaml("display:\n  tools: full\ntraces:\n  enabled: true # keep full log\npalette:\n  theme: light\n")
+    assert !traces_logging_enabled_from_yaml("traces:\n  enabled: false\ndisplay:\n  enabled: true\n")
+
+    provide { std.sys.MemFs } {
+        let home = "/traces-opt-in-home"
+        std.sys.Fs.make_dir_all(home) catch { _ => { assert false } }
+        assert !traces_logging_enabled(home)
+        std.sys.Fs.write_atomic("${home}/config.yml", std.bytes.of_str("traces:\n  enabled: false\n").view_of()) catch { _ => { assert false } }
+        assert !traces_logging_enabled(home)
+        std.sys.Fs.write_atomic("${home}/config.yml", std.bytes.of_str("traces:\n  enabled: true\n").view_of()) catch { _ => { assert false } }
+        assert traces_logging_enabled(home)
+    }
+}
