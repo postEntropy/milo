@@ -8,7 +8,7 @@ import {
   type ColorPaletteId,
   type ColorPaletteOption,
   type PaletteState,
-} from '../../../src/core/color-palettes.js'
+} from '../../shared/core/color-palettes.js'
 
 export {
   COLOR_PALETTES,

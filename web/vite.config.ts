@@ -6,8 +6,7 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      '@protocol': fileURLToPath(new URL('../src/gateways/web/protocol.ts', import.meta.url)),
-      '@theme': fileURLToPath(new URL('../src/gateways/cli/theme.ts', import.meta.url)),
+      '@protocol': fileURLToPath(new URL('./shared/gateways/web/protocol.ts', import.meta.url)),
     },
   },
   server: {

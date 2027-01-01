@@ -1,4 +1,4 @@
-import { toolDraw, type ToolLevel } from '../../../src/gateways/tool-line.js'
+import { toolDraw, type ToolLevel } from '../../shared/gateways/tool-line.js'
 
 /**
  * The sample turn for the Display preview.

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
-import type { GenUiChart } from '../../../../src/core/genui.ts'
+import type { GenUiChart } from '../../../shared/core/genui.ts'
 import { chartBounds } from './chart-bounds.js'
 import { formatNumber } from './evaluate.js'
 

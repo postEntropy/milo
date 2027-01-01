@@ -1,4 +1,4 @@
-import { isExternalTool } from '../../../src/gateways/tool-line.ts'
+import { isExternalTool } from '../../shared/gateways/tool-line.ts'
 import type { IconName } from './Icons.js'
 
 /**

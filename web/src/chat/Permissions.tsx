@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { PermissionRequest } from '@protocol'
-import { toolApprovalTitle } from '../../../src/gateways/tool-line.ts'
+import { toolApprovalTitle } from '../../shared/gateways/tool-line.ts'
 import { Icon } from '../ui/Icons.js'
 
 export function Permissions({ request, expiresAt, onDecision }: {

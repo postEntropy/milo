@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { highlight, type CodeRole } from '../../../src/core/highlight.js'
+import { highlight, type CodeRole } from '../../shared/core/highlight.js'
 
 /**
  * Code, coloured — the one place the roles `src/core/highlight.ts` reads out of a block become

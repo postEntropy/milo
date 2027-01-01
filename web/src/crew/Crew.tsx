@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
-import type { BotEnvironment, BotEnvironmentPatch, BotMemoryMode, CrewAvatar, CrewBot } from '../../../src/core/crew.js'
-import type { CrewEnvironmentOptions } from '../../../src/core/bot-environment.js'
-import type { SensorOutcome, TriggerView } from '../../../src/core/triggers/index.js'
+import type { BotEnvironment, BotEnvironmentPatch, BotMemoryMode, CrewAvatar, CrewBot } from '../../shared/core/crew.js'
+import type { CrewEnvironmentOptions } from '../../shared/core/bot-environment.js'
+import type { SensorOutcome, TriggerView } from '../../shared/core/triggers/index.js'
 import { api } from '../lib/api.js'
 import { copyText } from '../lib/clipboard.js'
-import { formatDuration, stripMarkdown } from '../../../src/util/format.ts'
+import { formatDuration, stripMarkdown } from '../../shared/util/format.ts'
 import { message } from '../lib/format.js'
 import { Drawer } from '../ui/Drawer.js'
 import { Icon } from '../ui/Icons.js'
@@ -23,7 +23,7 @@ import {
   normalizeBotHandle,
   shuffleBotAvatar,
   slugifyBotHandle,
-} from '../../../src/core/crew-avatars.js'
+} from '../../shared/core/crew-avatars.js'
 import {
   ACCESSORY_LABELS,
   BotAvatar,

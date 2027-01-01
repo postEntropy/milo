@@ -1,5 +1,5 @@
-import { knownInputModalities, type InputModality, type ModelInfo } from '../../../src/core/providers/models.js'
-import { formatContext } from '../../../src/gateways/model-label.ts'
+import { knownInputModalities, type InputModality, type ModelInfo } from '../../shared/core/providers/models.js'
+import { formatContext } from '../../shared/gateways/model-label.ts'
 import { Icon, type IconName } from './Icons.js'
 
 const MODALITIES: Array<{ id: InputModality; icon: IconName; label: string }> = [

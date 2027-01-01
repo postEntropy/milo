@@ -2,7 +2,7 @@ import {
   DEFAULT_PROJECT_ICON,
   isProjectIcon,
   type ProjectIcon,
-} from '../../../src/core/project-icons.ts'
+} from '../../shared/core/project-icons.ts'
 import type { IconName } from '../ui/Icons.js'
 
 /**

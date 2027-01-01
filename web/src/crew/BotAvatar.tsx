@@ -8,8 +8,8 @@ import {
   type CrewAvatarAccessory,
   type CrewAvatarEyes,
   type CrewAvatarShape,
-} from '../../../src/core/crew-avatars.js'
-import type { CrewBot } from '../../../src/core/crew.js'
+} from '../../shared/core/crew-avatars.js'
+import type { CrewBot } from '../../shared/core/crew.js'
 import { COLOR_PALETTES, colorPalettePreset } from '../theme/palettes.js'
 
 export {

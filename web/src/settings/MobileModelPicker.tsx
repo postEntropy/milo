@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { ModelInfo } from '../../../src/core/providers/models.js'
+import type { ModelInfo } from '../../shared/core/providers/models.js'
 import { Icon } from '../ui/Icons.js'
 import { ModelDetails, modelDisplayName } from '../ui/ModelDetails.js'
 import { ProviderMark } from '../ui/ProviderMark.js'
