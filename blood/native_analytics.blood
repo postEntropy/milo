@@ -1002,3 +1002,1744 @@ test "parses scaled decimal embedding components accurately" {
     assert v3 == 10000
     assert parse_scaled_decimal_i64("abc") is .Err(_)
 }
+
+// =============================================================================
+// Full event-level execution log (<milo_home>/traces.jsonl, mode 0600)
+// =============================================================================
+
+pub const TRACES_TAIL_MAX_BYTES: u64 = 4194304
+pub const TRACES_FILE_MODE: u32 = 384 // 0o600
+pub const TRACES_MAX_LIST_LIMIT: u64 = 50
+pub const TRACES_MAX_TURNS_LIMIT: u64 = 50
+pub const TRACES_MAX_PAYLOAD_BYTES: u64 = 262144
+
+pub struct TraceEvent {
+    id: str
+    at: str
+    started_at: str
+    at_ms: u64
+    started_at_ms: u64
+    event: str
+    ok: bool
+    ms: u64
+    purpose: str
+    model: str
+    provider: str
+    surface: str
+    session: str
+    turn: str
+    tool: str
+    call_id: str
+    parent_call_id: str
+    has_input_tokens: bool
+    input_tokens: u64
+    has_output_tokens: bool
+    output_tokens: u64
+    has_cached_input_tokens: bool
+    cached_input_tokens: u64
+    has_reasoning_tokens: bool
+    reasoning_tokens: u64
+    has_ttft_ms: bool
+    ttft_ms: u64
+    finish: str
+    error: str
+    input_json: str
+    output_json: str
+}
+
+pub fn traces_store_path(milo_home: str) -> str {
+    let base = strip_trailing_slashes_path(milo_home.trim())
+    if (base == "/") {
+        "/traces.jsonl"
+    } else {
+        "${base}/traces.jsonl"
+    }
+}
+
+pub fn new_trace_event(
+    event: str,
+    id: str,
+    started_at_ms: u64,
+    ended_at_ms: u64,
+    ok: bool,
+) -> TraceEvent {
+    let ms: u64 = if (ended_at_ms >= started_at_ms) { ended_at_ms - started_at_ms } else { 0 }
+    TraceEvent {
+        id: id.clone(),
+        at: ios_format_iso8601_utc(ended_at_ms),
+        started_at: ios_format_iso8601_utc(started_at_ms),
+        at_ms: ended_at_ms,
+        started_at_ms,
+        event: event.clone(),
+        ok,
+        ms,
+        purpose: "",
+        model: "",
+        provider: "",
+        surface: "",
+        session: "",
+        turn: "",
+        tool: "",
+        call_id: "",
+        parent_call_id: "",
+        has_input_tokens: false,
+        input_tokens: 0,
+        has_output_tokens: false,
+        output_tokens: 0,
+        has_cached_input_tokens: false,
+        cached_input_tokens: 0,
+        has_reasoning_tokens: false,
+        reasoning_tokens: 0,
+        has_ttft_ms: false,
+        ttft_ms: 0,
+        finish: "",
+        error: "",
+        input_json: "",
+        output_json: "",
+    }
+}
+
+fn clone_trace_event(ev: TraceEvent) -> TraceEvent {
+    TraceEvent {
+        id: ev.id.clone(),
+        at: ev.at.clone(),
+        started_at: ev.started_at.clone(),
+        at_ms: ev.at_ms,
+        started_at_ms: ev.started_at_ms,
+        event: ev.event.clone(),
+        ok: ev.ok,
+        ms: ev.ms,
+        purpose: ev.purpose.clone(),
+        model: ev.model.clone(),
+        provider: ev.provider.clone(),
+        surface: ev.surface.clone(),
+        session: ev.session.clone(),
+        turn: ev.turn.clone(),
+        tool: ev.tool.clone(),
+        call_id: ev.call_id.clone(),
+        parent_call_id: ev.parent_call_id.clone(),
+        has_input_tokens: ev.has_input_tokens,
+        input_tokens: ev.input_tokens,
+        has_output_tokens: ev.has_output_tokens,
+        output_tokens: ev.output_tokens,
+        has_cached_input_tokens: ev.has_cached_input_tokens,
+        cached_input_tokens: ev.cached_input_tokens,
+        has_reasoning_tokens: ev.has_reasoning_tokens,
+        reasoning_tokens: ev.reasoning_tokens,
+        has_ttft_ms: ev.has_ttft_ms,
+        ttft_ms: ev.ttft_ms,
+        finish: ev.finish.clone(),
+        error: ev.error.clone(),
+        input_json: ev.input_json.clone(),
+        output_json: ev.output_json.clone(),
+    }
+}
+
+fn parse_ascii_digits_slice(s: str, start: u64, count: u64) -> Option<u64> {
+    if (start + count > s.len()) {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while (i < count) {
+        let b = s.byte(start + i)
+        if (b < '0' || b > '9') {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    .Some(val)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if (month <= 2) { year - 1 } else { year }
+    let era = if (y >= 0) { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if (month > 2) { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// Parses ISO-8601 UTC timestamps like "2027-01-01T00:35:08.123Z" into epoch ms.
+pub fn parse_iso8601_utc_ms(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if (s.len() < 19) {
+        return .None
+    }
+    let .Some(year) = parse_ascii_digits_slice(s, 0, 4) else { return .None }
+    if (s.byte(4) != '-') { return .None }
+    let .Some(month) = parse_ascii_digits_slice(s, 5, 2) else { return .None }
+    if (s.byte(7) != '-') { return .None }
+    let .Some(day) = parse_ascii_digits_slice(s, 8, 2) else { return .None }
+    let sep = s.byte(10)
+    if (sep != 'T' && sep != 't' && sep != ' ') { return .None }
+    let .Some(hour) = parse_ascii_digits_slice(s, 11, 2) else { return .None }
+    if (s.byte(13) != ':') { return .None }
+    let .Some(minute) = parse_ascii_digits_slice(s, 14, 2) else { return .None }
+    if (s.byte(16) != ':') { return .None }
+    let .Some(second) = parse_ascii_digits_slice(s, 17, 2) else { return .None }
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) {
+        return .None
+    }
+    let ms: u64 = 0
+    if (s.len() >= 20 && s.byte(19) == '.') {
+        let pos: u64 = 20
+        let digits: u64 = 0
+        while (pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9') {
+            if (digits < 3) {
+                ms = ms * 10 + (s.byte(pos) - '0').to_u64()
+                digits += 1
+            }
+            pos += 1
+        }
+        while (digits < 3) {
+            ms = ms * 10
+            digits += 1
+        }
+    }
+    let days = days_from_civil(year.to_i64(), month.to_i64(), day.to_i64())
+    if (days < 0) {
+        return .Some(0)
+    }
+    let total_sec = days.to_u64() * 86400 + hour * 3600 + minute * 60 + second
+    .Some(total_sec * 1000 + ms)
+}
+
+fn is_trace_token_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '+'
+        || b == '/'
+        || b == '='
+}
+
+fn is_trace_sensitive_key(key_lower: str) -> bool {
+    key_lower == "apikey"
+        || key_lower == "api_key"
+        || key_lower == "api-key"
+        || key_lower == "token"
+        || key_lower == "accesstoken"
+        || key_lower == "access_token"
+        || key_lower == "refreshtoken"
+        || key_lower == "refresh_token"
+        || key_lower == "idtoken"
+        || key_lower == "id_token"
+        || key_lower == "secret"
+        || key_lower == "clientsecret"
+        || key_lower == "client_secret"
+        || key_lower == "password"
+        || key_lower == "authorization"
+        || key_lower == "x-api-key"
+}
+
+fn trace_slice_matches_ci(text: str, pos: u64, needle_lower: str) -> bool {
+    if (pos + needle_lower.len() > text.len()) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < needle_lower.len()) {
+        let tb = text.byte(pos + i)
+        let tl: u8 = if (tb >= 'A' && tb <= 'Z') { tb + 32 } else { tb }
+        if (tl != needle_lower.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn trace_slice_matches_exact(text: str, pos: u64, needle: str) -> bool {
+    if (pos + needle.len() > text.len()) {
+        return false
+    }
+    let i: u64 = 0
+    while (i < needle.len()) {
+        if (text.byte(pos + i) != needle.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn trace_push_byte_range(mut out: std.bytes.Bytes, text: str, start: u64, end: u64) {
+    let i = start
+    while (i < end && i < text.len()) {
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+}
+
+fn trace_key_slice_is_sensitive(text: str, start: u64, end: u64) -> bool {
+    let klen = end - start
+    if (klen == 0 || klen > 32) {
+        return false
+    }
+    let kb = std.bytes.Bytes.with_capacity(klen)
+    let i = start
+    while (i < end) {
+        let b = text.byte(i)
+        if (b >= 128) {
+            return false
+        }
+        let lb: u8 = if (b >= 'A' && b <= 'Z') { b + 32 } else { b }
+        kb.push_byte(lb)
+        i += 1
+    }
+    is_trace_sensitive_key(std.text.from_utf8_lossy(kb.view_of()))
+}
+
+fn trace_prefix_secret_min_len(text: str, pos: u64) -> u64 {
+    if (pos > 0 && is_trace_token_char(text.byte(pos - 1))) {
+        return 0
+    }
+    if (trace_slice_matches_exact(text, pos, "sk-ant-")) { return 15 }
+    if (trace_slice_matches_exact(text, pos, "sk-proj-")) { return 16 }
+    if (trace_slice_matches_exact(text, pos, "sk-")) { return 12 }
+    if (trace_slice_matches_exact(text, pos, "AIza")) { return 20 }
+    if (trace_slice_matches_exact(text, pos, "ghp_")) { return 20 }
+    if (trace_slice_matches_exact(text, pos, "github_pat_")) { return 24 }
+    if (trace_slice_matches_exact(text, pos, "xoxb-")) { return 16 }
+    if (trace_slice_matches_exact(text, pos, "xoxp-")) { return 16 }
+    if (trace_slice_matches_exact(text, pos, "AKIA")) { return 16 }
+    0
+}
+
+fn trace_skip_json_string_end(text: str, quote_pos: u64) -> u64 {
+    let i = quote_pos + 1
+    while (i < text.len()) {
+        let b = text.byte(i)
+        if (b == '\\') {
+            i += 2
+            continue
+        }
+        if (b == '"') {
+            return i
+        }
+        i += 1
+    }
+    text.len()
+}
+
+// Redacts Bearer tokens, common API key prefixes, and sensitive JSON fields.
+pub fn redact_trace_secrets(text: str) -> str {
+    if (text.is_empty()) {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let len = text.len()
+    let i: u64 = 0
+    while (i < len) {
+        // JSON string key check for sensitive fields like "apiKey": "...", "authorization": "..."
+        if (text.byte(i) == '"') {
+            let key_end = trace_skip_json_string_end(text, i)
+            if (key_end < len && key_end > i + 1) {
+                if (trace_key_slice_is_sensitive(text, i + 1, key_end)) {
+                    let p = key_end + 1
+                    while (p < len && (text.byte(p) == ' ' || text.byte(p) == '\t' || text.byte(p) == '\n' || text.byte(p) == '\r')) {
+                        p += 1
+                    }
+                    if (p < len && text.byte(p) == ':') {
+                        p += 1
+                        while (p < len && (text.byte(p) == ' ' || text.byte(p) == '\t' || text.byte(p) == '\n' || text.byte(p) == '\r')) {
+                            p += 1
+                        }
+                        if (p < len && text.byte(p) == '"') {
+                            let val_end = trace_skip_json_string_end(text, p)
+                            if (val_end < len) {
+                                trace_push_byte_range(mut out, text, i, p)
+                                out.push_str("\"[redacted]\"")
+                                i = val_end + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Escaped JSON key/value pair check (e.g. inside stringified tool args): \"apiKey\":\"...\"
+        if (i + 1 < len && text.byte(i) == '\\' && text.byte(i + 1) == '"') {
+            let kstart = i + 2
+            let kend = kstart
+            while (kend < len && !(text.byte(kend) == '\\' && kend + 1 < len && text.byte(kend + 1) == '"')) {
+                kend += 1
+            }
+            if (kend < len && kend > kstart && trace_key_slice_is_sensitive(text, kstart, kend)) {
+                let p = kend + 2
+                while (p < len && (text.byte(p) == ' ' || text.byte(p) == '\t')) {
+                    p += 1
+                }
+                if (p < len && text.byte(p) == ':') {
+                    p += 1
+                    while (p < len && (text.byte(p) == ' ' || text.byte(p) == '\t')) {
+                        p += 1
+                    }
+                    if (p + 1 < len && text.byte(p) == '\\' && text.byte(p + 1) == '"') {
+                        let v = p + 2
+                        while (v < len) {
+                            if (text.byte(v) == '\\' && v + 1 < len && text.byte(v + 1) == '"') {
+                                break
+                            }
+                            v += 1
+                        }
+                        if (v + 1 < len) {
+                            trace_push_byte_range(mut out, text, i, p)
+                            out.push_str("\\\"[redacted]\\\"")
+                            i = v + 2
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bearer <token>
+        if (trace_slice_matches_ci(text, i, "bearer ") && (i == 0 || !is_trace_token_char(text.byte(i - 1)))) {
+            let tok_start = i + 7
+            let tok_end = tok_start
+            while (tok_end < len && is_trace_token_char(text.byte(tok_end))) {
+                tok_end += 1
+            }
+            if (tok_end > tok_start + 5) {
+                trace_push_byte_range(mut out, text, i, tok_start)
+                out.push_str("[redacted]")
+                i = tok_end
+                continue
+            }
+        }
+
+        // Common API key prefixes
+        let min_len = trace_prefix_secret_min_len(text, i)
+        if (min_len > 0) {
+            let tok_end = i
+            while (tok_end < len && is_trace_token_char(text.byte(tok_end))) {
+                tok_end += 1
+            }
+            if (tok_end >= i + min_len) {
+                out.push_str("[redacted]")
+                i = tok_end
+                continue
+            }
+        }
+
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn clamp_trace_payload(raw: str) -> str {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return ""
+    }
+    let redacted = redact_trace_secrets(trimmed)
+    if (redacted.len() <= TRACES_MAX_PAYLOAD_BYTES) {
+        return redacted
+    }
+    let cut = redacted.floor_char_boundary(TRACES_MAX_PAYLOAD_BYTES)
+    let snippet = redacted[0..cut]
+    std.json.encode("${snippet}... [truncated]")
+}
+
+fn normalize_trace_payload_json(raw: str) -> str {
+    let cleaned = clamp_trace_payload(raw)
+    if (cleaned.is_empty()) {
+        return ""
+    }
+    match (compact_json(cleaned)) {
+        .Ok(c) => c
+        .Err(_) => std.json.encode(cleaned)
+    }
+}
+
+pub fn encode_trace_event_json(ev: TraceEvent) -> str {
+    let ok_s = if (ev.ok) { "true" } else { "false" }
+    let at_iso = if (ev.at.is_empty()) { ios_format_iso8601_utc(ev.at_ms) } else { ev.at.clone() }
+    let started_iso = if (ev.started_at.is_empty()) { ios_format_iso8601_utc(ev.started_at_ms) } else { ev.started_at.clone() }
+    let out = "{\"id\":${std.json.encode(ev.id)}"
+    out.push(",\"at\":${std.json.encode(at_iso)}")
+    out.push(",\"startedAt\":${std.json.encode(started_iso)}")
+    out.push(",\"event\":${std.json.encode(ev.event)}")
+    out.push(",\"ok\":${ok_s}")
+    out.push(",\"ms\":${ev.ms}")
+    if (!ev.purpose.is_empty()) { out.push(",\"purpose\":${std.json.encode(ev.purpose)}") }
+    if (!ev.model.is_empty()) { out.push(",\"model\":${std.json.encode(ev.model)}") }
+    if (!ev.provider.is_empty()) { out.push(",\"provider\":${std.json.encode(ev.provider)}") }
+    if (!ev.surface.is_empty()) { out.push(",\"surface\":${std.json.encode(ev.surface)}") }
+    if (!ev.session.is_empty()) { out.push(",\"session\":${std.json.encode(ev.session)}") }
+    if (!ev.turn.is_empty()) { out.push(",\"turn\":${std.json.encode(ev.turn)}") }
+    if (!ev.tool.is_empty()) { out.push(",\"tool\":${std.json.encode(ev.tool)}") }
+    if (!ev.call_id.is_empty()) { out.push(",\"callId\":${std.json.encode(ev.call_id)}") }
+    if (!ev.parent_call_id.is_empty()) { out.push(",\"parentCallId\":${std.json.encode(ev.parent_call_id)}") }
+    if (ev.has_ttft_ms) { out.push(",\"ttftMs\":${ev.ttft_ms}") }
+    if (ev.has_input_tokens) { out.push(",\"inputTokens\":${ev.input_tokens}") }
+    if (ev.has_output_tokens) { out.push(",\"outputTokens\":${ev.output_tokens}") }
+    if (ev.has_cached_input_tokens) { out.push(",\"cachedInputTokens\":${ev.cached_input_tokens}") }
+    if (ev.has_reasoning_tokens) { out.push(",\"reasoningTokens\":${ev.reasoning_tokens}") }
+    if (!ev.finish.is_empty()) { out.push(",\"finish\":${std.json.encode(ev.finish)}") }
+    if (!ev.error.is_empty()) { out.push(",\"error\":${std.json.encode(redact_trace_secrets(ev.error))}") }
+    if (!ev.input_json.is_empty()) {
+        let inp = normalize_trace_payload_json(ev.input_json)
+        if (!inp.is_empty()) { out.push(",\"input\":${inp}") }
+    }
+    if (!ev.output_json.is_empty()) {
+        let outp = normalize_trace_payload_json(ev.output_json)
+        if (!outp.is_empty()) { out.push(",\"output\":${outp}") }
+    }
+    out.push("}")
+    out
+}
+
+fn encode_trace_event_summary_json(ev: TraceEvent) -> str {
+    let ok_s = if (ev.ok) { "true" } else { "false" }
+    let at_iso = if (ev.at.is_empty()) { ios_format_iso8601_utc(ev.at_ms) } else { ev.at.clone() }
+    let out = "{\"id\":${std.json.encode(ev.id)}"
+    out.push(",\"at\":${std.json.encode(at_iso)}")
+    if (!ev.started_at.is_empty()) { out.push(",\"startedAt\":${std.json.encode(ev.started_at)}") }
+    out.push(",\"event\":${std.json.encode(ev.event)}")
+    out.push(",\"ok\":${ok_s}")
+    out.push(",\"ms\":${ev.ms}")
+    if (!ev.purpose.is_empty()) { out.push(",\"purpose\":${std.json.encode(ev.purpose)}") }
+    if (!ev.model.is_empty()) { out.push(",\"model\":${std.json.encode(ev.model)}") }
+    if (!ev.provider.is_empty()) { out.push(",\"provider\":${std.json.encode(ev.provider)}") }
+    if (!ev.surface.is_empty()) { out.push(",\"surface\":${std.json.encode(ev.surface)}") }
+    if (!ev.session.is_empty()) { out.push(",\"session\":${std.json.encode(ev.session)}") }
+    if (!ev.turn.is_empty()) { out.push(",\"turn\":${std.json.encode(ev.turn)}") }
+    if (!ev.tool.is_empty()) { out.push(",\"tool\":${std.json.encode(ev.tool)}") }
+    if (!ev.call_id.is_empty()) { out.push(",\"callId\":${std.json.encode(ev.call_id)}") }
+    if (!ev.parent_call_id.is_empty()) { out.push(",\"parentCallId\":${std.json.encode(ev.parent_call_id)}") }
+    if (ev.has_ttft_ms) { out.push(",\"ttftMs\":${ev.ttft_ms}") }
+    if (ev.has_input_tokens) { out.push(",\"inputTokens\":${ev.input_tokens}") }
+    if (ev.has_output_tokens) { out.push(",\"outputTokens\":${ev.output_tokens}") }
+    if (ev.has_cached_input_tokens) { out.push(",\"cachedInputTokens\":${ev.cached_input_tokens}") }
+    if (ev.has_reasoning_tokens) { out.push(",\"reasoningTokens\":${ev.reasoning_tokens}") }
+    if (!ev.finish.is_empty()) { out.push(",\"finish\":${std.json.encode(ev.finish)}") }
+    if (!ev.error.is_empty()) { out.push(",\"error\":${std.json.encode(ev.error)}") }
+    out.push("}")
+    out
+}
+
+fn cursor_opt_raw_json(cursor: std.json.Cursor, key: str) -> str {
+    let field_opt = cursor.opt_field(key) catch {
+        std.json.Bad { .. } => { return "" }
+    }
+    match (field_opt) {
+        .Some(c) => {
+            let raw = c.raw() catch {
+                std.json.Bad { .. } => { return "" }
+            }
+            std.text.from_utf8_lossy(raw).trim()
+        }
+        .None => ""
+    }
+}
+
+pub fn decode_trace_event_json(raw: str, include_payloads: bool) -> Result<TraceEvent, str> {
+    let trimmed = raw.trim()
+    if (trimmed.is_empty()) {
+        return .Err("Trace event line is empty.")
+    }
+    let cursor = std.json.Cursor.new(trimmed)
+    let root_kind = cursor.kind() catch {
+        std.json.Bad { .. } => { return .Err("Trace event is not valid JSON.") }
+    }
+    match (root_kind) {
+        .Object => {}
+        _ => { return .Err("Trace event must be a JSON object.") }
+    }
+
+    let event = match (cursor.opt_str("event") catch {
+        std.json.Bad { .. } => { return .Err("Trace event field must be a string.") }
+    }) {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone()
+        _ => { return .Err("Trace event is missing event name.") }
+    }
+    let at = match (cursor.opt_str("at") catch {
+        std.json.Bad { .. } => { return .Err("Trace event at must be a string.") }
+    }) {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone()
+        _ => { return .Err("Trace event is missing at timestamp.") }
+    }
+    let ok = match (cursor.opt_bool("ok") catch {
+        std.json.Bad { .. } => { return .Err("Trace event ok must be a boolean.") }
+    }) {
+        .Some(v) => v
+        .None => { return .Err("Trace event is missing ok flag.") }
+    }
+    let ms: u64 = (cursor.opt_u64("ms") catch {
+        std.json.Bad { .. } => .None
+    }) ?? 0
+
+    let at_ms: u64 = parse_iso8601_utc_ms(at) ?? 0
+    let started_at = (cursor.opt_str("startedAt") catch {
+        std.json.Bad { .. } => .None
+    }) ?? ""
+    let started_at_ms: u64 = if (!started_at.is_empty()) {
+        parse_iso8601_utc_ms(started_at) ?? (if (at_ms >= ms) { at_ms - ms } else { 0 })
+    } else {
+        if (at_ms >= ms) { at_ms - ms } else { 0 }
+    }
+    let final_started_at = if (started_at.is_empty() && started_at_ms > 0) {
+        ios_format_iso8601_utc(started_at_ms)
+    } else {
+        started_at
+    }
+
+    let id = match (cursor.opt_str("id") catch {
+        std.json.Bad { .. } => .None
+    }) {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone()
+        _ => "legacy-${at_ms}-${event}"
+    }
+
+    let purpose = (cursor.opt_str("purpose") catch { std.json.Bad { .. } => .None }) ?? ""
+    let model = (cursor.opt_str("model") catch { std.json.Bad { .. } => .None }) ?? ""
+    let provider = (cursor.opt_str("provider") catch { std.json.Bad { .. } => .None }) ?? ""
+    let surface = (cursor.opt_str("surface") catch { std.json.Bad { .. } => .None }) ?? ""
+    let session = (cursor.opt_str("session") catch { std.json.Bad { .. } => .None }) ?? ""
+    let turn = (cursor.opt_str("turn") catch { std.json.Bad { .. } => .None }) ?? ""
+    let tool = (cursor.opt_str("tool") catch { std.json.Bad { .. } => .None }) ?? ""
+    let call_id = (cursor.opt_str("callId") catch { std.json.Bad { .. } => .None }) ?? ""
+    let parent_call_id = (cursor.opt_str("parentCallId") catch { std.json.Bad { .. } => .None }) ?? ""
+    let finish = (cursor.opt_str("finish") catch { std.json.Bad { .. } => .None }) ?? ""
+    let error = (cursor.opt_str("error") catch { std.json.Bad { .. } => .None }) ?? ""
+
+    let in_tok_opt = cursor.opt_u64("inputTokens") catch { std.json.Bad { .. } => .None }
+    let out_tok_opt = cursor.opt_u64("outputTokens") catch { std.json.Bad { .. } => .None }
+    let cached_tok_opt = cursor.opt_u64("cachedInputTokens") catch { std.json.Bad { .. } => .None }
+    let reason_tok_opt = cursor.opt_u64("reasoningTokens") catch { std.json.Bad { .. } => .None }
+    let ttft_opt = cursor.opt_u64("ttftMs") catch { std.json.Bad { .. } => .None }
+
+    let input_json = if (include_payloads) { cursor_opt_raw_json(cursor, "input") } else { "" }
+    let output_json = if (include_payloads) { cursor_opt_raw_json(cursor, "output") } else { "" }
+
+    .Ok(TraceEvent {
+        id,
+        at,
+        started_at: final_started_at,
+        at_ms,
+        started_at_ms,
+        event,
+        ok,
+        ms,
+        purpose,
+        model,
+        provider,
+        surface,
+        session,
+        turn,
+        tool,
+        call_id,
+        parent_call_id,
+        has_input_tokens: in_tok_opt.is_some(),
+        input_tokens: in_tok_opt ?? 0,
+        has_output_tokens: out_tok_opt.is_some(),
+        output_tokens: out_tok_opt ?? 0,
+        has_cached_input_tokens: cached_tok_opt.is_some(),
+        cached_input_tokens: cached_tok_opt ?? 0,
+        has_reasoning_tokens: reason_tok_opt.is_some(),
+        reasoning_tokens: reason_tok_opt ?? 0,
+        has_ttft_ms: ttft_opt.is_some(),
+        ttft_ms: ttft_opt ?? 0,
+        finish,
+        error,
+        input_json,
+        output_json,
+    })
+}
+
+pub fn trace_event_append(milo_home: str, ev: TraceEvent) -> Result<(), str> needs { std.sys.Fs } {
+    if (milo_home.trim().is_empty()) {
+        return .Ok(())
+    }
+    let path = traces_store_path(milo_home)
+    if (has_control_or_nul(path)) {
+        return .Err("Traces path must not contain control characters.")
+    }
+    let dir = parent_dir_of_path(path)
+    ensure_analytics_dir(dir)?
+    let line = "${encode_trace_event_json(ev)}\n"
+    let bytes = std.bytes.of_str(line)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, TRACES_FILE_MODE) catch {
+        err => { return .Err("Failed to open traces log \"${path}\": ${format_fs_error(err)}.") }
+    }
+    let write_err = ""
+    std.sys.Fs.write_all(fd, bytes.view_of()) catch {
+        err => { write_err = format_fs_error(err) }
+    }
+    let _ = std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => {}
+    }
+    if (!write_err.is_empty()) {
+        return .Err("Failed to append traces log \"${path}\": ${write_err}.")
+    }
+    .Ok(())
+}
+
+// Full payload event logging to `<milo_home>/traces.jsonl` is opt-in and
+// defaults to false. Users can enable it with `traces:\n  enabled: true` in
+// `<milo_home>/config.yml`. Reading an existing `traces.jsonl` stays active.
+pub fn traces_logging_enabled_from_yaml(yaml_text: str) -> bool {
+    let lines = yaml_text.split("\n")
+    let in_traces = false
+    let i: u64 = 0
+    while (i < lines.len()) {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if (trimmed.is_empty() || trimmed.starts_with("#")) {
+            i += 1
+            continue
+        }
+        let is_indented = raw.starts_with(" ") || raw.starts_with("\t")
+        if (!is_indented) {
+            in_traces = trimmed == "traces:" || trimmed.starts_with("traces:")
+            i += 1
+            continue
+        }
+        if (in_traces && trimmed.starts_with("enabled:")) {
+            let val = trimmed[8..trimmed.len()].trim().lower()
+            let parts = val.split("#")
+            let clean = parts[0].trim()
+            return clean == "true"
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn traces_logging_enabled(milo_home: str) -> bool needs { std.sys.Fs } {
+    let base = strip_trailing_slashes_path(milo_home.trim())
+    if (base.is_empty()) {
+        return false
+    }
+    let cfg_path = if (base == "/") { "/config.yml" } else { "${base}/config.yml" }
+    match (read_optional_regular_text(cfg_path, 262144)) {
+        .Ok(.Some(content)) => traces_logging_enabled_from_yaml(content)
+        _ => false
+    }
+}
+
+pub fn record_trace_event_best_effort(milo_home: str, ev: TraceEvent) needs { std.sys.Fs, std.sys.Stdio } {
+    if (milo_home.trim().is_empty()) {
+        return
+    }
+    if (!traces_logging_enabled(milo_home)) {
+        return
+    }
+    match (trace_event_append(milo_home, ev)) {
+        .Ok(_) => {}
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("Could not write the execution log: ${msg}")
+        }
+    }
+}
+
+pub fn trace_events_from_turn_traces(traces: [TurnTrace]) -> Vec<TraceEvent> {
+    let out: Vec<TraceEvent> = []
+    let i: u64 = 0
+    while (i < traces.len()) {
+        let t = traces[i]
+        let ended_ms = t.started_at + t.duration_ms
+        let ok = t.status == "ok"
+        let ev = new_trace_event("turn", t.id, t.started_at, ended_ms, ok)
+        ev.model = t.model.clone()
+        ev.provider = t.provider.clone()
+        ev.session = t.session_id.clone()
+        ev.turn = t.id.clone()
+        ev.has_input_tokens = true
+        ev.input_tokens = t.input_tokens
+        ev.has_output_tokens = true
+        ev.output_tokens = t.output_tokens
+        if (!ok) {
+            ev.error = t.status.clone()
+        }
+        out.push(ev)
+        i += 1
+    }
+    out
+}
+
+fn read_traces_tail_text(path: str, max_bytes: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        err => { return .Err("Failed to check traces log \"${path}\": ${format_fs_error(err)}.") }
+    }
+    if (!exists) {
+        return .Ok("")
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        err => { return .Err("Failed to inspect traces log \"${path}\": ${format_fs_error(err)}.") }
+    }
+    match (st.kind) {
+        .File => {}
+        .Symlink => { return .Err("Refusing to follow symbolic link at traces log \"${path}\".") }
+        _ => { return .Err("Traces log \"${path}\" is not a regular file.") }
+    }
+    if (st.len == 0) {
+        return .Ok("")
+    }
+    if (st.len <= max_bytes) {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+            err => { return .Err("Failed to read traces log \"${path}\": ${format_fs_error(err)}.") }
+        }
+        return .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+    }
+    // Large file (e.g. ~220 MB): read only the bounded tail window and skip any leading partial line.
+    let start_offset = st.len - max_bytes
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        err => { return .Err("Failed to open traces log \"${path}\": ${format_fs_error(err)}.") }
+    }
+    let buf = std.bytes.Bytes.new()
+    let read_err = ""
+    let _n: u64 = std.sys.Fs.read_at(fd, start_offset, max_bytes, mut buf) catch {
+        err => {
+            read_err = format_fs_error(err)
+            0
+        }
+    }
+    let _ = std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => {}
+    }
+    if (!read_err.is_empty()) {
+        return .Err("Failed to read tail of traces log \"${path}\": ${read_err}.")
+    }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let nl = text.find("\n") catch {
+        std.NotFound { .. } => { return .Ok("") }
+    }
+    if (nl + 1 >= text.len()) {
+        return .Ok("")
+    }
+    .Ok(text[nl + 1..text.len()].clone())
+}
+
+pub fn load_trace_events(milo_home: str, include_payloads: bool) -> Result<Vec<TraceEvent>, str> needs { std.sys.Fs } {
+    let path = traces_store_path(milo_home)
+    if (has_control_or_nul(path)) {
+        return .Err("Traces path must not contain control characters.")
+    }
+    let text = read_traces_tail_text(path, TRACES_TAIL_MAX_BYTES)?
+    let out: Vec<TraceEvent> = []
+    if (!text.is_empty()) {
+        let lines = text.split("\n")
+        let i: u64 = 0
+        while (i < lines.len()) {
+            let line = lines[i].trim()
+            i += 1
+            if (line.is_empty()) {
+                continue
+            }
+            match (decode_trace_event_json(line, include_payloads)) {
+                .Ok(ev) => { out.push(ev) }
+                .Err(_) => {}
+            }
+        }
+    }
+    if (out.len() > 0) {
+        return .Ok(out)
+    }
+    let legacy = analytics_load(milo_home)?
+    .Ok(trace_events_from_turn_traces(legacy.view_of()))
+}
+
+pub fn load_trace_events_for_detail(milo_home: str, target_id: str) -> Result<Vec<TraceEvent>, str> needs { std.sys.Fs } {
+    let path = traces_store_path(milo_home)
+    if (has_control_or_nul(path)) {
+        return .Err("Traces path must not contain control characters.")
+    }
+    let text = read_traces_tail_text(path, TRACES_TAIL_MAX_BYTES)?
+    let out: Vec<TraceEvent> = []
+    if (!text.is_empty()) {
+        let needle = "\"id\":${std.json.encode(target_id)}"
+        let lines = text.split("\n")
+        let i: u64 = 0
+        while (i < lines.len()) {
+            let line = lines[i].trim()
+            i += 1
+            if (line.is_empty()) {
+                continue
+            }
+            let want_payload = !target_id.is_empty() && line.contains(needle)
+            match (decode_trace_event_json(line, want_payload)) {
+                .Ok(ev) => { out.push(ev) }
+                .Err(_) => {}
+            }
+        }
+    }
+    if (out.len() > 0) {
+        return .Ok(out)
+    }
+    let legacy = analytics_load(milo_home)?
+    .Ok(trace_events_from_turn_traces(legacy.view_of()))
+}
+
+fn trace_event_matches_query(ev: TraceEvent, query_lower: str) -> bool {
+    if (query_lower.is_empty()) {
+        return true
+    }
+    let hay = ascii_lower_str("${ev.id} ${ev.event} ${ev.purpose} ${ev.model} ${ev.provider} ${ev.surface} ${ev.session} ${ev.turn} ${ev.tool} ${ev.call_id} ${ev.finish} ${ev.error}")
+    hay.contains(query_lower)
+}
+
+fn trace_event_matches_kind(ev: TraceEvent, event_filter: str) -> bool {
+    let f = event_filter.trim()
+    if (f.is_empty() || f == "all") {
+        return true
+    }
+    ev.event == f
+}
+
+struct TraceModelRollup {
+    model: str
+    requests: u64
+    failures: u64
+    input_tokens: u64
+    output_tokens: u64
+}
+
+fn summarize_trace_events_models_json(events: [TraceEvent]) -> str {
+    let models: Vec<TraceModelRollup> = []
+    let i: u64 = 0
+    while (i < events.len()) {
+        let ev = events[i]
+        i += 1
+        if (ev.event != "model.request" && !ev.has_input_tokens && !ev.has_output_tokens) {
+            continue
+        }
+        if (ev.model.trim().is_empty()) {
+            continue
+        }
+        let key = ev.model.clone()
+        let found = false
+        let mi: u64 = 0
+        while (mi < models.len()) {
+            if (models[mi].model == key) {
+                if (ev.event == "model.request") {
+                    models[mi].requests += 1
+                }
+                if (!ev.ok) {
+                    models[mi].failures += 1
+                }
+                models[mi].input_tokens += ev.input_tokens
+                models[mi].output_tokens += ev.output_tokens
+                found = true
+                break
+            }
+            mi += 1
+        }
+        if (!found) {
+            models.push(TraceModelRollup {
+                model: key,
+                requests: if (ev.event == "model.request") { 1 } else { 0 },
+                failures: if (!ev.ok) { 1 } else { 0 },
+                input_tokens: ev.input_tokens,
+                output_tokens: ev.output_tokens,
+            })
+        }
+    }
+    // Sort descending by requests, then by input_tokens+output_tokens, then model name.
+    let mn = models.len()
+    let a: u64 = 1
+    while (a < mn) {
+        let cur = TraceModelRollup {
+            model: models[a].model.clone(),
+            requests: models[a].requests,
+            failures: models[a].failures,
+            input_tokens: models[a].input_tokens,
+            output_tokens: models[a].output_tokens,
+        }
+        let b = a
+        while (b > 0) {
+            let prev = models[b - 1]
+            let before = if (cur.requests != prev.requests) {
+                cur.requests > prev.requests
+            } else {
+                cur.model < prev.model
+            }
+            if (before) {
+                models[b] = TraceModelRollup {
+                    model: prev.model.clone(),
+                    requests: prev.requests,
+                    failures: prev.failures,
+                    input_tokens: prev.input_tokens,
+                    output_tokens: prev.output_tokens,
+                }
+                b -= 1
+            } else {
+                break
+            }
+        }
+        models[b] = cur
+        a += 1
+    }
+    // Ensure models array includes turn-only fallback entries when requests == 0.
+    let out = "["
+    let j: u64 = 0
+    while (j < models.len()) {
+        if (j > 0) { out.push(",") }
+        let m = models[j]
+        out.push("{\"model\":${std.json.encode(m.model)},\"requests\":${m.requests},\"failures\":${m.failures},\"inputTokens\":${m.input_tokens},\"outputTokens\":${m.output_tokens}}")
+        j += 1
+    }
+    out.push("]")
+    out
+}
+
+fn summarize_trace_events_fields_json(events: [TraceEvent]) -> str {
+    let requests: u64 = 0
+    let embedding_requests: u64 = 0
+    let requests_with_usage: u64 = 0
+    let failures: u64 = 0
+    let input_tokens: u64 = 0
+    let output_tokens: u64 = 0
+    let req_ms_total: u64 = 0
+    let i: u64 = 0
+    while (i < events.len()) {
+        let ev = events[i]
+        i += 1
+        if (ev.event == "model.request") {
+            requests += 1
+            req_ms_total += ev.ms
+            if (ev.has_input_tokens && ev.has_output_tokens) {
+                requests_with_usage += 1
+            }
+        } else if (ev.event == "embedding.request") {
+            embedding_requests += 1
+        }
+        if (!ev.ok) {
+            failures += 1
+        }
+        input_tokens += ev.input_tokens
+        output_tokens += ev.output_tokens
+    }
+    let avg_s = if (requests > 0) { "${req_ms_total / requests}" } else { "null" }
+    let models_json = summarize_trace_events_models_json(events)
+    "\"requests\":${requests},\"embeddingRequests\":${embedding_requests},\"requestsWithUsage\":${requests_with_usage},\"failures\":${failures},\"inputTokens\":${input_tokens},\"outputTokens\":${output_tokens},\"averageMs\":${avg_s},\"models\":${models_json}"
+}
+
+pub fn format_trace_events_report_json(
+    events: [TraceEvent],
+    query: str,
+    event_filter: str,
+    days: u64,
+    offset: u64,
+    now_ms: u64,
+) -> str {
+    let q = ascii_lower_str(query.trim())
+    let cutoff: u64 = if (days > 0) {
+        let span = days * 86400000
+        if (now_ms > span) { now_ms - span } else { 0 }
+    } else {
+        0
+    }
+    let matched: Vec<TraceEvent> = []
+    let i: u64 = 0
+    while (i < events.len()) {
+        let ev = events[i]
+        i += 1
+        if (cutoff > 0 && ev.at_ms < cutoff) {
+            continue
+        }
+        if (!trace_event_matches_kind(ev, event_filter)) {
+            continue
+        }
+        if (!trace_event_matches_query(ev, q)) {
+            continue
+        }
+        matched.push(clone_trace_event(ev))
+    }
+    let total = matched.len()
+    let start = if (offset < total) { offset } else { total }
+    let end = if (start + TRACES_MAX_LIST_LIMIT < total) { start + TRACES_MAX_LIST_LIMIT } else { total }
+    let events_json = "["
+    let j = start
+    while (j < end) {
+        if (j > start) { events_json.push(",") }
+        let idx = total - 1 - j
+        events_json.push(encode_trace_event_summary_json(matched[idx]))
+        j += 1
+    }
+    events_json.push("]")
+    let summary_fields = summarize_trace_events_fields_json(matched.view_of())
+    "{\"events\":${events_json},\"total\":${total},${summary_fields}}"
+}
+
+pub fn format_trace_events_series_json(
+    events: [TraceEvent],
+    query_opt: Option<str>,
+    days_opt: Option<u64>,
+    now_ms: u64,
+) -> str {
+    let query_lower = match (query_opt) {
+        .Some(q) => ascii_lower_str(q.trim())
+        .None => ""
+    }
+    let is_hourly = match (days_opt) {
+        .Some(1) => true
+        _ => false
+    }
+    let unit = if (is_hourly) { "hour" } else { "day" }
+    let step: u64 = if (is_hourly) { 3600000 } else { 86400000 }
+
+    let has_model_requests = false
+    let ci: u64 = 0
+    while (ci < events.len()) {
+        if (events[ci].event == "model.request") {
+            has_model_requests = true
+            break
+        }
+        ci += 1
+    }
+    let target_kind = if (has_model_requests) { "model.request" } else { "turn" }
+
+    let matching_idxs: Vec<u64> = []
+    let earliest: u64 = now_ms
+    let i: u64 = 0
+    while (i < events.len()) {
+        let ev = events[i]
+        if (ev.event == target_kind && trace_event_matches_query(ev, query_lower)) {
+            if (ev.at_ms > 0 && ev.at_ms < earliest) {
+                earliest = ev.at_ms
+            }
+            matching_idxs.push(i)
+        }
+        i += 1
+    }
+
+    let span: u64 = if (is_hourly) {
+        24
+    } else {
+        match (days_opt) {
+            .Some(d) if d > 0 => if (d > 90) { 90 } else { d }
+            _ => {
+                let diff = if (now_ms > earliest) { now_ms - earliest } else { 0 }
+                let computed = if (diff == 0) { 1 } else { (diff + step - 1) / step }
+                if (computed < 1) { 1 } else if (computed > 90) { 90 } else { computed }
+            }
+        }
+    }
+
+    let now_floor = (now_ms / step) * step
+    let offset_ms = (span - 1) * step
+    let first = if (now_floor >= offset_ms) { now_floor - offset_ms } else { 0 }
+
+    let buckets: Vec<AnalyticsSeriesBucket> = []
+    let bi: u64 = 0
+    while (bi < span) {
+        buckets.push(AnalyticsSeriesBucket {
+            at_ms: first + bi * step,
+            requests: 0,
+            failures: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+        })
+        bi += 1
+    }
+
+    let times: Vec<u64> = []
+    let mi: u64 = 0
+    while (mi < matching_idxs.len()) {
+        let ev = events[matching_idxs[mi]]
+        if (ev.at_ms >= first) {
+            let t_floor = (ev.at_ms / step) * step
+            let raw_idx = if (t_floor >= first) { (t_floor - first) / step } else { 0 }
+            let idx = if (raw_idx >= span) { span - 1 } else { raw_idx }
+            buckets[idx].requests += 1
+            if (!ev.ok) {
+                buckets[idx].failures += 1
+            }
+            buckets[idx].input_tokens += ev.input_tokens
+            buckets[idx].output_tokens += ev.output_tokens
+            times.push(ev.ms)
+        }
+        mi += 1
+    }
+
+    let tn = times.len()
+    let ta: u64 = 1
+    while (ta < tn) {
+        let cur = times[ta]
+        let tb = ta
+        while (tb > 0 && cur < times[tb - 1]) {
+            times[tb] = times[tb - 1]
+            tb -= 1
+        }
+        times[tb] = cur
+        ta += 1
+    }
+
+    let out = "{\"unit\":${std.json.encode(unit)},\"buckets\":["
+    let j: u64 = 0
+    while (j < buckets.len()) {
+        if (j > 0) { out.push(",") }
+        let bk = buckets[j]
+        let at_iso = ios_format_iso8601_utc(bk.at_ms)
+        out.push("{\"at\":${std.json.encode(at_iso)},\"requests\":${bk.requests},\"failures\":${bk.failures},\"inputTokens\":${bk.input_tokens},\"outputTokens\":${bk.output_tokens}}")
+        j += 1
+    }
+    let p50 = analytics_percentile_json(times.view_of(), 50, 100)
+    let p90 = analytics_percentile_json(times.view_of(), 90, 100)
+    let p99 = analytics_percentile_json(times.view_of(), 99, 100)
+    out.push("],\"latency\":{\"count\":${times.len()},\"p50\":${p50},\"p90\":${p90},\"p99\":${p99}}}")
+    out
+}
+
+struct GroupedTurn {
+    id: str
+    session: str
+    index: u64
+    min_start: u64
+    max_end: u64
+    span_ms: u64
+    turn_ms: u64
+    has_turn_event: bool
+    turn_ok: bool
+    model: str
+    surface: str
+    requests: u64
+    tool_calls: u64
+    failures: u64
+    input_tokens: u64
+    output_tokens: u64
+    events: Vec<TraceEvent>
+}
+
+fn trace_turn_group_events(events: [TraceEvent]) -> Vec<GroupedTurn> {
+    let groups: Vec<GroupedTurn> = []
+    let key_to_idx: Map<str, u64> = Map.new()
+
+    let i: u64 = 0
+    while (i < events.len()) {
+        let ev = events[i]
+        i += 1
+        let turn_id = if (!ev.turn.trim().is_empty()) {
+            ev.turn.clone()
+        } else {
+            "event:${ev.id}"
+        }
+        let gkey = "${ev.session}\t${turn_id}"
+        match (key_to_idx.lookup(gkey)) {
+            .Some(gidx) => {
+                groups[gidx].events.push(clone_trace_event(ev))
+            }
+            .None => {
+                let gidx = groups.len()
+                key_to_idx.insert(gkey, gidx)
+                let evs: Vec<TraceEvent> = [clone_trace_event(ev)]
+                groups.push(GroupedTurn {
+                    id: turn_id,
+                    session: ev.session.clone(),
+                    index: 0,
+                    min_start: 0,
+                    max_end: 0,
+                    span_ms: 0,
+                    turn_ms: 0,
+                    has_turn_event: false,
+                    turn_ok: true,
+                    model: "",
+                    surface: "",
+                    requests: 0,
+                    tool_calls: 0,
+                    failures: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    events: evs,
+                })
+            }
+        }
+    }
+
+    // Sort events within each group and compute summary metrics.
+    let gi: u64 = 0
+    while (gi < groups.len()) {
+        let en = groups[gi].events.len()
+        let ea: u64 = 1
+        while (ea < en) {
+            let cur = clone_trace_event(groups[gi].events[ea])
+            let eb = ea
+            while (eb > 0) {
+                let prev = groups[gi].events[eb - 1]
+                let before = if (cur.started_at_ms != prev.started_at_ms) {
+                    cur.started_at_ms < prev.started_at_ms
+                } else if (cur.event == "turn" && prev.event != "turn") {
+                    true
+                } else if (prev.event == "turn" && cur.event != "turn") {
+                    false
+                } else {
+                    cur.at_ms < prev.at_ms
+                }
+                if (before) {
+                    groups[gi].events[eb] = clone_trace_event(prev)
+                    eb -= 1
+                } else {
+                    break
+                }
+            }
+            groups[gi].events[eb] = cur
+            ea += 1
+        }
+
+        let min_s = groups[gi].events[0].started_at_ms
+        let max_e = groups[gi].events[0].at_ms
+        let reqs: u64 = 0
+        let tools: u64 = 0
+        let fails: u64 = 0
+        let in_tok: u64 = 0
+        let out_tok: u64 = 0
+        let has_t = false
+        let t_ms: u64 = 0
+        let t_ok = true
+        let model = ""
+        let surface = ""
+        let sess = groups[gi].session.clone()
+
+        let k: u64 = 0
+        while (k < en) {
+            let item = groups[gi].events[k]
+            k += 1
+            if (item.started_at_ms < min_s) { min_s = item.started_at_ms }
+            if (item.at_ms > max_e) { max_e = item.at_ms }
+            if (item.event == "model.request") {
+                reqs += 1
+                if (model.is_empty() && !item.model.is_empty()) { model = item.model.clone() }
+            } else if (item.event == "tool.call") {
+                tools += 1
+            } else if (item.event == "turn") {
+                has_t = true
+                t_ms = item.ms
+                t_ok = item.ok
+                if (!item.model.is_empty()) { model = item.model.clone() }
+                if (!item.surface.is_empty()) { surface = item.surface.clone() }
+                if (!item.session.is_empty()) { sess = item.session.clone() }
+            }
+            if (surface.is_empty() && !item.surface.is_empty()) { surface = item.surface.clone() }
+            if (!item.ok) { fails += 1 }
+            in_tok += item.input_tokens
+            out_tok += item.output_tokens
+        }
+        let span = if (max_e >= min_s) { max_e - min_s } else { 0 }
+        groups[gi].session = sess
+        groups[gi].min_start = min_s
+        groups[gi].max_end = max_e
+        groups[gi].span_ms = if (t_ms > span) { t_ms } else { span }
+        groups[gi].turn_ms = if (has_t) { t_ms } else { span }
+        groups[gi].has_turn_event = has_t
+        groups[gi].turn_ok = if (has_t) { t_ok } else { fails == 0 }
+        groups[gi].model = model
+        groups[gi].surface = surface
+        groups[gi].requests = reqs
+        groups[gi].tool_calls = tools
+        groups[gi].failures = fails
+        groups[gi].input_tokens = in_tok
+        groups[gi].output_tokens = out_tok
+        gi += 1
+    }
+
+    // Sort chronologically ascending, assign per-session indices, then return newest first.
+    let gn = groups.len()
+    let order: Vec<u64> = []
+    let oi: u64 = 0
+    while (oi < gn) {
+        order.push(oi)
+        oi += 1
+    }
+    let ga: u64 = 1
+    while (ga < gn) {
+        let cur_idx = order[ga]
+        let gb = ga
+        while (gb > 0) {
+            let prev_idx = order[gb - 1]
+            let before = if (groups[cur_idx].min_start != groups[prev_idx].min_start) {
+                groups[cur_idx].min_start < groups[prev_idx].min_start
+            } else {
+                groups[cur_idx].max_end < groups[prev_idx].max_end
+            }
+            if (before) {
+                order[gb] = prev_idx
+                gb -= 1
+            } else {
+                break
+            }
+        }
+        order[gb] = cur_idx
+        ga += 1
+    }
+
+    let sess_idx: Map<str, u64> = Map.new()
+    let p: u64 = 0
+    while (p < gn) {
+        let idx = order[p]
+        let sk = groups[idx].session.clone()
+        let next_n = (sess_idx.lookup(sk) ?? 0) + 1
+        sess_idx.insert(sk, next_n)
+        groups[idx].index = next_n
+        p += 1
+    }
+
+    let out: Vec<GroupedTurn> = []
+    let r = gn
+    while (r > 0) {
+        r -= 1
+        let g = groups[order[r]]
+        let evs_copy: Vec<TraceEvent> = []
+        let ei: u64 = 0
+        while (ei < g.events.len()) {
+            evs_copy.push(clone_trace_event(g.events[ei]))
+            ei += 1
+        }
+        out.push(GroupedTurn {
+            id: g.id.clone(),
+            session: g.session.clone(),
+            index: g.index,
+            min_start: g.min_start,
+            max_end: g.max_end,
+            span_ms: g.span_ms,
+            turn_ms: g.turn_ms,
+            has_turn_event: g.has_turn_event,
+            turn_ok: g.turn_ok,
+            model: g.model.clone(),
+            surface: g.surface.clone(),
+            requests: g.requests,
+            tool_calls: g.tool_calls,
+            failures: g.failures,
+            input_tokens: g.input_tokens,
+            output_tokens: g.output_tokens,
+            events: evs_copy,
+        })
+    }
+    out
+}
+
+fn encode_grouped_turn_json(g: GroupedTurn) -> str {
+    let ok_s = if (g.turn_ok) { "true" } else { "false" }
+    let out = "{\"id\":${std.json.encode(g.id)}"
+    out.push(",\"index\":${g.index}")
+    out.push(",\"startedAt\":${std.json.encode(ios_format_iso8601_utc(g.min_start))}")
+    out.push(",\"endedAt\":${std.json.encode(ios_format_iso8601_utc(g.max_end))}")
+    out.push(",\"ms\":${g.turn_ms}")
+    out.push(",\"spanMs\":${g.span_ms}")
+    out.push(",\"ok\":${ok_s}")
+    if (!g.session.is_empty()) { out.push(",\"session\":${std.json.encode(g.session)}") }
+    if (!g.model.is_empty()) { out.push(",\"model\":${std.json.encode(g.model)}") }
+    if (!g.surface.is_empty()) { out.push(",\"surface\":${std.json.encode(g.surface)}") }
+    out.push(",\"requests\":${g.requests}")
+    out.push(",\"toolCalls\":${g.tool_calls}")
+    out.push(",\"failures\":${g.failures}")
+    out.push(",\"inputTokens\":${g.input_tokens}")
+    out.push(",\"outputTokens\":${g.output_tokens}")
+    out.push(",\"events\":[")
+    let i: u64 = 0
+    while (i < g.events.len()) {
+        if (i > 0) { out.push(",") }
+        out.push(encode_trace_event_summary_json(g.events[i]))
+        i += 1
+    }
+    out.push("]}")
+    out
+}
+
+fn grouped_turn_matches(g: GroupedTurn, q: str, event_filter: str, cutoff: u64) -> bool {
+    if (cutoff > 0 && g.max_end < cutoff) {
+        return false
+    }
+    let f = event_filter.trim()
+    if (!f.is_empty() && f != "all") {
+        let has_ev = false
+        let i: u64 = 0
+        while (i < g.events.len()) {
+            if (g.events[i].event == f) {
+                has_ev = true
+                break
+            }
+            i += 1
+        }
+        if (!has_ev) {
+            return false
+        }
+    }
+    if (q.is_empty()) {
+        return true
+    }
+    if (ascii_lower_str("${g.session} ${g.model} ${g.surface}").contains(q)) {
+        return true
+    }
+    let j: u64 = 0
+    while (j < g.events.len()) {
+        if (trace_event_matches_query(g.events[j], q)) {
+            return true
+        }
+        j += 1
+    }
+    false
+}
+
+pub fn format_trace_events_turns_json(
+    events: [TraceEvent],
+    query: str,
+    event_filter: str,
+    days: u64,
+    offset: u64,
+    now_ms: u64,
+) -> str {
+    let q = ascii_lower_str(query.trim())
+    let cutoff: u64 = if (days > 0) {
+        let span = days * 86400000
+        if (now_ms > span) { now_ms - span } else { 0 }
+    } else {
+        0
+    }
+    let all_turns = trace_turn_group_events(events)
+    let matched_idxs: Vec<u64> = []
+    let matched_events: Vec<TraceEvent> = []
+    let i: u64 = 0
+    while (i < all_turns.len()) {
+        if (grouped_turn_matches(all_turns[i], q, event_filter, cutoff)) {
+            matched_idxs.push(i)
+            let k: u64 = 0
+            while (k < all_turns[i].events.len()) {
+                matched_events.push(clone_trace_event(all_turns[i].events[k]))
+                k += 1
+            }
+        }
+        i += 1
+    }
+    let total = matched_idxs.len()
+    let start = if (offset < total) { offset } else { total }
+    let end = if (start + TRACES_MAX_TURNS_LIMIT < total) { start + TRACES_MAX_TURNS_LIMIT } else { total }
+    let turns_json = "["
+    let j = start
+    while (j < end) {
+        if (j > start) { turns_json.push(",") }
+        turns_json.push(encode_grouped_turn_json(all_turns[matched_idxs[j]]))
+        j += 1
+    }
+    turns_json.push("]")
+    let summary_fields = summarize_trace_events_fields_json(matched_events.view_of())
+    "{\"turns\":${turns_json},\"total\":${total},\"totalEvents\":${matched_events.len()},${summary_fields}}"
+}
+
+pub fn format_trace_event_detail_json(events: [TraceEvent], id: str) -> Option<str> {
+    let found_idx: Option<u64> = .None
+    let i: u64 = 0
+    while (i < events.len()) {
+        if (events[i].id == id) {
+            found_idx = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(idx) = found_idx else { return .None }
+    let target = events[idx]
+    let ev_json = encode_trace_event_json(target)
+    let related_json = "["
+    let rel_count: u64 = 0
+    if (!target.turn.is_empty()) {
+        let j: u64 = 0
+        while (j < events.len()) {
+            if (j != idx && events[j].turn == target.turn && events[j].session == target.session) {
+                if (rel_count > 0) { related_json.push(",") }
+                related_json.push("{\"id\":${std.json.encode(events[j].id)},\"event\":${encode_trace_event_summary_json(events[j])}}")
+                rel_count += 1
+            }
+            j += 1
+        }
+    }
+    related_json.push("]")
+    .Some("{\"event\":${ev_json},\"related\":${related_json}}")
+}
+
+pub fn format_trace_session_traces_json(events: [TraceEvent], session_id: str) -> str {
+    let session = session_id.trim()
+    if (session.is_empty()) {
+        return "{\"session\":\"\",\"totalEvents\":0,\"turnsCount\":0,\"requests\":0,\"toolCalls\":0,\"failures\":0,\"inputTokens\":0,\"outputTokens\":0,\"totalMs\":0,\"models\":[],\"turns\":[]}"
+    }
+    let matched: Vec<TraceEvent> = []
+    let requests: u64 = 0
+    let tool_calls: u64 = 0
+    let failures: u64 = 0
+    let input_tokens: u64 = 0
+    let output_tokens: u64 = 0
+    let i: u64 = 0
+    while (i < events.len()) {
+        let ev = events[i]
+        i += 1
+        if (ev.session == session) {
+            if (ev.event == "model.request") { requests += 1 }
+            if (ev.event == "tool.call") { tool_calls += 1 }
+            if (!ev.ok) { failures += 1 }
+            input_tokens += ev.input_tokens
+            output_tokens += ev.output_tokens
+            matched.push(clone_trace_event(ev))
+        }
+    }
+    let turns = trace_turn_group_events(matched.view_of())
+    let total_ms: u64 = 0
+    let turns_json = "["
+    let j: u64 = 0
+    while (j < turns.len()) {
+        if (j > 0) { turns_json.push(",") }
+        total_ms += turns[j].turn_ms
+        turns_json.push(encode_grouped_turn_json(turns[j]))
+        j += 1
+    }
+    turns_json.push("]")
+    let models_json = summarize_trace_events_models_json(matched.view_of())
+    "{\"session\":${std.json.encode(session)},\"totalEvents\":${matched.len()},\"turnsCount\":${turns.len()},\"requests\":${requests},\"toolCalls\":${tool_calls},\"failures\":${failures},\"inputTokens\":${input_tokens},\"outputTokens\":${output_tokens},\"totalMs\":${total_ms},\"models\":${models_json},\"turns\":${turns_json}}"
+}
+
+fn encode_model_output_events_json(reply_text: str, reasoning_text: str, tool_calls: [ToolCall], finish: str) -> str {
+    let out = "["
+    let count: u64 = 0
+    if (!reasoning_text.is_empty()) {
+        out.push("{\"type\":\"reasoning\",\"delta\":${std.json.encode(reasoning_text)}}")
+        count += 1
+    }
+    if (!reply_text.is_empty()) {
+        if (count > 0) { out.push(",") }
+        out.push("{\"type\":\"text\",\"delta\":${std.json.encode(reply_text)}}")
+        count += 1
+    }
+    let i: u64 = 0
+    while (i < tool_calls.len()) {
+        if (count > 0) { out.push(",") }
+        let tc = tool_calls[i]
+        let args_json = match (compact_json(tc.raw_args)) {
+            .Ok(c) => c
+            .Err(_) => std.json.encode(tc.raw_args)
+        }
+        out.push("{\"type\":\"tool-call\",\"id\":${std.json.encode(tc.id)},\"name\":${std.json.encode(tc.name)},\"args\":${args_json}}")
+        count += 1
+        i += 1
+    }
+    if (!finish.is_empty()) {
+        if (count > 0) { out.push(",") }
+        out.push("{\"type\":\"done\",\"finishReason\":${std.json.encode(finish)}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn emit_model_request_trace(
+    milo_home: str,
+    id: str,
+    session_id: str,
+    turn_id: str,
+    surface: str,
+    purpose: str,
+    provider: str,
+    model: str,
+    started_at_ms: u64,
+    ended_at_ms: u64,
+    has_ttft: bool,
+    ttft_ms: u64,
+    has_input_tokens: bool,
+    input_tokens: u64,
+    has_output_tokens: bool,
+    output_tokens: u64,
+    finish: str,
+    ok: bool,
+    error: str,
+    input_json: str,
+    reply_text: str,
+    reasoning_text: str,
+    tool_calls: [ToolCall],
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if (milo_home.trim().is_empty()) {
+        return
+    }
+    let ev = new_trace_event("model.request", id, started_at_ms, ended_at_ms, ok)
+    ev.purpose = purpose.clone()
+    ev.model = model.clone()
+    ev.provider = provider.clone()
+    ev.surface = surface.clone()
+    ev.session = session_id.clone()
+    ev.turn = turn_id.clone()
+    ev.has_ttft_ms = has_ttft
+    ev.ttft_ms = ttft_ms
+    ev.has_input_tokens = has_input_tokens
+    ev.input_tokens = input_tokens
+    ev.has_output_tokens = has_output_tokens
+    ev.output_tokens = output_tokens
+    ev.finish = finish.clone()
+    if (!ok && !error.is_empty()) {
+        ev.error = error.clone()
+    }
+    ev.input_json = input_json.clone()
+    ev.output_json = encode_model_output_events_json(reply_text, reasoning_text, tool_calls, finish)
+    record_trace_event_best_effort(milo_home, ev)
+}
+
+pub fn emit_tool_call_trace(
+    milo_home: str,
+    id: str,
+    session_id: str,
+    turn_id: str,
+    surface: str,
+    tool_name: str,
+    call_id: str,
+    raw_args: str,
+    result_content: str,
+    is_error: bool,
+    started_at_ms: u64,
+    ended_at_ms: u64,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if (milo_home.trim().is_empty()) {
+        return
+    }
+    let ok = !is_error
+    let ev = new_trace_event("tool.call", id, started_at_ms, ended_at_ms, ok)
+    ev.purpose = "chat"
+    ev.tool = tool_name.clone()
+    ev.call_id = call_id.clone()
+    ev.surface = surface.clone()
+    ev.session = session_id.clone()
+    ev.turn = turn_id.clone()
+    ev.input_json = raw_args.clone()
+    let trimmed = result_content.trim()
+    if (is_error) {
+        ev.error = result_content.clone()
+        ev.output_json = "{\"error\":${std.json.encode(result_content)}}"
+    } else if (!trimmed.is_empty() && (trimmed.starts_with("{") || trimmed.starts_with("["))) {
+        ev.output_json = trimmed.clone()
+    } else {
+        ev.output_json = "{\"result\":${std.json.encode(result_content)}}"
+    }
+    record_trace_event_best_effort(milo_home, ev)
+}
+
+pub fn emit_turn_trace(
+    milo_home: str,
+    turn_id: str,
+    session_id: str,
+    surface: str,
+    provider: str,
+    model: str,
+    started_at_ms: u64,
+    ended_at_ms: u64,
+    _input_tokens: u64,
+    _output_tokens: u64,
+    status: str,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if (milo_home.trim().is_empty()) {
+        return
+    }
+    let ok = status == "ok"
+    let ev = new_trace_event("turn", turn_id, started_at_ms, ended_at_ms, ok)
+    ev.purpose = "chat"
+    ev.turn = turn_id.clone()
+    ev.surface = surface.clone()
+    ev.session = session_id.clone()
+    ev.model = model.clone()
+    ev.provider = provider.clone()
+    if (!ok) {
+        ev.error = status.clone()
+    }
+    record_trace_event_best_effort(milo_home, ev)
+}
