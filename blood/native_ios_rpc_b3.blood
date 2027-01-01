@@ -708,7 +708,7 @@ pub fn format_ios_web_token_json(milo_home: str) -> str needs { std.sys.Env, std
     }
 }
 
-pub fn format_ios_computer_status_json() -> str needs { std.sys.Env, std.sys.Process } {
+pub fn format_ios_computer_status_json() -> str needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let res = exec_computer_status()
     let display = std.sys.Env.var("DISPLAY").unwrap_or("")
     let wayland = std.sys.Env.var("WAYLAND_DISPLAY").unwrap_or("")

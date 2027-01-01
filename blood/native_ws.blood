@@ -1890,7 +1890,7 @@ fn ws_run_agent_turn(
     mut shutdown_requested: bool,
     turn_prompt: str,
     input_images: Vec<EphemeralImage>,
-) -> (NativeSession, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> (NativeSession, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let session_id = session.id.clone()
     let primary_disconnected = false
     let live_config = config.clone()
@@ -2638,7 +2638,7 @@ fn ws_execute_prompt_turn(
     mut active_turns: WsActiveTurnRegistry,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> (bool, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> (bool, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let pool = move http_pool
     let reg = move mcp_reg
     let rid = match (request_id) {
@@ -2773,7 +2773,7 @@ fn ws_dispatch_client_text(
     mut active_turns: WsActiveTurnRegistry,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> (bool, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> (bool, NativeHttpPool, McpRegistry, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let pool = move http_pool
     let reg = move mcp_reg
     let sessions_changed = false
@@ -3026,7 +3026,7 @@ pub fn ws_service_all_clients(
     mut bridge_session: BrowserBridgeSession,
     sig_watcher: view std.sys.SignalWatcher,
     mut shutdown_requested: bool,
-) -> (NativeHttpPool, McpRegistry, Vec<WsClient>, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+) -> (NativeHttpPool, McpRegistry, Vec<WsClient>, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let pool = move http_pool
     let reg = move mcp_reg
     let did_work = false

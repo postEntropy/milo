@@ -1281,7 +1281,7 @@ pub fn format_ios_overview_json(
     state: ServerSettingsState,
     mem_store: MemoryStore,
     version: str,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let empty_tools: Vec<McpToolEntry> = []
     let empty_warns: Vec<str> = []
     format_ios_overview_json_with_mcp(
@@ -1335,7 +1335,7 @@ pub fn format_ios_overview_json_with_mcp(
     mcp_tools: [McpToolEntry],
     mcp_warnings: [str],
     version: str,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let parsed = match (load_parsed_config_or_empty(config.milo_home)) {
         .Ok(p) => p
         .Err(_) => empty_milo_parsed_config()

@@ -1,0 +1,117 @@
+namespace milo_blood
+
+test "resolves agent-runtime socket path from XDG_RUNTIME_DIR with tmp fallback" {
+    assert agent_runtime_socket_path_from_env("/run/user/1000") == "/run/user/1000/agent-runtime.sock"
+    assert agent_runtime_socket_path_from_env("/run/user/1000/") == "/run/user/1000/agent-runtime.sock"
+    assert agent_runtime_socket_path_from_env("") == "/tmp/agent-runtime.sock"
+    assert agent_runtime_socket_path_from_env("   ") == "/tmp/agent-runtime.sock"
+}
+
+test "encodes protocol v1 NDJSON requests with escaped strings" {
+    let status_req = encode_agent_runtime_request("req-1", "status")
+    assert status_req == "{\"version\":1,\"request_id\":\"req-1\",\"op\":\"status\"}\n"
+
+    let list_req = encode_agent_runtime_request("req\"2", "list_windows")
+    assert list_req == "{\"version\":1,\"request_id\":\"req\\\"2\",\"op\":\"list_windows\"}\n"
+}
+
+test "validates canonical decimal u64 window identity strings" {
+    assert parse_canonical_u64_id("0") is .Ok("0")
+    assert parse_canonical_u64_id("42") is .Ok("42")
+    assert parse_canonical_u64_id("18446744073709551615") is .Ok("18446744073709551615")
+    assert parse_canonical_u64_id("") is .Err(_)
+    assert parse_canonical_u64_id("01") is .Err(_)
+    assert parse_canonical_u64_id("12a") is .Err(_)
+    assert parse_canonical_u64_id("-1") is .Err(_)
+    assert parse_canonical_u64_id("18446744073709551616") is .Err(_)
+}
+
+test "decodes agent-runtime status response with both string and boolean ok tags" {
+    let raw_str_ok = "{\"version\":1,\"request_id\":\"milo-status\",\"ok\":\"true\",\"result\":{\"kind\":\"status\",\"status\":{\"compositor_instance_id\":\"inst-1\",\"hyprland_socket_available\":true,\"plugin_state\":\"loaded_discovery_only\",\"plugin_version\":\"0.1.0\",\"abi_match\":true,\"input_lanes\":0,\"session_locked\":false,\"event_stream_synced\":true,\"active_leases\":2,\"revocations_total\":5,\"window_count\":3}}}"
+    let .Ok(st) = parse_agent_runtime_status_response(raw_str_ok) else { assert false }
+    assert st.compositor_instance_id == "inst-1"
+    assert st.hyprland_socket_available
+    assert st.plugin_state == "loaded_discovery_only"
+    assert st.has_plugin_version
+    assert st.plugin_version == "0.1.0"
+    assert st.has_abi_match
+    assert st.abi_match
+    assert st.input_lanes == 0
+    assert !st.session_locked
+    assert st.event_stream_synced
+    assert st.active_leases == 2
+    assert st.revocations_total == 5
+    assert st.window_count == 3
+
+    let raw_bool_ok = "{\"version\":1,\"request_id\":\"milo-status\",\"ok\":true,\"result\":{\"kind\":\"status\",\"status\":{\"compositor_instance_id\":\"inst-2\",\"hyprland_socket_available\":false,\"plugin_state\":\"not_installed\",\"plugin_version\":null,\"abi_match\":null,\"input_lanes\":0,\"session_locked\":false,\"event_stream_synced\":false,\"active_leases\":0,\"revocations_total\":0,\"window_count\":0}}}"
+    let .Ok(st2) = parse_agent_runtime_status_response(raw_bool_ok) else { assert false }
+    assert st2.compositor_instance_id == "inst-2"
+    assert !st2.has_plugin_version
+    assert !st2.has_abi_match
+}
+
+test "decodes agent-runtime windows response preserving u64 decimal string IDs above 2^53" {
+    let raw = "{\"version\":1,\"request_id\":\"milo-list-windows\",\"ok\":\"true\",\"result\":{\"kind\":\"windows\",\"windows\":[{\"identity\":{\"compositor_instance_id\":\"inst-abc\",\"window_id\":\"18446744073709551614\",\"surface_id\":\"9007199254740993\",\"mapping_generation\":\"7\"},\"pid\":4321,\"class\":\"foot\",\"title\":\"Terminal\",\"workspace_name\":\"1\",\"workspace_id\":1,\"mapped\":true,\"visible\":true,\"hidden\":false,\"xwayland\":false,\"at\":[12,34],\"size\":[1200,800],\"focus_history_id\":0}]}}"
+    let .Ok(ws) = parse_agent_runtime_windows_response(raw) else { assert false }
+    assert ws.len() == 1
+    let w = ws[0]
+    assert w.identity.compositor_instance_id == "inst-abc"
+    assert w.identity.window_id == "18446744073709551614"
+    assert w.identity.surface_id == "9007199254740993"
+    assert w.identity.mapping_generation == "7"
+    assert w.pid == 4321
+    assert w.class_name == "foot"
+    assert w.title == "Terminal"
+    assert w.x == 12
+    assert w.y == 34
+    assert w.width == 1200
+    assert w.height == 800
+
+    let cw = agent_runtime_window_to_computer_window(w)
+    assert cw.window_id == "18446744073709551614"
+    assert cw.app_name == "foot"
+    assert cw.on_screen
+}
+
+test "rejects protocol mismatch, refusal responses, and non-canonical u64 ids" {
+    let bad_ver = "{\"version\":2,\"request_id\":\"r\",\"ok\":\"true\",\"result\":{\"kind\":\"status\",\"status\":{}}}"
+    assert parse_agent_runtime_status_response(bad_ver) is .Err(.Protocol(_))
+
+    let refused = "{\"version\":1,\"request_id\":\"r\",\"ok\":\"false\",\"code\":\"backend_unavailable\",\"message\":\"hyprland socket missing\",\"evidence\":null}"
+    match (parse_agent_runtime_status_response(refused)) {
+        .Err(.Refused(code, msg)) => {
+            assert code == "backend_unavailable"
+            assert msg == "hyprland socket missing"
+        }
+        _ => { assert false }
+    }
+
+    let bad_id = "{\"version\":1,\"request_id\":\"r\",\"ok\":\"true\",\"result\":{\"kind\":\"windows\",\"windows\":[{\"identity\":{\"compositor_instance_id\":\"i\",\"window_id\":\"007\",\"surface_id\":\"1\",\"mapping_generation\":\"1\"},\"pid\":1,\"class\":\"app\",\"title\":\"t\",\"workspace_name\":\"1\",\"workspace_id\":1,\"mapped\":true,\"visible\":true,\"hidden\":false,\"xwayland\":false,\"at\":[0,0],\"size\":[10,10],\"focus_history_id\":0}]}}"
+    assert parse_agent_runtime_windows_response(bad_id) is .Err(.Protocol(_))
+}
+
+test "returns unavailable error cleanly when agent-runtime socket is absent" {
+    let missing = "/tmp/milo-nonexistent-agent-runtime-test-999999.sock"
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
+        match (query_runtime_status_at(missing)) {
+            .Err(.Unavailable(msg)) => {
+                assert msg.contains(missing)
+            }
+            _ => { assert false }
+        }
+        match (query_runtime_windows_at(missing)) {
+            .Err(.Unavailable(msg)) => {
+                assert msg.contains(missing)
+            }
+            _ => { assert false }
+        }
+    }
+}
+
+test "exec_computer_status includes explicit fallback notice when agent-runtime socket is absent" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Unix.Live, std.sys.Net.Live, std.os.Libc } {
+        let res = exec_computer_status()
+        assert !res.is_error
+        assert res.content.contains("Agent Runtime:")
+    }
+}

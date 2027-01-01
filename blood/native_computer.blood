@@ -904,14 +904,24 @@ pub fn load_computer_state(milo_home: str, session_id: str) -> Option<ComputerBo
 
 // --- System probes & desktop discovery ---
 
-priv fn query_live_windows() -> Result<Vec<ComputerWindow>, str> needs { std.sys.Env, std.sys.Process } {
+priv fn query_live_windows() -> Result<Vec<ComputerWindow>, str> needs { std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let rt_notice = match (query_runtime_windows()) {
+        .Ok(rt_windows) => {
+            let mapped: Vec<ComputerWindow> = []
+            for w in rt_windows {
+                mapped.push(agent_runtime_window_to_computer_window(w))
+            }
+            return .Ok(mapped)
+        }
+        .Err(err) => "agent-runtime unavailable: ${format_agent_runtime_error(err)}"
+    }
     if (!has_command_in_path("hyprctl")) {
         let wayland = std.sys.Env.var("WAYLAND_DISPLAY").unwrap_or("")
         let display = std.sys.Env.var("DISPLAY").unwrap_or("")
         if (wayland.is_empty() && display.is_empty()) {
-            return .Err("No active desktop display found (WAYLAND_DISPLAY and DISPLAY are both unset).")
+            return .Err("No active desktop display found (WAYLAND_DISPLAY and DISPLAY are both unset; ${rt_notice}).")
         }
-        return .Err("Window listing requires hyprctl on Hyprland (not found in PATH).")
+        return .Err("Window listing requires hyprctl on Hyprland (not found in PATH; ${rt_notice}).")
     }
     let cmd = std.sys.command("hyprctl")
     cmd.args = ["clients", "-j"]
@@ -921,10 +931,10 @@ priv fn query_live_windows() -> Result<Vec<ComputerWindow>, str> needs { std.sys
     let out = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => {
             let err_t = std.text.from_utf8_lossy(output.stderr).trim()
-            return .Err("hyprctl clients -j failed: ${if (err_t.is_empty()) { "command exited nonzero" } else { err_t }}.")
+            return .Err("hyprctl clients -j failed: ${if (err_t.is_empty()) { "command exited nonzero" } else { err_t }} (${rt_notice}).")
         }
         err => {
-            return .Err("Failed to run hyprctl: ${format_fs_error(err)}.")
+            return .Err("Failed to run hyprctl: ${format_fs_error(err)} (${rt_notice}).")
         }
     }
     parse_hyprctl_clients_json(std.text.from_utf8_lossy(out.stdout))
@@ -1631,7 +1641,7 @@ priv fn capture_and_format_window(
 
 // --- Tool executors ---
 
-pub fn exec_computer_list(raw_args: str) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub fn exec_computer_list(raw_args: str) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     match (check_tool_object_args(args_text)) {
         .Ok(_) => {}
@@ -1680,7 +1690,7 @@ pub fn exec_computer_list(raw_args: str) -> ToolExecutionResult needs { std.sys.
     ToolExecutionResult { content: out, is_error: false }
 }
 
-pub fn exec_computer_open(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub fn exec_computer_open(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
     if (!is_valid_session_id(session_id)) { return ToolExecutionResult { content: "A valid Session is required for Computer Use.", is_error: true } }
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     match (check_tool_object_args(args_text)) {
@@ -1753,7 +1763,7 @@ pub fn exec_computer_open(milo_home: str, session_id: str, raw_args: str, now_ms
     }
 }
 
-pub fn exec_computer_snapshot(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub fn exec_computer_snapshot(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
     if (!is_valid_session_id(session_id)) { return ToolExecutionResult { content: "A valid Session is required for Computer Use.", is_error: true } }
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     match (check_tool_object_args(args_text)) {
@@ -2158,7 +2168,7 @@ priv fn run_single_computer_action(
     .Err("Unknown computer_act action \"${action}\". Valid actions: click, type, press, scroll, menu.")
 }
 
-pub fn exec_computer_act(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub fn exec_computer_act(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
     if (!is_valid_session_id(session_id)) { return ToolExecutionResult { content: "A valid Session is required for Computer Use.", is_error: true } }
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     match (check_tool_object_args(args_text)) {
@@ -2264,7 +2274,7 @@ pub fn exec_computer_act(milo_home: str, session_id: str, raw_args: str, now_ms:
     }
 }
 
-pub fn exec_computer_run(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+pub fn exec_computer_run(milo_home: str, session_id: str, raw_args: str, now_ms: u64) -> ToolExecutionResult needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc } {
     if (!is_valid_session_id(session_id)) { return ToolExecutionResult { content: "A valid Session is required for Computer Use.", is_error: true } }
     let args_text = if (raw_args.trim().is_empty()) { "{}" } else { raw_args.trim() }
     let validated = match (validate_computer_run_args(args_text)) {

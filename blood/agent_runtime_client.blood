@@ -1,0 +1,431 @@
+namespace milo_blood
+
+/// Read-only NDJSON client for the local `agent-runtime` OS daemon (protocol v1).
+///
+/// Transport uses Blood's native `std.sys.Unix` + `std.sys.Net` + `std.os.term_poll`
+/// with zero C shims and a short read timeout so Milo stays responsive and falls
+/// back cleanly to stock `hyprctl` when the daemon is not running.
+pub const AGENT_RUNTIME_PROTOCOL_VERSION: u64 = 1
+pub const AGENT_RUNTIME_READ_TIMEOUT_MS: i32 = 100
+pub const AGENT_RUNTIME_MAX_RESPONSE_BYTES: u64 = 1048576
+pub const AGENT_RUNTIME_FALLBACK_SOCKET: str = "/tmp/agent-runtime.sock"
+
+pub struct AgentRuntimeWindowIdentity {
+    compositor_instance_id: str
+    /// Canonical decimal string `u64` to preserve full 64-bit precision.
+    window_id: str
+    /// Canonical decimal string `u64` to preserve full 64-bit precision.
+    surface_id: str
+    /// Canonical decimal string `u64` to preserve full 64-bit precision.
+    mapping_generation: str
+}
+
+pub struct AgentRuntimeWindow {
+    identity: AgentRuntimeWindowIdentity
+    pid: i64
+    class_name: str
+    title: str
+    workspace_name: str
+    workspace_id: i64
+    mapped: bool
+    visible: bool
+    hidden: bool
+    xwayland: bool
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+    focus_history_id: i64
+}
+
+pub struct AgentRuntimeStatus {
+    compositor_instance_id: str
+    hyprland_socket_available: bool
+    plugin_state: str
+    plugin_version: str
+    has_plugin_version: bool
+    abi_match: bool
+    has_abi_match: bool
+    input_lanes: i64
+    session_locked: bool
+    event_stream_synced: bool
+    active_leases: i64
+    revocations_total: u64
+    window_count: i64
+}
+
+pub enum AgentRuntimeError {
+    Unavailable(str)
+    Protocol(str)
+    Refused(str, str)
+}
+
+pub fn format_agent_runtime_error(err: AgentRuntimeError) -> str {
+    match (err) {
+        .Unavailable(msg) => msg.clone()
+        .Protocol(msg) => "protocol error: ${msg}"
+        .Refused(code, msg) => "${code}: ${msg}"
+    }
+}
+
+pub fn agent_runtime_socket_path_from_env(xdg_runtime_dir: str) -> str {
+    let dir = xdg_runtime_dir.trim()
+    if (dir.is_empty()) {
+        return AGENT_RUNTIME_FALLBACK_SOCKET
+    }
+    if (dir.ends_with("/")) {
+        "${dir}agent-runtime.sock"
+    } else {
+        "${dir}/agent-runtime.sock"
+    }
+}
+
+pub fn resolve_agent_runtime_socket_path() -> str needs { std.sys.Env } {
+    agent_runtime_socket_path_from_env(std.sys.Env.var("XDG_RUNTIME_DIR").unwrap_or(""))
+}
+
+/// Encodes a single NDJSON protocol v1 request line (terminated by `\n`).
+pub fn encode_agent_runtime_request(request_id: str, op: str) -> str {
+    "{\"version\":${AGENT_RUNTIME_PROTOCOL_VERSION},\"request_id\":${std.json.encode(request_id)},\"op\":${std.json.encode(op)}}\n"
+}
+
+/// Validates and returns a canonical decimal `u64` identifier string.
+/// Rejects empty strings, leading zeros on multi-digit values, non-digits, and overflow past `u64::MAX`.
+pub fn parse_canonical_u64_id(raw: str) -> Result<str, str> {
+    if (raw.is_empty() || raw.len() > 20) {
+        return .Err("invalid canonical decimal u64 id \"${raw}\"")
+    }
+    if (raw.len() > 1 && raw.byte(0) == '0') {
+        return .Err("leading zero in canonical decimal u64 id \"${raw}\"")
+    }
+    let i: u64 = 0
+    while (i < raw.len()) {
+        let b = raw.byte(i)
+        if (b < '0' || b > '9') {
+            return .Err("non-digit in canonical decimal u64 id \"${raw}\"")
+        }
+        i += 1
+    }
+    if (raw.len() == 20 && raw > "18446744073709551615") {
+        return .Err("u64 overflow in id \"${raw}\"")
+    }
+    .Ok(raw.clone())
+}
+
+priv fn art_parse_u64_id_field(cur: std.json.Cursor, key: str) -> Result<str, AgentRuntimeError> {
+    let field_cur = cur.field(key) catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("missing identity field \"${key}\"")) }
+    }
+    let kind = field_cur.kind() catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("invalid identity field \"${key}\"")) }
+    }
+    match (kind) {
+        .Str => {
+            let s = field_cur.as_str() catch {
+                std.json.Bad { .. } => { return .Err(.Protocol("invalid string for \"${key}\"")) }
+            }
+            match (parse_canonical_u64_id(s)) {
+                .Ok(valid) => .Ok(valid)
+                .Err(msg) => .Err(.Protocol(msg))
+            }
+        }
+        .Number => {
+            let n = field_cur.as_u64() catch {
+                std.json.Bad { .. } => { return .Err(.Protocol("invalid u64 number for \"${key}\"")) }
+            }
+            .Ok("${n}")
+        }
+        _ => .Err(.Protocol("identity field \"${key}\" must be a decimal string or unsigned integer"))
+    }
+}
+
+priv fn art_parse_i64_pair(cur: std.json.Cursor, key: str) -> (i64, i64) {
+    let arr = cur.field(key) catch {
+        std.json.Bad { .. } => { return (0, 0) }
+    }
+    let ak = arr.kind() catch {
+        std.json.Bad { .. } => { return (0, 0) }
+    }
+    if (!(ak is .Array)) {
+        return (0, 0)
+    }
+    let first = match (arr.next_elem() catch { std.json.Bad { .. } => .None }) {
+        .Some(c) => (c.as_i64() catch { std.json.Bad { .. } => 0 })
+        .None => 0
+    }
+    let second = match (arr.next_elem() catch { std.json.Bad { .. } => .None }) {
+        .Some(c) => (c.as_i64() catch { std.json.Bad { .. } => 0 })
+        .None => 0
+    }
+    (first, second)
+}
+
+priv fn art_parse_envelope_result(compacted: str) -> Result<std.json.Cursor, AgentRuntimeError> from { compacted } {
+    let cur = std.json.Cursor.new(compacted)
+    let root_kind = cur.kind() catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("malformed JSON envelope")) }
+    }
+    if (!(root_kind is .Object)) {
+        return .Err(.Protocol("expected JSON object envelope"))
+    }
+    let version = (cur.opt_u64("version") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+    if (version != AGENT_RUNTIME_PROTOCOL_VERSION) {
+        return .Err(.Protocol("unsupported protocol version ${version} (expected ${AGENT_RUNTIME_PROTOCOL_VERSION})"))
+    }
+    let ok_cur = cur.field("ok") catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("missing \"ok\" field in response")) }
+    }
+    let ok_kind = ok_cur.kind() catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("invalid \"ok\" field in response")) }
+    }
+    let is_ok = match (ok_kind) {
+        .Bool => (ok_cur.as_bool() catch { std.json.Bad { .. } => false })
+        .Str => {
+            let s = ok_cur.as_str() catch { std.json.Bad { .. } => "" }
+            if (s == "true") {
+                true
+            } else if (s == "false") {
+                false
+            } else {
+                return .Err(.Protocol("invalid \"ok\" tag \"${s}\""))
+            }
+        }
+        _ => { return .Err(.Protocol("expected boolean or string \"ok\" tag")) }
+    }
+    if (!is_ok) {
+        let code = (cur.opt_str("code") catch { std.json.Bad { .. } => .None }).unwrap_or("unknown_error")
+        let msg = (cur.opt_str("message") catch { std.json.Bad { .. } => .None }).unwrap_or("request refused")
+        return .Err(.Refused(code, msg))
+    }
+    let result_cur = cur.field("result") catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("missing \"result\" field in ok response")) }
+    }
+    .Ok(result_cur)
+}
+
+pub fn parse_agent_runtime_status_response(line: str) -> Result<AgentRuntimeStatus, AgentRuntimeError> {
+    let trimmed = line.trim()
+    if (trimmed.is_empty()) {
+        return .Err(.Protocol("empty response from agent-runtime"))
+    }
+    let compacted = match (compact_json(trimmed)) {
+        .Ok(s) => s
+        .Err(msg) => { return .Err(.Protocol("invalid JSON: ${msg}")) }
+    }
+    let result_cur = art_parse_envelope_result(compacted)?
+    let kind_s = (result_cur.opt_str("kind") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+    if (kind_s != "status") {
+        return .Err(.Protocol("expected result kind \"status\", got \"${kind_s}\""))
+    }
+    let st = result_cur.field("status") catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("missing \"status\" payload")) }
+    }
+    let inst = (st.opt_str("compositor_instance_id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+    let sock_ok = (st.opt_bool("hyprland_socket_available") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+    let pstate = (st.opt_str("plugin_state") catch { std.json.Bad { .. } => .None }).unwrap_or("unverified")
+    let pver_opt = st.opt_str("plugin_version") catch { std.json.Bad { .. } => .None }
+    let has_pver = pver_opt.is_some()
+    let pver = pver_opt.unwrap_or("")
+    let abi_opt = st.opt_bool("abi_match") catch { std.json.Bad { .. } => .None }
+    let has_abi = abi_opt.is_some()
+    let abi = abi_opt.unwrap_or(false)
+    let lanes = (st.opt_i64("input_lanes") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+    let locked = (st.opt_bool("session_locked") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+    let synced = (st.opt_bool("event_stream_synced") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+    let leases = (st.opt_i64("active_leases") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+    let revocations = (st.opt_u64("revocations_total") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+    let win_count = (st.opt_i64("window_count") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+    .Ok(AgentRuntimeStatus {
+        compositor_instance_id: inst,
+        hyprland_socket_available: sock_ok,
+        plugin_state: pstate,
+        plugin_version: pver,
+        has_plugin_version: has_pver,
+        abi_match: abi,
+        has_abi_match: has_abi,
+        input_lanes: lanes,
+        session_locked: locked,
+        event_stream_synced: synced,
+        active_leases: leases,
+        revocations_total: revocations,
+        window_count: win_count,
+    })
+}
+
+pub fn parse_agent_runtime_windows_response(line: str) -> Result<Vec<AgentRuntimeWindow>, AgentRuntimeError> {
+    let trimmed = line.trim()
+    if (trimmed.is_empty()) {
+        return .Err(.Protocol("empty response from agent-runtime"))
+    }
+    let compacted = match (compact_json(trimmed)) {
+        .Ok(s) => s
+        .Err(msg) => { return .Err(.Protocol("invalid JSON: ${msg}")) }
+    }
+    let result_cur = art_parse_envelope_result(compacted)?
+    let kind_s = (result_cur.opt_str("kind") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+    if (kind_s != "windows") {
+        return .Err(.Protocol("expected result kind \"windows\", got \"${kind_s}\""))
+    }
+    let arr = result_cur.field("windows") catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("missing \"windows\" array")) }
+    }
+    let ak = arr.kind() catch {
+        std.json.Bad { .. } => { return .Err(.Protocol("invalid \"windows\" field")) }
+    }
+    if (!(ak is .Array)) {
+        return .Err(.Protocol("\"windows\" field must be a JSON array"))
+    }
+    let out: Vec<AgentRuntimeWindow> = []
+    loop {
+        let el_opt = arr.next_elem() catch {
+            std.json.Bad { .. } => { return .Err(.Protocol("failed to iterate \"windows\" array")) }
+        }
+        let item = match (el_opt) {
+            .Some(el) => el
+            .None => { break }
+        }
+        let ik = item.kind() catch {
+            std.json.Bad { .. } => { continue }
+        }
+        if (!(ik is .Object)) {
+            continue
+        }
+        let id_cur = item.field("identity") catch {
+            std.json.Bad { .. } => { return .Err(.Protocol("window entry missing \"identity\"")) }
+        }
+        let inst = (id_cur.opt_str("compositor_instance_id") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+        let win_id = art_parse_u64_id_field(id_cur, "window_id")?
+        let surf_id = art_parse_u64_id_field(id_cur, "surface_id")?
+        let gen_id = art_parse_u64_id_field(id_cur, "mapping_generation")?
+        let pid = (item.opt_i64("pid") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let cls = (item.opt_str("class") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+        let title = (item.opt_str("title") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+        let ws_name = (item.opt_str("workspace_name") catch { std.json.Bad { .. } => .None }).unwrap_or("")
+        let ws_id = (item.opt_i64("workspace_id") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        let mapped = (item.opt_bool("mapped") catch { std.json.Bad { .. } => .None }).unwrap_or(true)
+        let visible = (item.opt_bool("visible") catch { std.json.Bad { .. } => .None }).unwrap_or(mapped)
+        let hidden = (item.opt_bool("hidden") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+        let xwayland = (item.opt_bool("xwayland") catch { std.json.Bad { .. } => .None }).unwrap_or(false)
+        let (ax, ay) = art_parse_i64_pair(item, "at")
+        let (sw, sh) = art_parse_i64_pair(item, "size")
+        let focus_hist = (item.opt_i64("focus_history_id") catch { std.json.Bad { .. } => .None }).unwrap_or(0)
+        out.push(AgentRuntimeWindow {
+            identity: AgentRuntimeWindowIdentity {
+                compositor_instance_id: inst,
+                window_id: win_id,
+                surface_id: surf_id,
+                mapping_generation: gen_id,
+            },
+            pid,
+            class_name: cls,
+            title,
+            workspace_name: ws_name,
+            workspace_id: ws_id,
+            mapped,
+            visible,
+            hidden,
+            xwayland,
+            x: ax,
+            y: ay,
+            width: sw,
+            height: sh,
+            focus_history_id: focus_hist,
+        })
+    }
+    .Ok(out)
+}
+
+pub fn agent_runtime_window_to_computer_window(w: AgentRuntimeWindow) -> ComputerWindow {
+    ComputerWindow {
+        window_id: w.identity.window_id.clone(),
+        pid: w.pid,
+        app_name: if (w.class_name.is_empty()) { "unknown" } else { w.class_name.clone() },
+        title: w.title.clone(),
+        x: w.x,
+        y: w.y,
+        width: if (w.width < 1) { 1 } else { w.width },
+        height: if (w.height < 1) { 1 } else { w.height },
+        on_screen: w.mapped && !w.hidden,
+    }
+}
+
+pub fn send_agent_runtime_request(
+    socket_path: str,
+    request_id: str,
+    op: str,
+    timeout_ms: i32,
+) -> Result<str, AgentRuntimeError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let conn = std.sys.Unix.connect(socket_path) catch {
+        err => {
+            return .Err(.Unavailable("${format_fs_error(err)} (${socket_path})"))
+        }
+    }
+    let req = encode_agent_runtime_request(request_id, op)
+    let req_bytes = std.bytes.of_str(req)
+    std.sys.Net.send(conn, req_bytes.view_of()) catch {
+        err => {
+            std.sys.Net.close_quiet(move conn)
+            return .Err(.Unavailable("send failed: ${format_fs_error(err)}"))
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let ready = std.os.term_poll(conn.borrow().raw_fd(), std.os.POLLIN | std.os.POLLHUP | std.os.POLLERR, timeout_ms)
+        if (ready < 0) {
+            std.sys.Net.close_quiet(move conn)
+            return .Err(.Unavailable("poll failed (errno ${0 - ready})"))
+        }
+        if (ready == 0) {
+            std.sys.Net.close_quiet(move conn)
+            return .Err(.Unavailable("timed out after ${timeout_ms}ms"))
+        }
+        let room = if (buf.len() >= AGENT_RUNTIME_MAX_RESPONSE_BYTES) {
+            std.sys.Net.close_quiet(move conn)
+            return .Err(.Protocol("response exceeded ${AGENT_RUNTIME_MAX_RESPONSE_BYTES} bytes"))
+        } else {
+            let rem = AGENT_RUNTIME_MAX_RESPONSE_BYTES - buf.len()
+            if (rem > 8192) { 8192 } else { rem }
+        }
+        let n = std.sys.Net.recv_upto(conn, mut buf, room) catch {
+            err => {
+                std.sys.Net.close_quiet(move conn)
+                return .Err(.Unavailable("read failed: ${format_fs_error(err)}"))
+            }
+        }
+        if (n == 0) {
+            break
+        }
+        let s = std.text.from_utf8_lossy(buf.view_of())
+        if (s.contains("\n")) {
+            std.sys.Net.close_quiet(move conn)
+            let nl = s.find("\n") catch {
+                std.NotFound { .. } => { return .Ok(s.trim().clone()) }
+            }
+            return .Ok(s[0..nl].trim().clone())
+        }
+    }
+    std.sys.Net.close_quiet(move conn)
+    let partial = std.text.from_utf8_lossy(buf.view_of()).trim()
+    if (partial.is_empty()) {
+        return .Err(.Unavailable("daemon closed connection without responding"))
+    }
+    .Ok(partial.clone())
+}
+
+pub fn query_runtime_status_at(socket_path: str) -> Result<AgentRuntimeStatus, AgentRuntimeError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let line = send_agent_runtime_request(socket_path, "milo-status", "status", AGENT_RUNTIME_READ_TIMEOUT_MS)?
+    parse_agent_runtime_status_response(line)
+}
+
+pub fn query_runtime_status() -> Result<AgentRuntimeStatus, AgentRuntimeError> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    query_runtime_status_at(resolve_agent_runtime_socket_path())
+}
+
+pub fn query_runtime_windows_at(socket_path: str) -> Result<Vec<AgentRuntimeWindow>, AgentRuntimeError> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let line = send_agent_runtime_request(socket_path, "milo-list-windows", "list_windows", AGENT_RUNTIME_READ_TIMEOUT_MS)?
+    parse_agent_runtime_windows_response(line)
+}
+
+pub fn query_runtime_windows() -> Result<Vec<AgentRuntimeWindow>, AgentRuntimeError> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    query_runtime_windows_at(resolve_agent_runtime_socket_path())
+}
