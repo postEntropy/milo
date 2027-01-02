@@ -1528,11 +1528,14 @@ pub fn ws_parse_client_frame(raw_text: str) -> Result<WsClientFrame, str> {
     .Ok(.Unknown { frame_type: ftype })
 }
 
-fn ws_resolve_or_create_session(sessions_dir: str, requested_id: Option<str>) -> Result<NativeSession, str> needs { std.sys.Fs, std.sys.Clock } {
+pub fn ws_resolve_or_create_session(sessions_dir: str, requested_id: Option<str>) -> Result<NativeSession, str> needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_now_ms()
     match (requested_id) {
         .Some(rid) => {
             let trimmed = rid.trim()
+            if (trimmed == "new") {
+                return session_create(sessions_dir, .None, now_ms)
+            }
             if (!trimmed.is_empty()) {
                 if (ios_resolve_bound_session_id(sessions_dir, trimmed) is .Some(bound_id)) {
                     match (session_load(sessions_dir, bound_id)) {
@@ -2016,6 +2019,10 @@ fn ws_persist_partial_reply(
     }
 }
 
+pub fn ws_text_needs_separator(turn_emitted_text: bool, reply_buf_empty: bool, delta: str) -> bool {
+    turn_emitted_text && reply_buf_empty && !delta.is_empty() && !delta.starts_with("\n")
+}
+
 fn ws_run_round_curl(
     live_config: NativeConfig,
     body: str,
@@ -2036,6 +2043,7 @@ fn ws_run_round_curl(
     mut req_out_tokens: u64,
     mut turn_in_tokens: u64,
     mut turn_out_tokens: u64,
+    turn_emitted_text: bool,
 ) -> (RoundOutcome, str) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Signals, std.os.Libc } {
     let child = match (spawn_curl(live_config, body)) {
         .Ok(c) => c
@@ -2124,7 +2132,12 @@ fn ws_run_round_curl(
                                 let now_t = wall_now_ms()
                                 req_first_token_ms = if (now_t >= req_started_ms) { now_t - req_started_ms } else { 0 }
                             }
-                            wrote_any_text = true
+                            if (ws_text_needs_separator(turn_emitted_text, reply_buf.is_empty(), delta)) {
+                                ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: "\n" })), mut active_turns, session_id)
+                            }
+                            if (!delta.is_empty()) {
+                                wrote_any_text = true
+                            }
                             reply_buf.push(delta)
                             ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
                             ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })), mut active_turns, session_id)
@@ -2193,7 +2206,12 @@ fn ws_run_round_curl(
                         let now_t = wall_now_ms()
                         req_first_token_ms = if (now_t >= req_started_ms) { now_t - req_started_ms } else { 0 }
                     }
-                    wrote_any_text = true
+                    if (ws_text_needs_separator(turn_emitted_text, reply_buf.is_empty(), delta)) {
+                        ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: "\n" })), mut active_turns, session_id)
+                    }
+                    if (!delta.is_empty()) {
+                        wrote_any_text = true
+                    }
                     reply_buf.push(delta)
                     ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
                     ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })), mut active_turns, session_id)
@@ -2275,6 +2293,7 @@ fn ws_run_agent_turn(
     let turn_out_tokens: u64 = 0
     let ws_round_seq: u64 = 0
     let ws_tool_seq: u64 = 0
+    let turn_emitted_text = false
 
     loop {
         let pre_stop = ws_active_turns_is_stopped(active_turns, session_id)
@@ -2404,7 +2423,12 @@ fn ws_run_agent_turn(
                                                         let now_t = wall_now_ms()
                                                         req_first_token_ms = if (now_t >= req_started_ms) { now_t - req_started_ms } else { 0 }
                                                     }
-                                                    wrote_any_text = true
+                                                    if (ws_text_needs_separator(turn_emitted_text, reply_buf.is_empty(), delta)) {
+                                                        ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: "\n" })), mut active_turns, session_id)
+                                                    }
+                                                    if (!delta.is_empty()) {
+                                                        wrote_any_text = true
+                                                    }
                                                     reply_buf.push(delta)
                                                     ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
                                                     ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })), mut active_turns, session_id)
@@ -2456,7 +2480,12 @@ fn ws_run_agent_turn(
                                                     let now_t = wall_now_ms()
                                                     req_first_token_ms = if (now_t >= req_started_ms) { now_t - req_started_ms } else { 0 }
                                                 }
-                                                wrote_any_text = true
+                                                if (ws_text_needs_separator(turn_emitted_text, reply_buf.is_empty(), delta)) {
+                                                    ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: "\n" })), mut active_turns, session_id)
+                                                }
+                                                if (!delta.is_empty()) {
+                                                    wrote_any_text = true
+                                                }
                                                 reply_buf.push(delta)
                                                 ws_active_turns_update_buffers(mut active_turns, session_id, reply_buf, reasoning_buf)
                                                 ws_turn_broadcast_frame(fd, mut primary_disconnected, siblings.view_of(), ws_event_frame_json(turn_id, ws_agent_event_json(.TextDelta { delta: delta.clone() })), mut active_turns, session_id)
@@ -2521,10 +2550,14 @@ fn ws_run_agent_turn(
                     mut req_out_tokens,
                     mut turn_in_tokens,
                     mut turn_out_tokens,
+                    turn_emitted_text,
                 )
             }
         }
 
+        if (round.wrote_text) {
+            turn_emitted_text = true
+        }
         let req_ended_ms = wall_now_ms()
         let req_ok = !(round.status is .Failed) && !(round.status is .Cancelled)
         emit_model_request_trace(
@@ -2846,6 +2879,7 @@ pub struct WsClient {
     queued_prompts: Vec<WsQueuedPrompt>
     model_override: Option<str>
     effort_override: Option<str>
+    ready_sent: bool
 }
 
 pub fn ws_client_new(raw_fd: i32) -> WsClient {
@@ -2860,7 +2894,12 @@ pub fn ws_client_new(raw_fd: i32) -> WsClient {
         queued_prompts: [],
         model_override: .None,
         effort_override: .None,
+        ready_sent: false,
     }
+}
+
+pub fn ws_client_can_receive_broadcast(client: WsClient) -> bool {
+    client.raw_fd >= 0 && client.ready_sent
 }
 
 pub fn ws_effective_config(config: NativeConfig, client: WsClient) -> NativeConfig {
@@ -3262,6 +3301,7 @@ fn ws_dispatch_client_text(
                     if (!sent) {
                         return (false, pool, reg, false)
                     }
+                    client.ready_sent = true
                 }
                 .Err(msg) => {
                     let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
@@ -3291,6 +3331,7 @@ fn ws_dispatch_client_text(
                     if (!sent) {
                         return (false, pool, reg, sessions_changed)
                     }
+                    client.ready_sent = true
                 }
                 .Err(msg) => {
                     let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
@@ -3307,6 +3348,7 @@ fn ws_dispatch_client_text(
                     if (!sent) {
                         return (false, pool, reg, false)
                     }
+                    client.ready_sent = true
                 }
                 .Err(msg) => {
                     let _ = ws_raw_send_text(client.raw_fd, ws_error_frame_json(msg))
@@ -3334,6 +3376,7 @@ fn ws_dispatch_client_text(
                         if (!sent) {
                             return (false, pool, reg, sessions_changed)
                         }
+                        client.ready_sent = true
                         if (!ws_raw_send_text(client.raw_fd, ws_command_result_json("Started a new session.", .Some(sid)))) {
                             return (false, pool, reg, sessions_changed)
                         }
@@ -3613,7 +3656,7 @@ pub fn ws_service_all_clients(
                         if (!active_sid.is_empty()) {
                             let sj: u64 = 0
                             while (sj < ws_clients.len()) {
-                                if (sj != i && ws_clients[sj].raw_fd >= 0) {
+                                if (sj != i && ws_client_can_receive_broadcast(ws_clients[sj])) {
                                     let match_sid = match (ws_clients[sj].active_session) {
                                         .Some(s) => s.id == active_sid
                                         .None => false
@@ -3652,7 +3695,7 @@ pub fn ws_service_all_clients(
                             let changed_frame = ws_sessions_changed_json()
                             let bj: u64 = 0
                             while (bj < ws_clients.len()) {
-                                if (bj != i && ws_clients[bj].raw_fd >= 0) {
+                                if (bj != i && ws_client_can_receive_broadcast(ws_clients[bj])) {
                                     let _ = ws_raw_send_text(ws_clients[bj].raw_fd, changed_frame)
                                 }
                                 bj += 1
