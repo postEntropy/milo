@@ -758,3 +758,42 @@ test "busy turn drain queues send frames with state updates and still catches st
     assert acks2[0].contains("\"ok\":false")
     assert states2.len() == 0
 }
+
+test "hello with chatId new always creates distinct sessions and ignores existing bindings" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let sessions_dir = "/tmp/ws-new-session-test/sessions"
+        let .Ok(existing) = session_create(sessions_dir, .Some("fair-beaver-30"), 1000) else { assert false; return }
+        assert ios_bind_session(sessions_dir, "new", existing.id) is .Ok(())
+
+        let .Ok(s1) = ws_resolve_or_create_session(sessions_dir, .Some("new")) else { assert false; return }
+        let .Ok(s2) = ws_resolve_or_create_session(sessions_dir, .Some("new")) else { assert false; return }
+        let .Ok(s3) = ws_resolve_or_create_session(sessions_dir, .Some(" new ")) else { assert false; return }
+
+        assert s1.id != existing.id
+        assert s2.id != existing.id
+        assert s3.id != existing.id
+        assert s1.id != s2.id
+        assert s1.id != s3.id
+        assert s2.id != s3.id
+    }
+}
+
+test "client is excluded from broadcasts until ready has been sent" {
+    let client = ws_client_new(12)
+    assert !client.ready_sent
+    assert !ws_client_can_receive_broadcast(client)
+
+    client.ready_sent = true
+    assert ws_client_can_receive_broadcast(client)
+
+    client.raw_fd = -1
+    assert !ws_client_can_receive_broadcast(client)
+}
+
+test "ws text separator inserts newline only at the start of a new round after prior text" {
+    assert !ws_text_needs_separator(false, true, "Vou consultar a página.")
+    assert ws_text_needs_separator(true, true, "{\"title\":\"Example Domain\"}")
+    assert !ws_text_needs_separator(true, false, "more text")
+    assert !ws_text_needs_separator(true, true, "")
+    assert !ws_text_needs_separator(true, true, "\n{\"title\":\"Example Domain\"}")
+}
